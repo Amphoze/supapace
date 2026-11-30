@@ -47,16 +47,42 @@ The node's firewall tables and checks assume nothing else runs on the host:
     `core`);
   - `br_netfilter` not loaded and a modprobe line `install br_netfilter /bin/false` present
     (row `br_netfilter`; the install writes it).
-- **The kernel modules `nf_conntrack_bridge` and `nft_connlimit`**, loaded before the tables'
-  unit: the containment tables need bridge connection tracking and the connection limits.
-  The install lists both in `/etc/modules-load.d/supapace.conf`, which the host's boot reads
-  before the tables' unit, and loads neither: no program of the platform asks the kernel for a
-  module. On a host that is not rebooted after the install, run the command it prints, as
-  root: `modprobe -a nf_conntrack_bridge nft_connlimit`. A test node (`make node-up`) has its
-  host's kernel and writes the same list inside the node, so on a development workstation the
-  workstation's operator runs that command once (`test -e /sys/module/nft_connlimit` shows
-  the module is there) before starting a full-mode test node; a bare node (`make node-bare`)
-  loads no table and needs neither.
+- **The kernel modules `nf_conntrack_bridge`, `nft_connlimit` and `nft_reject_inet`**, loaded
+  before the tables' unit: the containment tables need bridge connection tracking, the
+  connection limits and the reset that refuses a connection over its limit. The install lists
+  them in `/etc/modules-load.d/supapace.conf`, which the host's boot reads before the tables'
+  unit, and loads none: no program of the platform asks the kernel for a module. **Load them
+  before the install**, as root: `modprobe -a nf_conntrack_bridge nft_connlimit
+  nft_reject_inet` — `supapaced init` refuses a host where one of them is neither loaded nor
+  built into the kernel, and names it. A test node (`make node-up`) has its host's kernel and
+  writes the same list inside the node, so on a development workstation the workstation's
+  operator runs that command once (`ls -d /sys/module/nft_connlimit
+  /sys/module/nft_reject_inet` shows the modules are there) before starting a full-mode test
+  node; a bare node (`make node-bare`) loads no table and needs none.
+  A node installed before these modules were required: add the missing names to
+  `/etc/modules-load.d/supapace.conf`, load them, and restart the daemon before the node's
+  next reboot — the daemon's start writes the limit table's rules file and loads it; without
+  that file the tables' unit fails at boot, and Docker, which requires it, does not start.
+
+  **A node without the flow limits.** `nft_connlimit` and `nft_reject_inet` are needed by one
+  table only: the flow-limit table, which counts flows per source address and enforces the
+  connection limits (64 concurrent connections of one source to the pooler's ports, 4096
+  tracked flows of one cluster with outbound network). A host whose kernel has not those two
+  modules can still be a node: pass `--flow-limits off` to the install (it reaches
+  `supapaced init`, which writes `no_flow_limits` into `/etc/supapace/node.json`). Such a node
+  has every containment table, rule and check exactly as any other; it has **no flow limits**:
+  nothing bounds the connections one source opens to the pooler or the flows one cluster
+  opens outward. One source can then occupy the pooler before any login, and one cluster
+  with outbound network can fill the host's connection-tracking table, which every
+  project's traffic needs. That is not recommended for hosting projects you do not trust.
+  The module list then names `nf_conntrack_bridge` alone, `supapace node check` carries the row
+  `flow-limits` with a warning (it never fails the check), and the daemon logs one line at
+  every start. To turn the limits on later, load the two modules and run the install (or
+  `supapaced init`) with `--flow-limits on`, then restart the daemon; a run without the flag
+  keeps what the node file holds. Turning them off on a node that had them removes the limit
+  table and its rules file at the daemon's next start. Restart the daemon right after either
+  change (the install does): a running daemon keeps the setting it started with, and until
+  its restart the tables' check fails, tenant starts are refused and each drift check reloads.
 - **The projects filesystem:** XFS mounted at `/var/lib/supapace/projects` with user-quota
   enforcement and project-quota accounting, and nothing mounted over it. For example:
 
@@ -117,8 +143,9 @@ The script, which is safe to rerun:
    with `usrquota`, `nosuid`, `nodev` and `noexec`;
 2. makes `/var/lib/supapace` root 0700;
 3. writes `/etc/modprobe.d/supapace.conf` (`install br_netfilter /bin/false`),
-   `/etc/modules-load.d/supapace.conf` (`nf_conntrack_bridge`, `nft_connlimit`; it prints the
-   `modprobe` command when either is not loaded, and runs none) and
+   `/etc/modules-load.d/supapace.conf` (`nf_conntrack_bridge`, `nft_connlimit`,
+   `nft_reject_inet`; it prints the `modprobe` command when one is not loaded, and runs
+   none) and
    `/etc/sysctl.d/90-supapace.conf` (`kernel.core_pattern = core` and
    `fs.protected_hardlinks = 1`; do not override that setting in a later sysctl file) and
    applies the latter;

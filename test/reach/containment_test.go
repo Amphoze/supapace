@@ -565,6 +565,10 @@ func TestReach05_AfterReboot(t *testing.T) {
 			t.Errorf("%s was not listed before dockerd started", tb)
 		}
 	}
+	// The limit table: there on every node but one set up without the flow limits.
+	if limits := !nodeConf(t).NoFlowLimits; slices.Contains(lines, "table inet supapace_limit") != limits {
+		t.Errorf("the limit table listed before dockerd started: %v, want %v (the node's flow limits)", !limits, limits)
+	}
 	if !*boot.NftOK {
 		t.Error("the boot record says the rules check failed at the first serve")
 	}

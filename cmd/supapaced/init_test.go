@@ -13,6 +13,7 @@ import (
 	"encoding/pem"
 	"fmt"
 	"io/fs"
+	"maps"
 	"math/big"
 	"net"
 	"net/netip"
@@ -41,13 +42,19 @@ type node struct {
 }
 
 // newNode prepares a root holding /etc with passwd and group files that keep
-// clear of the reserved id range, and points the command at it.
+// clear of the reserved id range and the kernel modules of a node as
+// loaded, and points the command at it.
 func newNode(t *testing.T) *node {
 	t.Helper()
 	root := t.TempDir()
 	n := &node{t: t, root: root, p: nodecfg.Paths{Root: root}}
 	n.write("etc/passwd", "root:x:0:0:root:/root:/bin/sh\nnobody:x:65534:65534:nobody:/:/bin/false\n", 0o644)
 	n.write("etc/group", "root:x:0:\nnogroup:x:65534:\n", 0o644)
+	for _, m := range nft.Modules() {
+		if err := os.MkdirAll(n.path(filepath.Join("sys/module", m)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
 	oldPaths, oldRoot := paths, rootOnly
 	paths, rootOnly = n.p, false
 	t.Cleanup(func() { paths, rootOnly = oldPaths, oldRoot })
@@ -709,6 +716,113 @@ func TestInit_InstallsUnitsUnlessNoSystemd(t *testing.T) {
 	m := newNode(t)
 	m.mustInit(devArgs...)
 	absent(t, m.path("etc/systemd"))
+}
+
+// A host whose running kernel lacks a module the tables need is refused with
+// one line naming the module and the command, before anything is written.
+func TestInit_RefusesWhenAModuleOfTheListIsNotThere(t *testing.T) {
+	const list = "etc/modules-load.d/supapace.conf"
+	for _, c := range []struct {
+		name    string
+		prepare func(n *node)
+		missing []string
+	}{
+		{"one module absent", func(n *node) { os.Remove(n.path("sys/module/nft_connlimit")) }, []string{"nft_connlimit"}},
+		{"the other absent", func(n *node) { os.Remove(n.path("sys/module/nf_conntrack_bridge")) }, []string{"nf_conntrack_bridge"}},
+		{"the reset's module absent", func(n *node) { os.Remove(n.path("sys/module/nft_reject_inet")) }, []string{"nft_reject_inet"}},
+		{"two absent", func(n *node) {
+			os.Remove(n.path("sys/module/nft_connlimit"))
+			os.Remove(n.path("sys/module/nft_reject_inet"))
+		}, []string{"nft_connlimit", "nft_reject_inet"}},
+		{"all absent", func(n *node) { os.RemoveAll(n.path("sys/module")) }, []string{"nf_conntrack_bridge", "nft_connlimit", "nft_reject_inet"}},
+		// The names are init's own: what the host's list holds changes nothing.
+		{"absent, with a list naming all", func(n *node) {
+			os.Remove(n.path("sys/module/nft_connlimit"))
+			n.write(list, "nf_conntrack_bridge\nnft_connlimit\nnft_reject_inet\n", 0o644)
+		}, []string{"nft_connlimit"}},
+		{"absent, with an empty list", func(n *node) {
+			os.Remove(n.path("sys/module/nft_connlimit"))
+			n.write(list, "", 0o644)
+		}, []string{"nft_connlimit"}},
+		{"a module of another name loaded", func(n *node) {
+			os.Remove(n.path("sys/module/nft_connlimit"))
+			os.MkdirAll(n.path("sys/module/nft_limit"), 0o755)
+		}, []string{"nft_connlimit"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			n := newNode(t)
+			c.prepare(n)
+			before := snapshot(t, n.root)
+			code, out, errs := n.run("", append([]string{"init"}, devArgs...)...)
+			want := "supapaced init: kernel module not loaded: " + strings.Join(c.missing, ", ") + " "
+			if code != 1 || out != "" || !strings.HasPrefix(errs, want) || strings.Count(errs, "\n") != 1 ||
+				!strings.HasSuffix(errs, "run: modprobe -a "+strings.Join(c.missing, " ")+"\n") {
+				t.Fatalf("exit %d, stdout %q, stderr %q; want exit 1 and one line beginning %q and ending with the command", code, out, errs, want)
+			}
+			for _, m := range nft.Modules() {
+				if strings.Contains(errs, m) != slices.Contains(c.missing, m) {
+					t.Errorf("the line names %s: %v, want %v: %s", m, !slices.Contains(c.missing, m), slices.Contains(c.missing, m), errs)
+				}
+			}
+			if after := snapshot(t, n.root); !maps.Equal(before, after) {
+				t.Errorf("a refused init wrote:\nbefore %v\nafter  %v", before, after)
+			}
+			// Control: with both there the same run goes on.
+			for _, m := range nft.Modules() {
+				os.MkdirAll(n.path(filepath.Join("sys/module", m)), 0o755)
+			}
+			n.mustInit(devArgs...)
+			if _, err := os.Stat(n.p.NodeJSON()); err != nil {
+				t.Errorf("control: no node file: %v", err)
+			}
+		})
+	}
+	// A kernel with the modules built in has none under /sys/module: init goes on.
+	t.Run("built in", func(t *testing.T) {
+		n := newNode(t)
+		os.RemoveAll(n.path("sys/module"))
+		n.write("proc/sys/kernel/osrelease", "6.8.0-test\n", 0o644)
+		n.write("lib/modules/6.8.0-test/modules.builtin", "kernel/net/bridge/netfilter/nf_conntrack_bridge.ko\nkernel/net/netfilter/nft_connlimit.ko\nkernel/net/netfilter/nft_reject_inet.ko\n", 0o644)
+		n.mustInit(devArgs...)
+		// Control: the list of another release is not this kernel's.
+		m := newNode(t)
+		os.RemoveAll(m.path("sys/module"))
+		m.write("proc/sys/kernel/osrelease", "6.9.0-other\n", 0o644)
+		m.write("lib/modules/6.8.0-test/modules.builtin", "kernel/net/bridge/netfilter/nf_conntrack_bridge.ko\nkernel/net/netfilter/nft_connlimit.ko\nkernel/net/netfilter/nft_reject_inet.ko\n", 0o644)
+		if code, _, errs := m.run("", append([]string{"init"}, devArgs...)...); code != 1 || !strings.Contains(errs, "kernel module not loaded: nf_conntrack_bridge, nft_connlimit, nft_reject_inet ") {
+			t.Errorf("control: exit %d, %q", code, errs)
+		}
+	})
+	// A usage error comes first, as before; a run that is not root is refused before the check.
+	n := newNode(t)
+	os.RemoveAll(n.path("sys/module"))
+	if code, _, errs := n.run("", "init", "--dev"); code != 2 || strings.Contains(errs, "kernel module") {
+		t.Errorf("usage error: exit %d, %q", code, errs)
+	}
+}
+
+// init reports each rules file it wrote, and only that one.
+func TestInit_ReportsTheRulesFileItWrote(t *testing.T) {
+	n := newNode(t)
+	main, limit := "supapaced init: wrote "+n.p.NftFile()+"\n", "supapaced init: wrote "+n.p.NftLimitFile()+"\n"
+	if out := n.mustInit(devArgs...); !strings.Contains(out, main) || !strings.Contains(out, limit) {
+		t.Errorf("the first init does not report both rules files:\n%s", out)
+	}
+	if err := os.Remove(n.p.NftLimitFile()); err != nil {
+		t.Fatal(err)
+	}
+	if out := n.mustInit(devArgs...); !strings.Contains(out, limit) || strings.Contains(out, main) {
+		t.Errorf("with the limit file alone missing init reports:\n%s", out)
+	}
+	if err := os.WriteFile(n.p.NftFile(), []byte("# an older rendering\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out := n.mustInit(devArgs...); !strings.Contains(out, main) || strings.Contains(out, limit) {
+		t.Errorf("with the main file alone changed init reports:\n%s", out)
+	}
+	if out := n.mustInit(devArgs...); strings.Contains(out, "wrote") {
+		t.Errorf("a further init wrote:\n%s", out)
+	}
 }
 
 func TestInit_RendersRuleset(t *testing.T) {
@@ -1965,5 +2079,82 @@ func TestInit_StudioRefusals_SayWhatToDo(t *testing.T) {
 		if !strings.Contains(errs, want) {
 			t.Errorf("change refusal %q lacks %q", errs, want)
 		}
+	}
+}
+
+// init --flow-limits off|on: the setting is written into the node file and
+// kept by a run without the flag. Off needs none of the limit table's modules
+// and leaves no limit file; the main file is the same to the byte. On, on a
+// kernel without those modules, is refused as before, and the line names the
+// setting as the other way out.
+func TestInit_FlowLimits(t *testing.T) {
+	n := newNode(t)
+	setting := func() bool {
+		t.Helper()
+		c, err := nodecfg.Load(n.p.NodeJSON())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return !c.NoFlowLimits
+	}
+	limitFile := func() bool { _, err := os.Stat(n.p.NftLimitFile()); return err == nil }
+	with := func(v string) []string { return append(slices.Clone(devArgs), "--flow-limits", v) }
+
+	if code, _, errs := n.run("", append([]string{"init"}, with("maybe")...)...); code != 2 || !strings.Contains(errs, "--flow-limits") {
+		t.Errorf("init --flow-limits maybe: exit %d, %q; want a usage error", code, errs)
+	}
+	// The default: on. The node file does not carry the setting.
+	n.mustInit(devArgs...)
+	if !setting() || !limitFile() || bytes.Contains(n.read("etc/supapace/node.json"), []byte("flow_limits")) {
+		t.Fatalf("a first init: limits %v, limit file %v, node file\n%s", setting(), limitFile(), n.read("etc/supapace/node.json"))
+	}
+	main := n.read("etc/supapace/nftables.nft")
+
+	// A kernel without the limit table's modules.
+	for _, m := range nft.Modules()[1:] {
+		if err := os.Remove(n.path(filepath.Join("sys/module", m))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before := snapshot(t, n.root)
+	code, _, errs := n.run("", append([]string{"init"}, devArgs...)...)
+	if code != 1 || strings.Count(errs, "\n") != 1 || !strings.Contains(errs, "kernel module not loaded: nft_connlimit, nft_reject_inet ") ||
+		!strings.Contains(errs, "init --flow-limits off") || !strings.HasSuffix(errs, "run: modprobe -a nft_connlimit nft_reject_inet\n") {
+		t.Errorf("init with the limits on, without the modules: exit %d, %q; want one line naming the modules, the command and the setting", code, errs)
+	}
+	if after := snapshot(t, n.root); !maps.Equal(before, after) {
+		t.Error("the refused init wrote")
+	}
+	out := n.mustInit(with("off")...)
+	if setting() || limitFile() || !strings.Contains(out, "supapaced init: removed "+n.p.NftLimitFile()+"\n") || strings.Contains(out, "wrote "+n.p.NftFile()+"\n") {
+		t.Errorf("init --flow-limits off: limits %v, limit file %v, output\n%s", setting(), limitFile(), out)
+	}
+	if !bytes.Equal(n.read("etc/supapace/nftables.nft"), main) {
+		t.Error("the main file differs with the limits off")
+	}
+	// A run without the flag keeps it, and writes nothing.
+	if out := n.mustInit(devArgs...); setting() || limitFile() || strings.Contains(out, "wrote") || strings.Contains(out, "removed") {
+		t.Errorf("init without the flag on a node set off: limits %v, limit file %v, output\n%s", setting(), limitFile(), out)
+	}
+	// Back on is refused on this kernel, and nothing changes.
+	if code, _, errs := n.run("", append([]string{"init"}, with("on")...)...); code != 1 || !strings.Contains(errs, "kernel module not loaded: nft_connlimit, nft_reject_inet ") || setting() || limitFile() {
+		t.Errorf("init --flow-limits on without the modules: exit %d, %q, limits %v, limit file %v", code, errs, setting(), limitFile())
+	}
+	// The module every node needs is still needed, and the setting is no way out of that.
+	if err := os.Remove(n.path("sys/module/nf_conntrack_bridge")); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, errs := n.run("", append([]string{"init"}, devArgs...)...); code != 1 || !strings.Contains(errs, "kernel module not loaded: nf_conntrack_bridge ") || strings.Contains(errs, "flow-limits") {
+		t.Errorf("init with the limits off, without nf_conntrack_bridge: exit %d, %q", code, errs)
+	}
+	// Control: with the modules there, on again.
+	for _, m := range nft.Modules() {
+		os.MkdirAll(n.path(filepath.Join("sys/module", m)), 0o755)
+	}
+	if out := n.mustInit(with("on")...); !setting() || !limitFile() || !strings.Contains(out, "wrote "+n.p.NftLimitFile()+"\n") {
+		t.Errorf("init --flow-limits on: limits %v, limit file %v, output\n%s", setting(), limitFile(), out)
+	}
+	if !bytes.Equal(n.read("etc/supapace/nftables.nft"), main) {
+		t.Error("the main file differs after off and on")
 	}
 }

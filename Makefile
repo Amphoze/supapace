@@ -32,6 +32,12 @@ STUDIO_DOMAIN ?= studio.test
 # node loads the archives of $(IMAGE_CACHE)/pool, and the lab bridge $(NODE)-out with the
 # outside client $(NODE)-client is made beside it (OUT_SUBNET, a documentation range).
 POOLER ?=
+# LIMITS=0: a node without the flow-limit table (supapaced init --flow-limits off): node-up
+# asks this machine for the one module every node needs and tells the node; the suite's reset
+# leaves the limit table's sets alone. Given on every make line that names the node, like the
+# others; nothing here looks at the kernel to decide it.
+LIMITS ?=
+nolimits := $(filter 0,$(LIMITS))
 # SVC=1: a node for the three services. make images also caches their images into
 # $(IMAGE_CACHE)/svc (the image-cache script reads SP_SVC); make node-up gives the node 4 GiB
 # more, the node loads the archives of $(IMAGE_CACHE)/svc and keeps the marker
@@ -99,13 +105,15 @@ REACH_FLAGS := -test.v -test.parallel 1
 REACH_ARGS ?=
 
 # Suite reset, run on the node before and after every reach run whatever its exit
-# status: drop the drift hold and any failpoint, reload our tables, remove every scratch object
+# status: drop the drift hold and any failpoint, reload our tables, empty the limit table's
+# two sets (the sources a run left counted), remove every scratch object
 # labelled supapace.test=1, every probe listener a killed run left behind (they
 # keep scratch namespaces alive) and the routed neighbour's veth, and the second
 # source address of test 17. A failed rules
 # load stops at once; any other failed step fails the reset after the rest has run.
 # $(1) is the supapaced binary.
 reset = s=0; rm -f /run/supapace/failpoint || s=1; $(1) nft load || exit 1; \
+	$(if $(nolimits),,nft flush set inet supapace_limit pool_src4 || s=1; nft flush set inet supapace_limit egress_src4 || s=1;) \
 	docker ps -aq --filter label=supapace.test=1 | xargs -r docker rm -f -v || s=1; \
 	docker network ls -q --filter label=supapace.test=1 | xargs -r docker network rm || s=1; \
 	{ pkill -x -f "$(NODE_BIN)/sp-probe listen .*"; [ $$? -le 1 ]; } || s=1; \
@@ -217,17 +225,31 @@ check-exp:
 	$(GO) vet -tags supapace_exp -overlay "$$o" ./cmd/supapaced
 	cd $(EXP) && shellcheck -s sh e2[0-8].sh lib-agent.sh && shellcheck ag/lab.sh
 
+# Every node's tables need three kernel modules, and a full-mode node loads the tables at its
+# boot: node-up stops, by one line naming every missing one and the command, on a machine whose
+# running kernel has one of them neither loaded nor built in. Nothing here loads a module (a
+# test node has this machine's kernel); node-bare loads no table and starts without the check.
+NODE_MODULES := nf_conntrack_bridge$(if $(nolimits),, nft_connlimit nft_reject_inet)
+need_modules = miss=; for m in $(NODE_MODULES); do test -e /sys/module/$$m || \
+	grep -qsE "(^|/)$$(echo $$m | sed 's/_/[_-]/g')\.ko\$$" "/lib/modules/$$(cat /proc/sys/kernel/osrelease)/modules.builtin" || miss="$$miss $$m"; done; \
+	[ -z "$$miss" ] || { echo "node: kernel module not loaded on this machine:$$miss (a full-mode node's tables need them); its operator runs: sudo modprobe -a$$miss$(if $(nolimits),,; or, for a node without the flow-limit table, add LIMITS=0)" >&2; exit 1; }
+# The running kernel's list of built-in modules, read-only at the same path in the node, which
+# sees this machine's /sys/module and not its /lib/modules: only when it is a regular file
+# here, and by --mount (-v would create a missing source here, as a directory).
+builtin_mount = $$(f=/lib/modules/$$(cat /proc/sys/kernel/osrelease)/modules.builtin; test -f "$$f" && echo "--mount type=bind,src=$$f,dst=$$f,readonly")
 node-up: MODE := full
 node-bare: MODE := bare
 # Unless SP_OFFSITE=0, the object-store stand-in $(NODE)-s3 runs beside the node on two
 # lab networks (test/harness/s3/setup.sh) and the node resolves its name.
 node-up node-bare:
+	@$(if $(filter full,$(MODE)),$(need_modules))
 	@avail=$$(awk '/^MemAvailable:/ {print int($$2 / 1048576)}' /proc/meminfo); \
 		[ "$$avail" -ge $$(($(NODE_MEM) + 2)) ] || { echo "node: $$avail GiB available; a node of $(NODE_MEM) GiB needs $$(($(NODE_MEM) + 2))" >&2; exit 1; }
 	docker build --build-arg NODE_IMAGE=$(NODE_BASE) -t $(NODE_IMAGE) test/harness/node
 	mkdir -p $(BIN) "$(IMAGE_CACHE)"
-	docker run -d --privileged --cgroupns private --memory $(NODE_MEM)g --stop-timeout 60 --name $(NODE) -e SP_NODE_MODE=$(MODE)$(if $(DASH), -e SP_STUDIO_DOMAIN=$(STUDIO_DOMAIN))$(if $(POOLER), -e POOLER=1 -e SP_POOLER_LABEL=db)$(if $(SVC), -e SVC=1) \
+	docker run -d --privileged --cgroupns private --memory $(NODE_MEM)g --stop-timeout 60 --name $(NODE) -e SP_NODE_MODE=$(MODE)$(if $(nolimits), -e SP_LIMITS=0)$(if $(DASH), -e SP_STUDIO_DOMAIN=$(STUDIO_DOMAIN))$(if $(POOLER), -e POOLER=1 -e SP_POOLER_LABEL=db)$(if $(SVC), -e SVC=1) \
 		$(if $(filter 0,$(SP_OFFSITE)),,--add-host $(S3_NAME):$(S3_ADDR1)) \
+		$(builtin_mount) \
 		-v $(NODE)-docker:/var/lib/docker -v $(NODE)-state:/var/lib/sp \
 		-v "$(CURDIR)/$(BIN)":$(NODE_BUILD):ro -v "$(IMAGE_CACHE)":/images:ro $(NODE_IMAGE)
 	@for i in $$(seq 300); do \

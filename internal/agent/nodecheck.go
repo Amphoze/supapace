@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/Amphoze/supapace/internal/dashcfg"
+	"github.com/Amphoze/supapace/internal/nft"
 	"github.com/Amphoze/supapace/internal/nodecfg"
 	"github.com/Amphoze/supapace/internal/pgsock"
 	"github.com/Amphoze/supapace/internal/poolcfg"
@@ -28,7 +29,7 @@ import (
 // Every row is blocking (OK false makes the caller set containment_failed)
 // except docker-firewall-backend and drift-hold, which are always OK; on a
 // development node (the dev-mode marker) the host-global rows core_pattern,
-// br_netfilter, file-max and protected-hardlinks are informational too. The rows gateway and
+// br_netfilter, file-max, protected-hardlinks and kernel-modules are informational too. The rows gateway and
 // control-plane-db report the platform services (running, with this
 // daemon's configuration): they fail but do not block (Blocking). On a node
 // whose dashboard is configured the wire proxy has two rows: proxy, its
@@ -56,6 +57,7 @@ func (a *Agent) NodeCheck(ctx context.Context) []nodecfg.CheckResult {
 	}
 
 	add("nft", nftCheck(ctx, a.p))
+	rows = append(rows, flowLimitsRow(a.cfg))
 	add("docker-version", checkDockerVersion(ctx))
 	info, infoErr := dockerInfo(ctx)
 	nets, netsErr := dockerNetworks(ctx)
@@ -92,6 +94,7 @@ func (a *Agent) NodeCheck(ctx context.Context) []nodecfg.CheckResult {
 	hostGlobal("br_netfilter", a.checkBrNetfilter())
 	hostGlobal("file-max", a.checkFileMax())
 	hostGlobal("protected-hardlinks", a.checkProtectedHardlinks())
+	hostGlobal("kernel-modules", a.checkKernelModules())
 
 	fw := "not reported"
 	if infoErr != nil {
@@ -809,6 +812,57 @@ func (a *Agent) checkBrNetfilter() error {
 		}
 	}
 	return errors.New("no modprobe line keeps br_netfilter from loading")
+}
+
+// checkKernelModules: the host's module list names the modules the tables
+// need, every module it names is in the running kernel, and none of the
+// needed ones was loaded without being named. That last one arrived by the
+// kernel's own load when a table first used it: the next boot may bring it
+// after the tables' unit, or, on a host that forbids such loads, not at all.
+// A module built into the kernel did not arrive by a load.
+// flowLimitsRow is the standing row of the flow limits. It never fails: a
+// node set up without them is one its operator chose, and the row says what
+// is then not in force.
+func flowLimitsRow(c nodecfg.Config) nodecfg.CheckResult {
+	r := nodecfg.CheckResult{Name: "flow-limits", OK: true}
+	if c.NoFlowLimits {
+		r.Detail = "WARNING: " + nodecfg.NoFlowLimitsWarning
+	}
+	return r
+}
+
+func (a *Agent) checkKernelModules() error {
+	needed := nft.ModulesOf(a.cfg)
+	b, err := os.ReadFile(a.host(nft.ModulesFile))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	var named []string
+	for _, l := range strings.Split(string(b), "\n") {
+		if l = strings.TrimSpace(l); l != "" && l[0] != '#' && l[0] != ';' {
+			l = nft.ModuleName(l) // the list may spell a hyphen
+			if slices.Contains(nft.Modules(), l) && !slices.Contains(needed, l) {
+				continue // a module of the limit table on a node set up without it: not this node's
+			}
+			named = append(named, l)
+		}
+	}
+	var errs []error
+	for _, m := range named {
+		if !nft.ModulePresent(a.p.Root, m) {
+			errs = append(errs, fmt.Errorf("kernel module %q of %s is not loaded", m, nft.ModulesFile))
+		}
+	}
+	for _, m := range needed {
+		switch {
+		case slices.Contains(named, m):
+		case nft.ModulePresent(a.p.Root, m) && !nft.ModuleBuiltIn(a.p.Root, m):
+			errs = append(errs, fmt.Errorf("kernel module %s is loaded, not from the list: %s does not name it", m, nft.ModulesFile))
+		default:
+			errs = append(errs, fmt.Errorf("%s does not name the kernel module %s", nft.ModulesFile, m))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func (a *Agent) checkFileMax() error {

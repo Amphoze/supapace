@@ -58,6 +58,7 @@ type initOpts struct {
 	domain, tlsCert, tlsKey       string
 	studio, studioCert, studioKey string
 	label, poolerCert, poolerKey  string
+	flowLimits                    string // "", "on" or "off"
 	publicAddrs                   []string
 	dev, noSystemd, ack           bool
 }
@@ -84,6 +85,7 @@ func initCmd(args []string) int {
 	fl.StringVar(&o.label, "pooler-label", "", "the pooler's zone label; its hosts are <ref>.<label>.<domain> (set once)")
 	fl.StringVar(&o.poolerCert, "pooler-tls-cert", "", "certificate (PEM) naming *.<label>.<domain> and nothing else")
 	fl.StringVar(&o.poolerKey, "pooler-tls-key", "", "the pooler certificate's private key (PEM)")
+	fl.StringVar(&o.flowLimits, "flow-limits", "", "on or off: whether the node has the flow-limit table (per-source flow counts and connection limits), which needs nft_connlimit and nft_reject_inet in the kernel. off: no flow limits, not for hosting projects you do not trust. A run without the flag keeps the stored setting; a new node has it on")
 	fl.Func("public-addr", "an IPv4 address under which the outside sees this node, repeated for each: every address the node's names resolve to, and every source address the provider gives the node's outbound traffic. A node whose outbound address cannot be named (a pool that changes, or one shared with other customers) declares none, and offers no network restrictions. The flags given replace the stored list; a run without the flag keeps it. To return to declaring none, remove public_addrs from the node file", func(s string) error {
 		o.publicAddrs = append(o.publicAddrs, s)
 		return nil
@@ -97,6 +99,8 @@ func initCmd(args []string) int {
 		usage = "unexpected argument " + fl.Arg(0)
 	case o.domain == "":
 		usage = "--domain is required"
+	case o.flowLimits != "" && o.flowLimits != "on" && o.flowLimits != "off":
+		usage = "--flow-limits takes on or off"
 	case (o.tlsCert == "") != (o.tlsKey == ""):
 		usage = "--tls-cert and --tls-key go together"
 	case (o.studioCert == "") != (o.studioKey == ""):
@@ -158,6 +162,12 @@ func initNode(o initOpts) error {
 	}
 	c, err := nodeConfig(o.domain)
 	if err != nil {
+		return err
+	}
+	if o.flowLimits != "" {
+		c.NoFlowLimits = o.flowLimits == "off"
+	}
+	if err := checkModules(c); err != nil {
 		return err
 	}
 	if err := studioDomain(&c, o.studio); err != nil {
@@ -315,6 +325,30 @@ func initNode(o initOpts) error {
 		fmt.Fprintln(stdout, "supapaced init: nothing to change")
 	}
 	return nil
+}
+
+// checkModules refuses a host whose running kernel lacks a module the node's
+// tables need: one for every node, and the limit table's two unless the node
+// is set up without flow limits. The names are init's own: the host's list is not read, so
+// an absent or empty list refuses as well. Nothing here loads a module, and a
+// host on which loading the tables would bring one in is refused too: the
+// modules are to come from the host's list, before the tables' unit.
+func checkModules(c nodecfg.Config) error {
+	var missing []string
+	other := "" // the other way out, when a module of the limit table is among the missing
+	for i, m := range nft.ModulesOf(c) {
+		if !nft.ModulePresent(paths.Root, m) {
+			missing = append(missing, m)
+			if i > 0 {
+				other = "; the flow-limit table's two are not needed by a node set up with init --flow-limits off"
+			}
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	return fmt.Errorf("kernel module not loaded: %s (needed by the node's tables%s); the host's boot loads what %s lists, and to load now run: modprobe -a %s",
+		strings.Join(missing, ", "), other, nft.ModulesFile, strings.Join(missing, " "))
 }
 
 // nodeConfig returns the node.json in place, or the defaults for domain when
@@ -617,17 +651,40 @@ func (w *writer) etcFile(path string, data []byte, mode os.FileMode) {
 	}
 }
 
-// ruleset writes the ruleset file through nft.EnsureRules (rendered from the
-// saved off-site set, written only when it differs; nothing is loaded).
+// ruleset writes the two rules files through nft.EnsureRules (the main one
+// rendered from the saved off-site set; each written only when it differs;
+// nothing is loaded) and reports each file whose content it changed.
 func (w *writer) ruleset(c nodecfg.Config) {
 	if w.err != nil {
 		return
 	}
+	files := []string{paths.NftFile(), paths.NftLimitFile()}
+	var before [2][]byte
+	for i, f := range files {
+		before[i], _ = os.ReadFile(f) // absent: nil
+	}
+	if c.NoFlowLimits { // no limit file: one that is there is removed
+		files = files[:1]
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	changed, err := nft.EnsureRules(ctx, paths, c, false)
-	if w.err = err; err == nil && changed {
-		w.done(paths.NftFile())
+	if w.err = err; err != nil || !changed {
+		return
+	}
+	reported := false
+	if c.NoFlowLimits && before[1] != nil {
+		fmt.Fprintf(stdout, "supapaced init: removed %s\n", paths.NftLimitFile())
+		reported = true
+	}
+	for i, f := range files {
+		if now, err := os.ReadFile(f); err != nil || before[i] == nil || !bytes.Equal(before[i], now) {
+			w.done(f)
+			reported = true
+		}
+	}
+	if !reported { // a mode or an owner put right
+		w.done(files[0])
 	}
 }
 

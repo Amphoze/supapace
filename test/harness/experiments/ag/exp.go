@@ -1196,10 +1196,10 @@ func xDownAll(ctx context.Context) error {
 	for _, n := range []string{nodecfg.BackupNetwork, "platform", "ingress"} {
 		exec.CommandContext(ctx, "docker", "network", "rm", n).Run()
 	}
-	for _, t := range [][]string{{"inet", "supapace"}, {"bridge", "supapace"}} {
+	for _, t := range [][]string{{"inet", "supapace"}, {"bridge", "supapace"}, {"inet", "supapace_limit"}} {
 		exec.CommandContext(ctx, "nft", "delete", "table", t[0], t[1]).Run()
 	}
-	for _, f := range []string{xPaths.NftFile(), xPaths.NftSum(), xPaths.OffsiteAddrs(), xPaths.NftLock()} {
+	for _, f := range []string{xPaths.NftFile(), xPaths.NftLimitFile(), xPaths.NftSum(), xPaths.OffsiteAddrs(), xPaths.NftLock()} {
 		errs = append(errs, os.Remove(f))
 	}
 	return xJoin(errs)

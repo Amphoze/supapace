@@ -47,6 +47,7 @@ type Config struct {
 	StudioDomain     string   `json:"studio_domain,omitempty"`    // the dashboard's domain; empty: no dashboard
 	PoolerLabel      string   `json:"pooler_label,omitempty"`     // the pooler zone <label>.<domain>; empty: no pooler
 	PublicAddrs      []string `json:"public_addrs,omitempty"`     // every IPv4 address under which the outside sees this node
+	NoFlowLimits     bool     `json:"no_flow_limits,omitempty"`   // true: the node has no flow-limit table (init --flow-limits off); absent: it has
 	EgressSubnet     string   `json:"egress_subnet,omitempty"`    // empty: defaultEgressSubnet
 	ProxyMaxConns    int      `json:"proxy_max_conns,omitempty"`  // 0: the default of the pooler's connection arithmetic
 	RestIdleStopS    int      `json:"rest_idle_stop_s,omitempty"` // 0: the REST service is never stopped for idleness
@@ -80,6 +81,13 @@ const (
 
 // defaultBackupSubnet is the backup network, also of a node.json that predates it.
 const defaultBackupSubnet = "10.212.9.0/24"
+
+// NoFlowLimitsWarning says what is not in force on a node set up without the
+// flow-limit table (no_flow_limits): the node check's row and the daemon's
+// line at every start carry it.
+const NoFlowLimitsWarning = "flow limits are off (no_flow_limits in the node file): the per-source flow counts and the connection limits of the limit table are not in force. " +
+	"Nothing bounds the connections one source address holds to the pooler's ports (64 with the limits) or the flows one cluster with outbound network holds (4096 with them): " +
+	"one source can occupy the pooler before any login, and one cluster can fill the host's connection-tracking table, which every project's traffic needs"
 
 // CheckResult is one row of a node check; shared by the agent and the admin API.
 type CheckResult struct {

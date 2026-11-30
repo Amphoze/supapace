@@ -7658,3 +7658,196 @@ Known limits:
 - While the node is contained the node check is not read; a proxy attached to a foreign
   network at run time is detached by the next round's `EnsureProxy`, which needs the store.
 
+
+### 2026-11-30 — Node tables: the pooler's rules, outbound network, the limit table, in-place load
+internal/nft (ruleset.tmpl, ruleset.go, load.go, saved.go), internal/agent/nodecheck.go,
+cmd/supapaced (init.go, boot.go, serve.go), internal/nodecfg (no_flow_limits), Makefile,
+scripts/install-node.sh, CI (lab-limits, the commit gate's ranges).
+
+The main file (two tables, as before). Label order on a default node:
+  I1 I2 F1 F5 F7 F12 F8 F2 F3 F10 F13 F11 F6 F9 F4
+  B1 B2 B3 B4 B11 B12 B13 B14 B15 B16 B8 B6 B10 B17 B9
+- Into the ingress bridge (spi0) only: the gateway's ingress address on 8080 and 8443 (F3),
+  the pooler's ingress address on 5432 and 6543 (F10), three ICMP error types related to a
+  flow routed in (F13: destination-unreachable, which carries a path's smaller packet size,
+  time-exceeded, parameter-problem; no redirect), then a drop (F11). Deleting F11 shows
+  nothing in a test: F4 drops the same packet. A control puts an accept in its place.
+- What a member of spi0 sends outside gets no reply back in: F2 stops the first packet and
+  F11/F4 the reply. A control that wants such a connection deletes F2, F11 and F4.
+- Outbound bridge (spe0): a cluster's own flows (F12); new flows only from an address of the
+  outbound network (define EGRESS_NET) and only to public IPv4 (F8); replies in (F9);
+  nothing new routed in (F4); members never reach each other (B17, with B9 behind it). IPv6
+  from spe0 meets F2. A cluster is on two networks: what it sends from its project-network
+  address through spe0 meets F2.
+- NOT_PUBLIC4, the set F8 excludes: 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8,
+  169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3, and each of the node's six
+  networks that lies outside those. No element contains another. Documentation ranges are
+  not in it.
+- What a cluster sends to the node's own addresses is not routed (I2); a published port of
+  the node leads to a node network, so a cluster reaches no service of its own node that
+  way - also not its own project's public address, where the node itself holds that address.
+  Not tested: a public address held by a translator in front of the node, where the
+  cluster would arrive as an outside client.
+- Platform bridge: the pooler opens the platform database's 5432 (B15) and the wire proxy's
+  pool ports (B16); no rule names the pooler's platform address as a destination.
+- Inputs: nodecfg, dashcfg.Static, poolcfg.Static (never poolcfg.For: a render cannot fail on
+  a pooler setting). A rule that would name a zero member, and its define, is left out: no
+  pooler ingress address - no F10, L1, L2; no pooler or platform-database address - no B15;
+  no proxy address or port range - no B16.
+- Render and RenderWith return an error for a gateway_ingress_ip that is not IPv4 and for a
+  node network (project block, platform, ingress, backup, outbound subnet, Docker pool) that
+  is no IPv4 network, naming it.
+
+The limit table, inet supapace_limit, in its own file (Paths.NftLimitFile()):
+- nft.RenderLimit(c nodecfg.Config) []byte: never fails. Chain forward at priority
+  filter - 11, ahead of the main chain: a refusal is final, an accept hands the packet on.
+- L1: a new connection to the pooler's two ports from a source with more than
+  poolcfg.SourceConnMax (64) tracked ones is reset. L3: a new flow of a member of spe0 with
+  more than poolcfg.EgressFlowMax (4096) tracked ones is dropped. L2, L4: a new connection
+  whose source is not in the set after the add is dropped - a full set (65536 sources, 4096
+  members) refuses a further source and keeps serving those in it. A set that only grows
+  larger instead would let a further source through: the companion rules are the form.
+- The count's key is the source address as routed: behind an address translator all clients
+  are one source. IPv4 only; the pooler's ports are published for IPv4.
+- Known limit: a source is counted while it holds a tracked connection, also a half-open
+  one, so 65536 distinct source addresses keep every new source out until they age.
+- Known limit: a cluster that sends from its other address holds a second element of the
+  members' set while it does (its packets are dropped by the main table).
+
+Loading and checking (signatures unchanged):
+- A load of the main file is one transaction that deletes nothing. The file's head declares
+  the two tables and the set offsite4, flushes the tables' rules and the set's elements,
+  and the tables' text fills the same chains and the same set: the rules of a chain are
+  replaced inside it, a packet meets all the old rules of a chain or all the new ones, and
+  no chain is ever without its rules. A first load makes the tables; until then the node
+  is not contained, as before.
+- What a load of the main file does not do:
+  - remove a chain or a set the file does not name. It stays, without rules (a set keeps
+    its elements), and the load records the listing with it: Check reports drift before
+    that load and none after it. A rule-less base chain with policy drop that stays blocks
+    its whole hook.
+  - change a chain's hook, priority or type, or the set's type. nft refuses the whole
+    file: Load returns ErrUnverified with nft's line, Check stays ErrDrift, the daemon
+    stops the tenants, and every later load is refused the same way. Way out, by hand:
+    nft delete table inet supapace; nft delete table bridge supapace; supapaced nft load.
+- Rules for a later change of the main file:
+  1. Never ship a file that changes the hook, priority or type of a chain it names, or the
+     type or flags of a set it names.
+  2. To change one: the new chain under a new name, with its rules, in one load; the old
+     chain deleted in a later transaction of its own. Never the delete and the add of the
+     same hook in one transaction: for its length a packet could meet neither's rules.
+  3. Never just stop naming a chain or a set: keep naming it until a transaction of its own
+     has deleted it. The bridge chain has policy drop; left behind without rules it would
+     block every bridge while Check reports the tables good.
+  4. A further set that the tables fill is declared and flushed at the head as offsite4 is
+     (TestRender_ReplacesRulesInPlaceAndDeletesNothing holds the head and this).
+- Load, InstallSet, EnsureRules(load) load the main file, then the limit table only when it
+  is absent, or its file or its listing is not what the sum file records. A reload of the
+  main tables keeps the counts.
+- Known limit: the limit table's file still deletes its table and declares it again, in
+  one transaction. At such a load - a first one, a changed limit file, a limit table
+  changed by hand - every count starts again and a new connection may pass a count once.
+  Sessions are not cut. The limit table holds limits only (L1 to L4): every drop that
+  contains a project is in the main tables, which that load does not touch.
+- The limit table's recorded listing is `nft -s -t list table`, less the number of a set's
+  elements, which nft prints beside the size ("size 65536<tab># count 3") on a kernel that
+  reports it. One function takes it for the loader and for Check. Anything else a later nft
+  might print there is drift.
+- Before any nft call that names the limit table the loader looks for its two modules; with
+  one missing it returns ErrAbsent ("kernel module not loaded: <names> (modprobe -a ...)"),
+  the main tables stay loaded, Check reports ErrAbsent and the node is not contained.
+- Check covers three tables. The sum file has four lines: file, tables, limit, limit-table.
+- EnsureRules writes both files (the only writer of the limit file). The daemon's start is
+  one call, EnsureRules with load: written, loaded when written or when the check fails,
+  checked again; its error stops the tenants.
+- Known limit: Load without the limit file fails with a plain file error (`supapaced nft
+  load` exits 1, none of the four classes) while Check calls the same state drift. A node
+  installed before the limit table meets it in the tables' unit until the daemon has started
+  once on the new binary - and Docker, which requires that unit, does not start.
+- Callers that make the node's tables in a test use EnsureRules(ctx, p, c, true), register
+  their cleanup first, and delete three tables and both files.
+- Node tests of a load under traffic: TestLoad_NothingPassesAChainWhileItsRulesAreReplaced
+  (another table's long chain at the same hook and priority slows every packet between
+  hooks while loads follow one another; main file alone, needs no module; it holds the inet
+  hooks, the head's text test holds the bridge table) and
+  TestLoad_ReplacesTheSetsElementsAndTheChainsRules. A datagram receiver of the node tests
+  logs how many datagrams arrived and the first one's sender.
+
+A node without the flow-limit table (node-file member no_flow_limits):
+- Set by `supapaced init --flow-limits off` (`on` turns it back; a run without the flag
+  keeps the stored value; a new node and every existing node file mean on). Only init
+  writes it; the node file is root's, 0600, in the 0700 configuration directory. Nothing
+  looks at the kernel to decide it.
+- What is the same, to the byte: the main file, what nft is given for the two main tables,
+  their recorded digests, every containment rule, check and refusal
+  (TestNoFlowLimits_MainTablesTheSameAndNothingOfTheLimitTable).
+- What is gone: L1 to L4. Nothing bounds the connections one source address holds to the
+  pooler's two ports (64 with the limits), or the flows one cluster with outbound network
+  holds (4096 with them). One source can occupy the pooler before any login; one cluster
+  can fill the host's connection-tracking table, which every project's traffic needs.
+  Limits the gateway and the pooler keep themselves are not in that table and stay.
+- nodecfg.NoFlowLimitsWarning is the one sentence for it: the node check's row flow-limits
+  carries it as a warning (the row always passes, never blocks, and is there on every node)
+  and the daemon logs it at every start.
+- nft.ModulesOf(c): the modules c's node needs - nf_conntrack_bridge alone when off. init,
+  the row kernel-modules and the install script's list follow it; the limit table's two
+  modules, named in the host's list or not, loaded or not, are then nobody's concern.
+- Loading when off: EnsureRules writes no limit file and removes one that is there; a load
+  hands nft nothing of the limit table and deletes, by name and in a call of its own after
+  the main file's, a limit table an earlier setting left; Check calls such a table drift.
+  The sum file has the first two lines alone, so a record of one state never checks good
+  in the other.
+- Load and Check read the setting from the node file at each call (a node file that is
+  absent or does not load switches nothing off); EnsureRules and InstallSet take it from the
+  configuration they are given. So a running daemon keeps the setting it started with:
+  restart it right after init changed the setting (the install script does). Until then
+  the tables' check fails, tenant starts are refused and each drift check reloads.
+- With the limits on and a module missing everything is refused as before; the lines of
+  init, of the loader and of make node-up name the setting as the other way out.
+- Tests and the lab: LIMITS=0 on every make line that names the node makes a test node
+  without the limit table (one module asked of the machine; the suite's reset leaves the
+  limit sets alone; the after-reboot test expects the limit table exactly on a node that has
+  the limits). A suite test of the per-source limit or the outbound flow count must ask the
+  node's setting and say so where it cannot run.
+
+Kernel modules: nf_conntrack_bridge, and for the limit table nft_connlimit and
+nft_reject_inet. Nothing loads one.
+- nft.Modules(), nft.ModulesFile (/etc/modules-load.d/supapace.conf), nft.ModuleName (a
+  hyphen is an underscore).
+- nft.ModulePresent(root, name): /sys/module/<name> exists, or ModuleBuiltIn.
+  nft.ModuleBuiltIn(root, name): a line of /lib/modules/<release>/modules.builtin whose file
+  name is <name>.ko; release from /proc/sys/kernel/osrelease. An absent or unreadable list
+  is "not built in". All paths under root.
+- supapaced init refuses first, with one line naming every missing module and the command,
+  before it writes anything. Load the modules before installing a node.
+- Node check row kernel-modules (host-global: informational on a development node): the list
+  names the three, every module it names is present, and none of the three is loaded without
+  being named ("loaded, not from the list"); a built-in module is never that.
+- make node-up stops with one line on a machine without one of the three; make node-bare
+  does not check. The node's container gets the host's modules.builtin read-only (--mount).
+- On a machine without the modules only tests of the main tables' rules run (helper node:
+  the main file alone). Every test that needs Load, Check, InstallSet or EnsureRules against
+  the real nft fails with the one line - fullNode / needLimitModule in internal/nft, the
+  loader's own refusal elsewhere - and does not skip. So does the lab's wrapper (status 4),
+  for every script. Never hand limit-table text to a real nft on such a machine, not even
+  with nft -c: the kernel would load the module by itself.
+- Known limit: the loader's guard passes when either the node's root or the host's has the
+  module. Only a test with a stand-in nft may fake a module under a scratch root.
+
+Harness and CI:
+- The suite's reset empties pool_src4 and egress_src4 after its reload of the tables.
+- CI job lab-limits (manual runs and master only): the connection-limit experiment, every
+  node test of internal/nft with none skipped, the reboot run. On a manual run the job can
+  be green with the verdict FAIL - the run's summary says so, and FAIL is not a pass.
+- The commit gate's ranges: a push to master, the pushed commits; a manual run and a new
+  tag, the commits master does not have (a tag also its tag object); a push whose previous
+  head is unknown and that is no tag (a force push), the whole history.
+- Known limit: no test reads the workflow file or the lab's scripts; their module lists,
+  the limits job's condition and the verdict's case are checked by reading and by the runs.
+
+For the documentation: the modules before the install, and the upgrade step above; the
+way out by hand when a load is refused for a changed chain or set (above); the
+pooler's limit of 64 per source address and what an address translator does to it; the
+lock-out bound of the sources' set; a cluster with outbound network cannot call a
+public address its own node holds; a node without the flow limits: what is unbounded, not
+for hosting projects you do not trust, restart the daemon after changing the setting.

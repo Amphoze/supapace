@@ -19,6 +19,7 @@ import (
 
 	"github.com/Amphoze/supapace/internal/dashcfg"
 	"github.com/Amphoze/supapace/internal/nodecfg"
+	"github.com/Amphoze/supapace/internal/poolcfg"
 )
 
 // goldenRuleset is the rendered default ruleset, byte for byte.
@@ -49,6 +50,16 @@ define STUDIO_IP = 10.212.0.3
 define PGMETA_IPS = { 10.212.0.4, 10.212.0.5 }
 define PGCAP_IP = 10.212.0.6
 define META_PORTS = 20000-21023
+define GATEWAY_ING_IP = 10.212.8.2
+define POOLER_ING_IP = 10.212.8.3
+define POOLER_IP = 10.212.0.8
+define PLATDB_IP = 10.212.0.7
+define POOL_PORTS = 24096-25119
+# every IPv4 address that is not a public one: the special-purpose blocks and
+# the node's own networks
+define NOT_PUBLIC4 = { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 }
+# the outbound network: what a cluster on it sends from another address is not its own
+define EGRESS_NET = 10.212.10.0/24
 
 table inet supapace {
 	# the declared off-site endpoint's addresses and port, as the agent last
@@ -74,12 +85,25 @@ table inet supapace {
 		# replication jobs: the rest of a connection F5 accepted, also after its
 		# address has left the set
 		iifname "spb0" ct state established,related accept comment "F7"
+		# clusters with outbound network: their own flows, and new ones from an
+		# address of that network to public IPv4 addresses only
+		iifname "spe0" ct state established,related accept comment "F12"
+		iifname "spe0" ip saddr $EGRESS_NET ct state new ip daddr != $NOT_PUBLIC4 accept comment "F8"
 		# nothing is routed out of any bridge
 		meta iifkind "bridge" drop comment "F2"
-		# clients to the gateway's published ports
-		oifname "spi0" accept comment "F3"
+		# clients to the gateway's published ports, and to the pooler's two; nothing
+		# else is routed into the ingress bridge
+		oifname "spi0" ip daddr $GATEWAY_ING_IP tcp dport { 8080, 8443 } accept comment "F3"
+		oifname "spi0" ip daddr $POOLER_ING_IP tcp dport { 5432, 6543 } accept comment "F10"
+		# ICMP errors that belong to a flow routed into the ingress bridge (a path's
+		# smaller packet size, an unreachable destination): they are part of that
+		# flow. No other ICMP type, a redirect least of all
+		oifname "spi0" icmp type { destination-unreachable, time-exceeded, parameter-problem } ct state related accept comment "F13"
+		oifname "spi0" drop comment "F11"
 		# replies to replication jobs
 		oifname "spb0" ct state established,related accept comment "F6"
+		# replies to clusters with outbound network; nothing new is routed in
+		oifname "spe0" ct state established,related accept comment "F9"
 		# nothing is routed into any other bridge
 		meta oifkind "bridge" drop comment "F4"
 	}
@@ -97,17 +121,22 @@ table bridge supapace {
 		meta ibrname "spp*" ether type ip ip daddr & 0.0.0.63 == 0.0.0.2 tcp dport 5432 ct state new accept comment "B3"
 		# platform bridge: ARP, then a closed list of new connections (the gateway
 		# to a PostgREST's and to Studio's port, Studio to postgres-meta,
-		# postgres-meta to the proxy's meta ports); every other new connection is
+		# postgres-meta to the proxy's meta ports, the pooler to the platform
+		# database and to the proxy's pool ports); every other new connection is
 		# dropped, whatever its source
 		meta ibrname "spl0" ether type arp accept comment "B4"
 		meta ibrname "spl0" ether type ip ip saddr $GATEWAY_IP ip daddr $REST_ADDRS tcp dport 3000 ct state new accept comment "B11"
 		meta ibrname "spl0" ether type ip ip saddr $GATEWAY_IP ip daddr $STUDIO_IP tcp dport 3000 ct state new accept comment "B12"
 		meta ibrname "spl0" ether type ip ip saddr $STUDIO_IP ip daddr $PGMETA_IPS tcp dport 8080 ct state new accept comment "B13"
 		meta ibrname "spl0" ether type ip ip saddr $PGMETA_IPS ip daddr $PGCAP_IP tcp dport $META_PORTS ct state new accept comment "B14"
+		meta ibrname "spl0" ether type ip ip saddr $POOLER_IP ip daddr $PLATDB_IP tcp dport 5432 ct state new accept comment "B15"
+		meta ibrname "spl0" ether type ip ip saddr $POOLER_IP ip daddr $PGCAP_IP tcp dport $POOL_PORTS ct state new accept comment "B16"
 		meta ibrname "spl0" ether type ip ct state != { established, related } drop comment "B8"
 		meta ibrname "spl0" ether type ip accept comment "B6"
 		# backup bridge: replication jobs never reach each other
 		meta ibrname "spb0" drop comment "B10"
+		# outbound bridge: clusters never reach each other
+		meta ibrname "spe0" drop comment "B17"
 		# everything else, including while a reload installs this chain before its policy
 		drop comment "B9"
 	}
@@ -178,10 +207,29 @@ func TestRender_NoProjectIndexNoContainerAddress(t *testing.T) {
 		t.Fatalf("ruleset holds the masked cluster match %d times, want 1", strings.Count(got, mask))
 	}
 	rest := strings.Replace(got, mask, "", 1)
-	// The node's static platform addresses, each once: the gateway, the two ends
-	// of the PostgREST range, Studio, the two postgres-meta instances, the proxy.
+	// The blocks a cluster with outbound network never reaches are ranges, not
+	// addresses: the line that defines them is the one place they stand.
+	notPublicRE := regexp.MustCompile(`(?m)^define NOT_PUBLIC4 = \{ ([0-9.]+/[0-9]+(, )?)+ \}\n`)
+	if len(notPublicRE.FindAllString(rest, -1)) != 1 {
+		t.Fatal("the ruleset does not define NOT_PUBLIC4 once, as a set of ranges")
+	}
+	rest = notPublicRE.ReplaceAllString(rest, "")
+	// So is the outbound network F8 names as the source.
+	egressRE := regexp.MustCompile(`(?m)^define EGRESS_NET = [0-9.]+/[0-9]+\n`)
+	if len(egressRE.FindAllString(rest, -1)) != 1 {
+		t.Fatal("the ruleset does not define EGRESS_NET once, as a network")
+	}
+	rest = egressRE.ReplaceAllString(rest, "")
+	// The node's static addresses, each once: the gateway, the two ends of the
+	// PostgREST range, Studio, the two postgres-meta instances, the proxy; the
+	// gateway's ingress address, the pooler's two and the platform database's.
 	quads := quadRE.FindAllString(rest, -1)
-	want := []string{"10.212.0.2", "10.212.0.16", "10.212.4.15", "10.212.0.3", "10.212.0.4", "10.212.0.5", "10.212.0.6"}
+	pa := poolcfg.Static(defaultConfig(t))
+	if pa.PoolerIngress.String() != "10.212.8.3" || pa.Pooler.String() != "10.212.0.8" || pa.PlatformDB.String() != "10.212.0.7" {
+		t.Errorf("the pooler's static addresses are %v", pa)
+	}
+	want := []string{"10.212.0.2", "10.212.0.16", "10.212.4.15", "10.212.0.3", "10.212.0.4", "10.212.0.5", "10.212.0.6",
+		"10.212.8.2", "10.212.8.3", "10.212.0.8", "10.212.0.7"}
 	if !slices.Equal(quads, want) {
 		t.Errorf("addresses in the ruleset: %q, want the static platform addresses %q, each once", quads, want)
 	}
@@ -309,8 +357,9 @@ func TestRender_EveryRuleHasUniqueComment(t *testing.T) {
 	want := map[string]string{ // label → table/chain
 		"I1": "inet supapace/input", "I2": "inet supapace/input",
 		"F1": "inet supapace/forward", "F5": "inet supapace/forward", "F6": "inet supapace/forward", "F7": "inet supapace/forward", "F2": "inet supapace/forward", "F3": "inet supapace/forward", "F4": "inet supapace/forward",
+		"F8": "inet supapace/forward", "F9": "inet supapace/forward", "F10": "inet supapace/forward", "F11": "inet supapace/forward", "F12": "inet supapace/forward", "F13": "inet supapace/forward",
 	}
-	for _, l := range []string{"B1", "B2", "B3", "B4", "B11", "B12", "B13", "B14", "B6", "B8", "B9", "B10"} {
+	for _, l := range []string{"B1", "B2", "B3", "B4", "B11", "B12", "B13", "B14", "B15", "B16", "B17", "B6", "B8", "B9", "B10"} {
 		want[l] = "bridge supapace/forward"
 	}
 	seen := map[string]bool{}
@@ -329,7 +378,7 @@ func TestRender_EveryRuleHasUniqueComment(t *testing.T) {
 	if len(rs) != len(want) {
 		t.Errorf("%d rules, want %d", len(rs), len(want))
 	}
-	// The closed list B11–B14 sits before B8, which drops every other new
+	// The closed list B11–B16 sits before B8, which drops every other new
 	// connection; B8 before B6, which accepts the rest of the platform bridge; B9
 	// is last.
 	if got := strings.Join(order, " "); got != closedListOrder {
@@ -363,7 +412,7 @@ func TestRender_B8MatchesNotEstablishedOrRelated(t *testing.T) {
 }
 
 // closedListOrder is the label order of the whole ruleset.
-const closedListOrder = "I1 I2 F1 F5 F7 F2 F3 F6 F4 B1 B2 B3 B4 B11 B12 B13 B14 B8 B6 B10 B9"
+const closedListOrder = "I1 I2 F1 F5 F7 F12 F8 F2 F3 F10 F13 F11 F6 F9 F4 B1 B2 B3 B4 B11 B12 B13 B14 B15 B16 B8 B6 B10 B17 B9"
 
 // closedListRecorded are the defines and the four flow rules of the default node.
 var closedListRecorded = []string{
@@ -456,7 +505,7 @@ func TestRender_B8MatchesEverySource(t *testing.T) {
 			}
 		}
 	}
-	if got := strings.Join(spl0, " "); got != "B4 B11 B12 B13 B14 B8 B6" {
+	if got := strings.Join(spl0, " "); got != "B4 B11 B12 B13 B14 B15 B16 B8 B6" {
 		t.Errorf("platform bridge rules %q, want B4, the list, B8, B6", got)
 	}
 }
@@ -476,14 +525,14 @@ var zeroCases = []zeroCase{
 	{"postgres-meta 0", func(a *dashcfg.Addrs) { a.PgMeta0 = netip.Addr{} }, nil, nil, map[string]string{"PGMETA_IPS": "{ 10.212.0.5 }"}},
 	{"postgres-meta 1", func(a *dashcfg.Addrs) { a.PgMeta1 = netip.Addr{} }, nil, nil, map[string]string{"PGMETA_IPS": "{ 10.212.0.4 }"}},
 	{"both postgres-meta", func(a *dashcfg.Addrs) { a.PgMeta0, a.PgMeta1 = netip.Addr{}, netip.Addr{} }, []string{"B13", "B14"}, []string{"PGMETA_IPS"}, nil},
-	{"proxy", func(a *dashcfg.Addrs) { a.Pgcap = netip.Addr{} }, []string{"B14"}, []string{"PGCAP_IP"}, nil},
+	{"proxy", func(a *dashcfg.Addrs) { a.Pgcap = netip.Addr{} }, []string{"B14", "B16"}, []string{"PGCAP_IP"}, nil},
 	{"meta ports", func(a *dashcfg.Addrs) { a.MetaPortLo, a.MetaPortHi = 0, 0 }, []string{"B14"}, []string{"META_PORTS"}, nil},
 	{"postgrest range", func(a *dashcfg.Addrs) { a.RestLo, a.RestHi = netip.Addr{}, netip.Addr{} }, []string{"B11"}, []string{"REST_ADDRS"}, nil},
 	{"postgrest range end", func(a *dashcfg.Addrs) { a.RestHi = netip.Addr{} }, []string{"B11"}, []string{"REST_ADDRS"}, nil},
 	{"postgrest range start", func(a *dashcfg.Addrs) { a.RestLo = netip.Addr{} }, []string{"B11"}, []string{"REST_ADDRS"}, nil},
 	{"studio and both postgres-meta", func(a *dashcfg.Addrs) { a.Studio, a.PgMeta0, a.PgMeta1 = netip.Addr{}, netip.Addr{}, netip.Addr{} },
 		[]string{"B12", "B13", "B14"}, []string{"STUDIO_IP", "PGMETA_IPS"}, nil},
-	{"every input", func(a *dashcfg.Addrs) { *a = dashcfg.Addrs{} }, []string{"B11", "B12", "B13", "B14"},
+	{"every input", func(a *dashcfg.Addrs) { *a = dashcfg.Addrs{} }, []string{"B11", "B12", "B13", "B14", "B16"},
 		[]string{"REST_ADDRS", "STUDIO_IP", "PGMETA_IPS", "PGCAP_IP", "META_PORTS"}, nil},
 	{"one slice", func(a *dashcfg.Addrs) { a.RestHi, a.MetaPortHi = a.RestLo, a.MetaPortLo }, nil, nil,
 		map[string]string{"REST_ADDRS": "10.212.0.16", "META_PORTS": "20000"}},
@@ -495,7 +544,7 @@ func zeroRender(t testing.TB, zc zeroCase) []byte {
 	c := nodecfg.Default("sp.test")
 	a := dashcfg.Static(c)
 	zc.zero(&a)
-	b, err := renderAddrs(netip.MustParseAddr(c.GatewayIP), a, nil)
+	b, err := renderAddrs(netip.MustParseAddr(c.GatewayIP), netip.MustParseAddr(c.GatewayIngressIP), a, poolcfg.Static(c), netip.MustParsePrefix(c.Egress()), notPublic(c), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -762,13 +811,15 @@ func TestEnsureBridgeNF_WritesZeroWhenPresent(t *testing.T) {
 }
 
 // fakeNft puts an nft on PATH that lists the given tables: `list tables` prints
-// one line per table, `-s list table F N` prints listing[F N] or fails like nft
-// does for a missing table.
+// one line per table, `-s list table F N` (`-s -t` for the limit table) prints
+// listing[F N] or fails like nft does for a missing table. A load is kept as
+// "loaded", one of the limit table as "loaded-limit".
 func fakeNft(t *testing.T, listing map[string]string) {
 	t.Helper()
 	dir := t.TempDir()
 	var sb strings.Builder
-	sb.WriteString("#!/bin/sh\necho \"$*\" >>\"${0%/*}/calls\"\ncase \"$*\" in\n\"-f -\") cat >\"${0%/*}/loaded\" ;;\n\"list tables\")\n")
+	sb.WriteString("#!/bin/sh\nd=${0%/*}\necho \"$*\" >>\"$d/calls\"\ncase \"$*\" in\n\"-f -\") cat >\"$d/in\"\n" +
+		"\tif grep -q '^table inet supapace_limit {' \"$d/in\"; then mv \"$d/in\" \"$d/loaded-limit\"; else mv \"$d/in\" \"$d/loaded\"; fi ;;\n\"list tables\")\n")
 	var tables []string
 	for k := range listing {
 		tables = append(tables, k)
@@ -779,7 +830,11 @@ func fakeNft(t *testing.T, listing map[string]string) {
 	}
 	sb.WriteString(";;\n")
 	for _, k := range tables {
-		fmt.Fprintf(&sb, "\"-s list table %s\") printf '%%s' '%s' ;;\n", k, listing[k])
+		flags := "-s"
+		if k == limitTable {
+			flags = "-s -t"
+		}
+		fmt.Fprintf(&sb, "\"%s list table %s\") printf '%%s' '%s' ;;\n", flags, k, listing[k])
 	}
 	sb.WriteString("*) echo 'Error: No such file or directory' >&2; exit 1 ;;\nesac\n")
 	if err := os.WriteFile(filepath.Join(dir, "nft"), []byte(sb.String()), 0o755); err != nil {
@@ -798,11 +853,17 @@ func fakeNftScript(t *testing.T, script string) {
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 }
 
-// loadedNode writes the rendered file and a sum file matching the fake tables,
-// as Load would leave them.
+// threeTables are the fake listings of a loaded node.
+func threeTables() map[string]string {
+	return map[string]string{"inet supapace": "table inet supapace {\n}\n", "bridge supapace": "table bridge supapace {\n}\n",
+		limitTable: "table inet supapace_limit {\n}\n"}
+}
+
+// loadedNode writes the two rendered files and a sum file matching the fake
+// tables, as Load would leave them.
 func loadedNode(t *testing.T) nodecfg.Paths {
 	t.Helper()
-	listing := map[string]string{"inet supapace": "table inet supapace {\n}\n", "bridge supapace": "table bridge supapace {\n}\n"}
+	listing := threeTables()
 	fakeNft(t, listing)
 	p := nodecfg.Paths{Root: t.TempDir()}
 	file := []byte(render(t, defaultConfig(t)))
@@ -812,7 +873,12 @@ func loadedNode(t *testing.T) nodecfg.Paths {
 	if err := os.WriteFile(p.NftFile(), file, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(p.NftSum(), sums(file, []byte(listing["inet supapace"]+listing["bridge supapace"])), 0o600); err != nil {
+	limit := RenderLimit(defaultConfig(t))
+	if err := os.WriteFile(p.NftLimitFile(), limit, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	withLimitModule(t, p)
+	if err := os.WriteFile(p.NftSum(), sums(file, []byte(listing["inet supapace"]+listing["bridge supapace"]), limit, []byte(listing[limitTable])), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	return p
@@ -844,15 +910,19 @@ func TestCheck_ErrBridgeNFWhenStillOne(t *testing.T) {
 	t.Run("table absent", func(t *testing.T) {
 		p := loadedNode(t)
 		fakeProcSys(t, nil)
-		fakeNft(t, map[string]string{"inet supapace": "table inet supapace {\n}\n"})
-		if err := Check(ctx, p); !errors.Is(err, ErrAbsent) {
-			t.Fatalf("Check without the bridge table: %v, want ErrAbsent", err)
+		absent := threeTables()
+		delete(absent, "bridge supapace")
+		fakeNft(t, absent)
+		if err := Check(ctx, p); !errors.Is(err, ErrAbsent) || !strings.HasSuffix(err.Error(), "table bridge supapace") {
+			t.Fatalf("Check without the bridge table: %v, want ErrAbsent naming it", err)
 		}
 	})
 	t.Run("listing changed", func(t *testing.T) {
 		p := loadedNode(t)
 		fakeProcSys(t, nil)
-		fakeNft(t, map[string]string{"inet supapace": "table inet supapace {\n}\n", "bridge supapace": "table bridge supapace {\n\tchain forward {\n\t}\n}\n"})
+		changed := threeTables()
+		changed["bridge supapace"] = "table bridge supapace {\n\tchain forward {\n\t}\n}\n"
+		fakeNft(t, changed)
 		if err := Check(ctx, p); !errors.Is(err, ErrDrift) {
 			t.Fatalf("Check with a changed bridge table: %v, want ErrDrift", err)
 		}
@@ -868,7 +938,7 @@ func TestCheck_ErrUnverifiedWhenNftFails(t *testing.T) {
 		timeout      time.Duration
 	}{
 		{"exit with other text", "echo 'Error: Operation not permitted' >&2; exit 1", 0},
-		{"listing fails", `case "$*" in "list tables") echo 'table inet supapace'; echo 'table bridge supapace';; *) echo 'Error: netlink: Operation not permitted' >&2; exit 1;; esac`, 0},
+		{"listing fails", `case "$*" in "list tables") echo 'table inet supapace'; echo 'table bridge supapace'; echo 'table inet supapace_limit';; *) echo 'Error: netlink: Operation not permitted' >&2; exit 1;; esac`, 0},
 		{"timed out", "exec /bin/sleep 5", 200 * time.Millisecond},
 		{"not runnable", "", 0},
 	} {

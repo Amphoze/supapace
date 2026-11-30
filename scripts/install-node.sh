@@ -5,6 +5,7 @@
 #   scripts/install-node.sh --domain D (--dev | --tls-cert F --tls-key F) [--ack-escrow]
 #       [--studio-domain S [--studio-tls-cert F --studio-tls-key F]]
 #       [--pooler-label L [--pooler-tls-cert F --pooler-tls-key F]] [--public-addr A]...
+#       [--flow-limits on|off]
 #
 # The studio pair is required with --studio-domain, and the pooler pair (naming
 # *.<L>.<D> alone) with --pooler-label, unless --dev is given or a pair is
@@ -84,6 +85,24 @@ for a in "$@"; do
 		;;
 	esac
 done
+# The flow limits: as --flow-limits says when it is among the arguments, else
+# as the node file has them; a node not yet initialised has them on. A node
+# without them needs one module, not three.
+limits=on
+if [ -f "$ROOT/etc/supapace/node.json" ] &&
+	awk '/"no_flow_limits":[ \t]*true/ { f = 1 } END { exit !f }' "$ROOT/etc/supapace/node.json"; then
+	limits=off
+fi
+prev=''
+for a in "$@"; do
+	case $a in
+	-flow-limits=on | --flow-limits=on | -flow-limits=off | --flow-limits=off) limits=${a##*=} ;;
+	on | off) case $prev in -flow-limits | --flow-limits) limits=$a ;; esac ;;
+	esac
+	prev=$a
+done
+modules='nf_conntrack_bridge nft_connlimit nft_reject_inet'
+[ "$limits" = on ] || modules=nf_conntrack_bridge
 [ -n "$ROOT" ] || [ "$(id -u)" = 0 ] || die "must run as root"
 [ -x "$BIN_DIR/supapaced" ] || die "$BIN_DIR/supapaced not found; run make build"
 [ -x "$BIN_DIR/supapace-arch" ] || die "$BIN_DIR/supapace-arch not found; run make build"
@@ -141,11 +160,11 @@ chmod 0700 "$ROOT/var/lib/supapace"
 write "$ROOT/etc/modprobe.d/supapace.conf" 0644 "install br_netfilter /bin/false"
 # The modules the containment tables need, loaded by the host's own boot before
 # the tables' unit; this script loads none.
-write "$ROOT/etc/modules-load.d/supapace.conf" 0644 "nf_conntrack_bridge
-nft_connlimit"
-for m in nf_conntrack_bridge nft_connlimit; do
+# shellcheck disable=SC2086 # the names, one a line
+write "$ROOT/etc/modules-load.d/supapace.conf" 0644 "$(printf '%s\n' $modules)"
+for m in $modules; do
 	if [ ! -e "$ROOT/sys/module/$m" ]; then
-		log "the kernel modules of /etc/modules-load.d/supapace.conf load at the next boot; to load them now, run: modprobe -a nf_conntrack_bridge nft_connlimit"
+		log "the kernel modules of /etc/modules-load.d/supapace.conf load at the next boot; to load them now, run: modprobe -a $modules"
 		break
 	fi
 done

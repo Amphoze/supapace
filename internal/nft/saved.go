@@ -20,7 +20,7 @@ import (
 )
 
 // One lock, Paths.NftLock(), serialises every writer of the ruleset file, the
-// addresses file and the tables with every check, in every process: Load,
+// limit file, the addresses file and the tables with every check, in every process: Load,
 // InstallSet and EnsureRules take it exclusive; Check, SavedSet and RenderSaved
 // shared. Without it a check could see a new file over the old tables (drift),
 // and a renderer that read the saved set before another process's install
@@ -196,10 +196,10 @@ func InstallSet(ctx context.Context, p nodecfg.Paths, c nodecfg.Config, set []ne
 		return err
 	}
 	defer unlock()
-	return installSetLocked(ctx, p, rules, addrs)
+	return installSetLocked(ctx, p, rules, addrs, !c.NoFlowLimits)
 }
 
-func installSetLocked(ctx context.Context, p nodecfg.Paths, rules, addrs []byte) error {
+func installSetLocked(ctx context.Context, p nodecfg.Paths, rules, addrs []byte, limits bool) error {
 	prevRules, hadRules, err := readFile(p.NftFile())
 	if err != nil {
 		return err
@@ -239,10 +239,15 @@ func installSetLocked(ctx context.Context, p nodecfg.Paths, rules, addrs []byte)
 		return errors.Join(errs...)
 	}
 	// A failed transaction changes no table.
-	if _, err := nft(ctx, rules, "-f", "-"); err != nil {
+	if err := loadMain(ctx, rules); err != nil {
 		return putBack(fmt.Errorf("nft: load: %w", err), false)
 	}
-	listing, err := listTables(ctx)
+	// The limit table is left as it is unless it is absent or its file changed.
+	limit, err := stepLimit(ctx, p, limits)
+	if err != nil {
+		return putBack(fmt.Errorf("nft: load: %w", err), true)
+	}
+	main, lim, err := listTables(ctx, limits)
 	if err != nil {
 		return putBack(fmt.Errorf("nft: load: %w", err), true)
 	}
@@ -256,17 +261,18 @@ func installSetLocked(ctx context.Context, p nodecfg.Paths, rules, addrs []byte)
 		}
 		testHook("addresses")
 	}
-	if err := writeFile(p.NftSum(), sums(rules, listing)); err != nil {
+	if err := writeFile(p.NftSum(), sums(rules, main, limit, lim)); err != nil {
 		return putBack(err, true)
 	}
 	return EnsureBridgeNF()
 }
 
-// EnsureRules renders the ruleset from the saved set and writes the file when
-// it differs (content, mode or owner); it reports whether it wrote. With load
-// it then loads when the file changed or the check fails, and checks again: a
-// check that still fails is its error. All under the exclusive lock. It is the
-// one way the ruleset file is written outside a set change.
+// EnsureRules renders the ruleset from the saved set, and the limit table,
+// and writes each file when it differs (content, mode or owner); it reports
+// whether it wrote. With load it then loads when a file changed or the check
+// fails, and checks again: a check that still fails is its error. All under
+// the exclusive lock. It is the one way the ruleset file is written outside a
+// set change, and the one way the limit file is written.
 func EnsureRules(ctx context.Context, p nodecfg.Paths, c nodecfg.Config, load bool) (changed bool, err error) {
 	unlock, err := lock(ctx, p, syscall.LOCK_EX)
 	if err != nil {
@@ -286,23 +292,39 @@ func ensureRules(ctx context.Context, p nodecfg.Paths, c nodecfg.Config, load bo
 	if err != nil {
 		return false, err
 	}
-	have, had, err := readFile(p.NftFile())
-	if err != nil {
-		return false, err
-	}
-	changed := !had || !bytes.Equal(have, want) || !ownFile(p.NftFile())
-	if changed {
-		if err := writeEtc(p, p.NftFile(), want); err != nil {
+	limits, changed := !c.NoFlowLimits, false
+	files := []struct {
+		path string
+		want []byte
+	}{{p.NftFile(), want}, {p.NftLimitFile(), RenderLimit(c)}}
+	if !limits { // no limit file on a node set up without flow limits
+		files = files[:1]
+		if err := os.Remove(p.NftLimitFile()); err == nil {
+			changed = true
+		} else if !errors.Is(err, fs.ErrNotExist) {
 			return false, err
 		}
 	}
-	if !load || !changed && checkLocked(ctx, p) == nil {
+	for _, f := range files {
+		have, had, err := readFile(f.path)
+		if err != nil {
+			return changed, err
+		}
+		if had && bytes.Equal(have, f.want) && ownFile(f.path) {
+			continue
+		}
+		if err := writeEtc(p, f.path, f.want); err != nil {
+			return changed, err
+		}
+		changed = true
+	}
+	if !load || !changed && checkLocked(ctx, p, limits) == nil {
 		return changed, nil
 	}
-	if err := loadLocked(ctx, p); err != nil {
+	if err := loadLocked(ctx, p, limits); err != nil {
 		return changed, err
 	}
-	return changed, checkLocked(ctx, p)
+	return changed, checkLocked(ctx, p, limits)
 }
 
 // readFile returns the file's content and whether it exists.

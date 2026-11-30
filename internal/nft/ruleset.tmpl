@@ -35,6 +35,24 @@ define PGCAP_IP = {{.PgcapIP}}
 {{- if .MetaPorts}}
 define META_PORTS = {{.MetaPorts}}
 {{- end}}
+define GATEWAY_ING_IP = {{.GatewayIngressIP}}
+{{- if .PoolerIngressIP}}
+define POOLER_ING_IP = {{.PoolerIngressIP}}
+{{- end}}
+{{- if .PoolerIP}}
+define POOLER_IP = {{.PoolerIP}}
+{{- end}}
+{{- if .PlatDBIP}}
+define PLATDB_IP = {{.PlatDBIP}}
+{{- end}}
+{{- if .PoolPorts}}
+define POOL_PORTS = {{.PoolPorts}}
+{{- end}}
+# every IPv4 address that is not a public one: the special-purpose blocks and
+# the node's own networks
+define NOT_PUBLIC4 = { {{range $i, $e := .NotPublic}}{{if $i}}, {{end}}{{$e}}{{end}} }
+# the outbound network: what a cluster on it sends from another address is not its own
+define EGRESS_NET = {{.EgressNet}}
 
 table inet supapace {
 	# the declared off-site endpoint's addresses and port, as the agent last
@@ -63,12 +81,27 @@ table inet supapace {
 		# replication jobs: the rest of a connection F5 accepted, also after its
 		# address has left the set
 		iifname "spb0" ct state established,related accept comment "F7"
+		# clusters with outbound network: their own flows, and new ones from an
+		# address of that network to public IPv4 addresses only
+		iifname "spe0" ct state established,related accept comment "F12"
+		iifname "spe0" ip saddr $EGRESS_NET ct state new ip daddr != $NOT_PUBLIC4 accept comment "F8"
 		# nothing is routed out of any bridge
 		meta iifkind "bridge" drop comment "F2"
-		# clients to the gateway's published ports
-		oifname "spi0" accept comment "F3"
+		# clients to the gateway's published ports, and to the pooler's two; nothing
+		# else is routed into the ingress bridge
+		oifname "spi0" ip daddr $GATEWAY_ING_IP tcp dport { 8080, 8443 } accept comment "F3"
+{{- if .PoolerIngressIP}}
+		oifname "spi0" ip daddr $POOLER_ING_IP tcp dport { 5432, 6543 } accept comment "F10"
+{{- end}}
+		# ICMP errors that belong to a flow routed into the ingress bridge (a path's
+		# smaller packet size, an unreachable destination): they are part of that
+		# flow. No other ICMP type, a redirect least of all
+		oifname "spi0" icmp type { destination-unreachable, time-exceeded, parameter-problem } ct state related accept comment "F13"
+		oifname "spi0" drop comment "F11"
 		# replies to replication jobs
 		oifname "spb0" ct state established,related accept comment "F6"
+		# replies to clusters with outbound network; nothing new is routed in
+		oifname "spe0" ct state established,related accept comment "F9"
 		# nothing is routed into any other bridge
 		meta oifkind "bridge" drop comment "F4"
 	}
@@ -86,7 +119,8 @@ table bridge supapace {
 		meta ibrname "spp*" ether type ip ip daddr & 0.0.0.63 == 0.0.0.2 tcp dport 5432 ct state new accept comment "B3"
 		# platform bridge: ARP, then a closed list of new connections (the gateway
 		# to a PostgREST's and to Studio's port, Studio to postgres-meta,
-		# postgres-meta to the proxy's meta ports); every other new connection is
+		# postgres-meta to the proxy's meta ports, the pooler to the platform
+		# database and to the proxy's pool ports); every other new connection is
 		# dropped, whatever its source
 		meta ibrname "spl0" ether type arp accept comment "B4"
 {{- if .RestAddrs}}
@@ -101,10 +135,18 @@ table bridge supapace {
 {{- if and .PgMetaIPs .PgcapIP .MetaPorts}}
 		meta ibrname "spl0" ether type ip ip saddr $PGMETA_IPS ip daddr $PGCAP_IP tcp dport $META_PORTS ct state new accept comment "B14"
 {{- end}}
+{{- if and .PoolerIP .PlatDBIP}}
+		meta ibrname "spl0" ether type ip ip saddr $POOLER_IP ip daddr $PLATDB_IP tcp dport 5432 ct state new accept comment "B15"
+{{- end}}
+{{- if and .PoolerIP .PgcapIP .PoolPorts}}
+		meta ibrname "spl0" ether type ip ip saddr $POOLER_IP ip daddr $PGCAP_IP tcp dport $POOL_PORTS ct state new accept comment "B16"
+{{- end}}
 		meta ibrname "spl0" ether type ip ct state != { established, related } drop comment "B8"
 		meta ibrname "spl0" ether type ip accept comment "B6"
 		# backup bridge: replication jobs never reach each other
 		meta ibrname "spb0" drop comment "B10"
+		# outbound bridge: clusters never reach each other
+		meta ibrname "spe0" drop comment "B17"
 		# everything else, including while a reload installs this chain before its policy
 		drop comment "B9"
 	}

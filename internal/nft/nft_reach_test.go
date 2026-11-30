@@ -5,6 +5,12 @@
 // Each test loads the rendered default ruleset, builds its own scratch objects
 // and removes them, and our tables, when it ends.
 //
+// A test of the main tables' rules loads the main file alone (node): it needs
+// no limit table, and so runs on a host without the module that table needs.
+// A test that loads the limit table, or calls Load, InstallSet or EnsureRules,
+// starts from fullNode, which fails on such a host before any nft call:
+// loading the table there would make the kernel load the module by itself.
+//
 // Every "blocked" probe is paired with a control on the same path that connects
 // once exactly the named rules are deleted (found by their comment), and every
 // listener is first reached by a peer the ruleset allows. A probe's verdict is
@@ -93,7 +99,7 @@ func try(t testing.TB, args ...string) {
 	}
 }
 
-// deleteOurTables removes both tables if present.
+// deleteOurTables removes our tables if present.
 func deleteOurTables(t testing.TB) {
 	for _, tb := range ourTables {
 		f := strings.Fields(tb)
@@ -101,9 +107,22 @@ func deleteOurTables(t testing.TB) {
 	}
 }
 
-// node renders the default ruleset into a temporary root, loads it and removes
-// our tables when the test ends.
+// fullNode is node with the limit table's file as well: both are loaded and
+// checked as the product does it, here and at every later load.
+func fullNode(t *testing.T) nodecfg.Paths {
+	t.Helper()
+	needLimitModule(t)
+	return newNode(t, true)
+}
+
+// node renders the default ruleset into a temporary root, loads the main file
+// alone and removes our tables when the test ends.
 func node(t *testing.T) nodecfg.Paths {
+	t.Helper()
+	return newNode(t, false)
+}
+
+func newNode(t *testing.T, limit bool) nodecfg.Paths {
 	t.Helper()
 	if os.Geteuid() != 0 {
 		t.Fatal("component tests run as root on a bare node")
@@ -120,18 +139,33 @@ func node(t *testing.T) nodecfg.Paths {
 	if err := os.WriteFile(p.NftFile(), b, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	if limit {
+		if err := os.WriteFile(p.NftLimitFile(), RenderLimit(c), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	t.Cleanup(func() { deleteOurTables(t) })
 	load(t, p)
 	return p
 }
 
+// load loads p's files: on a node with a limit file both, with the check, as
+// the product does; otherwise the main file alone.
 func load(t testing.TB, p nodecfg.Paths) {
 	t.Helper()
-	if err := Load(context.Background(), p); err != nil {
-		t.Fatalf("Load: %v", err)
+	if _, err := os.Stat(p.NftLimitFile()); err == nil {
+		limitLoad(t, p)
+		return
 	}
-	if err := Check(context.Background(), p); err != nil {
-		t.Fatalf("Check after Load: %v", err)
+	file, err := os.ReadFile(p.NftFile())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := loadMain(context.Background(), file); err != nil {
+		t.Fatalf("loading the main file: %v", err)
+	}
+	if err := EnsureBridgeNF(); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -140,14 +174,27 @@ type ruleRef struct{ family, chain, label string }
 
 func (r ruleRef) String() string { return r.label }
 
+// table is the table of r's rule: the limit table's labels begin with L.
+func (r ruleRef) table() string {
+	if strings.HasPrefix(r.label, "L") {
+		return "supapace_limit"
+	}
+	return "supapace"
+}
+
 var (
 	F2 = ruleRef{"inet", "forward", "F2"}
 	F4 = ruleRef{"inet", "forward", "F4"}
 	B8 = ruleRef{"bridge", "forward", "B8"}
 )
 
-// labels returns comment → handles of the rules of one chain of our table.
+// labels returns comment → handles of the rules of one chain of our main tables.
 func labels(t testing.TB, family, chain string) map[string][]int {
+	t.Helper()
+	return labelsOf(t, "supapace", family, chain)
+}
+
+func labelsOf(t testing.TB, table, family, chain string) map[string][]int {
 	t.Helper()
 	var doc struct {
 		Nftables []struct {
@@ -157,8 +204,8 @@ func labels(t testing.TB, family, chain string) map[string][]int {
 			} `json:"rule"`
 		} `json:"nftables"`
 	}
-	if err := json.Unmarshal([]byte(must(t, "nft", "-j", "-a", "list", "chain", family, "supapace", chain)), &doc); err != nil {
-		t.Fatalf("nft -j list chain %s supapace %s: %v", family, chain, err)
+	if err := json.Unmarshal([]byte(must(t, "nft", "-j", "-a", "list", "chain", family, table, chain)), &doc); err != nil {
+		t.Fatalf("nft -j list chain %s %s %s: %v", family, table, chain, err)
 	}
 	m := map[string][]int{}
 	for _, o := range doc.Nftables {
@@ -172,14 +219,22 @@ func labels(t testing.TB, family, chain string) map[string][]int {
 // deleteRule deletes the one rule carrying r's comment, by its handle.
 func deleteRule(t testing.TB, r ruleRef) {
 	t.Helper()
-	hs := labels(t, r.family, r.chain)[r.label]
-	if len(hs) != 1 {
-		t.Fatalf("%s supapace %s: %d rules with comment %q, want 1", r.family, r.chain, len(hs), r.label)
-	}
-	must(t, "nft", "delete", "rule", r.family, "supapace", r.chain, "handle", strconv.Itoa(hs[0]))
+	must(t, "nft", "delete", "rule", r.family, r.table(), r.chain, "handle", strconv.Itoa(handleOf(t, r)))
 }
 
-// withDeleted deletes the named rules, runs fn and reloads the tables.
+// handleOf is the handle of the one rule carrying r's comment.
+func handleOf(t testing.TB, r ruleRef) int {
+	t.Helper()
+	hs := labelsOf(t, r.table(), r.family, r.chain)[r.label]
+	if len(hs) != 1 {
+		t.Fatalf("%s %s %s: %d rules with comment %q, want 1", r.family, r.table(), r.chain, len(hs), r.label)
+	}
+	return hs[0]
+}
+
+// withDeleted deletes the named rules, runs fn and reloads the tables. (A
+// load replaces the limit table too when a rule of it is gone: its listing is
+// then not the recorded one.)
 func withDeleted(t *testing.T, p nodecfg.Paths, rs []ruleRef, fn func()) {
 	t.Helper()
 	defer load(t, p)
@@ -348,17 +403,19 @@ func isolatedPlatform(t *testing.T) {
 
 func TestLoad_ThenCheckPasses(t *testing.T) {
 	ctx := context.Background()
-	p := node(t)
+	p := fullNode(t)
 	deleteOurTables(t)
 	if err := Check(ctx, p); !errors.Is(err, ErrAbsent) {
 		t.Fatalf("Check without our tables: %v, want ErrAbsent", err)
 	}
 	load(t, p)
 	// Every rule is installed with its label, once.
-	for _, c := range []struct{ family, chain, labels string }{
-		{"inet", "input", "I1 I2"}, {"inet", "forward", "F1 F5 F7 F2 F3 F6 F4"}, {"bridge", "forward", "B1 B2 B3 B4 B11 B12 B13 B14 B8 B6 B10 B9"},
+	for _, c := range []struct{ table, family, chain, labels string }{
+		{"supapace", "inet", "input", "I1 I2"}, {"supapace", "inet", "forward", "F1 F5 F7 F12 F8 F2 F3 F10 F13 F11 F6 F9 F4"},
+		{"supapace", "bridge", "forward", "B1 B2 B3 B4 B11 B12 B13 B14 B15 B16 B8 B6 B10 B17 B9"},
+		{"supapace_limit", "inet", "forward", "L1 L2 L3 L4"},
 	} {
-		m := labels(t, c.family, c.chain)
+		m := labelsOf(t, c.table, c.family, c.chain)
 		var got []string
 		for l, hs := range m {
 			if len(hs) != 1 {
@@ -378,18 +435,29 @@ func TestLoad_ThenCheckPasses(t *testing.T) {
 		t.Fatalf("Check without the bridge table: %v, want ErrAbsent", err)
 	}
 	load(t, p)
+	// The limit table is one of ours: without it the node's tables are absent, and
+	// a load of the main tables alone does not bring it back.
+	must(t, "nft", "delete", "table", "inet", "supapace_limit")
+	if err := Check(ctx, p); !errors.Is(err, ErrAbsent) {
+		t.Fatalf("Check without the limit table: %v, want ErrAbsent", err)
+	}
+	file, err := os.ReadFile(p.NftFile())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := loadMain(ctx, file); err != nil {
+		t.Fatal(err)
+	}
+	if err := Check(ctx, p); !errors.Is(err, ErrAbsent) {
+		t.Fatalf("Check after a load of the main file alone: %v, want ErrAbsent", err)
+	}
+	load(t, p)
 }
 
 func TestCheck_FailsAfterRuleDeleted(t *testing.T) {
 	ctx := context.Background()
-	p := node(t)
-	for _, r := range []ruleRef{
-		{"inet", "input", "I1"}, {"inet", "input", "I2"},
-		{"inet", "forward", "F1"}, {"inet", "forward", "F5"}, {"inet", "forward", "F7"}, F2, {"inet", "forward", "F3"}, {"inet", "forward", "F6"}, F4,
-		{"bridge", "forward", "B1"}, {"bridge", "forward", "B2"}, {"bridge", "forward", "B3"}, {"bridge", "forward", "B4"},
-		{"bridge", "forward", "B11"}, {"bridge", "forward", "B12"}, {"bridge", "forward", "B13"}, {"bridge", "forward", "B14"},
-		B8, {"bridge", "forward", "B6"}, {"bridge", "forward", "B10"}, {"bridge", "forward", "B9"},
-	} {
+	p := fullNode(t)
+	for _, r := range ruleRefs(append(strings.Fields(mainOrder), "L1", "L2", "L3", "L4")...) {
 		withDeleted(t, p, []ruleRef{r}, func() {
 			if err := Check(ctx, p); !errors.Is(err, ErrDrift) {
 				t.Errorf("Check with %s deleted: %v, want ErrDrift", r, err)
@@ -402,11 +470,23 @@ func TestCheck_FailsAfterRuleDeleted(t *testing.T) {
 		t.Errorf("Check with an inserted accept: %v, want ErrDrift", err)
 	}
 	load(t, p)
+	// So is one added to the limit table's chain, or a changed size of a set of
+	// its; an element of a set is not.
+	for _, argv := range [][]string{
+		{"nft", "insert", "rule", "inet", "supapace_limit", "forward", "accept"},
+		{"nft", "add", "set", "inet", "supapace_limit", "extra", "{ type ipv4_addr; }"},
+	} {
+		must(t, argv...)
+		if err := Check(ctx, p); !errors.Is(err, ErrDrift) {
+			t.Errorf("Check after %q: %v, want ErrDrift", argv, err)
+		}
+		load(t, p)
+	}
 }
 
 func TestCheck_FailsWhenFileEditedWithoutReload(t *testing.T) {
 	ctx := context.Background()
-	p := node(t)
+	p := fullNode(t)
 	orig, err := os.ReadFile(p.NftFile())
 	if err != nil {
 		t.Fatal(err)
@@ -472,7 +552,7 @@ func TestLoad_LeavesDockerTablesIntact(t *testing.T) {
 	if !strings.Contains(before, "DOCKER") {
 		t.Fatalf("no Docker chains on this node to compare:\n%s", before)
 	}
-	p := node(t) // our tables absent → loaded
+	p := fullNode(t) // our tables absent → loaded
 	if after := foreignState(t); after != before {
 		t.Fatalf("first Load changed other tables:\nbefore:\n%s\nafter:\n%s", before, after)
 	}
@@ -484,13 +564,13 @@ func TestLoad_LeavesDockerTablesIntact(t *testing.T) {
 
 func TestLoad_Twice_Atomic(t *testing.T) {
 	ctx := context.Background()
-	p := node(t)
-	first, err := listTables(ctx)
+	p := fullNode(t)
+	first, err := listing(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	load(t, p)
-	second, err := listTables(ctx)
+	second, err := listing(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -511,7 +591,7 @@ func TestLoad_Twice_Atomic(t *testing.T) {
 	if err := Load(ctx, p); err == nil {
 		t.Fatal("Load of a broken file: nil error")
 	}
-	after, err := listTables(ctx)
+	after, err := listing(ctx)
 	if err != nil {
 		t.Fatalf("after a failed Load: %v", err)
 	}
@@ -655,8 +735,8 @@ func bindDev(dev string) func(string, string, syscall.RawConn) error {
 }
 
 // helperMain: dial tcp ADDR DEV | send udp ADDR DEV COUNT | recv udp ADDR |
-// hold tcp ADDR DURATION | ctflush. dial prints a verdict like sp-probe (connected 0,
-// refused 1, timeout 2, error 3).
+// hold tcp ADDR DURATION | ctflush, and the modes of limitHelper. dial prints a
+// verdict like sp-probe (connected 0, refused 1, timeout 2, error 3).
 func helperMain(a []string) int {
 	switch {
 	case len(a) == 4 && a[0] == "dial" && a[1] == "tcp":
@@ -847,6 +927,9 @@ func helperMain(a []string) int {
 		fmt.Println("flushed")
 		return 0
 	}
+	if code, ok := limitHelper(a); ok {
+		return code
+	}
 	fmt.Println("error usage", a)
 	return 3
 }
@@ -1009,7 +1092,7 @@ func ruleRefs(labels ...string) []ruleRef {
 		switch l[0] {
 		case 'I':
 			rs = append(rs, ruleRef{"inet", "input", l})
-		case 'F':
+		case 'F', 'L':
 			rs = append(rs, ruleRef{"inet", "forward", l})
 		default:
 			rs = append(rs, ruleRef{"bridge", "forward", l})
@@ -1125,8 +1208,8 @@ func TestInput_TenantBoundToItsInterface(t *testing.T) {
 	})
 	// Only the bridge table: the host is open.
 	must(t, "nft", "delete", "table", "inet", "supapace")
-	if err := Check(t.Context(), p); !errors.Is(err, ErrAbsent) {
-		t.Errorf("Check without the inet table: %v, want ErrAbsent", err)
+	if err := Check(t.Context(), p); !errors.Is(err, ErrAbsent) || !strings.HasSuffix(err.Error(), ": table inet supapace") {
+		t.Errorf("Check without the inet table: %v, want ErrAbsent naming it", err)
 	}
 	tsend(t, cluster, "10.215.251.1:7200", "eth0", 5)
 	if !got(time.Second) {
@@ -1204,8 +1287,18 @@ func TestIngress_Paths(t *testing.T) {
 	withDeleted(t, p, ruleRefs("F3"), func() {
 		texpect(t, "neighbour -> published port with F3 deleted", probe(t, nb, published), "timeout")
 	})
+	// What the gateway would open outside gets no reply back in either: only its
+	// two ports are routed into the ingress bridge.
 	withDeleted(t, p, ruleRefs("F2"), func() {
-		texpect(t, "gateway -> outside with F2 deleted", probe(t, gw, "10.215.250.2:7002"), "connected")
+		texpect(t, "gateway -> outside with F2 deleted (the reply is not routed in)", probe(t, gw, "10.215.250.2:7002"), "timeout")
+	})
+	withDeleted(t, p, ruleRefs("F2", "F11", "F4"), func() {
+		texpect(t, "gateway -> outside with F2, F11 and F4 deleted", probe(t, gw, "10.215.250.2:7002"), "connected")
+	})
+	// And with the reply's way in open, the drop of everything routed out of a
+	// bridge alone still keeps the connection from being opened.
+	withDeleted(t, p, ruleRefs("F11", "F4"), func() {
+		texpect(t, "gateway -> outside with F11 and F4 deleted (F2 drops)", probe(t, gw, "10.215.250.2:7002"), "timeout")
 	})
 }
 
@@ -1262,7 +1355,7 @@ func TestBridge_PlatformMemberCannotForgeGateway(t *testing.T) {
 // ───────── reload and conntrack flush under traffic ─────────
 
 func TestLoad_ReloadUnderTraffic(t *testing.T) {
-	p := node(t)
+	p := fullNode(t)
 	cluster, rest := project(t)
 	isolatedPlatform(t)
 	third := member(t, "spnft-third", "spnft-plat", thirdIP)
@@ -1349,7 +1442,7 @@ func TestLoad_ReloadUnderTraffic(t *testing.T) {
 // The inet table's chains accept by policy and drop by rules (I2, F2, F4):
 // reloading must not lose those drops for a moment either.
 func TestLoad_ReloadUnderTrafficInet(t *testing.T) {
-	p := node(t)
+	p := fullNode(t)
 	nodeAddr(t, "10.215.251.1/32")
 	routedPlatform(t)
 	m := member(t, "spnft-rest", "spnft-plat", restIP)
@@ -1465,6 +1558,10 @@ func TestLoad_NothingPassesAChainWhileItsRulesAreReplaced(t *testing.T) {
 	if toHost(time.Second) || toNb(time.Second) || toMember(time.Second) {
 		t.Fatal("a flood arrived with the tables loaded")
 	}
+	file, err := os.ReadFile(p.NftFile())
+	if err != nil {
+		t.Fatal(err)
+	}
 	const dur = "20s"
 	done := make(chan string, 3)
 	for _, b := range []struct {
@@ -1490,7 +1587,7 @@ func TestLoad_NothingPassesAChainWhileItsRulesAreReplaced(t *testing.T) {
 			if _, e, code, err := exe([]byte(slow.String()), "nft", "-f", "-"); err != nil || code != 0 {
 				t.Fatalf("the other table: %v %s", err, e)
 			}
-			if err := Load(t.Context(), p); err != nil {
+			if err := loadMain(t.Context(), file); err != nil {
 				t.Fatalf("load %d: %v", loads, err)
 			}
 			loads++
@@ -1514,7 +1611,7 @@ func TestLoad_NothingPassesAChainWhileItsRulesAreReplaced(t *testing.T) {
 // A load leaves in the set what its file names and nothing a load before it
 // put there; what a hand put into a chain is gone, a chain it deleted is back.
 func TestLoad_ReplacesTheSetsElementsAndTheChainsRules(t *testing.T) {
-	p := node(t)
+	node(t)
 	ctx := t.Context()
 	c := nodecfg.Default("sp.test")
 	a, b := netip.MustParseAddrPort("192.0.2.10:443"), netip.MustParseAddrPort("192.0.2.11:8443")
@@ -1524,10 +1621,7 @@ func TestLoad_ReplacesTheSetsElementsAndTheChainsRules(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(p.NftFile(), file, 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err := Load(ctx, p); err != nil {
+		if err := loadMain(ctx, file); err != nil {
 			t.Fatalf("load %d: %v", i, err)
 		}
 		out := must(t, "nft", "list", "set", "inet", "supapace", "offsite4")
@@ -1536,10 +1630,7 @@ func TestLoad_ReplacesTheSetsElementsAndTheChainsRules(t *testing.T) {
 				t.Errorf("load %d (%v): %v in the set: %v, want %v\n%s", i, set, e, got, want, out)
 			}
 		}
-		main, err := listTables(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
+		main := []byte(must(t, "nft", "-s", "list", "table", "inet", "supapace") + must(t, "nft", "-s", "list", "table", "bridge", "supapace"))
 		if i == 0 {
 			first = main
 			// By hand, before the next load of the same file: an accept ahead of I2, a
@@ -1557,14 +1648,14 @@ func TestLoad_ReplacesTheSetsElementsAndTheChainsRules(t *testing.T) {
 // A node whose tables an earlier version made — its file deleted both tables
 // and declared them again — takes this file as any other load: afterwards the
 // tables are those of a first load, to the byte, an address the earlier file
-// had in the set is gone, and the check passes.
+// had in the set is gone.
 func TestLoad_OverTablesMadeByAFileThatDeletedThem(t *testing.T) {
 	p := node(t)
-	ctx := t.Context()
-	fresh, err := listTables(ctx)
-	if err != nil {
-		t.Fatal(err)
+	main := func() []byte {
+		t.Helper()
+		return []byte(must(t, "nft", "-s", "list", "table", "inet", "supapace") + must(t, "nft", "-s", "list", "table", "bridge", "supapace"))
 	}
+	fresh := main()
 	with, err := RenderWith(nodecfg.Default("sp.test"), []netip.AddrPort{netip.MustParseAddrPort("192.0.2.10:443")})
 	if err != nil {
 		t.Fatal(err)
@@ -1578,12 +1669,12 @@ func TestLoad_OverTablesMadeByAFileThatDeletedThem(t *testing.T) {
 	if _, e, code, err := exe([]byte(earlier), "nft", "-f", "-"); err != nil || code != 0 {
 		t.Fatalf("the earlier file: %v %s", err, e)
 	}
-	if made, err := listTables(ctx); err != nil || bytes.Equal(made, fresh) || !bytes.Contains(made, []byte("192.0.2.10 . 443")) {
-		t.Fatalf("control: the earlier file's tables are not there with its address in the set: %v\n%s", err, made)
+	if made := main(); bytes.Equal(made, fresh) || !bytes.Contains(made, []byte("192.0.2.10 . 443")) {
+		t.Fatalf("control: the earlier file's tables are not there with its address in the set:\n%s", made)
 	}
 	load(t, p)
-	if after, err := listTables(ctx); err != nil || !bytes.Equal(after, fresh) {
-		t.Errorf("a load over the earlier file's tables: %v\n%s\n--- want the tables of a first load\n%s", err, after, fresh)
+	if after := main(); !bytes.Equal(after, fresh) {
+		t.Errorf("a load over the earlier file's tables:\n%s\n--- want the tables of a first load\n%s", after, fresh)
 	}
 }
 
@@ -1591,7 +1682,7 @@ func TestLoad_OverTablesMadeByAFileThatDeletedThem(t *testing.T) {
 
 func TestCheck_DriftClasses(t *testing.T) {
 	ctx := t.Context()
-	p := node(t)
+	p := fullNode(t)
 	handle := func(label string) string {
 		hs := labels(t, "bridge", "forward")[label]
 		if len(hs) != 1 {
@@ -1689,7 +1780,7 @@ func installSet(t *testing.T, p nodecfg.Paths, elems ...string) {
 }
 
 func TestBackup_OnlyDeclaredEndpoint(t *testing.T) {
-	p := node(t)
+	p := fullNode(t)
 	job, nb := backup(t)
 	listen(t, nb, endpointA)
 	listen(t, nb, endpointB)
@@ -1706,7 +1797,7 @@ func TestBackup_OnlyDeclaredEndpoint(t *testing.T) {
 }
 
 func TestBackup_OtherPortOfADeclaredAddress(t *testing.T) {
-	p := node(t)
+	p := fullNode(t)
 	job, nb := backup(t)
 	listen(t, nb, endpointA)
 	listen(t, nb, otherPortA)
@@ -1762,7 +1853,7 @@ func tlsGetFrom(t *testing.T, pid int, addr string) (string, int) {
 
 // A connect alone passes on F5; the rest of the exchange needs F7.
 func TestBackup_WholeTransferPasses(t *testing.T) {
-	p := node(t)
+	p := fullNode(t)
 	job, nb := backup(t)
 	serveHelper(t, nb, "tlsserve", endpointA)
 	want := fmt.Sprintf("got %d %x", transferSize, sha256.Sum256(body()))
@@ -1782,7 +1873,7 @@ func TestBackup_WholeTransferPasses(t *testing.T) {
 }
 
 func TestBackup_MemberToMember(t *testing.T) {
-	p := node(t)
+	p := fullNode(t)
 	job, _ := backup(t)
 	job2 := member(t, "spnft-job2", "spnft-backup", job2IP)
 	listen(t, job2, job2IP+":7002")
@@ -1800,7 +1891,7 @@ func TestBackup_MemberToMember(t *testing.T) {
 }
 
 func TestBackup_HostInput(t *testing.T) {
-	p := node(t)
+	p := fullNode(t)
 	nodeAddr(t, "10.215.251.1/32")
 	job, _ := backup(t)
 	listen(t, hostNS, "0.0.0.0:7001")
@@ -1817,7 +1908,7 @@ func TestBackup_HostInput(t *testing.T) {
 // A connection open across a reload that removes its address lives on (F7);
 // a new one to the removed address fails.
 func TestBackup_ReloadKeepsFlight(t *testing.T) {
-	p := node(t)
+	p := fullNode(t)
 	job, nb := backup(t)
 	listen(t, nb, endpointA)
 	listen(t, nb, endpointB)
@@ -1873,19 +1964,19 @@ func TestBackup_ReloadKeepsFlight(t *testing.T) {
 
 func TestCheck_StableAcrossReloadWithSameSet(t *testing.T) {
 	ctx := t.Context()
-	p := node(t)
+	p := fullNode(t)
 	var elems []string
 	for i := 1; i <= 16; i++ {
 		elems = append(elems, fmt.Sprintf("10.215.241.%d:9443", 100+i))
 	}
 	installSet(t, p, elems...)
-	first, err := listTables(ctx)
+	first, err := listing(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for i := 0; i < 10; i++ {
 		load(t, p)
-		again, err := listTables(ctx)
+		again, err := listing(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1898,7 +1989,7 @@ func TestCheck_StableAcrossReloadWithSameSet(t *testing.T) {
 // A writer in another process rotates two sets once a second; checks back to
 // back meanwhile never see the file and the tables apart.
 func TestCheck_NeverDriftsWhileTheSetRotates(t *testing.T) {
-	p := node(t)
+	p := fullNode(t)
 	installSet(t, p, endpointA)
 	ch := child(t, "rotate", p.Root, procSys, "15s", endpointA, endpointB)
 	var ok, drift, other, unlockedDrift int
@@ -1923,7 +2014,7 @@ func TestCheck_NeverDriftsWhileTheSetRotates(t *testing.T) {
 				t.Logf("check: %v", err)
 			}
 			// Without the lock the same check races the writer.
-			if errors.Is(checkLocked(t.Context(), p), ErrDrift) {
+			if errors.Is(checkLocked(t.Context(), p, true), ErrDrift) {
 				unlockedDrift++
 			}
 		}
@@ -1995,7 +2086,7 @@ func tlsGet(addr string) int {
 // address. Each beside a control on the same path: the destination added to
 // the set (TCP) or F2 deleted (UDP).
 func TestBackup_NoOtherWayOut(t *testing.T) {
-	p := node(t)
+	p := fullNode(t)
 	job, nb := backup(t)
 	const md, dns = "169.254.169.254:80", "10.215.250.2:53"
 	must(t, inNS(nb, "ip", "addr", "add", "169.254.169.254/32", "dev", "spnftp")...)
@@ -2035,4 +2126,10 @@ func TestBackup_NoOtherWayOut(t *testing.T) {
 	installSet(t, p, endpointA, md, dns)
 	expect(t, "control: job -> metadata in the set", job, md, "connected")
 	expect(t, "control: job -> DNS over TCP in the set", job, dns, "connected")
+}
+
+// listing is the stateless listing of our three tables, concatenated.
+func listing(ctx context.Context) ([]byte, error) {
+	main, limit, err := listTables(ctx, true)
+	return append(main, limit...), err
 }

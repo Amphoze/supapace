@@ -2000,6 +2000,10 @@ func goodNode(t *testing.T) (*Agent, *fakeHost) {
 	put("proc/sys/kernel/core_pattern", "core\n", 0o644)
 	put("proc/sys/fs/file-max", "9223372036854775807\n", 0o644)
 	put("etc/modprobe.d/supapace.conf", "install br_netfilter /bin/false\n", 0o644)
+	put("etc/modules-load.d/supapace.conf", strings.Join(nft.Modules(), "\n")+"\n", 0o644)
+	for _, m := range nft.Modules() {
+		os.MkdirAll(filepath.Join(root, "sys/module", m), 0o755)
+	}
 	put("etc/supapace/kek", strings.Repeat("k", 32), 0o400)
 	put("proc/mounts", "overlay / overlay rw 0 0\n/dev/loop3 "+a.p.ProjectsDir()+" xfs rw,relatime,attr2,inode64,usrquota,prjquota 0 0\n", 0o644)
 	f.info = `{"ServerVersion":"29.10.0","SecurityOptions":["name=seccomp,profile=builtin","name=cgroupns"],"LiveRestoreEnabled":false,"FirewallBackend":{"Driver":"iptables"}}`
@@ -2023,7 +2027,7 @@ func rows(t *testing.T, a *Agent) map[string]nodecfg.CheckResult {
 
 var blockingRows = []string{"nft", "docker-version", "daemon.json", "live-restore", "docker-networks", "docker-seccomp",
 	"uplinks", "quota-accounting", "quota-enforcement", "ptrace_scope", "kek", "platform-members", "core_pattern",
-	"br_netfilter", "file-max", "forwarding", "project-addresses"}
+	"br_netfilter", "file-max", "forwarding", "project-addresses", "kernel-modules"}
 
 func TestNodeCheck_Rows(t *testing.T) {
 	a, _ := goodNode(t)
@@ -2154,6 +2158,9 @@ func TestNodeCheck_Rows(t *testing.T) {
 		{"br_netfilter loaded", "br_netfilter", func(a *Agent, f *fakeHost) { os.MkdirAll(filepath.Join(a.p.Root, "sys/module/br_netfilter"), 0o755) }},
 		{"br_netfilter not blocked", "br_netfilter", func(a *Agent, f *fakeHost) { put(a, "etc/modprobe.d/supapace.conf", "# nothing\n") }},
 		{"file-max low", "file-max", func(a *Agent, f *fakeHost) { put(a, "proc/sys/fs/file-max", "4194304\n") }},
+		{"a module of the list not loaded", "kernel-modules", func(a *Agent, f *fakeHost) { os.Remove(filepath.Join(a.p.Root, "sys/module/nft_connlimit")) }},
+		{"the reset's module not loaded", "kernel-modules", func(a *Agent, f *fakeHost) { os.Remove(filepath.Join(a.p.Root, "sys/module/nft_reject_inet")) }},
+		{"no module list", "kernel-modules", func(a *Agent, f *fakeHost) { os.Remove(filepath.Join(a.p.Root, "etc/modules-load.d/supapace.conf")) }},
 	}
 	for _, c := range faults {
 		t.Run(c.name, func(t *testing.T) {
@@ -2231,10 +2238,11 @@ func TestNodeCheck_DevModeHostGlobalRowsInformational(t *testing.T) {
 	put := func(rel, content string) { os.WriteFile(filepath.Join(a.p.Root, rel), []byte(content), 0o644) }
 	put("proc/sys/kernel/core_pattern", "|/usr/lib/crash %p\n")
 	put("proc/sys/fs/file-max", "4194304\n")
+	put("etc/modules-load.d/supapace.conf", "nf_conntrack_bridge\n")
 	os.MkdirAll(filepath.Join(a.p.Root, "sys/module/br_netfilter"), 0o755)
 	put("proc/sys/kernel/yama/ptrace_scope", "0\n")
 	before := rows(t, a)
-	for _, n := range []string{"core_pattern", "file-max", "br_netfilter", "ptrace_scope"} {
+	for _, n := range []string{"core_pattern", "file-max", "br_netfilter", "kernel-modules", "ptrace_scope"} {
 		if before[n].OK {
 			t.Fatalf("control: %q passes without dev mode", n)
 		}
@@ -2244,13 +2252,98 @@ func TestNodeCheck_DevModeHostGlobalRowsInformational(t *testing.T) {
 		t.Fatal(err)
 	}
 	after := rows(t, a)
-	for _, n := range []string{"core_pattern", "file-max", "br_netfilter"} {
+	for _, n := range []string{"core_pattern", "file-max", "br_netfilter", "kernel-modules"} {
 		if !after[n].OK || !strings.Contains(after[n].Detail, "dev-mode") {
 			t.Errorf("dev mode: %q = %+v, want informational", n, after[n])
 		}
 	}
 	if after["ptrace_scope"].OK {
 		t.Error("dev mode made ptrace_scope informational")
+	}
+}
+
+// The row kernel-modules: the host's list names the three modules the tables
+// need, every module it names is in the running kernel, and none of the three
+// was loaded by the kernel itself, without the list.
+func TestNodeCheck_ModulesRow(t *testing.T) {
+	const both = "nf_conntrack_bridge\nnft_connlimit\nnft_reject_inet\n" // the whole list
+	type host struct {
+		list    *string  // the module file; nil: none
+		loaded  []string // directories under /sys/module
+		builtin []string // lines of the running kernel's modules.builtin; nil: no list
+	}
+	s := func(v string) *string { return &v }
+	for _, c := range []struct {
+		name string
+		host host
+		want []string // each must be in the row's detail; none: the row passes
+		not  string   // must not be in the detail
+	}{
+		{"both named and loaded", host{s(both), nft.Modules(), nil}, nil, ""},
+		{"comments, blank lines and another loaded module named", host{s("# the node's modules\n\n; and\nnf_conntrack_bridge\n nft_connlimit \nnft_reject_inet\nnf_tables\n"), append(nft.Modules(), "nf_tables"), nil}, nil, ""},
+		{"a module of the list is not loaded", host{s(both), []string{"nf_conntrack_bridge", "nft_reject_inet"}, nil}, []string{`"nft_connlimit"`, "not loaded"}, "nft_reject_inet"},
+		{"the reset's module is not loaded", host{s(both), []string{"nf_conntrack_bridge", "nft_connlimit"}, nil}, []string{`kernel module "nft_reject_inet" of /etc/modules-load.d/supapace.conf is not loaded`}, "nft_connlimit"},
+		{"another named module is not loaded", host{s(both + "nf_absent\n"), nft.Modules(), nil}, []string{`"nf_absent"`, "not loaded"}, "nft_connlimit"},
+		{"loaded, not from the list", host{s("nf_conntrack_bridge\n"), nft.Modules(), nil}, []string{"nft_connlimit is loaded, not from the list", "nft_reject_inet is loaded, not from the list"}, "nf_conntrack_bridge"},
+		{"the reset's module loaded, not from the list", host{s("nf_conntrack_bridge\nnft_connlimit\n"), nft.Modules(), nil}, []string{"nft_reject_inet is loaded, not from the list"}, "nft_connlimit"},
+		{"all loaded, no list", host{nil, nft.Modules(), nil}, []string{"nf_conntrack_bridge is loaded, not from the list", "nft_connlimit is loaded, not from the list", "nft_reject_inet is loaded, not from the list"}, ""},
+		{"an empty list, nothing loaded", host{s(""), nil, nil}, []string{"does not name the kernel module nf_conntrack_bridge", "does not name the kernel module nft_connlimit", "does not name the kernel module nft_reject_inet"}, "not from the list"},
+		{"a name that is no module name", host{s(both + "../module/nft_connlimit\n"), nft.Modules(), nil}, []string{"not loaded"}, ""},
+		// The list may spell a name with hyphens: the same module.
+		{"the list spells hyphens", host{s("nf-conntrack-bridge\nnft-connlimit\nnft-reject-inet\n"), nft.Modules(), nil}, nil, ""},
+		{"hyphens, one not loaded", host{s("nf-conntrack-bridge\nnft-connlimit\nnft-reject-inet\n"), []string{"nf_conntrack_bridge", "nft_reject_inet"}, nil}, []string{`"nft_connlimit"`, "not loaded"}, "not from the list"},
+		// Built in: present whatever the list says, and never "loaded, not from the list".
+		{"all built in and named", host{s(both), nil, []string{"kernel/net/bridge/netfilter/nf_conntrack_bridge.ko", "kernel/net/netfilter/nft_connlimit.ko", "kernel/net/netfilter/nft_reject_inet.ko"}}, nil, ""},
+		{"two built in, one loaded, all named", host{s(both), []string{"nf_conntrack_bridge"}, []string{"kernel/net/netfilter/nft_connlimit.ko", "kernel/net/netfilter/nft-reject-inet.ko"}}, nil, ""},
+		{"built in and not named", host{s("nf_conntrack_bridge\n"), []string{"nf_conntrack_bridge"}, []string{"kernel/net/netfilter/nft_connlimit.ko", "kernel/net/netfilter/nft_reject_inet.ko"}},
+			[]string{"does not name the kernel module nft_connlimit", "does not name the kernel module nft_reject_inet"}, "not from the list"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			a, _ := goodNode(t)
+			root := a.p.Root
+			for _, m := range nft.Modules() {
+				os.Remove(filepath.Join(root, "sys/module", m))
+			}
+			os.Remove(filepath.Join(root, "etc/modules-load.d/supapace.conf"))
+			if c.host.list != nil {
+				if err := os.WriteFile(filepath.Join(root, "etc/modules-load.d/supapace.conf"), []byte(*c.host.list), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, m := range c.host.loaded {
+				os.MkdirAll(filepath.Join(root, "sys/module", m), 0o755)
+			}
+			if c.host.builtin != nil {
+				dir := filepath.Join(root, "lib/modules/6.8.0-test")
+				os.MkdirAll(dir, 0o755)
+				os.WriteFile(filepath.Join(root, "proc/sys/kernel/osrelease"), []byte("6.8.0-test\n"), 0o644)
+				if err := os.WriteFile(filepath.Join(dir, "modules.builtin"), []byte(strings.Join(c.host.builtin, "\n")+"\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			got := rows(t, a)
+			r := got["kernel-modules"]
+			if r.OK != (c.want == nil) {
+				t.Fatalf("row %+v, want OK %v", r, c.want == nil)
+			}
+			for _, w := range c.want {
+				if !strings.Contains(r.Detail, w) {
+					t.Errorf("detail %q does not hold %q", r.Detail, w)
+				}
+			}
+			if c.not != "" && strings.Contains(r.Detail, c.not) {
+				t.Errorf("detail %q holds %q", r.Detail, c.not)
+			}
+			// It blocks, and no other row moves with it.
+			if Blocking(r) != (c.want != nil) {
+				t.Errorf("Blocking(%+v) = %v", r, Blocking(r))
+			}
+			for _, name := range blockingRows {
+				if name != "kernel-modules" && !got[name].OK {
+					t.Errorf("row %q fails too: %+v", name, got[name])
+				}
+			}
+		})
 	}
 }
 
@@ -2451,5 +2544,52 @@ func TestEnsurePlatform_RecreationLogged(t *testing.T) {
 	}
 	if strings.Contains(buf.String(), "--") || strings.Contains(buf.String(), "POSTGRES") {
 		t.Errorf("arguments in the log:\n%s", &buf)
+	}
+}
+
+// The node check has one standing row for the flow limits: passing in both
+// states, and with the limits off a warning that says what is not in force.
+// With the limits off the limit table's modules are not the node's: named in
+// the host's list or not, loaded or not, the modules row passes on the one
+// module every node needs.
+func TestNodeCheck_FlowLimitsRow(t *testing.T) {
+	a, _ := goodNode(t)
+	if r, ok := rows(t, a)["flow-limits"]; !ok || !r.OK || r.Detail != "" {
+		t.Errorf("with the limits on the row is %+v (there: %v), want it passing without a detail", r, ok)
+	}
+	a.cfg.NoFlowLimits = true
+	got := rows(t, a)
+	r := got["flow-limits"]
+	if !r.OK || !strings.HasPrefix(r.Detail, "WARNING: ") || !strings.Contains(r.Detail, "per-source flow counts") ||
+		!strings.Contains(r.Detail, "connection limits of the limit table") || !strings.Contains(r.Detail, "no_flow_limits") ||
+		!strings.Contains(r.Detail, "the pooler's ports") || !strings.Contains(r.Detail, "outbound network") || !strings.Contains(r.Detail, "connection-tracking table") {
+		t.Errorf("with the limits off the row is %+v, want it passing with a warning that names what is not in force and the setting", r)
+	}
+	root := a.p.Root
+	list := filepath.Join(root, "etc/modules-load.d/supapace.conf")
+	for _, c := range []struct {
+		name, list string
+		loaded     []string
+		want       string // in the detail; "": the row passes
+	}{
+		{"the list names all three, the limit table's are not loaded", "nf_conntrack_bridge\nnft_connlimit\nnft_reject_inet\n", []string{"nf_conntrack_bridge"}, ""},
+		{"the list names the one, the others are loaded all the same", "nf_conntrack_bridge\n", nft.Modules(), ""},
+		{"the list names the one, loaded alone", "nf_conntrack_bridge\n", []string{"nf_conntrack_bridge"}, ""},
+		{"the one module is not loaded", "nf_conntrack_bridge\n", nil, `"nf_conntrack_bridge" of /etc/modules-load.d/supapace.conf is not loaded`},
+		{"the list does not name it", "", []string{"nf_conntrack_bridge"}, "nf_conntrack_bridge is loaded, not from the list"},
+	} {
+		for _, m := range nft.Modules() {
+			os.Remove(filepath.Join(root, "sys/module", m))
+		}
+		for _, m := range c.loaded {
+			os.MkdirAll(filepath.Join(root, "sys/module", m), 0o755)
+		}
+		if err := os.WriteFile(list, []byte(c.list), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		r := rows(t, a)["kernel-modules"]
+		if r.OK != (c.want == "") || !strings.Contains(r.Detail, c.want) || strings.Contains(r.Detail, "nft_") {
+			t.Errorf("%s: row %+v, want OK %v with %q and no word of the limit table's modules", c.name, r, c.want == "", c.want)
+		}
 	}
 }

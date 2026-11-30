@@ -369,13 +369,19 @@ func TestJobReach_PushAndReplicateFromOutside(t *testing.T) {
 
 	// ── replicate: the backup network, the declared address only ──
 	declared := netip.MustParseAddrPort(n.addrs[0] + ":" + n.port)
-	if err := nft.InstallSet(ctx, n.p, n.c, []netip.AddrPort{declared}); err != nil {
-		t.Fatalf("InstallSet: %v", err)
-	}
 	t.Cleanup(func() {
 		exec.Command("nft", "delete", "table", "inet", "supapace").Run()
 		exec.Command("nft", "delete", "table", "bridge", "supapace").Run()
+		exec.Command("nft", "delete", "table", "inet", "supapace_limit").Run()
+		os.Remove(n.p.NftLimitFile())
 	})
+	// Both rules files and the three tables, as the daemon's start makes them; then the set.
+	if _, err := nft.EnsureRules(ctx, n.p, n.c, true); err != nil {
+		t.Fatalf("EnsureRules: %v", err)
+	}
+	if err := nft.InstallSet(ctx, n.p, n.c, []netip.AddrPort{declared}); err != nil {
+		t.Fatalf("InstallSet: %v", err)
+	}
 	if err := n.a.EnsureBackupNetwork(ctx); err != nil {
 		t.Fatal(err)
 	}

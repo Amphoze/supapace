@@ -10,6 +10,11 @@
 #   dash        the dashboard: the Studio image (cached), the browser harness's own
 #               tests in a bare node, then the suite on a node with a studio domain,
 #               for a studio domain off the public suffix list and one on it
+#   lab-limits  by dispatch and on master only: the connection-limit experiment, the
+#               ruleset package's own node tests and the suite's reboot run, on a
+#               runner that has loaded the limit table's kernel modules. On a dispatch
+#               the job can be green with the experiment's verdict FAIL: the run's
+#               summary says so, and FAIL is not a pass
 #
 # Pull requests from forks get no secrets: the public job then runs the gate's built-in
 # rules with a stand-in deny-list and says so.
@@ -73,9 +78,14 @@ jobs:
           case $EVENT in
           pull_request) range="$BASE..$HEAD" ;;
           push)
+            # A new tag: the commits master does not have (those it has were gated when
+            # they were pushed there; a tag on one of them leaves nothing but the tag
+            # object, below). A push whose previous head is unknown, a force push: the
+            # whole history.
             if git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then range="$BEFORE..$GITHUB_SHA"
-            else range=$GITHUB_SHA; fi ;; # new branch, tag or force push: the whole history
-          *) range=$GITHUB_SHA ;;
+            elif [ "$GITHUB_REF_TYPE" = tag ]; then range="origin/master..$GITHUB_SHA"
+            else range=$GITHUB_SHA; fi ;;
+          *) range="origin/master..$GITHUB_SHA" ;; # a manual run: the commits master does not have yet
           esac
           scripts/check-public.sh --range "$range"
           # A tag push: the tag object too (tagger, time zone, message).
@@ -182,6 +192,9 @@ jobs:
           grep -w xfs /proc/filesystems
           # ct state in the bridge table needs bridge connection tracking.
           sudo modprobe nf_conntrack_bridge && echo "nf_conntrack_bridge: available"
+          # The limit table's count and its reset need these two; every node's tables hold that table.
+          sudo modprobe -a nft_connlimit nft_reject_inet
+          test -e /sys/module/nft_connlimit && test -e /sys/module/nft_reject_inet && echo "nft_connlimit, nft_reject_inet: loaded"
       # Archives by digest need the containerd image store (scripts/cache-images.sh).
       - name: Containerd image store
         run: |
@@ -257,6 +270,21 @@ jobs:
           sudo mkdir -p /etc/systemd/system/docker.service.d
           printf '[Unit]\nStartLimitIntervalSec=0\n' | sudo tee /etc/systemd/system/docker.service.d/90-ci-no-start-limit.conf >/dev/null
           sudo systemctl daemon-reload
+          # A host that lacks a kernel module of the node's tables is refused by init, by the
+          # module's name, before it writes anything: under a scratch root that has the
+          # other two. (Every job loads the modules before the product runs; without
+          # this, no host that lacks one would ever meet it here.)
+          r=$(mktemp -d)
+          mkdir -p "$r/sys/module/nf_conntrack_bridge" "$r/sys/module/nft_reject_inet"
+          cp bin/supapaced "$r/supapaced"
+          if out=$(sudo chroot "$r" /supapaced init --domain sp.test --dev 2>&1); then echo "init went on without nft_connlimit: $out"; exit 1; fi
+          echo "$out"
+          echo "$out" | grep -q '^supapaced init: kernel module not loaded: nft_connlimit '
+          [ "$(echo "$out" | wc -l)" = 1 ]
+          sudo test ! -e "$r/etc"
+          # The node's three modules, as the host's boot loads them from the list the install writes.
+          sudo modprobe -a nf_conntrack_bridge nft_connlimit nft_reject_inet
+          test -e /sys/module/nf_conntrack_bridge && test -e /sys/module/nft_connlimit && test -e /sys/module/nft_reject_inet && echo "nf_conntrack_bridge, nft_connlimit, nft_reject_inet: loaded"
       # The key escrow goes to a file the runner user writes, not to the job log.
       - name: Install the node
         run: |
@@ -283,6 +311,109 @@ jobs:
         run: |
           sudo systemctl status docker.service --no-pager -l || true
           sudo journalctl -u docker.service --no-pager -n 80 || true
+
+  # The limit table, on a runner that has its kernel modules: the experiment that judges
+  # the table's form, the ruleset package's own node tests in the same bare node (every
+  # one, none skipped), and the suite's reboot run on a full-mode node. By dispatch on any
+  # ref and on every push to master; never on a pull request or a tag.
+  lab-limits:
+    needs: [public, unit]
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+      - name: Runner facts
+        run: |
+          uname -r
+          v=$(docker version --format '{{.Server.Version}}')
+          echo "docker $v"
+          # The experiment's wrapper saves one platform of an image: Docker 28 or newer.
+          [ "${v%%.*}" -ge 28 ] || { echo "Docker $v is older than 28"; exit 1; }
+      - name: Limit modules
+        run: |
+          sudo modprobe -a nf_conntrack_bridge nft_connlimit nft_reject_inet
+          test -e /sys/module/nf_conntrack_bridge && test -e /sys/module/nft_connlimit && test -e /sys/module/nft_reject_inet
+      # Archives by digest need the containerd image store (scripts/cache-images.sh).
+      - name: Containerd image store
+        run: |
+          f=/etc/docker/daemon.json
+          sudo test -s "$f" || echo '{}' | sudo tee "$f" >/dev/null
+          sudo jq '.features["containerd-snapshotter"] = true' "$f" | sudo tee "$f.new" >/dev/null
+          sudo mv "$f.new" "$f"
+          sudo systemctl restart docker
+          docker info -f '{{.Driver}} {{.DriverStatus}}'
+      # Upstream images by digest (images.lock); make images skips archives already cached.
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/supapace/images
+          key: images-${{ runner.arch }}-${{ hashFiles('internal/nodecfg/images.lock') }}
+      - run: make build images
+      - run: make node-bare NODE=sp-lab
+      # The wrapper's exit status is the experiment's: 0 with PASS, 1 with FAIL. On a
+      # dispatch FAIL is the experiment's answer and the tests below judge the rules; on
+      # master only PASS is green. No verdict, UNRUN or any other pairing is a broken run.
+      # The verdict is written to the run's summary: with FAIL this step, and the job, can
+      # be green, and that is not a pass.
+      - name: Limit experiment
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          set +e
+          test/harness/experiments/pool-lab.sh sp-lab test/harness/experiments/e41.sh 2>&1 | tee e41.log
+          s=${PIPESTATUS[0]}
+          set -e
+          v=$(sed -n 's/^.*VERDICT E41: \([A-Z]*\).*$/\1/p' e41.log | tail -n 1)
+          echo "wrapper exit $s, verdict ${v:-none}"
+          case "$v:$s:$EVENT" in
+          PASS:0:*)
+            line="Connection-limit experiment: PASS."
+            echo "::notice title=lab-limits::$line"
+            ;;
+          FAIL:1:workflow_dispatch)
+            line="Connection-limit experiment: FAIL. A green lab-limits job is NOT a pass: a FAIL verdict sends the change back before it merges."
+            echo "::warning title=lab-limits::$line"
+            ;;
+          *)
+            echo "::error title=lab-limits::no verdict, UNRUN, or an exit status that does not match the verdict"
+            exit 1
+            ;;
+          esac
+          echo "$line" >>"$GITHUB_STEP_SUMMARY"
+      # make node-proof builds the package's tests with the reach tag and runs them in the node.
+      - name: Limit tests
+        run: |
+          set -o pipefail
+          make node-proof NODE=sp-lab PKG=internal/nft RUN=. 2>&1 | tee nft-reach.log
+          if grep -- '--- SKIP' nft-reach.log; then echo "a node test was skipped"; exit 1; fi
+      - run: make node-down NODE=sp-lab
+      # The reboot run needs projects made before the restart: one test of the suite makes them.
+      - name: Reboot run
+        run: |
+          make node-up NODE=sp-lab
+          make reach NODE=sp-lab REACH_ARGS='-test.run TestReach03'
+          make reach-reboot NODE=sp-lab
+      - name: Node logs
+        if: failure()
+        run: |
+          docker logs --tail 50 sp-lab || true
+          docker exec sp-lab tail -n 200 /var/log/supapaced.log || true
+      - name: Node down
+        if: always()
+        run: make node-down NODE=sp-lab
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: lab-limits
+          path: |
+            e41.log
+            nft-reach.log
+          if-no-files-found: warn
 
   # A dashboard node: the node of the reach job with a studio domain and 6 GiB, the
   # Studio and wire-proxy archives loaded. Two configurations: a studio domain off
@@ -328,7 +459,7 @@ jobs:
       - name: Kernel modules
         if: env.CONFIG == 'unlisted' || env.DASH_TESTS == '1'
         run: |
-          sudo modprobe nft_connlimit
+          sudo modprobe -a nft_connlimit nft_reject_inet
           grep -qw xfs /proc/filesystems || sudo modprobe xfs
           sudo modprobe nf_conntrack_bridge
       - name: Containerd image store

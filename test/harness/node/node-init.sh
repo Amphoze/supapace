@@ -139,11 +139,20 @@ count=$(cat "$STATE/boot/count" 2>/dev/null || echo 0)
 echo $((count + 1)) >"$STATE/boot/count.tmp"
 mv "$STATE/boot/count.tmp" "$STATE/boot/count"
 log "boot $((count + 1)), mode $mode"
+# A node without the flow-limit table (make node-up LIMITS=0): init is told so.
+nolimits=''
+if [ "${SP_LIMITS:-}" = 0 ]; then
+	nolimits=1
+fi
 # The host's list of the kernel modules a node needs, as the install script
 # writes it; nothing here loads one (a test node has the host's kernel).
 if [ ! -e /etc/modules-load.d/supapace.conf ]; then
 	mkdir -p /etc/modules-load.d
-	printf 'nf_conntrack_bridge\nnft_connlimit\n' >/etc/modules-load.d/supapace.conf
+	if [ -n "$nolimits" ]; then
+		printf 'nf_conntrack_bridge\n' >/etc/modules-load.d/supapace.conf
+	else
+		printf 'nf_conntrack_bridge\nnft_connlimit\nnft_reject_inet\n' >/etc/modules-load.d/supapace.conf
+	fi
 fi
 
 # 1. The container's /dev is a snapshot taken at start: create the node of every
@@ -187,7 +196,7 @@ mount_xfs "$STATE/repo.img" 8G "$REPO" usrquota,nosuid,nodev,noexec
 if [ "$mode" = full ]; then
 	if [ ! -e /etc/supapace/node.json ]; then
 		(umask 077 && "$BIN/supapaced" init --dev --no-systemd --ack-escrow --domain sp.test \
-			${studio:+--studio-domain "$studio"} ${label:+--pooler-label "$label"} >"$STATE/init.out" 2>&1) ||
+			${studio:+--studio-domain "$studio"} ${label:+--pooler-label "$label"} ${nolimits:+--flow-limits off} >"$STATE/init.out" 2>&1) ||
 			{ log "supapaced init failed; its output is in $STATE/init.out"; exit 1; }
 	fi
 	declare_offsite || { log "declaring the object-store stand-in failed"; exit 1; }

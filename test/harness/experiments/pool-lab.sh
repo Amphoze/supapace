@@ -26,14 +26,16 @@
 # every exit path it first stops the run inside the node by the pid that run
 # recorded.
 #
-# It loads no kernel module and calls no sudo. e41.sh needs nft_connlimit:
-# when the host has not loaded it, the wrapper says so in one line with the
-# command an operator runs, and e41.sh runs only what needs no limit rule
-# (its verdict is UNRUN, never a pass).
+# It loads no kernel module and calls no sudo. Every node's tables need three
+# modules, and the node's own init refuses a host that has not loaded one of
+# them, so no lab comes up there: the wrapper then says so in one line with the
+# command an operator runs and stops with status 4, before it pulls or
+# creates anything (for e41.sh the verdict is UNRUN, never a pass).
 #
 # Prerequisites: make build and make node-bare NODE=NODE. Environment:
 # IMAGE_CACHE as in the Makefile; LAB_PREFIX (default sp-test-<NODE without
-# "sp-">); OUT_SUBNET (default 192.0.2.32/27). Exit status: the script's.
+# "sp-">); OUT_SUBNET (default 192.0.2.32/27). Exit status: the script's, or 4
+# on a host without the modules.
 set -euo pipefail
 
 usage() { echo "usage: pool-lab.sh NODE SCRIPT" >&2; exit 2; }
@@ -70,11 +72,16 @@ for tok in $kitline; do
 done
 say "cluster flags match internal/agent/cluster.go"
 
-# The module check, for e41.sh alone.
-module=present
-if [[ $(basename "$script") == e41.sh ]] && [[ ! -e /sys/module/nft_connlimit ]]; then
-	module=absent
-	say "kernel module nft_connlimit is not loaded (no /sys/module/nft_connlimit; a kernel with it built in that shows no such directory is treated as without it); an operator runs: sudo modprobe nft_connlimit"
+# The module check: the lab's node is initialised by the node's own init,
+# which refuses a host without one of the three.
+module=present missing=''
+for m in nf_conntrack_bridge nft_connlimit nft_reject_inet; do
+	[[ -e /sys/module/$m ]] || missing+=" $m"
+done
+if [[ -n $missing ]]; then
+	say "kernel module not loaded:$missing (no directory under /sys/module; a kernel with one built in that shows no such directory is treated as without it); an operator runs: sudo modprobe -a$missing"
+	[[ $(basename "$script") != e41.sh ]] || echo "VERDICT E41: UNRUN — kernel module absent:$missing"
+	exit 4
 fi
 
 # 2. The image, by digest.
@@ -218,7 +225,4 @@ run_pid=''
 nid=$(docker inspect -f '{{.Id}}' "$node")
 peak=$(cat /sys/fs/cgroup/system.slice/docker-"$nid".scope/memory.peak 2>/dev/null || echo 0)
 say "node $node memory.peak since its start: $((peak / 1048576)) MiB"
-if [[ $module == absent ]]; then
-	echo "VERDICT E41: UNRUN — module nft_connlimit absent"
-fi
 exit "$s"

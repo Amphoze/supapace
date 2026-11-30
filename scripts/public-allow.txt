@@ -27,4 +27,9 @@ paths.in          # the dashboard build's path-vector input file, studio/prove/p
 my-db-host.example.com # test value in an unchanged upstream line that a dashboard patch carries as context (studio/patches)
 HH24              # PostgreSQL to_char hour field (a reach test's recovery target time)
 tl64              # a reach test's 64-bit timeline variable
+10.0.0.0          # private block (10.0.0.0/8) a cluster's outbound connections never enter (internal/nft)
+100.64.0.0        # shared address space (100.64.0.0/10) a cluster's outbound connections never enter (internal/nft)
+172.16.0.0        # private block (172.16.0.0/12) a cluster's outbound connections never enter (internal/nft)
+192.168.0.0       # private block (192.168.0.0/16) a cluster's outbound connections never enter (internal/nft)
+224.0.0.0         # multicast and everything above it (224.0.0.0/3), which a cluster's outbound connections never enter (internal/nft)
 s.IO              # a specification's IO limits member (internal/agent), a selector, not a host name

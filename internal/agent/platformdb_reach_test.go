@@ -46,6 +46,7 @@ func pdbOnNode(t *testing.T) (*Agent, poolcfg.Addrs) {
 	t.Cleanup(func() {
 		nodeDockerQuiet("rm", "-f", pdbClientName)
 		nodeDockerQuiet("rm", "-f", poolcfg.PlatformDBName)
+		nodeDockerQuiet("network", "rm", platformNet, ingressNet) // as every other fixture: the next test on this node makes its own
 		os.RemoveAll(a.pdbDir())
 		os.RemoveAll(a.p.PoolerSecrets())
 	})

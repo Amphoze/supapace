@@ -105,7 +105,7 @@ func TestClosedList_Flows(t *testing.T) {
 // Every rendering with a zero dashboard input loads as one transaction and
 // checks clean, with exactly the rules it renders installed.
 func TestClosedList_ZeroInputLoads(t *testing.T) {
-	p := node(t)
+	p := fullNode(t)
 	defer load(t, p)
 	for _, zc := range zeroCases {
 		b := zeroRender(t, zc)
@@ -120,7 +120,7 @@ func TestClosedList_ZeroInputLoads(t *testing.T) {
 			t.Errorf("%s: Check: %v", zc.name, err)
 		}
 		hs := labels(t, "bridge", "forward")
-		for _, l := range []string{"B11", "B12", "B13", "B14"} {
+		for _, l := range []string{"B11", "B12", "B13", "B14", "B16"} {
 			gone := slices.Contains(zc.gone, l)
 			if (len(hs[l]) == 0) != gone {
 				t.Errorf("%s: %s installed %d times, left out %v", zc.name, l, len(hs[l]), gone)

@@ -68,15 +68,21 @@ func rrProject(t *testing.T, slice, uid int) (*Agent, Spec) {
 		t.Fatalf("CL_SUPAPACED must name the daemon binary, %s beside it: %v", archBinary, err)
 	}
 	t.Cleanup(swap(&daemonExe, func() (string, error) { return exe, nil }))
-	rules, err := nft.Render(a.cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
 	os.MkdirAll(filepath.Dir(a.p.NftFile()), 0o700)
-	if err := os.WriteFile(a.p.NftFile(), rules, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := nft.Load(ctx, a.p); err != nil {
+	// Registered before the tables are made: a load that stops half-way (a host
+	// without a kernel module of the limit table) leaves the two main tables
+	// loaded and both files written, for whatever runs on this node next.
+	t.Cleanup(func() {
+		for _, tb := range [][2]string{{"inet", "supapace"}, {"bridge", "supapace"}, {"inet", "supapace_limit"}} {
+			exec.Command("nft", "delete", "table", tb[0], tb[1]).Run()
+		}
+		for _, f := range []string{a.p.NftFile(), a.p.NftLimitFile(), a.p.NftSum()} {
+			os.Remove(f)
+		}
+	})
+	// Both rules files and the three tables, as the daemon's start makes them.
+	_, err := nft.EnsureRules(ctx, a.p, a.cfg, true)
+	if err != nil {
 		t.Fatal(err)
 	}
 	ref := "rcvr" + clRandom(t, 8)
@@ -102,7 +108,9 @@ func rrProject(t *testing.T, slice, uid int) (*Agent, Spec) {
 		nodeDockerQuiet("network", "rm", platformNet, ingressNet)
 		exec.Command("nft", "delete", "table", "inet", "supapace").Run()
 		exec.Command("nft", "delete", "table", "bridge", "supapace").Run()
+		exec.Command("nft", "delete", "table", "inet", "supapace_limit").Run()
 		os.Remove(a.p.NftFile())
+		os.Remove(a.p.NftLimitFile())
 		os.Remove(a.p.NftSum())
 	})
 	for _, step := range []func(context.Context) error{a.EnsurePlatformNetworks, a.EnsureImageFiles} {

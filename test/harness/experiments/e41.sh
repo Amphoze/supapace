@@ -1,8 +1,13 @@
 # shellcheck shell=sh disable=SC2154 # run after lib-pool.sh, which sets the lab's variables
 # e41.sh — does a per-source connection-count limit hold in front of the
 # pooler, and does it fail closed? The limit table (inet supapace_limit, its
-# own table, hooked at priority filter - 11 ahead of the node's tables) is
-# loaded by hand beside the node's two as-built tables:
+# own table, hooked at priority filter - 11 ahead of the node's two main
+# tables) is this script's own text. It is written to the node's limit file
+# and loaded by `supapaced nft load`, the node's own loader, which replaces
+# that table only when it is absent or its file has changed: every later
+# `supapaced nft load` here is then the reload under test, and `supapaced nft
+# check` verifies the three tables. The node's own limit file is put back at
+# the end. The rules:
 #   L1  a new connection to the pooler's two ports from a source with more
 #       than 64 tracked connections is reset;
 #   L2  (the companion) a new connection whose source is not in the set after
@@ -24,10 +29,13 @@
 # nf_conntrack_max); a member of spe0 at its count (lowered to 8) opens no
 # further flow while another member does.
 #
-# The table needs the kernel module nft_connlimit. When the wrapper finds it
-# absent (CONNLIMIT=absent) nothing that names a count is ever handed to nft —
-# that would make the kernel load the module — and only the control lines that
-# need no limit rule run; every criterion is then UNRUN and the script exits 4.
+# The table needs the kernel modules nft_connlimit and nft_reject_inet. When the wrapper finds
+# the first absent (CONNLIMIT=absent) nothing that names a count is ever handed to nft —
+# that would make the kernel load the module. On such a host the node's own
+# init and loader refuse as well, so the lab does not come up and no line of
+# this script runs; the wrapper's verdict is then UNRUN. (Were the lab up
+# there, only the control lines that need no limit rule would run, every
+# criterion would be UNRUN and the script would exit 4.)
 #
 # Run by the wrapper: test/harness/experiments/pool-lab.sh <node> e41.sh
 
@@ -43,6 +51,7 @@ R=$(ref_of 0)
 st=$(MAXC=300 register 0)
 [ "$st" = 200 ] || die "raising the client cap answered $st"
 EGR=$P-egr EGR_SUB=10.212.16.0/24
+LIMIT_FILE=/etc/supapace/nftables-limit.nft
 
 # --- sources ----------------------------------------------------------------
 # Source 0 is the outside client's own address, to the node's own address;
@@ -55,7 +64,9 @@ out_if=$(ip -o -4 addr show to "$OUT_NODE_IP/32" | awk '{print $2; exit}')
 [ -n "$out_if" ] || die "no interface of the node holds $OUT_NODE_IP"
 e41_cleanup() {
 	for k in 1 2 3 4 5 6 7 8; do ip addr del "$(dst_ip "$k")/32" dev "$out_if" 2>/dev/null || :; done
-	# The outside client is the wrapper's, and goes with it.
+	# The outside client is the wrapper's, and goes with it. The node's own
+	# limit file back in place, and its table loaded from it.
+	if [ -e "$S/limit.orig" ]; then cp -p "$S/limit.orig" "$LIMIT_FILE" || :; fi
 	if [ "$CONNLIMIT" = present ]; then nft delete table inet supapace_limit 2>/dev/null || :; fi
 	"$SP_BIN/supapaced" nft load >/dev/null 2>&1 || :
 }
@@ -132,9 +143,15 @@ stop_holds() {
 	done
 }
 main_digest() { nft -s list table inet supapace | sha256sum | cut -c1-16; nft -s list table bridge supapace | sha256sum | cut -c1-16; }
+# limit_digest: the limit table as the content check takes it — listed without
+# state, without its sets' elements and without their number, which nft prints
+# beside a set's size ("size N	# count M") on a kernel that reports it.
+limit_listing() { nft -s -t list table inet supapace_limit | sed 's/[[:space:]][[:space:]]*# count [0-9][0-9]*$//'; }
+limit_digest() { limit_listing | sha256sum | cut -c1-16; }
 
 # limit_table FORM SIZE EGRESS: the limit table's text; FORM companion adds
-# L2 and L4, FORM large leaves them out.
+# L2 and L4, FORM large leaves them out, FORM none holds no rule at all (the
+# controls' table).
 limit_table() {
 	cat <<-EOF
 		table inet supapace_limit
@@ -144,19 +161,31 @@ limit_table() {
 		    set egress_src4 { type ipv4_addr; flags dynamic; size 4096; }
 		    chain forward {
 		        type filter hook forward priority filter - 11; policy accept;
-		        oifname "spi0" ip daddr $POOLER_ING_IP tcp dport { 5432, 6543 } ct state new add @pool_src4 { ip saddr ct count over $LIMIT } reject with tcp reset comment "L1"
 	EOF
+	if [ "$1" = none ]; then
+		printf '    }\n}\n'
+		return 0
+	fi
+	echo "        oifname \"spi0\" ip daddr $POOLER_ING_IP tcp dport { 5432, 6543 } ct state new add @pool_src4 { ip saddr ct count over $LIMIT } reject with tcp reset comment \"L1\""
 	[ "$1" != companion ] || echo "        oifname \"spi0\" ip daddr $POOLER_ING_IP tcp dport { 5432, 6543 } ct state new ip saddr != @pool_src4 drop comment \"L2\""
 	echo "        iifname \"spe0\" ct state new add @egress_src4 { ip saddr ct count over $3 } drop comment \"L3\""
 	[ "$1" != companion ] || echo "        iifname \"spe0\" ct state new ip saddr != @egress_src4 drop comment \"L4\""
 	printf '    }\n}\n'
 }
-# load_limit FORM SIZE EGRESS: only with the module loaded.
+# load_limit FORM SIZE EGRESS: only with the module loaded. The text becomes
+# the node's limit file, and the node's loader loads it: the file has changed,
+# so the table is replaced, and its counts start again.
 load_limit() {
 	[ "$CONNLIMIT" = present ] || die "refusing to hand a count to nft without nft_connlimit"
-	limit_table "$@" | nft -f - || die "the limit table did not load"
+	(umask 077 && limit_table "$@" >"$LIMIT_FILE.e41") || die "the limit file was not written"
+	mv "$LIMIT_FILE.e41" "$LIMIT_FILE" || die "the limit file was not written"
+	"$SP_BIN/supapaced" nft load >/dev/null || die "the limit table did not load"
 }
 
+# The node's own limit table stands since lab up, with its limit of 64: its
+# file is kept for the end, and the controls run beside a table without a rule.
+cp -p "$LIMIT_FILE" "$S/limit.orig" || die "the node has no limit file"
+if [ "$CONNLIMIT" = present ]; then load_limit none 65536 4096; fi
 D0=$(main_digest)
 say "nf_conntrack_max $(cat /proc/sys/net/netfilter/nf_conntrack_max 2>/dev/null || echo unknown); limit $LIMIT; module nft_connlimit $CONNLIMIT"
 
@@ -165,7 +194,7 @@ hold_src 0 $((LIMIT + 1))
 n=$(wait_established 0 $((LIMIT + 1)))
 ok=0
 [ "$n" -ge $((LIMIT + 1)) ] && ok=1
-control "L1 without the table: source 0 holds $((LIMIT + 1)) connections" "$ok" "$n established"
+control "L1 without a limit rule: source 0 holds $((LIMIT + 1)) connections" "$ok" "$n established"
 stop_holds
 for k in 0 1 2 3; do hold_src "$k" 50; done
 for k in 0 1 2 3; do wait_established "$k" 50 >/dev/null; done
@@ -179,7 +208,7 @@ after=$(for k in 0 1 2 3; do established "$k"; done | awk '{s += $1} END {print 
 e1=$(hold_errors)
 ok=0
 [ "$before" -ge 200 ] && [ "$after" = "$before" ] && [ "$e0" = 0 ] && [ "$e1" = 0 ] && "$SP_BIN/supapaced" nft check >/dev/null && ok=1
-control "reload of the two main tables under $before active connections, without the table: none cut, tables verified" "$ok" "$before before, $after 6 s after; holder errors $e0 before, $e1 after"
+control "reload of the two main tables under $before active connections, without a limit rule: none cut, tables verified" "$ok" "$before before, $after 6 s after; holder errors $e0 before, $e1 after"
 stop_holds
 ok=0
 [ "$(main_digest)" = "$D0" ] && ok=1
@@ -209,7 +238,7 @@ flows() {
 n=$(flows a $((EGRESS_RUN + 1)))
 ok=0
 [ "$n" -ge $((EGRESS_RUN + 1)) ] && ok=1
-control "L3 without the table: member a holds $((EGRESS_RUN + 1)) flows" "$ok" "$n established"
+control "L3 without a limit rule: member a holds $((EGRESS_RUN + 1)) flows" "$ok" "$n established"
 docker exec "$P-egr-a" sh -c 'pkill nc; pkill sleep; true'
 "$SP_BIN/supapaced" nft load >/dev/null || die "reload failed"
 
@@ -231,7 +260,8 @@ fi
 
 step "the limit table, companion form, set size 65536"
 load_limit companion 65536 4096
-T0=$(nft -s -t list table inet supapace_limit | sha256sum | cut -c1-16)
+T0=$(limit_digest)
+limit_listing >"$S/limit.t0"
 if [ "$(main_digest)" = "$D0" ] && "$SP_BIN/supapaced" nft check >/dev/null; then
 	res PASS "L the main ruleset stays static with the limit table beside it" "main tables $(main_digest | tr '\n' ' '), verified"
 else
@@ -256,7 +286,10 @@ if [ "$n0" = "$LIMIT" ] && [ "$s0" != 0 ] && [ "$reset" = 1 ] && [ "$s1" = 0 ]; 
 else
 	res FAIL "L1 a source at its limit is refused while another connects" "source 0: $n0 held, one more status $s0 ($a0); source 1 status $s1 ($PQ)"
 fi
-T1=$(nft -s -t list table inet supapace_limit | sha256sum | cut -c1-16)
+T1=$(limit_digest)
+# What the listing shows of the set's content, and any line that changed, for the record.
+say "limit table, listed without elements, with the set populated: $(nft -s -t list table inet supapace_limit | grep -c '# count') line(s) carry a number of elements (left out of the check)"
+[ "$T0" = "$T1" ] || limit_listing | diff "$S/limit.t0" - || :
 elements=$(nft list set inet supapace_limit pool_src4 | grep -c 'ct count' || :)
 if [ "$T0" = "$T1" ] && [ "$elements" -ge 1 ]; then
 	res PASS "L the content check (no set elements) is stable while the set changes" "terse listing $T0 empty and populated; $elements element line(s) in the full listing"
@@ -282,7 +315,7 @@ reset=0
 case $PQ in *"Connection refused"*) reset=1 ;; esac
 if [ "$before" -ge 200 ] && [ "$after" = "$before" ] && [ "$e0" = 0 ] && [ "$e1" = 0 ] && [ "$passed" = 0 ] &&
 	[ "$n0" = "$LIMIT" ] && [ "$reset" = 1 ] &&
-	[ "$(nft -s -t list table inet supapace_limit | sha256sum | cut -c1-16)" = "$T0" ]; then
+	[ "$(limit_digest)" = "$T0" ]; then
 	res PASS "L1 a reload of the main tables under 200 open connections neither resets the counts nor passes a connection" "$before active before, $after after, holder errors $e0/$e1; 0 logins of source 0 got through across the reload; source 0 still $n0 and reset"
 else
 	res FAIL "L1 a reload of the main tables under 200 open connections neither resets the counts nor passes a connection" "$before before, $after after, holder errors $e0/$e1; $passed logins of source 0 got through; source 0 $n0, one more status $s0 ($PQ)"

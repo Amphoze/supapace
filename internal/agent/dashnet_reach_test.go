@@ -72,8 +72,8 @@ func pxSetup(t *testing.T, idx ...int) *pxNode {
 			nodeDockerQuiet("network", "rm", networkName(s.Ref))
 		}
 		nodeDockerQuiet("network", "rm", platformNet, ingressNet)
-		for _, tb := range []string{"inet", "bridge"} {
-			exec.Command("nft", "delete", "table", tb, "supapace").Run()
+		for _, tb := range [][2]string{{"inet", "supapace"}, {"bridge", "supapace"}, {"inet", "supapace_limit"}} {
+			exec.Command("nft", "delete", "table", tb[0], tb[1]).Run()
 		}
 		os.RemoveAll(d.DashDir())
 	}
@@ -87,19 +87,13 @@ func pxSetup(t *testing.T, idx ...int) *pxNode {
 		t.Fatal(err)
 	}
 	// The node's own ruleset, from a scratch root: the bridge policy of every
-	// project bridge and the platform bridge's closed list.
-	rules, err := nft.Render(a.cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
+	// project bridge and the platform bridge's closed list — both rules files
+	// and the three tables, as the daemon's start makes them.
 	p := nodecfg.Paths{Root: t.TempDir()}
 	if err := os.MkdirAll(filepath.Dir(p.NftFile()), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(p.NftFile(), rules, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := nft.Load(ctx, p); err != nil {
+	if _, err := nft.EnsureRules(ctx, p, a.cfg, true); err != nil {
 		t.Fatal(err)
 	}
 	if err := a.EnsurePlatformNetworks(ctx); err != nil {

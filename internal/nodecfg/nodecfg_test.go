@@ -1,6 +1,7 @@
 package nodecfg
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/netip"
 	"os"
@@ -611,5 +612,61 @@ func TestConfig_NodeIDTheTokensCanSign(t *testing.T) {
 		if sign(id) == nil {
 			t.Errorf("%s: the tokens sign an id Validate refuses", name)
 		}
+	}
+}
+
+// The flow limits are on unless the node file says no_flow_limits: a new
+// node's file and every file written before the setting existed do not carry
+// it, and the setting survives the file.
+func TestConfig_NoFlowLimitsDefaultAndRoundTrip(t *testing.T) {
+	c := Default("sp.test")
+	if c.NoFlowLimits {
+		t.Fatal("a new node has the flow limits off")
+	}
+	b, err := json.Marshal(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(b, []byte("flow_limits")) {
+		t.Errorf("a node file with the limits on carries the setting: %s", b)
+	}
+	path := filepath.Join(t.TempDir(), "node.json")
+	for _, off := range []bool{false, true, false} {
+		c.NoFlowLimits = off
+		b, err := json.Marshal(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		got, err := Load(path)
+		if err != nil || got.NoFlowLimits != off {
+			t.Errorf("no_flow_limits %v read back as %v: %v", off, got.NoFlowLimits, err)
+		}
+		if off != bytes.Contains(b, []byte(`"no_flow_limits":true`)) {
+			t.Errorf("no_flow_limits %v written as %s", off, b)
+		}
+	}
+	// Not a word the file may carry in another form.
+	if err := os.WriteFile(path, bytes.Replace(b, []byte(`{`), []byte(`{"no_flow_limits":"yes",`), 1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(path); err == nil {
+		t.Error("a node file with no_flow_limits as a string loads")
+	}
+}
+
+// The warning of a node without the flow limits names the setting and both
+// things that are then unbounded, with what each can do to the node.
+func TestNoFlowLimitsWarning_NamesWhatIsNotInForce(t *testing.T) {
+	for _, s := range []string{"no_flow_limits", "per-source flow counts", "connection limits of the limit table",
+		"the pooler's ports", "before any login", "cluster with outbound network", "connection-tracking table"} {
+		if !strings.Contains(NoFlowLimitsWarning, s) {
+			t.Errorf("the warning does not say %q: %s", s, NoFlowLimitsWarning)
+		}
+	}
+	if strings.Contains(NoFlowLimitsWarning, "\n") {
+		t.Error("the warning is more than one line")
 	}
 }

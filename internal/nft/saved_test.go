@@ -180,26 +180,33 @@ func waitFile(t *testing.T, path string) {
 // "block-list" (the call creates "loading" or "listing" and waits up to 60 s
 // for "release"), "unstable" (every bridge listing differs). Every call is
 // appended to "calls"; at each load the off-site addresses file's content, or
-// "absent", is appended to "addrs-at-load". It returns the directory.
+// "absent", is appended to "addrs-at-load". A load of the limit table's file
+// is kept apart: it is logged as "-f - limit", installs that table, and no
+// flag file changes it. It returns the directory.
 func tablesNft(t *testing.T, p nodecfg.Paths) string {
 	t.Helper()
 	dir := t.TempDir()
 	script := `#!/bin/sh
 d=${0%/*}
-echo "$*" >>"$d/calls"
+[ "$*" = "-f -" ] || echo "$*" >>"$d/calls"
 hold() { touch "$d/$1"; i=0; while [ ! -e "$d/release" ] && [ $i -lt 6000 ]; do sleep 0.01; i=$((i+1)); done; }
 case "$*" in
 "-f -") cat >"$d/in"
+	if grep -q '^table inet supapace_limit {' "$d/in"; then echo "-f - limit" >>"$d/calls"; mv "$d/in" "$d/limit"; exit 0; fi
+	echo "-f -" >>"$d/calls"
 	if [ -e "$d/poison" ] && grep -qF "$(cat "$d/poison")" "$d/in"; then echo "Error: syntax error" >&2; exit 1; fi
 	{ cat "$SPNFT_ADDRS" 2>/dev/null || echo absent; echo --; } >>"$d/addrs-at-load"
 	[ ! -e "$d/block-load" ] || hold loading
 	mv "$d/in" "$d/loaded" ;;
 "list tables") [ ! -e "$d/block-list" ] || hold listing
-	[ ! -e "$d/loaded" ] || printf 'table inet supapace\ntable bridge supapace\n' ;;
+	[ ! -e "$d/loaded" ] || printf 'table inet supapace\ntable bridge supapace\n'
+	[ ! -e "$d/limit" ] || echo 'table inet supapace_limit' ;;
 "-s list table inet supapace") [ -e "$d/loaded" ] || { echo "Error: No such file or directory" >&2; exit 1; }
 	cat "$d/loaded" ;;
 "-s list table bridge supapace") [ -e "$d/loaded" ] || { echo "Error: No such file or directory" >&2; exit 1; }
 	if [ -e "$d/unstable" ]; then od -An -N8 -tx1 /dev/urandom; else echo bridge; fi ;;
+"-s -t list table inet supapace_limit") [ -e "$d/limit" ] || { echo "Error: No such file or directory" >&2; exit 1; }
+	cat "$d/limit" ;;
 *) echo "Error: unexpected arguments" >&2; exit 1 ;;
 esac
 `
@@ -212,7 +219,8 @@ esac
 }
 
 // freshNode is a node root with its configuration directory and nothing in
-// it, the stateful nft and no bridge-nf switches. It returns the paths, the
+// it but the limit table's file, which only EnsureRules writes, the limit
+// table's kernel module as loaded, the stateful nft and no bridge-nf switches. It returns the paths, the
 // nft's directory and the procSys root a child must use.
 func freshNode(t *testing.T) (nodecfg.Paths, string, string) {
 	t.Helper()
@@ -220,6 +228,10 @@ func freshNode(t *testing.T) (nodecfg.Paths, string, string) {
 	if err := os.MkdirAll(filepath.Dir(p.NftFile()), 0o700); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(p.NftLimitFile(), RenderLimit(defaultConfig(t)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	withLimitModule(t, p)
 	return p, tablesNft(t, p), fakeProcSys(t, nil)
 }
 
@@ -777,7 +789,7 @@ func TestCheck_WaitsForAnInstallInAnotherProcess(t *testing.T) {
 	ch := child(t, "install", p.Root, ps, elemB)
 	waitFile(t, filepath.Join(dir, "loading")) // the file is written, the load not done
 	// Control: without the lock a check now sees the new file over the old tables.
-	if err := checkLocked(t.Context(), p); !errors.Is(err, ErrDrift) {
+	if err := checkLocked(t.Context(), p, true); !errors.Is(err, ErrDrift) {
 		t.Fatalf("control: an unlocked check during the install: %v, want ErrDrift", err)
 	}
 	busy := busySignal(t)

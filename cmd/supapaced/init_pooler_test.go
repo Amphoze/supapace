@@ -450,13 +450,13 @@ func TestInstallScript_WritesTheModuleListAndLoadsNothing(t *testing.T) {
 		t.Fatalf("install: exit %d\n%s", code, out)
 	}
 	p := filepath.Join(root, "etc/modules-load.d/supapace.conf")
-	if got, _ := os.ReadFile(p); string(got) != "nf_conntrack_bridge\nnft_connlimit\n" {
+	if got, _ := os.ReadFile(p); string(got) != "nf_conntrack_bridge\nnft_connlimit\nnft_reject_inet\n" {
 		t.Errorf("module list %q", got)
 	}
 	if fi, err := os.Lstat(p); err != nil || fi.Mode() != 0o644 {
 		t.Errorf("module list: %v %v", fi, err)
 	}
-	if !strings.Contains(out, "modprobe -a nf_conntrack_bridge nft_connlimit") {
+	if !strings.Contains(out, "modprobe -a nf_conntrack_bridge nft_connlimit nft_reject_inet") {
 		t.Errorf("the command is not printed:\n%s", out)
 	}
 	got, _ := os.ReadFile(calls)
@@ -466,8 +466,8 @@ func TestInstallScript_WritesTheModuleListAndLoadsNothing(t *testing.T) {
 	if !strings.Contains(string(got), "supapaced init --domain sp.test --dev --pooler-label db --public-addr 192.0.2.10\n") {
 		t.Errorf("the flags are not passed to init:\n%s", got)
 	}
-	// With both modules present nothing is printed, and a rerun writes nothing.
-	for _, m := range []string{"nf_conntrack_bridge", "nft_connlimit"} {
+	// With the three modules present nothing is printed, and a rerun writes nothing.
+	for _, m := range []string{"nf_conntrack_bridge", "nft_connlimit", "nft_reject_inet"} {
 		os.MkdirAll(filepath.Join(root, "sys/module", m), 0o755)
 	}
 	code, out = runInstall(t, script, env)
@@ -476,8 +476,53 @@ func TestInstallScript_WritesTheModuleListAndLoadsNothing(t *testing.T) {
 	}
 	// One absent module: the command is printed again.
 	os.Remove(filepath.Join(root, "sys/module/nft_connlimit"))
-	if _, out = runInstall(t, script, env); !strings.Contains(out, "modprobe -a nf_conntrack_bridge nft_connlimit") {
+	if _, out = runInstall(t, script, env); !strings.Contains(out, "modprobe -a nf_conntrack_bridge nft_connlimit nft_reject_inet") {
 		t.Errorf("one module absent, no command printed:\n%s", out)
+	}
+	// The last of the list alone absent: the same.
+	os.MkdirAll(filepath.Join(root, "sys/module/nft_connlimit"), 0o755)
+	os.Remove(filepath.Join(root, "sys/module/nft_reject_inet"))
+	if _, out = runInstall(t, script, env); !strings.Contains(out, "modprobe -a nf_conntrack_bridge nft_connlimit nft_reject_inet") {
+		t.Errorf("the last module absent, no command printed:\n%s", out)
+	}
+
+	// A node without the flow limits: the list names the one module every node
+	// needs, whichever way the flag is spelled, and init is given the flag.
+	list := func() string { b, _ := os.ReadFile(p); return string(b) }
+	os.RemoveAll(filepath.Join(root, "sys/module"))
+	for _, flag := range [][]string{{"--flow-limits", "off"}, {"--flow-limits=off"}, {"-flow-limits", "off"}} {
+		os.Remove(p)
+		os.Remove(calls)
+		code, out := runInstall(t, script, env, append([]string{"--domain", "sp.test", "--dev"}, flag...)...)
+		if code != 0 || list() != "nf_conntrack_bridge\n" || !strings.Contains(out, "run: modprobe -a nf_conntrack_bridge\n") || strings.Contains(out, "nft_") {
+			t.Errorf("install %v: exit %d, list %q\n%s", flag, code, list(), out)
+		}
+		if got, _ := os.ReadFile(calls); !strings.Contains(string(got), "supapaced init --domain sp.test --dev "+strings.Join(flag, " ")+"\n") {
+			t.Errorf("install %v: the flag is not passed to init:\n%s", flag, got)
+		}
+	}
+	// Without the flag the node file decides; a flag for on wins over it.
+	nodeFile := filepath.Join(root, "etc/supapace/node.json")
+	os.MkdirAll(filepath.Dir(nodeFile), 0o755)
+	for _, c := range []struct {
+		file string
+		args []string
+		want string
+	}{
+		{"{\n  \"domain\": \"sp.test\",\n  \"no_flow_limits\": true\n}\n", nil, "nf_conntrack_bridge\n"},
+		{`{"domain":"sp.test","no_flow_limits":true}`, nil, "nf_conntrack_bridge\n"},
+		{`{"domain":"sp.test","no_flow_limits":true}`, []string{"--domain", "sp.test", "--dev", "--flow-limits", "on"}, "nf_conntrack_bridge\nnft_connlimit\nnft_reject_inet\n"},
+		{`{"domain":"sp.test"}`, nil, "nf_conntrack_bridge\nnft_connlimit\nnft_reject_inet\n"},
+		{`{"domain":"sp.test","no_flow_limits":false}`, nil, "nf_conntrack_bridge\nnft_connlimit\nnft_reject_inet\n"},
+		// "off" as another flag's value is not the setting.
+		{`{"domain":"sp.test"}`, []string{"--domain", "off", "--dev"}, "nf_conntrack_bridge\nnft_connlimit\nnft_reject_inet\n"},
+	} {
+		if err := os.WriteFile(nodeFile, []byte(c.file), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if code, out := runInstall(t, script, env, c.args...); code != 0 || list() != c.want {
+			t.Errorf("node file %s, arguments %v: exit %d, list %q, want %q\n%s", c.file, c.args, code, list(), c.want, out)
+		}
 	}
 }
 

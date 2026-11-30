@@ -223,6 +223,9 @@ func serveCmd(args []string) int {
 	if err != nil {
 		return fatal("node configuration", err)
 	}
+	if cfg.NoFlowLimits { // said at every start: the operator set it, and it is not the usual node
+		slog.Warn(nodecfg.NoFlowLimitsWarning)
+	}
 	kek, err := secrets.LoadKEK(paths.KEK())
 	if err != nil {
 		return fatal("key-encryption key", err)
