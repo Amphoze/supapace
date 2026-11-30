@@ -392,6 +392,23 @@ jobs:
           make node-proof NODE=sp-lab PKG=internal/nft RUN=. 2>&1 | tee nft-reach.log
           if grep -- '--- SKIP' nft-reach.log; then echo "a node test was skipped"; exit 1; fi
       - run: make node-down NODE=sp-lab
+      # The pooler's ports against the node's tables (the limit table needs the modules
+      # loaded above): a bare node of its own with the pooler label, the pooler's archive
+      # cached by the image-cache script (SP_POOLER=1; one already cached is kept).
+      - name: Pooler node
+        id: pooler-node
+        run: |
+          SP_POOLER=1 scripts/cache-images.sh "$HOME/.cache/supapace/images"
+          make node-bare NODE=sp-lab POOLER=1 SP_OFFSITE=0
+      - name: Pooler tests
+        run: |
+          set -o pipefail
+          make node-proof NODE=sp-lab POOLER=1 SP_OFFSITE=0 PKG=internal/agent RUN='^TestNode_(Pooler|ProcessNamespace)' 2>&1 | tee pooler-reach.log
+          if grep -- '--- SKIP' pooler-reach.log; then echo "a node test was skipped"; exit 1; fi
+      # Only once that node was asked for: an earlier failure leaves the limit node for the logs below.
+      - name: Pooler node down
+        if: always() && steps.pooler-node.outcome != 'skipped'
+        run: make node-down NODE=sp-lab POOLER=1 SP_OFFSITE=0
       # The reboot run needs projects made before the restart: one test of the suite makes them.
       - name: Reboot run
         run: |
@@ -413,6 +430,7 @@ jobs:
           path: |
             e41.log
             nft-reach.log
+            pooler-reach.log
           if-no-files-found: warn
 
   # A dashboard node: the node of the reach job with a studio domain and 6 GiB, the

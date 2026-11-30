@@ -47,11 +47,13 @@ func refuse(cause error, format string, args ...any) error {
 //  6. no member of proj-<ref>, platform or ingress, nor pg-<ref> or
 //     postgrest-<ref>, nor any container sharing the network namespace of
 //     one of them or of the host, is privileged, runs without --cap-drop
-//     ALL, or adds any capability;
+//     ALL, or adds any capability; and none of the members and tenant
+//     containers has the host's or another container's process namespace;
 //  7. proj-<ref> holds at most pg-<ref>, postgrest-<ref> and, on a node
 //     whose dashboard is configured, sp-pgcap, each at its address there,
 //     and nothing else, whatever its capabilities (memberViolation); and
-//     each of the dashboard's addresses on platform is held by its own
+//     each of the dashboard's, the platform database's and the pooler's
+//     addresses on platform, and the pooler's on ingress, is held by its own
 //     container or by none;
 //  8. for a project with the outbound option, tenant-egress is ours (bridge
 //     spe0, the egress subnet, IPv6 off, no other option) and every member
@@ -182,10 +184,15 @@ func (a *Agent) checkProject(ctx context.Context, s Spec) error {
 		return refuse(incomplete{err}, "read container configuration")
 	}
 	addr := a.cfg.PlatformAddr(i).String()
-	fixed := append(dashMembers(dashcfg.Static(a.cfg)), dashMember{poolcfg.PlatformDBName, pdbRole, poolcfg.Static(a.cfg).PlatformDB.String()})
+	pst := poolcfg.Static(a.cfg)
+	fixed := append(dashMembers(dashcfg.Static(a.cfg)), dashMember{poolcfg.PlatformDBName, pdbRole, pst.PlatformDB.String()},
+		dashMember{poolcfg.PoolerName, poolerRole, pst.Pooler.String()})
 	for _, c := range confs {
 		// 6
 		if why := c.capViolation(); why != "" {
+			return refuse(nil, "%s: %s", c.name(), why)
+		}
+		if why := c.pidViolation(); why != "" {
 			return refuse(nil, "%s: %s", c.name(), why)
 		}
 		// 7
@@ -219,6 +226,9 @@ func (a *Agent) checkProject(ctx context.Context, s Spec) error {
 			if attached && held == m.addr && c.name() != m.name {
 				return refuse(nil, "%s holds %s on %s, the address of %s", c.name(), held, platformNet, m.name)
 			}
+		}
+		if ih, on := c.addr(ingressNet); on && ih == pst.PoolerIngress.String() && c.name() != poolcfg.PoolerName { // 7
+			return refuse(nil, "%s holds %s on %s, the address of %s", c.name(), ih, ingressNet, poolcfg.PoolerName)
 		}
 	}
 	// 6 for the containers that are on no member list: those sharing the
@@ -513,6 +523,7 @@ type ctrConf struct {
 	CapDrop    []string          `json:"cap_drop"`
 	Restart    string            `json:"restart"`
 	NetMode    string            `json:"netmode"`
+	PidMode    string            `json:"pidmode"`
 	Sysctls    map[string]string `json:"sysctls"`
 	Labels     map[string]string `json:"labels"`
 	Networks   map[string]struct {
@@ -525,7 +536,7 @@ type ctrConf struct {
 
 const confFormat = `{"id":{{json .Id}},"name":{{json .Name}},"running":{{json .State.Running}},` +
 	`"privileged":{{json .HostConfig.Privileged}},"cap_add":{{json .HostConfig.CapAdd}},"cap_drop":{{json .HostConfig.CapDrop}},` +
-	`"restart":{{json .HostConfig.RestartPolicy.Name}},"netmode":{{json .HostConfig.NetworkMode}},"labels":{{json .Config.Labels}},"networks":{{json .NetworkSettings.Networks}},` +
+	`"restart":{{json .HostConfig.RestartPolicy.Name}},"netmode":{{json .HostConfig.NetworkMode}},"pidmode":{{json .HostConfig.PidMode}},"labels":{{json .Config.Labels}},"networks":{{json .NetworkSettings.Networks}},` +
 	// Docker leaves Sysctls out of a container that has none: index, not a
 	// field, which would fail the whole read.
 	`"sysctls":{{json (index .HostConfig "Sysctls")}}}`
@@ -555,6 +566,15 @@ func (c ctrConf) capViolation() string {
 		return "capabilities not dropped"
 	case len(c.CapAdd) > 0:
 		return "adds capabilities " + strings.Join(c.CapAdd, ",")
+	}
+	return ""
+}
+
+// pidViolation says why the container does not have a process namespace of
+// its own (the host's, or another container's), or "".
+func (c ctrConf) pidViolation() string {
+	if c.PidMode == "host" || strings.HasPrefix(c.PidMode, "container:") {
+		return fmt.Sprintf("has the process namespace mode %q, not a process namespace of its own", c.PidMode)
 	}
 	return ""
 }

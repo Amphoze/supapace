@@ -238,38 +238,16 @@ func (a *Agent) metaPassword() (string, error) {
 var linkSecret = os.Link
 
 // makeSecret writes 32 random bytes in hex under a temporary name in dir
-// (root 0600), syncs it and links it to p: p is never a partial file and
-// never replaced (another maker's link wins; this one's is then dropped).
-// The temporary name is removed either way.
+// (".meta.password.*", root 0600), syncs it and links it to p
+// (placeSecret): p is never a partial file and never replaced (another
+// maker's link wins; this one's is then dropped). The temporary name is
+// removed either way.
 func makeSecret(dir, p string) error {
 	b := make([]byte, 32)
 	if _, err := rand.Read(b); err != nil {
 		return err
 	}
-	f, err := os.CreateTemp(dir, ".meta.password.*")
-	if err != nil {
-		return fmt.Errorf("agent: %s: %w", dir, err)
-	}
-	defer os.Remove(f.Name())
-	_, err = f.Write([]byte(hex.EncodeToString(b)))
-	if err == nil {
-		err = f.Sync()
-	}
-	if cerr := f.Close(); err == nil {
-		err = cerr
-	}
-	if err == nil {
-		if err = linkSecret(f.Name(), p); errors.Is(err, fs.ErrExist) {
-			err = nil
-		}
-	}
-	if err == nil {
-		err = syncPath(dir)
-	}
-	if err != nil {
-		return fmt.Errorf("agent: %s: %w", p, err)
-	}
-	return nil
+	return placeSecret(dir, p, []byte(hex.EncodeToString(b)))
 }
 
 // ensurePDBDirs makes PlatformDir()/pdb (root 0700) with data and sock

@@ -7851,3 +7851,144 @@ pooler's limit of 64 per source address and what an address translator does to i
 lock-out bound of the sources' set; a cluster with outbound network cannot call a
 public address its own node holds; a node without the flow limits: what is unbounded, not
 for hosting projects you do not trust, restart the daemon after changing the setting.
+
+### 2026-11-30 — The pooler container: sp-pooler, its row, the process-namespace reading
+
+internal/agent/pooler.go, with touches of gate.go, nodecheck.go and platformdb.go (makeSecret),
+and three steps in the CI job lab-limits. On a node with a pooler label the agent runs the
+connection pooler, sp-pooler: on ingress at poolcfg's PoolerIngress, with 5432 and 6543
+published on 0.0.0.0, and on platform at Pooler. Without a label nothing here does anything.
+Nothing calls these methods yet.
+
+Exported:
+- (*Agent).EnsurePooler(ctx) (ended bool, err error): makes the five node secrets when
+  absent, judges everything the builder judges (below), copies the zone's pair, creates,
+  attaches, starts, and waits up to 30 s for the health answer through the pooler's network
+  namespace. Without a label, or while the node is not contained: (false, nil), no call to
+  the runtime. ended: it found the container exited and nothing of ours had stopped it.
+  ended can be true beside an error (the start that followed failed): read it first.
+  A call during which the node stops being contained returns nil with the container
+  created and not started, and says nothing ended.
+- (*Agent).StopPooler(ctx) error: docker stop -t 10 within 20 s, then a kill within 10 s on
+  a context of its own; nil when the pooler is absent, not running, or found down after a
+  kill that failed. Measured: a pooler without pools ends in about 1.4 s, exit status 0.
+- (*Agent).CheckPooler(ctx) []nodecfg.CheckResult: the row "pooler". No row without a
+  label; one failing row with the refusal when the configuration or the builder refuses.
+- (*Agent).PoolerMemoryEvents(ctx) (max, oomKill int64, err error): two counts of the
+  running container's cgroup file memory.events (cgroup v2; the systemd and the cgroupfs
+  location; at most 4 KiB read, never through a link). Zeros and nil without a label; an
+  error when the pooler is absent or stopped, or a count is missing or malformed.
+
+Caller rules:
+- EnsurePlatformDB first: EnsurePooler refuses while meta.password is absent, and never
+  makes or replaces it. One caller at a time.
+- No restart policy: the runtime never starts sp-pooler, not after a crash and not at boot.
+  It is back at the next EnsurePooler of a contained node, and that call says ended. The
+  first call after the host or the runtime was restarted says ended as well.
+- Call StopPooler wherever the tenants are stopped for containment - every time, not only
+  when the flag is first set. EnsurePooler reads the flag at its start and again before it
+  starts the container; a start already under way is not undone by it.
+- The counts of PoolerMemoryEvents belong to one run of the container: they begin at zero
+  with every start, and those of a run that ended are gone with its cgroup. A kill that
+  ends the pooler shows as ended, not in these counts.
+- Blocking() exempts the rows pooler and process-visibility.
+
+The container, as one builder (poolerArgs) makes it and one test pins byte for byte: the
+image of nodecfg.SupavisorImage(); user PoolerUID; no capability, no-new-privileges, the
+node's seccomp profile, a read-only root, a tmpfs at /tmp, 1024m of memory and of swap, 2
+cpus, 1024 pids, nofile 16384, no health check, private ipc, the six no-forward settings;
+the pair's directory read-only at /etc/pooler/tls; the role label "pooler"; the command
+sh -c '/app/bin/migrate && exec /app/bin/server'; thirteen variables through a root 0600
+file that is removed when the create returns. RLIMIT_NOFILE and the nofile limit are one
+constant: the image exits at its start when the variable is above the limit.
+JWT_CLAIM_VALIDATORS is never set. Both attachments carry --ip. The runtime reports an
+address in use at the start, not at the attachment: that is an error naming both
+addresses, never a retry and never an attachment without the address.
+
+Files:
+- /etc/supapace/pooler (root 0700): cookie (43 characters of [A-Za-z0-9]), vault.key (32
+  of them), api.secret, metrics.secret, keybase.secret (64 each).
+  Each root 0600, made once under a temporary name (.<name>.<random>) and linked into
+  place, never replaced: placeSecret, which the platform database's makeSecret calls too.
+  meta.password there is the platform database's; the pooler reads it and holds it to its
+  form.
+- PlatformDir()/pooler/tls: cert.pem (root 0444) and key.pem (PoolerUID 0400), the copy
+  the container serves. A changed pair is copied at the next call and served without a
+  restart; the configuration label does not hold the pair.
+- PlatformDir()/pooler/held (root 0600, empty): the mark of a pooler that we keep from
+  running. Written by StopPooler before its stop and by EnsurePooler before a create or a
+  start; removed after a start and beside a pooler found running. A pooler found exited
+  without the mark has ended by itself.
+- PlatformDir()/pooler/pooler.env: only for the length of a create (a daemon that ends in
+  between leaves it, root 0600, until the next create).
+
+The builder refuses, and then nothing is created, EnsurePooler returns the reason, the row
+fails with the same words, and the next call asks again:
+- the node's configuration gives the pooler no address (poolcfg.For);
+- the user would be 0;
+- a secret file is absent, a link, not a regular file, not mode 0600, not the daemon's, or
+  not 1 to 256 printable characters without a space; meta.password is not 64 hexadecimal
+  characters;
+- api.secret has the content of another secret file;
+- vault.key is not 16, 24 or 32 bytes; the cookie is over 63 bytes, or does not begin with
+  a letter or a digit (the error names the file);
+- the zone's pair in /etc/supapace/tls-pooler is absent ("run supapaced init"), does not
+  match, is not valid now, names anything but *.<zone> (an address or a URI included), has
+  the gateway certificate's key, or - on a development node - does not verify against the
+  node's CA.
+Errors name files and variables, never a value.
+
+The configuration label: the options, the command, the profile's digest, the image id, the
+platform attachment, the environment's names and those of its values that are no secret.
+A change of it, or a pooler found on other networks or addresses than its two, re-creates
+the container. A secret file replaced by hand changes nothing until the container is
+removed.
+
+The cookie's first character: the pooler's start hands the cookie to its runtime as an
+argument of its own, and the runtime reads an argument that begins with "-" as an option:
+it then starts without the cookie and ends. Nothing else in a cookie is read so; "-" and
+"_" after the first character are accepted. A cookie made before this entry was base64url
+of 32 bytes: it began with "-" on one node in 64 and with "_" on one in 64. Both are refused
+now (the second worked). Nothing replaces a secret by itself. On such a node:
+remove /etc/supapace/pooler/cookie and, where one exists, the container (docker rm
+sp-pooler); the next EnsurePooler makes a new cookie and a new container. With the file
+removed alone, the old container is started again with the old cookie in its environment.
+
+Node check and start gate:
+- pooler (reported; not blocking): the container runs - or "stopped: the node is not
+  contained" - with this daemon's label, no restart policy, at its address on each of its
+  two networks and on no third, the served certificate names the zone alone, its command,
+  and every mandatory variable by name as created. The row reads the container's
+  environment from the runtime to compare names; no value is in any row.
+- process-visibility (a warning, never blocking; only with a pooler label; informational
+  on a development node): the last /proc line of the daemon's mount table carries
+  hidepid=1, 2, noaccess or invisible, and no container on the host, ours or not, has the
+  process namespace mode "host" - each such container is named, no process is.
+- platform-members accepts sp-pooler at its address with its role label on a labelled node
+  only. forwarding judges any container named sp-pooler, whatever its label or state.
+- The start gate, platform-members and project-addresses refuse a process namespace that
+  is not the container's own ("host" or "container:<id>") for the two tenant containers
+  and for every member of the project network, of platform and of ingress.
+- The start gate refuses any other holder of the pooler's address on platform or on
+  ingress (the ingress subnet's third address) - on every node, labelled or not.
+- sp-pooler is never on the outbound network: the builder does not name it, and one
+  attached there is refused by the start gate and by forwarding (the member rule of that
+  network), fails its own row, and is made again at the next EnsurePooler.
+- builders_test.go: one test runs every argument builder of the package and refuses --pid
+  in each output. A new builder or job kind adds its row there (a job kind without one
+  fails by itself). The image-file extraction's create, never started, is not in it.
+
+Known limits:
+- The health answer is waited for after a start only: a pooler that runs and does not
+  answer passes EnsurePooler and the row.
+- The row says "absent", and fails, on a labelled node that has never been contained.
+- The pair is written again at every call, changed or not.
+- The stop was measured without a pool; how long a pooler with many pools takes to drain
+  is not known. The grace caps it at 10 s.
+- The node tests - TestNode_PoolerContainer, TestNode_PoolerPorts,
+  TestNode_ProcessNamespaceModeIsRead - run in CI in the job lab-limits (by dispatch and on
+  master), on a bare node with the pooler label, and by hand with make node-proof
+  PKG=internal/agent on a bare node started with POOLER=1. TestNode_PoolerPorts loads all
+  three tables and fails, with the loader's line, on a kernel without the limit table's
+  two modules. That job pulls the pooler's image at every run: its image cache shares a
+  key with the suite's job, which saves it without the pooler's archive.

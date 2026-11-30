@@ -92,6 +92,7 @@ type fakeCtr struct {
 	Nets            map[string]string // network → configured address
 	NetMode         string            // HostConfig.NetworkMode; "" reads as Docker's default, "bridge"
 	Sysctls         map[string]string // HostConfig.Sysctls
+	PidMode         string            // HostConfig.PidMode: "", "host" or "container:<id>"
 	Argv            []string          // the create/run argv that made it
 }
 
@@ -574,7 +575,7 @@ func (c *fakeCtr) configJSON() string {
 	}
 	b, _ := json.Marshal(map[string]any{"id": c.ID, "name": "/" + c.Name, "running": c.Running, "privileged": c.Privileged,
 		"cap_add": c.CapAdd, "cap_drop": c.CapDrop, "restart": c.Restart, "netmode": c.mode(), "labels": c.Labels, "networks": nets,
-		"sysctls": c.Sysctls})
+		"sysctls": c.Sysctls, "pidmode": c.PidMode})
 	return string(b)
 }
 
@@ -626,6 +627,7 @@ func parseRun(args []string) *fakeCtr {
 	if r := flagValue(args, "--restart"); r != "" {
 		c.Restart = r
 	}
+	c.PidMode = flagValue(args, "--pid")
 	for _, l := range flagValues(args, "--label") {
 		k, v, _ := strings.Cut(l, "=")
 		c.Labels[k] = v
@@ -2357,6 +2359,7 @@ func TestNodeCheck_PlatformServiceRows(t *testing.T) {
 	cpSeams(t, a, f)
 	delete(f.ctrs, "sp-gateway")
 	writeTLS(t, a)
+	px := poolerOn(t, a, f, Spec{}) // the label, and a gateway certificate that parses
 	ctx := context.Background()
 	if err := a.EnsureControlPlaneDB(ctx); err != nil {
 		t.Fatal(err)
@@ -2364,7 +2367,6 @@ func TestNodeCheck_PlatformServiceRows(t *testing.T) {
 	if err := a.EnsureGateway(ctx); err != nil {
 		t.Fatal(err)
 	}
-	a.cfg.PoolerLabel = "db"
 	t.Cleanup(swap(&pdbProvision, func(context.Context, string, string) error { return nil }))
 	mkdirs(t, filepath.Join(a.p.PlatformDir(), "pdb", "data")) // initialised before
 	os.WriteFile(filepath.Join(a.p.PlatformDir(), "pdb", "data", "PG_VERSION"), []byte("17\n"), 0o600)
@@ -2372,12 +2374,14 @@ func TestNodeCheck_PlatformServiceRows(t *testing.T) {
 	if err := a.EnsurePlatformDB(ctx); err != nil {
 		t.Fatal(err)
 	}
-	for _, n := range []string{"gateway", "control-plane-db", "platform-db"} {
+	px.ensure(t)
+	for _, n := range []string{"gateway", "control-plane-db", "platform-db", "pooler"} {
 		if r := rows(t, a)[n]; !r.OK {
 			t.Fatalf("control: %s row %+v after its ensure", n, r)
 		}
 	}
-	for name, ctr := range map[string]string{"gateway": "sp-gateway", "control-plane-db": "sp-cp-db", "platform-db": "sp-platform-db"} {
+	for name, ctr := range map[string]string{"gateway": "sp-gateway", "control-plane-db": "sp-cp-db", "platform-db": "sp-platform-db",
+		"pooler": "sp-pooler"} {
 		c := f.ctrs[ctr]
 		for what, change := range map[string]func(){
 			"not running":   func() { c.Running = false },

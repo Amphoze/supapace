@@ -34,10 +34,12 @@ import (
 // daemon's configuration): they fail but do not block (Blocking). On a node
 // whose dashboard is configured the wire proxy has two rows: proxy, its
 // liveness, which does not block either, and proxy-networks, which does.
-// On a node with a pooler label the row platform-db reports the platform
-// database, not blocking either. On a node with a studio domain the rows of
-// CheckDashboard follow; of them only dashboard-files blocks. Only host-side
-// facts are read.
+// On a node with a pooler label the rows platform-db and pooler report the
+// platform database and the pooler, not blocking either, and the row
+// process-visibility warns (never blocks; informational on a development
+// node) of what can read the pooler's command line. On a node with a studio
+// domain the rows of CheckDashboard follow; of them only dashboard-files
+// blocks. Only host-side facts are read.
 func (a *Agent) NodeCheck(ctx context.Context) []nodecfg.CheckResult {
 	var rows []nodecfg.CheckResult
 	add := func(name string, err error) {
@@ -95,6 +97,9 @@ func (a *Agent) NodeCheck(ctx context.Context) []nodecfg.CheckResult {
 	hostGlobal("file-max", a.checkFileMax())
 	hostGlobal("protected-hardlinks", a.checkProtectedHardlinks())
 	hostGlobal("kernel-modules", a.checkKernelModules())
+	if a.cfg.PoolerLabel != "" {
+		hostGlobal(rowProcessVisibility, a.checkProcessVisibility(ctx))
+	}
 
 	fw := "not reported"
 	if infoErr != nil {
@@ -127,6 +132,7 @@ func (a *Agent) NodeCheck(ctx context.Context) []nodecfg.CheckResult {
 	// alone where the configuration is refused, else the six.
 	rows = append(rows, a.CheckDashboard(ctx)...)
 	rows = append(rows, a.CheckPlatformDB(ctx)...)
+	rows = append(rows, a.CheckPooler(ctx)...)
 	return rows
 }
 
@@ -145,8 +151,9 @@ const (
 // containment_failed: every failing row except the platform services' — the
 // control-plane database, the gateway and the wire proxy's liveness (a proxy
 // that is down, or between an ensure's removal and creation, is an outage;
-// where it sits is the row proxy-networks, which blocks) and the platform
-// database — and the dashboard's reported rows: its three containers (absent
+// where it sits is the row proxy-networks, which blocks), the platform
+// database and the pooler; process-visibility, a warning — and the
+// dashboard's reported rows: its three containers (absent
 // at a first start, failing for a minute after any restart), dashboard-config
 // (a refused configuration keeps no dashboard; the member rows judge a
 // leftover) and dashboard-files-present (what is absent fails closed).
@@ -155,7 +162,7 @@ func Blocking(r nodecfg.CheckResult) bool {
 	return !r.OK && !slices.Contains(notBlocking, r.Name)
 }
 
-var notBlocking = []string{rowControlPlane, rowGateway, rowProxy, rowPlatformDB,
+var notBlocking = []string{rowControlPlane, rowGateway, rowProxy, rowPlatformDB, rowPooler, rowProcessVisibility,
 	dashcfg.StudioName, dashcfg.PgMeta0Name, dashcfg.PgMeta1Name, rowDashConfig, rowDashFilesPresent}
 
 // checkPlatformContainer: name exists, runs, carries the configuration label
@@ -702,9 +709,10 @@ func (a *Agent) checkKEK() error {
 
 // checkPlatformMembers: every container on platform is sp-gateway at the
 // gateway's address, the PostgREST of a project at PlatformAddr of its
-// project network's slice or, on a node whose dashboard is configured, one of
-// the dashboard's four with its role label at its address; and none could
-// hold a capability.
+// project network's slice, on a node whose dashboard is configured one of
+// the dashboard's four, or on a node with a pooler label sp-platform-db or
+// sp-pooler, each with its role label at its address; and none could hold a
+// capability or has a process namespace that is not its own.
 func (a *Agent) checkPlatformMembers(ctx context.Context) error {
 	plat, err := dockerInspectNetwork(ctx, platformNet)
 	if err != nil {
@@ -730,6 +738,9 @@ func (a *Agent) checkPlatformMembers(ctx context.Context) error {
 		if why := c.capViolation(); why != "" {
 			return fmt.Errorf("%s: %s", c.name(), why)
 		}
+		if why := c.pidViolation(); why != "" {
+			return fmt.Errorf("%s: %s", c.name(), why)
+		}
 		addr, _ := c.addr(platformNet)
 		if c.name() == gatewayName {
 			if addr != a.cfg.GatewayIP {
@@ -740,6 +751,12 @@ func (a *Agent) checkPlatformMembers(ctx context.Context) error {
 		if pdbOK && c.name() == poolcfg.PlatformDBName {
 			if addr != pdb.PlatformDB.String() || c.Labels[labelRole] != pdbRole {
 				return fmt.Errorf("%s at %s: not at %s with the role label %s", c.name(), addr, pdb.PlatformDB, pdbRole)
+			}
+			continue
+		}
+		if pdbOK && c.name() == poolcfg.PoolerName {
+			if addr != pdb.Pooler.String() || c.Labels[labelRole] != poolerRole {
+				return fmt.Errorf("%s at %s: not at %s with the role label %s", c.name(), addr, pdb.Pooler, poolerRole)
 			}
 			continue
 		}
@@ -912,6 +929,9 @@ func (a *Agent) checkProjectAddresses(ctx context.Context, nets []dockerNet) err
 			if !slice {
 				return fmt.Errorf("%s: member rule: %s is on it, and it is not a slice of this node", n.name, c.name())
 			}
+			if why := c.pidViolation(); why != "" {
+				return fmt.Errorf("%s: %s %s", n.name, c.name(), why)
+			}
 			if why := a.memberViolation(c, ref, i); why != "" {
 				return errors.New(why)
 			}
@@ -921,18 +941,19 @@ func (a *Agent) checkProjectAddresses(ctx context.Context, nets []dockerNet) err
 }
 
 // checkForwarding: Docker's record of every container with interfaces on
-// two networks — sp-gateway, every PostgREST, where it exists sp-pgcap, and
-// every container on the outbound network — holds the settings of
-// dashcfg.NoForwardArgs, each at its value; every container on the outbound
-// network is also held to the start gate's member rule there
-// (egressViolation): a cluster of a project's ref, and nothing else. The gateway and a PostgREST are judged when they carry the
+// two networks — sp-gateway, every PostgREST, where they exist sp-pgcap and
+// sp-pooler (judged whatever their label), and every container on the
+// outbound network — holds the settings of dashcfg.NoForwardArgs, each at
+// its value; every container on the outbound network is also held to the
+// start gate's member rule there (egressViolation): a cluster of a
+// project's ref, and nothing else. The gateway and a PostgREST are judged when they carry the
 // configuration label this daemon gives them now: one with another label
 // (an older daemon's, or of a file that changed since) is never adopted and
 // is made again at its next ensure, and the rows gateway and rest-container
 // report it meanwhile.
 func (a *Agent) checkForwarding(ctx context.Context) error {
 	var ids []string
-	for _, name := range []string{gatewayName, dashcfg.PgcapName} {
+	for _, name := range []string{gatewayName, dashcfg.PgcapName, poolcfg.PoolerName} {
 		c, err := dockerInspectContainer(ctx, name)
 		if err != nil {
 			return err
@@ -979,7 +1000,7 @@ func (a *Agent) checkForwarding(ctx context.Context) error {
 			}
 		}
 		switch c.name() {
-		case dashcfg.PgcapName:
+		case dashcfg.PgcapName, poolcfg.PoolerName:
 		case gatewayName:
 			if _, _, conf, err := a.gatewayConfig(ctx); !outbound && (err != nil || c.Labels[labelConfig] != conf) {
 				continue
