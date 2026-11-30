@@ -450,8 +450,10 @@ func TestCopy_IndexedFileSwappedDuringTheHashSkipped(t *testing.T) {
 	}
 }
 
-// The hash of such a file is charged to the job's caps: its file count and
-// its bytes, with what the job uploads. At a cap the job ends "caps".
+// The rows of such files count in the result's three lists with what the
+// job uploads and adopts; their bytes count against the re-identification's
+// own cap, not the job's. A file past the lists' bound is passed over and
+// counted, and the job goes on to the next.
 func TestCopy_IdentityHashesCountAgainstTheJobsCaps(t *testing.T) {
 	rows := func(t *testing.T, root string) *bytes.Reader {
 		a, b := indexed(t, root, seg(1, 1), true), indexed(t, root, seg(1, 2), true)
@@ -462,34 +464,119 @@ func TestCopy_IdentityHashesCountAgainstTheJobsCaps(t *testing.T) {
 	t.Run("files", func(t *testing.T) {
 		root := fixture(t)
 		r := run(t, root, input(func(i *jobio.ReplInput) { i.MaxFiles = 1 }), rows(t, root), newFake())
-		if r.Stopped != "caps" || !slices.Equal(keys(r.Reidentified), []string{seg(1, 1)}) || len(r.Uploaded) != 0 {
-			t.Errorf("stopped %q offered %q uploaded %q", r.Stopped, keys(r.Reidentified), keys(r.Uploaded))
+		if r.Stopped != "caps" || !slices.Equal(keys(r.Reidentified), []string{seg(1, 1)}) || r.ReidentifySkipped != 1 || len(r.Uploaded) != 0 {
+			t.Errorf("stopped %q offered %q skipped %d uploaded %q", r.Stopped, keys(r.Reidentified), r.ReidentifySkipped, keys(r.Uploaded))
 		}
 	})
-	t.Run("bytes", func(t *testing.T) {
+	t.Run("bytes: not the job's", func(t *testing.T) {
 		root := fixture(t)
-		// Room for one segment's bytes (11), not for two.
-		r := run(t, root, input(func(i *jobio.ReplInput) { i.MaxBytes = 21 }), rows(t, root), newFake())
-		if r.Stopped != "caps" || !slices.Equal(keys(r.Reidentified), []string{seg(1, 1)}) || len(r.Uploaded) != 0 {
-			t.Errorf("stopped %q offered %q uploaded %q", r.Stopped, keys(r.Reidentified), keys(r.Uploaded))
-		}
-	})
-	t.Run("an upload after them", func(t *testing.T) {
-		root := fixture(t)
-		// Two hashes of 11 bytes fill the bytes cap: the history that follows
-		// (9 bytes) is not uploaded in this job.
+		// Room for two segments' bytes (22): the hashes take none of it, the
+		// history that follows them (9 bytes) goes up.
 		r := run(t, root, input(func(i *jobio.ReplInput) { i.MaxBytes = 22 }), rows(t, root), newFake())
-		if r.Stopped != "caps" || len(r.Reidentified) != 2 || len(r.Uploaded) != 0 {
-			t.Errorf("stopped %q offered %q uploaded %q", r.Stopped, keys(r.Reidentified), keys(r.Uploaded))
+		if r.Stopped != "caps" || len(r.Reidentified) != 2 || r.ReidentifySkipped != 0 || !slices.Contains(keys(r.Uploaded), pHist2) {
+			t.Errorf("stopped %q offered %q skipped %d uploaded %q", r.Stopped, keys(r.Reidentified), r.ReidentifySkipped, keys(r.Uploaded))
 		}
 	})
 	t.Run("control: within the caps", func(t *testing.T) {
 		root := fixture(t)
 		r := run(t, root, input(), rows(t, root), newFake())
-		if r.Stopped != "" || !r.Complete || len(r.Reidentified) != 2 || len(r.Uploaded) != 6 {
-			t.Errorf("stopped %q complete %v offered %q uploaded %q", r.Stopped, r.Complete, keys(r.Reidentified), keys(r.Uploaded))
+		if r.Stopped != "" || !r.Complete || len(r.Reidentified) != 2 || r.ReidentifySkipped != 0 || len(r.Uploaded) != 6 {
+			t.Errorf("stopped %q complete %v offered %q skipped %d uploaded %q", r.Stopped, r.Complete, keys(r.Reidentified), r.ReidentifySkipped, keys(r.Uploaded))
 		}
 	})
+}
+
+// moved writes n recorded files of size bytes each (sparse) with paths of
+// name(i), and returns their index rows under another inode.
+func moved(t *testing.T, root string, n int, size int64, name func(int) string) []jobio.IndexRow {
+	t.Helper()
+	var rows []jobio.IndexRow
+	for i := range n {
+		mk(t, root, name(i), "")
+		if err := os.Truncate(filepath.Join(root, name(i)), size); err != nil {
+			t.Fatal(err)
+		}
+		r := indexed(t, root, name(i), size <= 1<<20) // a hash only where it is cheap: the program never compares it
+		if r.SHA256 == "" {
+			r.SHA256 = sum(nil)
+		}
+		r.Ino++
+		rows = append(rows, r)
+	}
+	return rows
+}
+
+// Past the re-identification's own caps (files, then bytes) further recorded
+// files of another identity are passed over for the cycle and counted: the
+// job goes on, a new file behind them in the walk goes up in the same job,
+// and the copy ends complete with no stop. The skipped files are already
+// off-site; only their identity in the record waits.
+func TestCopy_IdentitiesPastTheirOwnCapsAreSkippedNotTheJobsEnd(t *testing.T) {
+	for _, c := range []struct {
+		name          string
+		n             int
+		size          int64
+		offered, skip int
+	}{
+		{"files", bklimit.ReplReidentMaxFiles + 6, 11, bklimit.ReplReidentMaxFiles, 6},
+		{"bytes", int(bklimit.ReplReidentMaxBytes/(16<<20)) + 1, 16 << 20, int(bklimit.ReplReidentMaxBytes / (16 << 20)), 1},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			root := fixture(t)
+			rows := moved(t, root, c.n, c.size, func(i int) string { return seg(1, 0x100+i) })
+			behind := seg(1, 0x10000) // after every one of them in the walk, not recorded
+			mk(t, root, behind, "segment behind")
+			r := run(t, root, input(), indexOf(t, rows...), newFake())
+			if len(r.Reidentified) != c.offered || r.ReidentifySkipped != c.skip {
+				t.Fatalf("offered %d skipped %d, want %d and %d", len(r.Reidentified), r.ReidentifySkipped, c.offered, c.skip)
+			}
+			if r.Reidentified[0].Key != seg(1, 0x100) || r.Reidentified[c.offered-1].Key != seg(1, 0x100+c.offered-1) {
+				t.Errorf("offered from %s to %s: not the first in the walk", r.Reidentified[0].Key, r.Reidentified[c.offered-1].Key)
+			}
+			if !slices.Contains(keys(r.Uploaded), behind) || !r.Complete || r.Stopped != "" || len(r.Info) != 4 {
+				t.Errorf("uploaded %q complete %v stopped %q info %d", keys(r.Uploaded), r.Complete, r.Stopped, len(r.Info))
+			}
+		})
+	}
+}
+
+// What one job passed over the next takes up: the record takes the first
+// job's rows (their recorded identity becomes the one on disk), the second job
+// offers the rest, and a set of those files is listed complete only by the
+// job after the last of them was taken.
+func TestCopy_SkippedIdentitiesAreTakenByTheNextJobs(t *testing.T) {
+	root := fixture(t)
+	file := func(i int) string { return fmt.Sprintf("backup/%s/%s/pg_data/base/1/%d", stanza, label, 20000+i) }
+	rows := moved(t, root, bklimit.ReplReidentMaxFiles+6, 11, file)
+	man := indexed(t, root, pManifest, true)
+	record := map[string]jobio.IndexRow{pManifest: man}
+	for _, r := range rows {
+		record[r.Key] = r
+	}
+	job := func() jobio.ReplResult {
+		var ix []jobio.IndexRow
+		for _, r := range record {
+			ix = append(ix, r)
+		}
+		r := run(t, root, input(), indexOf(t, ix...), newFake())
+		for _, x := range r.Reidentified { // the record takes every offered row: same hash, same size
+			record[x.Key] = indexed(t, root, x.Key, true)
+		}
+		return r
+	}
+	r := job()
+	if len(r.Reidentified) != bklimit.ReplReidentMaxFiles || r.ReidentifySkipped != 6 || !r.Complete || slices.Contains(r.SetsComplete, label) {
+		t.Fatalf("first job: offered %d skipped %d complete %v sets %q", len(r.Reidentified), r.ReidentifySkipped, r.Complete, r.SetsComplete)
+	}
+	r = job()
+	if len(r.Reidentified) != 6 || r.ReidentifySkipped != 0 || slices.Contains(r.SetsComplete, label) ||
+		r.Reidentified[0].Key != file(bklimit.ReplReidentMaxFiles) {
+		t.Fatalf("second job: offered %q skipped %d sets %q", keys(r.Reidentified), r.ReidentifySkipped, r.SetsComplete)
+	}
+	r = job()
+	if len(r.Reidentified) != 0 || r.ReidentifySkipped != 0 || !r.Complete || !slices.Contains(r.SetsComplete, label) {
+		t.Fatalf("third job: offered %d skipped %d complete %v sets %q", len(r.Reidentified), r.ReidentifySkipped, r.Complete, r.SetsComplete)
+	}
 }
 
 func TestCopy_InfoOnlyWhenChanged(t *testing.T) {
@@ -729,5 +816,46 @@ func TestCopy_IdentityHashesAreNotChargedToTheDaysBudget(t *testing.T) {
 	}
 	if stops == 0 || stops == 5 {
 		t.Errorf("control: %d of 5 budgets stopped the job; the table proves nothing", stops)
+	}
+}
+
+// A recorded file larger than the re-identification's byte cap would never
+// fit it (a set file may be): one such file a job is hashed beside the cap,
+// a second is passed over and taken by the next job — none waits for ever,
+// and the smaller files keep their cap.
+func TestCopy_ARecordedFileLargerThanTheByteCapIsTakenOneAJob(t *testing.T) {
+	root := fixture(t)
+	file := func(i int) string { return fmt.Sprintf("backup/%s/%s/pg_data/base/1/%d", stanza, label, 30000+i) }
+	record := map[string]jobio.IndexRow{pManifest: indexed(t, root, pManifest, true)}
+	for _, r := range moved(t, root, 2, bklimit.ReplReidentMaxBytes+1<<20, file) {
+		record[r.Key] = r
+	}
+	for _, r := range moved(t, root, 1, 11, func(int) string { return file(9) }) {
+		record[r.Key] = r
+	}
+	job := func() jobio.ReplResult {
+		var ix []jobio.IndexRow
+		for _, r := range record {
+			ix = append(ix, r)
+		}
+		r := run(t, root, input(), indexOf(t, ix...), newFake())
+		for _, x := range r.Reidentified { // the record takes every offered row
+			row := indexed(t, root, x.Key, false)
+			row.SHA256 = x.SHA256
+			record[x.Key] = row
+		}
+		return r
+	}
+	r := job()
+	if !slices.Equal(keys(r.Reidentified), []string{file(0), file(9)}) || r.ReidentifySkipped != 1 || !r.Complete || r.Stopped != "" {
+		t.Fatalf("first job: offered %q skipped %d complete %v stopped %q", keys(r.Reidentified), r.ReidentifySkipped, r.Complete, r.Stopped)
+	}
+	r = job()
+	if !slices.Equal(keys(r.Reidentified), []string{file(1)}) || r.ReidentifySkipped != 0 || slices.Contains(r.SetsComplete, label) {
+		t.Fatalf("second job: offered %q skipped %d sets %q", keys(r.Reidentified), r.ReidentifySkipped, r.SetsComplete)
+	}
+	r = job()
+	if len(r.Reidentified) != 0 || r.ReidentifySkipped != 0 || !slices.Contains(r.SetsComplete, label) {
+		t.Fatalf("third job: offered %d skipped %d sets %q", len(r.Reidentified), r.ReidentifySkipped, r.SetsComplete)
 	}
 }

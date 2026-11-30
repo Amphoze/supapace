@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Amphoze/supapace/internal/agent"
 	"github.com/Amphoze/supapace/internal/pgconf"
 	"github.com/Amphoze/supapace/internal/store"
 )
@@ -140,11 +141,12 @@ func (r *Runner) submitRestore(ctx context.Context, ref string, params json.RawM
 	// What T4p and T4r must do before the wipe, refused here while it cannot
 	// succeed: neither the budget nor the quota can be raised once the project
 	// is restoring (no restart takes it). The repository is full when the
-	// newest push job found it so, or the last push's quota report says so —
+	// newest push job found it so, or the last push's quota report leaves less
+	// than the disk quota's margin (two segments) free under it —
 	// a figure of this node's own repository: not on a node that never
 	// started the project (a replaced node restores from off-site).
 	if hs.StateFile {
-		full := bs.RepoHardKB != nil && bs.RepoUsedKB != nil && *bs.RepoHardKB > 0 && *bs.RepoUsedKB+4 >= *bs.RepoHardKB
+		full := bs.RepoHardKB != nil && bs.RepoUsedKB != nil && *bs.RepoHardKB > 0 && *bs.RepoUsedKB+agent.QuotaFullKB > *bs.RepoHardKB
 		if j, ok, err := r.st.LastJob(ctx, ref, "push"); err != nil {
 			return 0, err
 		} else if ok && j.State == "failed" && j.Code == "repository_quota" {

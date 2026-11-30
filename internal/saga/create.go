@@ -588,9 +588,7 @@ func (r *Runner) stanza(ctx context.Context, dek []byte, ref string) (name, pass
 	return name, string(b), err
 }
 
-// The rest of step 2 at layout 2: the stanza passphrase (written once) and
-// the control plane's WAL position before the create's later writes
-// (cp_lsn), which 12a switches past.
+// The rest of step 2 at layout 2: the stanza passphrase, written once.
 func (x *job) backupSecrets(ctx context.Context, dek []byte) error {
 	if x.layout != 2 {
 		return nil
@@ -608,14 +606,7 @@ func (x *job) backupSecrets(ctx context.Context, dek []byte) error {
 	} else if err != nil {
 		return err
 	}
-	if param(x.op.Params, "cp_lsn") != "" {
-		return nil
-	}
-	lsn, err := x.r.st.WALPosition(ctx)
-	if err != nil {
-		return err
-	}
-	return x.r.patchParams(ctx, &x.op, "cp_lsn", lsn)
+	return nil
 }
 
 // 5a: the stanza, unless it exists.
@@ -633,13 +624,19 @@ func (x *job) stanzaCreate(ctx context.Context) error {
 // that holds that position recorded (cp_segment), and a push of it asked for.
 // The position of step 2 would do only while nobody else switched the
 // segment in between: 12b would then be met by a segment that holds the
-// create's first writes alone.
+// create's first writes alone. The step writes before it reads (cp_switch,
+// in the control plane's own database): right after somebody else switched,
+// the segment of the position would hold nothing, and the server makes no
+// switch in a segment that holds nothing.
 func (x *job) switchCP(ctx context.Context) error {
 	jobs, err := x.jobRunner()
 	if err != nil {
 		return err
 	}
 	if param(x.op.Params, "cp_segment") == "" {
+		if err := x.r.patchParams(ctx, &x.op, "cp_switch", time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+			return err
+		}
 		lsn, err := x.r.st.WALPosition(ctx)
 		if err != nil {
 			return err

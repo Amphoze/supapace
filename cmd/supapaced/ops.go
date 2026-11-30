@@ -113,6 +113,10 @@ func (o ops) Offsite() string {
 	return st
 }
 
+// TakeUp takes up a declaration written since the last hand-over, as Submit
+// does: the create handler calls it before it reads the state.
+func (o ops) TakeUp(ctx context.Context) { o.d.takeUpDeclaration(ctx) }
+
 // declaration loads the off-site declaration; on an error (or in a daemon
 // without a resolver) the state is the job runner's.
 func (d *daemon) declaration() (offsite.Declaration, string, error) {

@@ -186,7 +186,9 @@ type replStored struct {
 	Walked       int    `json:"walked"`
 	Truncated    bool   `json:"truncated"`
 	Held         int    `json:"held"`
-	Last         bool   `json:"last"`
+	// recorded files the copy passed over at the re-identification's own caps
+	ReidentifySkipped int  `json:"reidentify_skipped"`
+	Last              bool `json:"last"`
 }
 
 func stored(v jobio.ReplResult, complete bool) (json.RawMessage, error) {
@@ -197,7 +199,7 @@ func storedDoc(v jobio.ReplResult, complete bool) replStored {
 	return replStored{OK: true, Mode: v.Mode, Complete: complete, Stopped: v.Stopped,
 		Uploaded: len(v.Uploaded), Adopted: len(v.Adopted), Info: len(v.Info), SetsComplete: len(v.SetsComplete),
 		Rows: len(v.Rows), Notices: len(v.Notices), Bytes: v.Bytes, Objects: v.Objects, Walked: v.Walked,
-		Truncated: v.Truncated, Held: v.Held, Last: v.Last}
+		Truncated: v.Truncated, Held: v.Held, ReidentifySkipped: v.ReidentifySkipped, Last: v.Last}
 }
 
 // recordReplicateJob checks a replication result whole and records it: a
@@ -210,8 +212,11 @@ func recordReplicateJob(ctx context.Context, r *Runner, j store.Job, v jobio.Rep
 		return nil, fmt.Errorf("%d probe rows, %d notices, %d info versions, %d uploaded, %d adopted and %d hashed again: above the job's bounds",
 			len(v.ProbeRows), len(v.Notices), len(v.Info), len(v.Uploaded), len(v.Adopted), len(v.Reidentified))
 	}
-	if v.Bytes < 0 || v.Objects < 0 || v.Walked < 0 || v.Held < 0 {
+	if v.Bytes < 0 || v.Objects < 0 || v.Walked < 0 || v.Held < 0 || v.ReidentifySkipped < 0 {
 		return nil, errors.New("a replication figure is negative")
+	}
+	if v.ReidentifySkipped > bklimit.ReplMaxEntries {
+		return nil, fmt.Errorf("%d files passed over: above the entries one walk visits", v.ReidentifySkipped)
 	}
 	bs, err := r.st.GetBackupState(ctx, j.Subject)
 	if err != nil {

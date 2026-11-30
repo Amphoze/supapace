@@ -443,6 +443,15 @@ func (d *daemon) isDrained(ref string) bool {
 // project is active again: the resume and the steps of a first backup.
 var restartResumed = map[string]bool{"R5": true, "S2": true, "S3": true, "S4": true, "S5": true, "S6": true}
 
+// noStateLogged holds the projects whose adoption a daemon has logged at
+// ERROR for want of their state file.
+var noStateLogged sync.Map
+
+type noStateKey struct {
+	d   *daemon
+	ref string
+}
+
 // adoptOne is the host-side ensure of one project under its ref lock,
 // within its budget: the cluster and PostgREST adopted or started behind
 // the gate, with no cluster session, then its route active. The lock is
@@ -464,7 +473,15 @@ func (d *daemon) adoptOne(ctx context.Context, ref string, repair bool) {
 			err = fmt.Errorf("%w (budget %v)", err, d.budget)
 		}
 		if !repair {
-			slog.Error("adoption failed; route stays draining, retried in the background", "ref", ref, "step", what, "err", clean(err))
+			// A project without its state file (one that waits for its restore)
+			// fails so at every round: an ERROR once in this daemon's life.
+			level := slog.LevelError
+			if errors.Is(err, agent.ErrNoStateFile) {
+				if _, seen := noStateLogged.LoadOrStore(noStateKey{d, ref}, true); seen {
+					level = slog.LevelInfo
+				}
+			}
+			slog.Log(actx, level, "adoption failed; route stays draining, retried in the background", "ref", ref, "step", what, "err", clean(err))
 			return
 		}
 		if what == "ref lock lost" { // without the lock an operation may own the project: no route write

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http/httptest"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -19,6 +20,7 @@ import (
 	"github.com/Amphoze/supapace/internal/agent"
 	"github.com/Amphoze/supapace/internal/bklimit"
 	"github.com/Amphoze/supapace/internal/jobio"
+	"github.com/Amphoze/supapace/internal/jwtx"
 	"github.com/Amphoze/supapace/internal/nodecfg"
 	"github.com/Amphoze/supapace/internal/offsite"
 	"github.com/Amphoze/supapace/internal/secrets"
@@ -2257,5 +2259,163 @@ func TestOps_SubmissionsAtOnceAllTakeTheNewDeclarationUp(t *testing.T) {
 	}
 	if st, set, _ := w.jobs.handed(); st != offsite.StateDeclared || !slices.Equal(set, second) {
 		t.Fatalf("the job runner holds %q with %v, want declared with %v", st, set, second)
+	}
+}
+
+// A create asked right after the off-site declaration was completed is
+// judged by it: the handler takes the declaration up before it reads the
+// state, so the job runner its replication waits ask holds the new one. The
+// resolver's tick channel is never fired in this test: the only round after
+// the first is the one the take-up asks for. Without the take-up — an Ops
+// that lacks it — the runner still holds the old state after the create.
+func TestOps_ACreateTakesUpADeclarationWrittenSince(t *testing.T) {
+	p, cfg, st := realStore(t, false)
+	ctx := context.Background()
+	d := wired(t, p, cfg, st, &launchAgent{c: &calls{}})
+	var mu sync.Mutex
+	state, loads, resolves := offsite.StateUndeclared, 0, 0
+	decl := offsite.Declaration{Endpoint: "https://store.example:8443", Region: "r1"}
+	r := d.be.res
+	r.load = func(nodecfg.Paths, secrets.KEK) (offsite.Declaration, offsite.State, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		loads++
+		return decl, state, nil
+	}
+	r.resolve = func(context.Context, offsite.Declaration, nodecfg.Config) ([]netip.AddrPort, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		resolves++
+		return addrs("192.0.2.10:8443"), nil
+	}
+	r.check = func(nodecfg.Config, []netip.AddrPort) error { return nil }
+	r.install = func(context.Context, nodecfg.Paths, nodecfg.Config, []netip.AddrPort) error { return nil }
+	r.ticks = make(chan time.Time) // never fired
+	r.onChange = func([]netip.AddrPort) { d.handOffsite() }
+	d.handOffsite()
+	rctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() { r.run(rctx); close(done) }()
+	t.Cleanup(func() { cancel(); <-done })
+	if got := d.be.bk.Offsite(); got != "undeclared" {
+		t.Fatalf("started on an undeclared store, the runner holds %q", got)
+	}
+
+	priv, kid, err := jwtx.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	set, err := jwtx.MarshalJWKS([]jwtx.Key{{KID: kid, Class: "issuer", Pub: &priv.PublicKey}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	create := func(o adminapi.Ops) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		adminapi.New(st, secrets.KEK{}, o, cfg.Domain, p).ServeHTTP(rec,
+			httptest.NewRequest("POST", "/v1/projects", strings.NewReader(`{"name":"demo","issuer_jwks":`+string(set)+`}`)))
+		if rec.Code != 202 {
+			t.Fatalf("create: %d %s", rec.Code, rec.Body)
+		}
+	}
+	reads := func() (int, int) {
+		mu.Lock()
+		defer mu.Unlock()
+		return loads, resolves
+	}
+	mu.Lock()
+	state, decl.Projects.Name, decl.ControlPlane.Name = offsite.StateDeclared, "projects", "cp"
+	mu.Unlock()
+
+	// The control: an Ops without the take-up leaves the runner as it was.
+	l0, _ := reads()
+	create(withoutTakeUp{ops{d}, ops{d}})
+	l1, _ := reads()
+	if got := d.be.bk.Offsite(); got != "undeclared" {
+		t.Fatalf("control: without the take-up the runner holds %q", got)
+	}
+	// With it the declaration on disk is handed over before the create is
+	// queued: the handler has returned, and nothing else hands over.
+	create(ops{d})
+	if got := d.be.bk.Offsite(); got != "declared" {
+		t.Fatalf("after a create the runner holds %q, want the declaration written since", got)
+	}
+	// Unchanged since: one read more than the create without the take-up,
+	// and no round.
+	l2, r2 := reads()
+	create(ops{d})
+	l3, r3 := reads()
+	if l3-l2 != l1-l0+1 || r3 != r2 {
+		t.Fatalf("an unchanged declaration cost %d reads (without the take-up %d) and %d rounds", l3-l2, l1-l0, r3-r2)
+	}
+}
+
+// withoutTakeUp is the daemon's Ops with its state but without the take-up.
+type withoutTakeUp struct {
+	adminapi.Ops
+	o ops
+}
+
+func (w withoutTakeUp) Offsite() string { return w.o.Offsite() }
+
+// A project without its state file — one that waits for its restore after a
+// recovery — fails its adoption at every round; that failure is logged at
+// ERROR the first time in this daemon's life and at INFO afterwards. Any
+// other failure of the same project stays an ERROR each time. A refused
+// request still wakes its round.
+func TestAdoption_AProjectWaitingForItsRestoreIsLoggedAtErrorOnce(t *testing.T) {
+	w := newWorld(t)
+	w.st.addL2(refN(1), "active")
+	w.st.addL2(refN(2), "active")
+	noState := fmt.Errorf("agent: %s: %w: refusing a first boot, which would empty its data directory", refN(1), agent.ErrNoStateFile)
+	other := errors.New("docker: the daemon did not answer")
+	var failure, second atomic.Pointer[error] // the first project's failure; the second's
+	failure.Store(&noState)
+	second.Store(&other)
+	w.ag.ensureCluster = func(_ context.Context, s agent.Spec) error {
+		if s.Ref == refN(2) {
+			return *second.Load()
+		}
+		return *failure.Load()
+	}
+	w.fill()
+	l := captureLogs(t)
+	levels := func(ref string) (out []string) {
+		for _, line := range strings.Split(l.String(), "\n") {
+			if strings.Contains(line, "adoption failed") && strings.Contains(line, "ref="+ref) {
+				lvl, _, _ := strings.Cut(strings.SplitN(line, "level=", 2)[1], " ")
+				out = append(out, lvl)
+			}
+		}
+		return out
+	}
+	w.round()
+	w.round()
+	// The third round is the one a refused request wakes.
+	if _, err := (ops{w.d}).Submit(context.Background(), "restart", refN(1), json.RawMessage(`{}`)); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("a restart of a project not adopted: %v", err)
+	}
+	select {
+	case <-w.d.wake:
+	default:
+		t.Fatal("the refused request did not wake a round")
+	}
+	w.round()
+	if got := levels(refN(1)); !slices.Equal(got, []string{"ERROR", "INFO", "INFO"}) {
+		t.Fatalf("levels %q; log %s", got, l.String())
+	}
+	// Another failure of the same project: an ERROR every time.
+	failure.Store(&other)
+	second.Store(&noState) // its first failure without its state file, after others
+	w.round()
+	w.round()
+	if got := levels(refN(1)); !slices.Equal(got[3:], []string{"ERROR", "ERROR"}) {
+		t.Fatalf("levels %q", got)
+	}
+	if got := levels(refN(2)); !slices.Equal(got, []string{"ERROR", "ERROR", "ERROR", "ERROR", "INFO"}) {
+		t.Fatalf("the second project: levels %q", got)
+	}
+	if !w.d.isPending(refN(1)) {
+		t.Fatal("control: the project was adopted")
 	}
 }

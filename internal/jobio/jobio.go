@@ -23,12 +23,14 @@ const resultMax = 1 << 20
 // Count bounds a job's result keeps: a push quarantines at most its entry cap
 // (bklimit.PushMaxEntries) and names at most 64 timelines in newest; a serve
 // lists the last 64 names; a rebuild returns at most one page
-// (bklimit.RebuildPageRows). A test keeps the two copies equal.
+// (bklimit.RebuildPageRows); a copy passes over at most once each entry its
+// walk visits (bklimit.ReplMaxEntries). A test keeps the two copies equal.
 const (
 	pushMaxEntries  = 56
 	newestMax       = 64
 	serveNoneMax    = 64
 	rebuildPageRows = 4000
+	replMaxEntries  = 250000
 )
 
 // Input is /job/input.json. Members of other kinds are omitted when zero.
@@ -241,6 +243,7 @@ type ReplResult struct {
 	Walked            int           `json:"walked"`
 	Truncated         bool          `json:"truncated"`
 	Held              int           `json:"held"`
+	ReidentifySkipped int           `json:"reidentify_skipped"` // such files passed over at the re-identification's own caps
 	Notices           []Notice      `json:"notices"`
 	Rows              []Row         `json:"-"`
 	ProbeRows         []ProbeRow    `json:"-"`
@@ -504,6 +507,8 @@ func ParseResult(kind string, line []byte) (v any, fail *Failure, err error) {
 				err = fmt.Errorf("mode %q in a %s result", r.Mode, kind)
 			} else if len(r.Rows) > rebuildPageRows {
 				err = fmt.Errorf("%d rows, at most %d", len(r.Rows), rebuildPageRows)
+			} else if r.ReidentifySkipped < 0 || r.ReidentifySkipped > replMaxEntries {
+				err = fmt.Errorf("reidentify_skipped %d, 0 to %d", r.ReidentifySkipped, replMaxEntries)
 			}
 		}
 		v = r

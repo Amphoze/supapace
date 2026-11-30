@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Amphoze/supapace/internal/store"
+	"github.com/jackc/pgx/v5"
 )
 
 // declared makes the fake runner's off-site store declared and replicates
@@ -196,24 +197,86 @@ func TestCreate_Undeclared_5dAnd12bAreEnteredAndCompleteAtOnce(t *testing.T) {
 	}
 }
 
-func TestCreate_Step2RecordsPosition(t *testing.T) {
+// 12a makes a write of its own before it reads the control plane's position:
+// right after somebody else switched the segment, with nothing written since,
+// the segment that holds the position holds nothing, and the server makes no
+// switch in it. With the write, 12a's switch is always made: afterwards the
+// server's position lies in a later segment than the one 12a named. The
+// control does what 12a does without the write; it reads its positions and
+// switches inside one session, so that no write in between can make it pass.
+func TestCreate_12aWritesBeforeItReadsThePosition(t *testing.T) {
+	e := newEnv(t)
+	_, id := e.create2(layout2)
+	x := &job{r: e.runner(), op: e.op(id), step: "12a", layout: 2}
+	ctx := context.Background()
+	cfg, err := pgx.ParseConfig("")
+	must(t, err)
+	cfg.Host, cfg.Port, cfg.Database, cfg.User = sockDir, 5432, "supapaced", "supapaced"
+	cfg.TLSConfig, cfg.Fallbacks = nil, nil
+	c, err := pgx.ConnectConfig(ctx, cfg)
+	must(t, err)
+	defer c.Close(ctx)
+	position := func() string {
+		t.Helper()
+		var seg string
+		must(t, c.QueryRow(ctx, "select pg_walfile_name(pg_current_wal_insert_lsn())").Scan(&seg))
+		return seg
+	}
+	exec := func(q string) {
+		t.Helper()
+		_, err := c.Exec(ctx, q)
+		must(t, err)
+	}
+
+	// The control: switched by somebody else, then 12a without its write —
+	// in one statement, the narrowest window this session can give. The
+	// server's own housekeeping may still write in between and make it
+	// switch; it never keeps a switch from being made, so the control holds
+	// when one of a few attempts shows no switch.
+	var seen []string
+	for range 10 {
+		var named, after string
+		// Each step reads the one before it: evaluated in this order.
+		must(t, c.QueryRow(ctx, `select s1.n, s3.a from (select pg_switch_wal() w0) s0,
+			lateral (select pg_walfile_name(pg_current_wal_insert_lsn()) n, s0.w0) s1,
+			lateral (select pg_switch_wal() w1, s1.n) s2,
+			lateral (select pg_walfile_name(pg_current_wal_insert_lsn()) a, s2.w1) s3`).Scan(&named, &after))
+		if named == after {
+			seen = nil
+			break
+		}
+		seen = append(seen, named+" to "+after)
+	}
+	if seen != nil {
+		t.Fatalf("control: with nothing written the server switched each time: %q", seen)
+	}
+
+	// 12a itself, right after somebody else switched.
+	exec("select pg_switch_wal()")
+	must(t, x.switchCP(ctx))
+	seg := paramOf(e.op(id), "cp_segment")
+	if after := position(); after <= seg {
+		t.Fatalf("after 12a the position lies in %s; 12a named %s and its switch was not made", after, seg)
+	}
+	if paramOf(e.op(id), "cp_switch") == "" {
+		t.Fatalf("params %s: 12a's own write is not recorded", e.op(id).Params)
+	}
+}
+
+// Step 2 records no position: 12a reads its own. An operation of an older
+// build that carries one resumes, and nothing reads it.
+func TestCreate_Step2RecordsNoPosition(t *testing.T) {
 	e := newEnv(t)
 	e.lanes(nil)
 	_, id := e.create2(layout2)
 	e.failpoint("create:3")
 	<-e.run(e.runner())
-	lsn := paramOf(e.op(id), "cp_lsn")
-	if !regexp.MustCompile(`^[0-9A-F]+/[0-9A-F]+$`).MatchString(lsn) {
-		t.Fatalf("cp_lsn %q", lsn)
+	if op := e.op(id); op.Step != "2" || paramOf(op, "cp_lsn") != "" {
+		t.Fatalf("after step 2: step %s, params %s", op.Step, op.Params)
 	}
-	// A resumed step 2 keeps the position it recorded.
-	sql(t, "update operation set step = '1' where id = $1", id)
-	sql(t, "select pg_switch_wal()")
+	sql(t, `update operation set params = params || '{"cp_lsn":"0/1"}' where id = $1`, id)
 	e.start(e.runner())
 	op := e.waitState(id, "done")
-	if got := paramOf(op, "cp_lsn"); got != lsn {
-		t.Fatalf("cp_lsn %q, was %q", got, lsn)
-	}
 	if !regexp.MustCompile(`^[0-9A-F]{24}$`).MatchString(paramOf(op, "cp_segment")) {
 		t.Fatalf("cp_segment %q", paramOf(op, "cp_segment"))
 	}
@@ -417,9 +480,11 @@ func TestCreate_12bWaitsForTheSegmentOfThePositionAt12a(t *testing.T) {
 	e.failpoint("create:3") // stopped after step 2
 	<-e.run(e.runner())
 	ctx := context.Background()
-	// Somebody else switches the segment that holds step 2's position, and
-	// it is replicated before the create goes on.
-	early, err := e.st.SwitchWAL(ctx, paramOf(e.op(id), "cp_lsn"))
+	// Somebody else switches the segment that holds the create's writes of
+	// step 2, and it is replicated before the create goes on.
+	pos, err := e.st.WALPosition(ctx)
+	must(t, err)
+	early, err := e.st.SwitchWAL(ctx, pos)
 	must(t, err)
 	must(t, e.st.EnsureBackupState(ctx, "cp"))
 	e.markCP(early)

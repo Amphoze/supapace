@@ -17,6 +17,10 @@ const (
 	ReplMaxFiles   = 2048
 	ReplMaxBytes   = 1280 << 20
 	ReplMaxEntries = 250000 // entries one replication walk visits
+	// Recorded files one copy job hashes again under another identity: past
+	// either, further such files are passed over for the cycle and counted.
+	ReplReidentMaxFiles = 1024
+	ReplReidentMaxBytes = 640 << 20
 
 	RebuildPageRows = 4000 // listed versions one rebuild job returns
 	RebuildMaxPages = 2048

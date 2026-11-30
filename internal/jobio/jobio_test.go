@@ -487,3 +487,28 @@ func TestParseResult_DepthBounded(t *testing.T) {
 		t.Error("17 levels accepted")
 	}
 }
+
+// The count of recorded files a copy passed over at the re-identification's
+// own caps is 0 to the entries one walk visits: a file is passed over at most
+// once a walk. Controls at both ends of the bound.
+func TestReplResult_ReidentifySkippedIsBounded(t *testing.T) {
+	if replMaxEntries != bklimit.ReplMaxEntries {
+		t.Fatal("the bound differs from bklimit.ReplMaxEntries")
+	}
+	for _, c := range []struct {
+		n  int
+		ok bool
+	}{{0, true}, {bklimit.ReplMaxEntries, true}, {bklimit.ReplMaxEntries + 1, false}, {-1, false}} {
+		b, err := MarshalResult(ReplResult{OK: true, Mode: "copy", ReidentifySkipped: c.n})
+		if err != nil {
+			t.Fatal(err)
+		}
+		v, _, err := ParseResult("replicate", b)
+		if (err == nil) != c.ok {
+			t.Errorf("reidentify_skipped %d: %v", c.n, err)
+		}
+		if c.ok && v.(ReplResult).ReidentifySkipped != c.n {
+			t.Errorf("reidentify_skipped %d read as %d", c.n, v.(ReplResult).ReidentifySkipped)
+		}
+	}
+}

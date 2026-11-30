@@ -7464,3 +7464,51 @@ Limits
 - The socket is served, and idle reports honoured, also when `rest_idle_stop_s` is 0.
 - The wake directory is root 0755 under a root 0700 tree; only the socket's mode, its group
   and the peer check decide who is answered.
+
+### 2026-11-30 — Take-up at create, re-identification caps, 12a's write, repository margin, log once
+
+- adminapi: the create handler asserts the optional capability
+  ops.(interface{ TakeUp(context.Context) }) and calls it before it reads Offsite(); an Ops
+  without it behaves as before. The daemon's ops.TakeUp is one call of takeUpDeclaration (the
+  take-up a submission makes): a create asked right after offsite set is judged by the new
+  declaration and its replication waits ask a job runner that holds it. A create so reads the
+  sealed declaration twice. This closes the known limit "a create is admitted on the
+  declaration on disk" of the entry of the same date on serve's wiring.
+- Re-identification caps: bklimit.ReplReidentMaxFiles (1,024) and ReplReidentMaxBytes (640 MiB).
+  A recorded file found with its recorded size under another inode or change time is hashed
+  within those caps; the hashed bytes no longer count against the job's byte cap. One file
+  larger than the byte cap (a set file may be 1,040 MiB) is hashed a job beside the cap.
+  Past either cap, or without room in the result's three lists (2,048 rows) or the result
+  line, such a file is passed over for the cycle and counted in the result's member
+  reidentify_skipped (0 to bklimit.ReplMaxEntries; jobio refuses outside; the runner checks
+  it before anything is recorded and keeps it in the stored document). A skip makes the copy
+  neither incomplete nor stopped and does not hold last_repl_ok; a set with a skipped file is
+  listed complete only by the copy that takes it up (the next push's copy).
+- Work one copy job can do: 1,024 files and 640 MiB hashed again, plus one file of at most
+  1,040 MiB; its uploads as before (2,048 rows with the re-identified ones, 1,280 MiB).
+- Known limit: a refused file (recorded size, other content) is hashed again at every copy.
+  Once the refused files ahead of a recorded file in the walk fill either cap — 1,024 of them,
+  or so many bytes that the file no longer fits in 640 MiB; for a file larger than the byte
+  cap, one refused file of that kind ahead of it — that file is never re-identified and its
+  set is not listed complete by a copy. New files are still uploaded (at most 1,024 a job
+  then) and last_repl_ok moves; history-rewritten and the skipped count say so each time.
+  The product writes no such file: it takes a process at the project's uid in the
+  repository, or root.
+- Create step 12a records cp_switch (a time) in the operation's parameters before it reads the
+  control plane's position, at every entry that still has to switch, so that the segment it
+  names holds a write and the server switches. Step 2 no longer records cp_lsn; an operation
+  that carries it resumes and nothing reads it. What is left of the 12b known limit of the
+  wiring's entry: a switch by somebody else between that write and the read (two statements).
+- The restore's submit calls the repository quota full from the last push's report with less
+  than agent.QuotaFullKB (32 MiB) free under the hard limit, as HostState does for the disk
+  (repo_used_kb + QuotaFullKB > repo_hard_kb: exactly the margin free is not full); a newest
+  push job that ended repository_quota still refuses by itself. The wiring entry's known limit
+  on this is gone.
+- agent.ErrNoStateFile (errors.Is): EnsureCluster's refusal of a project without its state file
+  asked for by anything but its create; the message text is unchanged. The daemon's adoption
+  logs a failure that matches it at ERROR the first time for a project in the daemon's life
+  and at INFO afterwards (a package-level set keyed by daemon and ref, in boot.go; entries
+  are never removed); every other adoption failure is an ERROR each time; a refused request
+  still wakes a round. It cannot tell a project that waits for its restore from one whose
+  state file was lost, and the mark outlives a restore: a state file lost later in the same
+  daemon's life is logged at INFO by the adoption.

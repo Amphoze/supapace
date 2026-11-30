@@ -657,7 +657,12 @@ func (a *api) create(r *http.Request) (any, error) {
 		Config: store.ProjectConfig{DiskQuotaMB: quota, MemMB: clusterMemMB, GUC: map[string]string{}, Layout: stored(layout),
 			UploadMBPerDay: deref(req.UploadMB), UploadObjectsPerDay: deref(req.UploadObj)}}
 	// A node just recovered holds only the control plane's read credential:
-	// projects created now could not reach the off-site store.
+	// projects created now could not reach the off-site store. A declaration
+	// written since the daemon's last hand-over is taken up first, so that the
+	// create's replication waits ask a job runner that holds it.
+	if t, ok := a.ops.(interface{ TakeUp(context.Context) }); ok {
+		t.TakeUp(r.Context())
+	}
 	if a.offsite() == "partial" {
 		return nil, conflict("off-site store partly declared; run 'supapaced offsite set' on this node to give the projects' bucket its credentials")
 	}

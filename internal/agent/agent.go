@@ -61,6 +61,9 @@ var (
 	ErrEpochDivergence = errors.New("agent: applied state belongs to another epoch")
 	// ErrContainment: the start gate (or an object's options) could not show containment.
 	ErrContainment = errors.New("agent: containment not verified")
+	// ErrNoStateFile: a project without its state file, asked for by anything
+	// but its create — one that waits for its restore, or whose file was lost.
+	ErrNoStateFile = errors.New("no state file, and this is not the project's create")
 )
 
 // Spec is a project's desired state as the agent applies it.

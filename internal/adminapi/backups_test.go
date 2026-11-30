@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -645,6 +646,37 @@ func TestCreate_RefusedWhilePartlyDeclared(t *testing.T) {
 		e.h = New(e.st, e.kek, offsiteOps{e.ops, s}, "sp.test", e.p)
 		e.create(t, "")
 	}
+}
+
+// takeUpOps tells the state "partial" until it is asked to take the
+// declaration up, and "declared" afterwards; it records the order of the two.
+type takeUpOps struct {
+	*fakeOps
+	asked *[]string
+}
+
+func (o takeUpOps) TakeUp(context.Context) { *o.asked = append(*o.asked, "take-up") }
+func (o takeUpOps) Offsite() string {
+	*o.asked = append(*o.asked, "offsite")
+	if slices.Contains(*o.asked, "take-up") {
+		return "declared"
+	}
+	return "partial"
+}
+
+func TestCreate_TakesTheDeclarationUpBeforeItReadsIt(t *testing.T) {
+	e := newEnv(t)
+	var asked []string
+	e.h = New(e.st, e.kek, takeUpOps{e.ops, &asked}, "sp.test", e.p)
+	e.create(t, demoRef)
+	if !reflect.DeepEqual(asked, []string{"take-up", "offsite"}) {
+		t.Fatalf("asked %q; want the take-up before the state", asked)
+	}
+	// An Ops without the capability is judged by its state as before.
+	e.h = New(e.st, e.kek, offsiteOps{e.ops, "partial"}, "sp.test", e.p)
+	e.wantCode(t, "POST", "/v1/projects", createBody(t, ""), 409, "conflict")
+	e.h = New(e.st, e.kek, offsiteOps{e.ops, "declared"}, "sp.test", e.p)
+	e.create(t, "")
 }
 
 func TestCreate_OpsWithoutOffsiteMethodCountsAsUndeclared(t *testing.T) {

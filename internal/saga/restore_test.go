@@ -1291,6 +1291,40 @@ func TestRestoreSubmit_RepositoryQuotaFullRefused(t *testing.T) {
 	x.mustSubmit("latest", 0, "")
 }
 
+// The last push's quota report calls the repository full with less than
+// the disk quota's margin free under its hard limit, as the disk quota's
+// own test does: a repository the last push still fitted into and the stopped
+// server's last segments do not is refused before the wipe. Above the
+// margin it is accepted; the newest push job's code still refuses by itself.
+func TestRestoreSubmit_RepositoryWithLessThanTheMarginFreeRefused(t *testing.T) {
+	x := newRx(t)
+	const hard = 8 << 20 // KiB
+	sql(t, "update backup_state set repo_used_kb = $1, repo_hard_kb = $2 where subject = $3", hard-20<<10, hard, x.ref)
+	_, err := x.submit("latest", 0, "")
+	wantConflict(t, err, "repository quota full; restart the project with a larger quota first")
+	if len(x.restoreOps()) != 0 {
+		t.Fatal("submitted with 20 MiB free")
+	}
+	sql(t, "update backup_state set repo_used_kb = $1 where subject = $2", hard-40<<10, x.ref)
+	x.mustSubmit("latest", 0, "")
+
+	// With 40 MiB free, a newest push that ended repository_quota refuses.
+	x = newRx(t)
+	sql(t, "update backup_state set repo_used_kb = $1, repo_hard_kb = $2 where subject = $3", hard-40<<10, hard, x.ref)
+	x.on("", "push", func(int) jobEnd { return failEnd("repository_quota") })
+	id, err := x.e.st.SubmitJob(context.Background(), store.NewJob{Subject: x.ref, Lane: "push", Kind: "push", DeadlineS: 60})
+	must(t, err)
+	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(2 * time.Millisecond) {
+		if j, ok, _ := x.e.st.LastJob(context.Background(), x.ref, "push"); ok && j.ID == id && j.State == "failed" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the push did not end")
+		}
+	}
+	_, err = x.submit("latest", 0, "")
+	wantConflict(t, err, "repository quota full; restart the project with a larger quota first")
+}
 func TestRestoreSubmit_ReplicationPausedRefused(t *testing.T) {
 	x := newRx(t)
 	x.declare()
@@ -1541,4 +1575,16 @@ func TestRestore_StopAfterTheRekeyWithinTheStepDeadline(t *testing.T) {
 			t.Fatalf("T8's stop may take %s", l)
 		}
 	})
+}
+
+// The margin is exact: with the margin free under the hard limit the
+// repository is not full; with one KiB less it is.
+func TestRestoreSubmit_RepositoryMarginIsExact(t *testing.T) {
+	const hard = 8 << 20 // KiB
+	x := newRx(t)
+	sql(t, "update backup_state set repo_used_kb = $1, repo_hard_kb = $2 where subject = $3", hard-agent.QuotaFullKB+1, hard, x.ref)
+	_, err := x.submit("latest", 0, "")
+	wantConflict(t, err, "repository quota full; restart the project with a larger quota first")
+	sql(t, "update backup_state set repo_used_kb = $1 where subject = $2", hard-agent.QuotaFullKB, x.ref)
+	x.mustSubmit("latest", 0, "")
 }

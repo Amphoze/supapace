@@ -137,7 +137,7 @@ func (a *Agent) EnsureCluster(ctx context.Context, s Spec) error {
 		return a.clusterPhaseB(ctx, s, st) // the reader admits A-done, B and R
 	}
 	if !s.FirstBoot {
-		return fmt.Errorf("agent: %s: no state file, and this is not the project's create: refusing a first boot, which would empty its data directory", s.Ref)
+		return fmt.Errorf("agent: %s: %w: refusing a first boot, which would empty its data directory", s.Ref, ErrNoStateFile)
 	}
 	return a.clusterPhaseA(ctx, s)
 }

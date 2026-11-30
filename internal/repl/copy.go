@@ -59,9 +59,10 @@ var errStopped = errors.New("upload failed")
 // exists is compared with the local file by HEAD, adopted when equal, never
 // overwritten. A recorded file found with its recorded size under another
 // inode or change time is hashed again and offered in a list of its own,
-// for the record to compare with the hash it holds; one of another size is
-// noticed as rewritten. The job stops at the first failed upload, at its
-// caps and at the day's budget.
+// for the record to compare with the hash it holds, within caps of its own
+// (past them such files are passed over for the cycle and counted); one of
+// another size is noticed as rewritten. The job stops at the first failed
+// upload, at its caps and at the day's budget.
 func Copy(ctx context.Context, in jobio.Input, repo string, index io.Reader, st Store) (jobio.ReplResult, error) {
 	if in.Repl == nil || in.Repl.Mode != "copy" || !stanzaRE.MatchString(in.Stanza) || !strings.HasPrefix(in.Stanza, in.Subject+"-") ||
 		!subjectRE.MatchString(in.Subject) || !validPrefix(st.Prefix()) {
@@ -152,7 +153,8 @@ type copier struct {
 	maxFiles            int
 	maxBytes            int64
 	spentBytes          int64 // uploaded and adopted: what the day's budget is charged
-	hashedBytes         int64 // read to hash recorded files again: charged to the job's caps only
+	hashedBytes         int64 // read to hash recorded files again: charged to the re-identification's own cap only
+	hashedBig           bool  // one recorded file larger than that cap was hashed again by this job
 	resultBytes         int
 	hist                map[string]bool // history files recorded by this job
 	setTotal, setDone   map[string]int
@@ -287,19 +289,32 @@ func (c *copier) one(f file) error {
 // inode or change time — a tree written anew holds such files — and offers
 // the row as it is now. Whether the content is the recorded one is the
 // record's to say: it holds the hash, this program does not. The read is
-// charged to the job's caps and to nothing else; a file that changes while
-// it is read is skipped for the cycle. The file is not counted as off-site
-// by this job.
+// charged to the re-identification's own caps and to nothing else (one file
+// larger than the byte cap a job is hashed beside it: a set file may be); its
+// row counts in the result's lists. A file past those caps, or without room in
+// the lists or the result line, is passed over for the cycle and counted:
+// it is already off-site, only its identity in the record waits, and the job
+// goes on. A file that changes while it is read is skipped for the cycle.
+// The file is not counted as off-site by this job.
 func (c *copier) reidentify(f file) error {
-	if !c.capsRoom(f) {
-		return c.stop("caps", nil)
+	// A file larger than the byte cap would never fit it: one such file a job
+	// is hashed beside the cap, so that none is passed over for ever.
+	big := f.size > bklimit.ReplReidentMaxBytes
+	if len(c.r.Reidentified) >= bklimit.ReplReidentMaxFiles || !c.rowRoom(f) ||
+		big && c.hashedBig || !big && c.hashedBytes+f.size > bklimit.ReplReidentMaxBytes {
+		c.r.ReidentifySkipped++
+		return nil
 	}
 	src, err := c.open(f)
 	if src == nil {
 		return err
 	}
 	defer src.Close()
-	c.hashedBytes += f.size
+	if big {
+		c.hashedBig = true
+	} else {
+		c.hashedBytes += f.size
+	}
 	sum, err := c.hash(src, f)
 	if sum == "" {
 		return err
@@ -311,13 +326,16 @@ func (c *copier) reidentify(f file) error {
 	return nil
 }
 
+// rowRoom tells whether one more row fits the result's three lists and the
+// result line.
+func (c *copier) rowRoom(f file) bool {
+	rowBytes := len(f.rel) + 300 + versionMax
+	return len(c.r.Uploaded)+len(c.r.Adopted)+len(c.r.Reidentified) < c.maxFiles && c.resultBytes+rowBytes <= bklimit.ResultMax-resultRoom
+}
+
 // capsRoom tells whether one more row and its bytes fit the job's caps and
 // the result line.
-func (c *copier) capsRoom(f file) bool {
-	rowBytes := len(f.rel) + 300 + versionMax
-	return len(c.r.Uploaded)+len(c.r.Adopted)+len(c.r.Reidentified) < c.maxFiles && c.r.Bytes+c.hashedBytes+f.size <= c.maxBytes &&
-		c.resultBytes+rowBytes <= bklimit.ResultMax-resultRoom
-}
+func (c *copier) capsRoom(f file) bool { return c.rowRoom(f) && c.r.Bytes+f.size <= c.maxBytes }
 
 // room tells whether one more row fits the job's caps, the day's budget and
 // the result line; "" when it does.

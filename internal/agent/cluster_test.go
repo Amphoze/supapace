@@ -2499,3 +2499,24 @@ func TestClusterAssert_ReadOnlyVerifierChecked(t *testing.T) {
 		t.Fatalf("calls %q", f.calls())
 	}
 }
+
+// A project without its state file, asked for by anything but its create, is
+// refused with ErrNoStateFile and nothing is touched; the text is as before.
+// Control: a state file of another epoch is refused with its own error.
+func TestEnsureCluster_NoStateFileIsErrNoStateFile(t *testing.T) {
+	a, f, s, _ := clSetup(t)
+	s.FirstBoot = false
+	f.resetLog()
+	err := a.EnsureCluster(context.Background(), s)
+	if !errors.Is(err, ErrNoStateFile) || err.Error() != "agent: "+s.Ref+": no state file, and this is not the project's create: "+
+		"refusing a first boot, which would empty its data directory" {
+		t.Fatalf("%v", err)
+	}
+	if m := f.mutations(); len(m) != 0 {
+		t.Fatalf("mutations %q", m)
+	}
+	clState(t, a, s, State{Epoch: s.Epoch + 1, Generation: s.Generation, Phase: PhaseB, PMPid: 77, PMStart: 770})
+	if err := a.EnsureCluster(context.Background(), s); errors.Is(err, ErrNoStateFile) || !errors.Is(err, ErrEpochDivergence) {
+		t.Fatalf("control: another epoch's state file: %v", err)
+	}
+}

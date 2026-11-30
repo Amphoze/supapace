@@ -1288,3 +1288,44 @@ func TestReplication_AFileOfferedTwiceUnderAnotherIdentityIsCountedOnce(t *testi
 		t.Fatal("the refused row changed")
 	}
 }
+
+// The count of recorded files a copy passed over at the re-identification's
+// own caps is kept in the stored document as the job gave it; it neither
+// makes the copy incomplete nor holds the replication time. A count outside
+// its bound fails the record before anything is written.
+func TestReplication_StoresTheCountOfIdentitiesSkipped(t *testing.T) {
+	e := newEnv(t)
+	e.declare()
+	ref := e.project("active")
+	e.rebuilt(ref)
+	st := ref + "-1"
+	v := copyResult(row(segKey(st, 1, 3), 100, 1))
+	v.ReidentifySkipped = 358
+	e.replicateWith(v)
+	got := e.replicate(ref)
+	var doc map[string]any
+	must(t, json.Unmarshal(got.Result, &doc))
+	if got.State != "done" || doc["reidentify_skipped"] != 358.0 || doc["complete"] != true || doc["stopped"] != "" {
+		t.Fatalf("job %+v: stored %s", got, got.Result)
+	}
+	if bs, _ := e.st.GetBackupState(context.Background(), ref); bs.LastReplOK == nil {
+		t.Fatal("a copy that passed files over did not move the replication time")
+	}
+	j := store.Job{Subject: ref, Kind: "replicate"} // the launch of the job above: a record the store accepts
+	must(t, e.db.QueryRow(context.Background(), "select id, launch from backup_job where subject = $1 order by id desc limit 1", ref).Scan(&j.ID, &j.Launch))
+	for _, n := range []int{-1, bklimit.ReplMaxEntries + 1} {
+		v := copyResult(row(segKey(st, 1, 4), 100, 2))
+		v.ReidentifySkipped = n
+		if _, err := recordReplicateJob(context.Background(), e.r, j, v); err == nil {
+			t.Fatalf("reidentify_skipped %d recorded", n)
+		}
+		if c := e.count("select count(*) from offsite_object where subject = $1 and key = $2", ref, segKey(st, 1, 4)); c != 0 {
+			t.Fatalf("reidentify_skipped %d: its row was recorded", n)
+		}
+	}
+	v = copyResult(row(segKey(st, 1, 4), 100, 2)) // control: at the bound
+	v.ReidentifySkipped = bklimit.ReplMaxEntries
+	if _, err := recordReplicateJob(context.Background(), e.r, j, v); err != nil || e.count("select count(*) from offsite_object where subject = $1 and key = $2", ref, segKey(st, 1, 4)) != 1 {
+		t.Fatalf("at the bound: %v", err)
+	}
+}
