@@ -237,7 +237,12 @@ func TestBoot_NodeCheckBeforeStore(t *testing.T) {
 func TestNodeCheck_PlatformRowsNotBlocking(t *testing.T) {
 	gwDown := func() []nodecfg.CheckResult {
 		return []nodecfg.CheckResult{{Name: "nft", OK: true}, {Name: "gateway", Detail: "sp-gateway not running"},
-			{Name: "control-plane-db", Detail: "sp-cp-db not running"}}
+			{Name: "control-plane-db", Detail: "sp-cp-db not running"},
+			// The dashboard's reported rows: an outage, not containment.
+			{Name: "sp-studio", Detail: "sp-studio absent"}, {Name: "sp-pgmeta-0", Detail: "sp-pgmeta-0 not running"},
+			{Name: "sp-pgmeta-1", Detail: "sp-pgmeta-1 restarted 2 times since the last check"},
+			{Name: "dashboard-config", Detail: "dashcfg: the studio address is the gateway's"},
+			{Name: "dashboard-files-present", Detail: "assert.pub: no such file or directory"}}
 	}
 	w := newWorld(t)
 	w.ag.nodeCheck = gwDown
@@ -251,6 +256,15 @@ func TestNodeCheck_PlatformRowsNotBlocking(t *testing.T) {
 	w.d.driftTick(context.Background())
 	if w.ag.ContainmentFailed() {
 		t.Fatal("the flag stayed set on a dead gateway alone")
+	}
+	// An exposed key file blocks: the tick keeps the flag and stops again.
+	w.ag.nodeCheck = func() []nodecfg.CheckResult {
+		return append(gwDown(), nodecfg.CheckResult{Name: "dashboard-files", Detail: "crypto.key: mode 0444 is wider than 0400"})
+	}
+	w.ag.failed.Store(true)
+	w.d.driftTick(context.Background())
+	if !w.ag.ContainmentFailed() || w.c.index("StopAllTenants") < 0 {
+		t.Fatal("an exposed dashboard file did not block")
 	}
 }
 

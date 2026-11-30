@@ -34,7 +34,9 @@ import (
 // whose dashboard is configured the wire proxy has two rows: proxy, its
 // liveness, which does not block either, and proxy-networks, which does.
 // On a node with a pooler label the row platform-db reports the platform
-// database, not blocking either. Only host-side facts are read.
+// database, not blocking either. On a node with a studio domain the rows of
+// CheckDashboard follow; of them only dashboard-files blocks. Only host-side
+// facts are read.
 func (a *Agent) NodeCheck(ctx context.Context) []nodecfg.CheckResult {
 	var rows []nodecfg.CheckResult
 	add := func(name string, err error) {
@@ -118,6 +120,9 @@ func (a *Agent) NodeCheck(ctx context.Context) []nodecfg.CheckResult {
 	if dash {
 		add(rowProxy, proxyLive)
 	}
+	// The dashboard's rows, on a node with a studio domain: dashboard-config
+	// alone where the configuration is refused, else the six.
+	rows = append(rows, a.CheckDashboard(ctx)...)
 	rows = append(rows, a.CheckPlatformDB(ctx)...)
 	return rows
 }
@@ -138,10 +143,17 @@ const (
 // control-plane database, the gateway and the wire proxy's liveness (a proxy
 // that is down, or between an ensure's removal and creation, is an outage;
 // where it sits is the row proxy-networks, which blocks) and the platform
-// database.
+// database — and the dashboard's reported rows: its three containers (absent
+// at a first start, failing for a minute after any restart), dashboard-config
+// (a refused configuration keeps no dashboard; the member rows judge a
+// leftover) and dashboard-files-present (what is absent fails closed).
+// dashboard-files, an exposure, blocks.
 func Blocking(r nodecfg.CheckResult) bool {
-	return !r.OK && r.Name != rowControlPlane && r.Name != rowGateway && r.Name != rowProxy && r.Name != rowPlatformDB
+	return !r.OK && !slices.Contains(notBlocking, r.Name)
 }
+
+var notBlocking = []string{rowControlPlane, rowGateway, rowProxy, rowPlatformDB,
+	dashcfg.StudioName, dashcfg.PgMeta0Name, dashcfg.PgMeta1Name, rowDashConfig, rowDashFilesPresent}
 
 // checkPlatformContainer: name exists, runs, carries the configuration label
 // this daemon would create it with, and holds the given addresses.

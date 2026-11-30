@@ -362,7 +362,11 @@ func proxyNetwork(ctx context.Context, args ...string) error {
 		return errors.Join(err, serr)
 	}
 	_, err = dockerRun(ctx, args...)
-	_, serr := dockerRun(ctx, "start", "--", name)
+	// Started again whatever became of the caller's context meanwhile: a proxy
+	// this helper stopped is not left stopped.
+	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 60*time.Second)
+	defer cancel()
+	_, serr := dockerRun(sctx, "start", "--", name)
 	return errors.Join(err, serr)
 }
 

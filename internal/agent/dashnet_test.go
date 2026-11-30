@@ -1960,3 +1960,41 @@ func TestRemoveProxy(t *testing.T) {
 		t.Errorf("on a node without a studio domain: %v, the proxy still there %v", err, x.ctr() != nil)
 	}
 }
+
+// TestProxyNetwork_StartAfterAStopOutlivesTheCallersContext: the helper that
+// stops a proxy the runtime holds between two restarts starts it again under
+// a context the caller's end does not cancel — the call keeps a bound of its
+// own — so a caller whose context ends after the stop does not leave the
+// proxy stopped. Control: the network call itself and the stop run under the
+// caller's context.
+func TestProxyNetwork_StartAfterAStopOutlivesTheCallersContext(t *testing.T) {
+	inner := dockerRun
+	t.Cleanup(func() { dockerRun = inner })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var mu sync.Mutex
+	var seen []string
+	dockerRun = func(c context.Context, args ...string) (string, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		_, bounded := c.Deadline()
+		seen = append(seen, fmt.Sprintf("%s err=%v bounded=%v caller=%v", args[0], c.Err(), bounded, c == ctx))
+		switch args[0] {
+		case "network":
+			return "", errors.New("container is restarting, wait until the container is running")
+		case "container":
+			return "0123456789ab true 2 2026-01-01T00:00:00Z\n", nil
+		case "stop":
+			cancel() // the caller's context ends between the stop and the start
+		}
+		return "", nil
+	}
+	proxyNetwork(ctx, "network", "connect", "--ip", "10.212.16.4", "--", "proj-x", dashcfg.PgcapName)
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seen) != 5 || !strings.HasPrefix(seen[4], "start err=<nil> bounded=true") ||
+		!strings.HasPrefix(seen[0], "network err=<nil>") || !strings.HasSuffix(seen[0], "caller=true") ||
+		!strings.HasPrefix(seen[2], "stop err=<nil>") || !strings.HasSuffix(seen[2], "caller=true") {
+		t.Fatalf("calls %q: want the start under its own bounded context after the caller's ended", seen)
+	}
+}

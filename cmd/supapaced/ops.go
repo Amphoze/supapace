@@ -39,8 +39,26 @@ func (o ops) Submit(ctx context.Context, kind, ref string, params json.RawMessag
 			return 0, fmt.Errorf("%w: not yet adopted", store.ErrConflict)
 		}
 	}
-	return o.d.rn.Submit(ctx, kind, ref, params)
+	id, err := o.d.rn.Submit(ctx, kind, ref, params)
+	if err == nil && kind == "delete" {
+		// The project leaves the dashboard file once its delete has marked it
+		// deleting; whatever this push misses, the next round's makes.
+		if _, perr := o.d.push(ctx); perr != nil {
+			slog.Warn("dashboard push after a delete; repeated by the next round", "ref", ref, "err", clean(perr))
+		}
+	}
+	return id, err
 }
+
+// StudioDomain is the node's studio domain; "" on a node without one.
+func (o ops) StudioDomain() string { return o.d.cfg.StudioDomain }
+
+// PushDashboard writes the dashboard file within pushMax; generation 0 means
+// no file is in force.
+func (o ops) PushDashboard(ctx context.Context) (int64, error) { return o.d.push(ctx) }
+
+// DashboardInForce compares the file on disk with the store's rendering.
+func (o ops) DashboardInForce(ctx context.Context) (int64, bool, error) { return o.d.inForce(ctx) }
 
 func (o ops) Abort(ctx context.Context, ref string) (int64, error) { return o.d.rn.Abort(ctx, ref) }
 

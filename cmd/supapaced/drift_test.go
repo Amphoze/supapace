@@ -354,3 +354,28 @@ func TestDrift_NoHoldNoWarn(t *testing.T) {
 		t.Fatalf("calls %q, log:\n%s", w.c.all(), l)
 	}
 }
+
+// TestDrift_ClearingCheckRemovesAProxyOnForeignNetworks: while the node is
+// not contained nothing else could repair the proxy: the tick's clearing
+// check reads the rows as a start does, removes a proxy on a network that is
+// no project's, reads again and clears the flag; once it is gone a tick
+// removes nothing again.
+func TestDrift_ClearingCheckRemovesAProxyOnForeignNetworks(t *testing.T) {
+	logs := captureLogs(t)
+	x := newDashWorld(t)
+	x.ag.failed.Store(true)
+	x.ag.nodeCheck = proxyRows(nodecfg.CheckResult{Name: "proxy-networks", Detail: "sp-pgcap is attached to lab, which is neither platform nor a project network of this node"})
+	x.d.driftTick(context.Background())
+	if x.c.count("RemoveProxy") != 1 || x.c.count("NodeCheck") != 2 || x.ag.ContainmentFailed() || x.c.index("StopAllTenants") >= 0 {
+		t.Fatalf("calls %q, marked %v", x.c.all(), x.ag.ContainmentFailed())
+	}
+	if l := logs.String(); !strings.Contains(l, "drift: removing sp-pgcap for a containment finding: proxy-networks: ") ||
+		!strings.Contains(l, "drift: after removing sp-pgcap: cleared") {
+		t.Fatalf("the log:\n%s", l)
+	}
+	x.ag.failed.Store(true)
+	x.d.driftTick(context.Background())
+	if x.c.count("RemoveProxy") != 1 || x.ag.ContainmentFailed() {
+		t.Fatalf("a passing tick removed again: %q", x.c.all())
+	}
+}

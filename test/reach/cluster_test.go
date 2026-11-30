@@ -1534,9 +1534,23 @@ func TestReach14_SagaAndIdentity(t *testing.T) {
 		if *p4.UID <= maxUID {
 			t.Errorf("uid %d after the purge; the highest uid ever placed is %d", *p4.UID, maxUID)
 		}
-		// S1 received the lowest free slice and nothing below it was released
-		// since, so the purge is what makes it the lowest free one again.
-		if lowest != *p1.SubnetIndex || *p4.SubnetIndex != lowest {
+		// On a node with a studio domain a purged project's slice is held
+		// (the dashboard may still hold connections for its addresses): the
+		// next create is not given it. The suite's own purges hold slices the
+		// lowest-free reading cannot see, so that comparison is not made there.
+		var dash struct {
+			StudioDomain string `json:"studio_domain"`
+		}
+		out, _ = cli(t, "dashboard", "show")
+		json.Unmarshal([]byte(out), &dash)
+		if dash.StudioDomain != "" {
+			if *p4.SubnetIndex == *p1.SubnetIndex {
+				t.Errorf("on a node with a studio domain the next create got the purged project's slice %d", *p1.SubnetIndex)
+			}
+		} else if lowest != *p1.SubnetIndex || *p4.SubnetIndex != lowest {
+			// S1 received the lowest free slice and nothing below it was
+			// released since, so the purge is what makes it the lowest free one
+			// again.
 			t.Errorf("after the purge the lowest free slice is %d and the next create got %d; want the purged project's %d",
 				lowest, *p4.SubnetIndex, *p1.SubnetIndex)
 		}
@@ -1568,7 +1582,9 @@ func listPlacements(t testing.TB) []placementJSON {
 	return l.Projects
 }
 
-// lowestFreeSlice is the lowest subnet index no project holds.
+// lowestFreeSlice is the lowest subnet index no project holds and no purge
+// holds still (on a node with a studio domain a purged project's slice is
+// held for days): the slice the next create is given.
 func lowestFreeSlice(t testing.TB) int {
 	t.Helper()
 	held := map[int]bool{}
@@ -1576,6 +1592,17 @@ func lowestFreeSlice(t testing.TB) int {
 		if p.SubnetIndex != nil {
 			held[*p.SubnetIndex] = true
 		}
+	}
+	out, err := cpPsql("select subnet_index from slice_hold where free_after > now()")
+	if err != nil {
+		t.Fatalf("the held slices: %v", err)
+	}
+	for _, f := range strings.Fields(out) {
+		i, err := strconv.Atoi(f)
+		if err != nil {
+			t.Fatalf("a held slice %q", f)
+		}
+		held[i] = true
 	}
 	i := 0
 	for held[i] {

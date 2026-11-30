@@ -1692,6 +1692,7 @@ func TestNodeCheck_PlatformMembers_AcceptsTheFour_OnlyWithAStudioDomain(t *testi
 	}
 	node := func(t *testing.T, domain string) (*Agent, *fakeHost) {
 		a, f := goodNode(t)
+		noDashImages(f)
 		a.cfg.StudioDomain = domain
 		for _, m := range four(a) {
 			dashCtrOn(f, m.name, m.role, m.addr)
@@ -1713,6 +1714,7 @@ func TestNodeCheck_PlatformMembers_AcceptsTheFour_OnlyWithAStudioDomain(t *testi
 		t.Run(m.name, func(t *testing.T) {
 			// Alone, on a node with a studio domain: accepted.
 			a, f := goodNode(t)
+			noDashImages(f)
 			a.cfg.StudioDomain = "studio.test"
 			c := dashCtrOn(f, m.name, m.role, m.addr)
 			if r := rows(t, a)["platform-members"]; !r.OK {
@@ -2038,5 +2040,18 @@ func TestNodeCheck_ProjectAddresses(t *testing.T) {
 				t.Fatalf("row %+v (blocking %v), want a blocking failure naming %q", r, Blocking(r), c.fails)
 			}
 		})
+	}
+}
+
+// noDashImages answers an image inspect of the dashboard's images as the
+// runtime does when they are not in its store: the node check's container
+// rows then report it (without blocking), and nothing else changes.
+func noDashImages(f *fakeHost) {
+	f.onRun = func(args []string, _ []byte) (string, error, bool) {
+		if len(args) > 1 && args[0] == "image" && args[1] == "inspect" && args[len(args)-1] != "" &&
+			(args[len(args)-1] == dashcfg.StudioImage || strings.Contains(args[len(args)-1], "postgres-meta")) {
+			return "", errors.New("Error: No such image: " + args[len(args)-1]), true
+		}
+		return "", nil, false
 	}
 }

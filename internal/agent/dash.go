@@ -33,6 +33,11 @@ import (
 const (
 	rowDashConfig = "dashboard-config"
 	rowDashFiles  = "dashboard-files"
+	// rowDashFilesPresent reports what rowDashFiles leaves out: a file that is
+	// absent, unreadable or not in its form, a narrower mode, a copy that
+	// differs from its source, a data directory of another mode. Blocking
+	// exempts it.
+	rowDashFilesPresent = "dashboard-files-present"
 )
 
 // Where Studio sees its three mounts; dashcfg's fixed environment names the
@@ -128,8 +133,8 @@ func (a *Agent) EnsureDashboard(ctx context.Context) error {
 // CheckDashboard reports the dashboard's node side: nothing without a studio
 // domain; the row dashboard-config alone when dashcfg.For refuses the
 // configuration (its reason as the detail); else that row, dashboard-files
-// (every key and copy in its form, mode and owner; the data directory) and one
-// row per container.
+// and dashboard-files-present (checkDashFiles: what exposes a key, and what
+// is absent or not in its form) and one row per container.
 func (a *Agent) CheckDashboard(ctx context.Context) []nodecfg.CheckResult {
 	ad, ok, err := a.dashAddrs()
 	if !ok && err == nil {
@@ -147,7 +152,9 @@ func (a *Agent) CheckDashboard(ctx context.Context) []nodecfg.CheckResult {
 	if err != nil {
 		return rows
 	}
-	add(rowDashFiles, a.checkDashFiles())
+	exposed, missing := a.checkDashFiles()
+	add(rowDashFiles, exposed)
+	add(rowDashFilesPresent, missing)
 	for _, c := range dashContainers(ad) {
 		if err := dashRestarting(ctx, c.name); err != nil {
 			add(c.name, err)
@@ -196,6 +203,29 @@ func (a *Agent) RemoveDashboard(ctx context.Context) error {
 		errs = append(errs, err)
 	}
 	return errors.Join(errs...)
+}
+
+// RemoveDashboardData removes <data directory>/<ref> whole — the project's
+// snippets, audit log and Studio's cache — at a purge, on any node. The data
+// directory is writable by Studio's uid: it must be a directory, not a link,
+// and nothing under it is followed (os.RemoveAll removes a link, never its
+// target). An invalid ref is refused; an absent data directory or project
+// directory is nil.
+func (a *Agent) RemoveDashboardData(ctx context.Context, ref string) error {
+	if err := checkRef(ref); err != nil {
+		return err
+	}
+	dir := dashcfg.PathsFor(a.p).DataDir()
+	fi, err := os.Lstat(dir)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return nil
+	case err != nil:
+		return err
+	case !fi.IsDir():
+		return fmt.Errorf("agent: %s is not a directory", dir)
+	}
+	return os.RemoveAll(filepath.Join(dir, ref))
 }
 
 // restartFormat reads a container's id, whether Docker is restarting it, how
@@ -416,25 +446,33 @@ func readDashKeys(dir string) (dashKeys, error) {
 		}
 		*f.dst = b
 	}
+	if err := k.check(dir); err != nil {
+		return dashKeys{}, err
+	}
+	return k, nil
+}
+
+// check holds the keys read from dir to their forms.
+func (k dashKeys) check(dir string) error {
 	bad := func(name string) error { return fmt.Errorf("agent: %s is not in its form", filepath.Join(dir, name)) }
 	priv, err := dashtok.ParsePrivate(k.priv)
 	if err != nil {
-		return dashKeys{}, bad(keyAssert)
+		return bad(keyAssert)
 	}
 	pub, err := dashtok.ParsePublic(k.pub)
 	if err != nil {
-		return dashKeys{}, bad(keyAssertPub)
+		return bad(keyAssertPub)
 	}
 	if !bytes.Equal(pub, priv[32:]) {
-		return dashKeys{}, fmt.Errorf("agent: %s is not the public half of %s", filepath.Join(dir, keyAssertPub), keyAssert)
+		return fmt.Errorf("agent: %s is not the public half of %s", filepath.Join(dir, keyAssertPub), keyAssert)
 	}
 	if _, err := dashtok.ParsePublic(k.cache); err != nil {
-		return dashKeys{}, bad(keyCache)
+		return bad(keyCache)
 	}
 	if n := base64.RawURLEncoding.EncodedLen(cryptoKeyBytes); len(k.crypto) != n || !base64URLChars(k.crypto) {
-		return dashKeys{}, fmt.Errorf("agent: %s does not hold %d base64url characters and nothing else", filepath.Join(dir, keyCrypto), n)
+		return fmt.Errorf("agent: %s does not hold %d base64url characters and nothing else", filepath.Join(dir, keyCrypto), n)
 	}
-	return k, nil
+	return nil
 }
 
 func base64URLChars(b []byte) bool {
@@ -495,6 +533,13 @@ func (a *Agent) dashFiles() ([]dashFile, error) {
 	if err != nil {
 		return nil, fmt.Errorf("agent: the studio key: %w", err)
 	}
+	return a.dashFilesFrom(k, cert, key), nil
+}
+
+// dashFilesFrom is dashFiles from the keys and the studio pair given; a
+// source not given leaves its copies' data nil.
+func (a *Agent) dashFilesFrom(k dashKeys, cert, key []byte) []dashFile {
+	d := dashcfg.PathsFor(a.p)
 	root, rootG, st, gw := os.Geteuid(), os.Getegid(), dashcfg.StudioUID, gatewayUID
 	return []dashFile{
 		{d.StudioKeys(), keyAssertPub, k.pub, 0o444, root, rootG},
@@ -505,35 +550,100 @@ func (a *Agent) dashFiles() ([]dashFile, error) {
 		{d.GatewayDash(), "domain", []byte(a.cfg.StudioDomain + "\n"), 0o444, root, rootG},
 		{d.GatewayStudioTLS(), "key.pem", key, 0o400, gw, gw},
 		{d.GatewayStudioTLS(), "cert.pem", cert, 0o444, root, rootG},
-	}, nil
+	}
 }
 
-// checkDashFiles: every file of dashFiles in place, KeyDir root 0700, the data
-// directory Studio's 0700.
-func (a *Agent) checkDashFiles() error {
+// checkDashFiles judges KeyDir, its keys, every copy of dashFiles and the
+// data directory, and returns two findings apart. exposed: a directory or a
+// file of another type (a link included), owner, or a mode wider than its
+// rule. missing: what is absent or cannot be read, a key not in its form, a
+// mode narrower than its rule, and a copy whose bytes differ from its source
+// — the gateway and Studio fail closed without these, and the next
+// EnsureDashboardFiles writes the copies again. The data directory is
+// Studio's own: another type or owner is exposed, another mode is missing —
+// its owner can set any mode, so a mode that stopped the node would let
+// Studio stop every tenant, and EnsureDashboard sets it again in every round.
+// One that does not exist yet is neither: EnsureDashboard makes it.
+func (a *Agent) checkDashFiles() (exposed, missing error) {
 	d := dashcfg.PathsFor(a.p)
-	for _, dir := range []struct {
-		path     string
-		mode     os.FileMode
-		uid, gid int
-	}{{d.KeyDir(), 0o700, os.Geteuid(), os.Getegid()}, {d.DataDir(), 0o700, dashcfg.StudioUID, dashcfg.StudioUID}} {
-		fi, err := os.Lstat(dir.path)
+	var exp, miss []error
+	judge := func(path string, dir bool, mode os.FileMode, uid, gid int) bool {
+		fi, err := os.Lstat(path)
 		if err != nil {
-			return err
+			miss = append(miss, err)
+			return false
 		}
-		if uid, gid := fileOwner(dir.path, fi); !fi.IsDir() || fi.Mode().Perm() != dir.mode || uid != dir.uid || gid != dir.gid {
-			return fmt.Errorf("%s: not a directory of mode %04o owned by %d:%d", dir.path, dir.mode, dir.uid, dir.gid)
+		fuid, fgid := fileOwner(path, fi)
+		switch {
+		case dir && !fi.IsDir(), !dir && !fi.Mode().IsRegular():
+			exp = append(exp, fmt.Errorf("%s: not a %s", path, map[bool]string{true: "directory", false: "regular file"}[dir]))
+		case fuid != uid || fgid != gid:
+			exp = append(exp, fmt.Errorf("%s: owned by %d:%d, want %d:%d", path, fuid, fgid, uid, gid))
+		case fi.Mode().Perm()&^mode != 0:
+			exp = append(exp, fmt.Errorf("%s: mode %04o is wider than %04o", path, fi.Mode().Perm(), mode))
+		case fi.Mode().Perm() != mode:
+			miss = append(miss, fmt.Errorf("%s: mode %04o is narrower than %04o", path, fi.Mode().Perm(), mode))
+		default:
+			return true
+		}
+		return false
+	}
+	root, rootG := os.Geteuid(), os.Getegid()
+	var k dashKeys
+	keysOK := judge(d.KeyDir(), true, 0o700, root, rootG)
+	if keysOK {
+		for _, f := range []struct {
+			name string
+			dst  *[]byte
+		}{{keyAssert, &k.priv}, {keyAssertPub, &k.pub}, {keyCache, &k.cache}, {keyCrypto, &k.crypto}} {
+			p := filepath.Join(d.KeyDir(), f.name)
+			if !judge(p, false, 0o600, root, rootG) {
+				keysOK = false
+				continue
+			}
+			b, err := readRegularFile(p)
+			if err != nil {
+				miss = append(miss, err)
+				keysOK = false
+			}
+			*f.dst = b
 		}
 	}
-	files, err := a.dashFiles()
-	if err != nil {
-		return err
+	if keysOK {
+		if err := k.check(d.KeyDir()); err != nil {
+			miss = append(miss, err)
+			keysOK = false
+		}
 	}
-	var errs []error
-	for _, f := range files {
-		errs = append(errs, f.inPlace())
+	if !keysOK {
+		k = dashKeys{} // the copies are then judged by type, owner and mode alone
 	}
-	return errors.Join(errs...)
+	cert, cerr := readRegularFile(filepath.Join(d.StudioTLS(), "cert.pem"))
+	key, kerr := readRegularFile(filepath.Join(d.StudioTLS(), "key.pem"))
+	if err := errors.Join(cerr, kerr); err != nil {
+		miss = append(miss, fmt.Errorf("agent: the studio pair: %w", err))
+		cert, key = nil, nil
+	}
+	for _, f := range a.dashFilesFrom(k, cert, key) {
+		p := filepath.Join(f.dir, f.name)
+		if judge(p, false, f.mode, f.uid, f.gid) && f.data != nil {
+			if b, err := readRegularFile(p); err != nil {
+				miss = append(miss, err)
+			} else if !bytes.Equal(b, f.data) {
+				miss = append(miss, fmt.Errorf("%s differs from its source", p))
+			}
+		}
+	}
+	if fi, err := os.Lstat(d.DataDir()); err == nil {
+		if uid, gid := fileOwner(d.DataDir(), fi); !fi.IsDir() || uid != dashcfg.StudioUID || gid != dashcfg.StudioUID {
+			exp = append(exp, fmt.Errorf("%s: not a directory owned by %d:%d", d.DataDir(), dashcfg.StudioUID, dashcfg.StudioUID))
+		} else if m := fi.Mode().Perm(); m != 0o700 {
+			miss = append(miss, fmt.Errorf("%s: mode %04o, not 0700", d.DataDir(), m))
+		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		miss = append(miss, err)
+	}
+	return errors.Join(exp...), errors.Join(miss...)
 }
 
 // readRegularFile reads path, never through a link, refusing anything but a

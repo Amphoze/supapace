@@ -118,7 +118,7 @@ func TestPins_OrderAndValues(t *testing.T) {
 	want := func(mc string) []string {
 		return []string{"-c", "archive_mode=on", "-c", "archive_command=" + ArchiveCommand,
 			"-c", "restore_command=" + RestoreCommand, "-c", "max_connections=" + mc,
-			"-c", "superuser_reserved_connections=3", "-c", "reserved_connections=2"}
+			"-c", "superuser_reserved_connections=3", "-c", "reserved_connections=2", "-c", "lc_messages=C"}
 	}
 	for _, c := range []struct {
 		gucs map[string]string
@@ -359,7 +359,7 @@ func TestPinnedNames(t *testing.T) {
 		t.Fatal(err)
 	}
 	l2 := append(slices.Clone(l1), settingNames(flags(t, pins))...)
-	if got := PinnedNames(2); !slices.Equal(got, l2) || len(got) != 8 {
+	if got := PinnedNames(2); !slices.Equal(got, l2) || len(got) != 9 {
 		t.Fatalf("layout 2: %q, want %q", got, l2)
 	}
 	for _, l := range []int{0, 3, -1} {
@@ -585,5 +585,25 @@ func TestRecoveryPins_TimeAndPositionTargetsBothStart(t *testing.T) {
 		if !until(t, name, 2*time.Minute, func() bool { return strings.Contains(logs(name), refused) }) {
 			t.Errorf("%+v: control, chosen target first, not refused:\n%s", tc.target, logs(name))
 		}
+	}
+}
+
+// TestPins_MessageLanguageIsC: the server's messages are pinned to the C
+// locale on the command line, after the other pins, so that a refused login
+// reads the same whatever the image or a configuration file sets; the name is
+// one of the layout's command-line settings, which the cluster's assertion
+// holds to the command line.
+func TestPins_MessageLanguageIsC(t *testing.T) {
+	for _, g := range []map[string]string{nil, {"max_connections": "200", "work_mem": "8MB"}} {
+		got, err := Pins(g)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n := len(got); n < 2 || got[n-2] != "-c" || got[n-1] != "lc_messages=C" {
+			t.Errorf("%v: %q, want lc_messages=C last", g, got)
+		}
+	}
+	if !slices.Contains(PinnedNames(2), "lc_messages") || slices.Contains(PinnedNames(1), "lc_messages") {
+		t.Errorf("pinned names: layout 1 %q, layout 2 %q", PinnedNames(1), PinnedNames(2))
 	}
 }

@@ -1014,7 +1014,7 @@ func TestPgMeta_KeyCopyCheckedBeforeCreate(t *testing.T) {
 		if _, _, _, err := x.a.dashConfig(ctx, x.ad, dashcfg.PgMeta0Name); err == nil {
 			t.Errorf("%s: postgres-meta rendered", name)
 		}
-		if err := x.a.checkDashFiles(); err == nil {
+		if err := errors.Join(x.a.checkDashFiles()); err == nil {
 			t.Errorf("%s: the files row passed", name)
 		}
 		x.f.resetLog()
@@ -1026,7 +1026,7 @@ func TestPgMeta_KeyCopyCheckedBeforeCreate(t *testing.T) {
 		if w < 0 || (c >= 0 && c < w) {
 			t.Errorf("%s: the copy is not written back before a create (%d, %d)", name, w, c)
 		}
-		if err := x.a.checkDashFiles(); err != nil {
+		if err := errors.Join(x.a.checkDashFiles()); err != nil {
 			t.Errorf("%s: after the repair: %v", name, err)
 		}
 	}
@@ -1265,8 +1265,9 @@ func TestCheckDashboard_Rows(t *testing.T) {
 		return
 	}
 	n, bad := names(x.a.CheckDashboard(ctx))
-	want := []string{rowDashConfig, rowDashFiles, dashcfg.StudioName, dashcfg.PgMeta0Name, dashcfg.PgMeta1Name}
-	if !slices.Equal(n, want) || !slices.Equal(bad, want[1:]) {
+	want := []string{rowDashConfig, rowDashFiles, rowDashFilesPresent, dashcfg.StudioName, dashcfg.PgMeta0Name, dashcfg.PgMeta1Name}
+	// Nothing made yet: absent, not exposed.
+	if !slices.Equal(n, want) || !slices.Equal(bad, want[2:]) {
 		t.Errorf("before the ensure: rows %q failing %q", n, bad)
 	}
 	if err := x.a.EnsureDashboard(ctx); err != nil {
@@ -1281,7 +1282,7 @@ func TestCheckDashboard_Rows(t *testing.T) {
 	}
 	x.f.ctrs[dashcfg.PgMeta1Name].Running = true
 	rewrite(t, filepath.Join(x.d.StudioKeys(), keyCache), []byte("other\n"))
-	if _, bad = names(x.a.CheckDashboard(ctx)); !slices.Equal(bad, []string{rowDashFiles, dashcfg.StudioName}) {
+	if _, bad = names(x.a.CheckDashboard(ctx)); !slices.Equal(bad, []string{rowDashFilesPresent, dashcfg.StudioName}) {
 		t.Errorf("a changed copy: failing %q", bad)
 	}
 	if err := x.a.EnsureDashboard(ctx); err != nil {
@@ -1291,7 +1292,7 @@ func TestCheckDashboard_Rows(t *testing.T) {
 		t.Errorf("repaired: failing %q", bad)
 	}
 	os.Chmod(x.d.DataDir(), 0o755)
-	if _, bad = names(x.a.CheckDashboard(ctx)); !slices.Equal(bad, []string{rowDashFiles}) {
+	if _, bad = names(x.a.CheckDashboard(ctx)); !slices.Equal(bad, []string{rowDashFilesPresent}) {
 		t.Errorf("a data directory of another mode: failing %q", bad)
 	}
 	os.Chmod(x.d.DataDir(), 0o700)
@@ -1300,6 +1301,241 @@ func TestCheckDashboard_Rows(t *testing.T) {
 	x.mu.Unlock()
 	if _, bad = names(x.a.CheckDashboard(ctx)); !slices.Equal(bad, []string{rowDashFiles}) {
 		t.Errorf("a data directory of another owner: failing %q", bad)
+	}
+	x.mu.Lock()
+	delete(x.owners, x.d.DataDir())
+	x.mu.Unlock()
+	// A data directory not made yet is no finding of either row: the ensure
+	// makes it after the quota.
+	if err := os.Remove(x.d.DataDir()); err != nil {
+		t.Fatal(err)
+	}
+	if _, bad = names(x.a.CheckDashboard(ctx)); len(bad) != 0 {
+		t.Errorf("no data directory yet: failing %q", bad)
+	}
+}
+
+// TestCheckDashboard_FilesRows_ExposureBlocksAbsenceDoesNot: what exposes a
+// key — a copy at a wider mode, another owner, a link in its place, the key
+// directory open to others — fails dashboard-files, which blocks; what is
+// absent or unusable — the studio pair, the key directory, a key, a key not
+// in its form, a narrower mode, a copy whose bytes differ from its source —
+// fails dashboard-files-present, which does not; nor does a data directory
+// of another mode, wider or narrower: its owner, Studio, can set any, and
+// must not be able to stop the node with one. Each case is repaired before the next, and the repaired
+// node passes both rows.
+func TestCheckDashboard_FilesRows_ExposureBlocksAbsenceDoesNot(t *testing.T) {
+	x := newDashFix(t, "studio.test")
+	ctx := context.Background()
+	if err := x.a.EnsureDashboard(ctx); err != nil {
+		t.Fatal(err)
+	}
+	rowsOf := func() (files, present nodecfg.CheckResult) {
+		for _, r := range x.a.CheckDashboard(ctx) {
+			switch r.Name {
+			case rowDashFiles:
+				files = r
+			case rowDashFilesPresent:
+				present = r
+			}
+		}
+		return
+	}
+	if f, p := rowsOf(); !f.OK || !p.OK || f.Name == "" || p.Name == "" {
+		t.Fatalf("control: %+v %+v", f, p)
+	}
+	kd, copyPath := x.d.KeyDir(), filepath.Join(x.d.StudioKeys(), keyCrypto)
+	keep := map[string][]byte{}
+	for _, p := range []string{filepath.Join(kd, keyCrypto), filepath.Join(kd, keyAssertPub), filepath.Join(x.d.StudioTLS(), "cert.pem")} {
+		b, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		keep[p] = b
+	}
+	restore := func(p string, mode os.FileMode) {
+		os.Remove(p)
+		if err := os.WriteFile(p, keep[p], mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, c := range []struct {
+		name    string
+		exposed bool
+		spoil   func()
+		undo    func()
+	}{
+		{"a copy at a wider mode", true, func() { os.Chmod(copyPath, 0o444) }, func() { os.Chmod(copyPath, 0o400) }},
+		{"a copy of another owner", true,
+			func() { x.mu.Lock(); x.owners[copyPath] = [2]int{dashcfg.PgMetaUID, dashcfg.PgMetaUID}; x.mu.Unlock() },
+			func() { x.mu.Lock(); x.owners[copyPath] = [2]int{dashcfg.StudioUID, dashcfg.StudioUID}; x.mu.Unlock() }},
+		{"a link in a copy's place", true, func() {
+			b, _ := os.ReadFile(copyPath)
+			elsewhere := filepath.Join(t.TempDir(), "k")
+			os.WriteFile(elsewhere, b, 0o400)
+			os.Remove(copyPath)
+			os.Symlink(elsewhere, copyPath)
+		}, func() {
+			os.Remove(copyPath)
+			os.WriteFile(copyPath, keep[filepath.Join(kd, keyCrypto)], 0o400)
+		}},
+		{"a key directory open to others", true, func() { os.Chmod(kd, 0o755) }, func() { os.Chmod(kd, 0o700) }},
+		{"a key of KeyDir at a wider mode", true, func() { os.Chmod(filepath.Join(kd, keyCrypto), 0o640) },
+			func() { os.Chmod(filepath.Join(kd, keyCrypto), 0o600) }},
+		{"a data directory at a narrower mode", false, func() { os.Chmod(x.d.DataDir(), 0o500) }, func() { os.Chmod(x.d.DataDir(), 0o700) }},
+		{"a data directory at a wider mode", false, func() { os.Chmod(x.d.DataDir(), 0o777) }, func() { os.Chmod(x.d.DataDir(), 0o700) }},
+		{"a file in the data directory's place", true, func() { os.Rename(x.d.DataDir(), x.d.DataDir()+".away"); os.WriteFile(x.d.DataDir(), nil, 0o700) },
+			func() { os.Remove(x.d.DataDir()); os.Rename(x.d.DataDir()+".away", x.d.DataDir()) }},
+		{"the studio pair absent", false, func() { os.Remove(filepath.Join(x.d.StudioTLS(), "cert.pem")) },
+			func() { restore(filepath.Join(x.d.StudioTLS(), "cert.pem"), 0o600) }},
+		{"the key directory absent", false, func() { os.Rename(kd, kd+".away") }, func() { os.Rename(kd+".away", kd) }},
+		{"a key absent", false, func() { os.Remove(filepath.Join(kd, keyCrypto)) }, func() { restore(filepath.Join(kd, keyCrypto), 0o600) }},
+		{"a key not in its form", false, func() { rewrite(t, filepath.Join(kd, keyAssertPub), []byte("not a key\n")) },
+			func() { rewrite(t, filepath.Join(kd, keyAssertPub), keep[filepath.Join(kd, keyAssertPub)]) }},
+		{"a copy at a narrower mode", false, func() { os.Chmod(copyPath, 0o000) }, func() { os.Chmod(copyPath, 0o400) }},
+		{"a copy that differs from its source", false, func() { rewrite(t, copyPath, []byte(strings.Repeat("c", 64))) },
+			func() { rewrite(t, copyPath, keep[filepath.Join(kd, keyCrypto)]) }},
+	} {
+		c.spoil()
+		f, p := rowsOf()
+		bad, good := f, p
+		if !c.exposed {
+			bad, good = p, f
+		}
+		if bad.OK || Blocking(bad) != c.exposed || !good.OK {
+			t.Errorf("%s: files %+v (blocking %v), present %+v (blocking %v)", c.name, f, Blocking(f), p, Blocking(p))
+		}
+		c.undo()
+		if f, p := rowsOf(); !f.OK || !p.OK {
+			t.Fatalf("%s undone: %+v %+v", c.name, f, p)
+		}
+	}
+}
+
+// TestNodeCheck_DashboardRows_OnlyTheFilesRowBlocks: the node check appends
+// the dashboard's rows on a node with a studio domain. At a first start of a
+// configured node nothing of the dashboard exists, and nothing blocks; a
+// refused configuration gives dashboard-config alone, reported, blocking
+// nothing; an exposure fails dashboard-files, which blocks. Without a studio
+// domain there is no dashboard row.
+func TestNodeCheck_DashboardRows_OnlyTheFilesRowBlocks(t *testing.T) {
+	a, _ := goodNode(t)
+	dashRows := []string{rowDashConfig, rowDashFiles, rowDashFilesPresent, dashcfg.StudioName, dashcfg.PgMeta0Name, dashcfg.PgMeta1Name}
+	for _, n := range dashRows {
+		if _, ok := rows(t, a)[n]; ok {
+			t.Fatalf("a node without a studio domain has the row %s", n)
+		}
+	}
+	a.cfg.StudioDomain = "studio.test"
+	all := rows(t, a)
+	for _, n := range dashRows {
+		r, ok := all[n]
+		if !ok || Blocking(r) {
+			t.Errorf("a first start: row %s %+v (present %v) blocks", n, r, ok)
+		}
+	}
+	for _, n := range []string{rowDashFilesPresent, dashcfg.StudioName} {
+		if all[n].OK {
+			t.Errorf("a first start: %s passes with nothing made", n)
+		}
+	}
+	if err := os.MkdirAll(dashcfg.PathsFor(a.p).KeyDir(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	os.Chmod(dashcfg.PathsFor(a.p).KeyDir(), 0o755)
+	if r := rows(t, a)[rowDashFiles]; r.OK || !Blocking(r) {
+		t.Errorf("a key directory open to others: %+v (blocking %v)", r, Blocking(r))
+	}
+	ad, err := dashcfg.For(a.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.cfg.GatewayIP = ad.Pgcap.String() // a configuration dashcfg.For refuses
+	all = rows(t, a)
+	if r, ok := all[rowDashConfig]; !ok || r.OK || Blocking(r) {
+		t.Errorf("a refused configuration: dashboard-config %+v (present %v, blocking %v)", r, ok, Blocking(r))
+	}
+	for _, n := range dashRows[1:] {
+		if _, ok := all[n]; ok {
+			t.Errorf("a refused configuration has the row %s", n)
+		}
+	}
+}
+
+// TestPurge_RemovesTheProjectsDataDirectory: a project's purge removes <data directory>/<ref>
+// whole and nothing else: a link under it, and a link in its own place, is
+// removed, not followed; another project's directory stays; an invalid ref, and a data directory that is a
+// link, are refused; nothing there is nil.
+func TestPurge_RemovesTheProjectsDataDirectory(t *testing.T) {
+	x := newDashFix(t, "studio.test")
+	ctx := context.Background()
+	data := x.d.DataDir()
+	refA, refB := strings.Repeat("a", 20), strings.Repeat("b", 20)
+	outside := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outside, "keep"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range []string{filepath.Join(data, refA, "snippets"), filepath.Join(data, refB, "snippets")} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		os.WriteFile(filepath.Join(d, "s.json"), []byte("{}"), 0o600)
+	}
+	if err := os.Symlink(outside, filepath.Join(data, refA, "link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := x.a.RemoveDashboardData(ctx, refA); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(filepath.Join(data, refA)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the project's directory is still there: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(outside, "keep")); err != nil {
+		t.Errorf("the link's target was removed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(data, refB, "snippets", "s.json")); err != nil {
+		t.Errorf("another project's directory was touched: %v", err)
+	}
+	if err := x.a.RemoveDashboardData(ctx, refA); err != nil {
+		t.Errorf("again: %v", err)
+	}
+	for _, bad := range []string{"", "..", refB + "/../" + refB, "UPPERCASEUPPERCASEAB"} {
+		if err := x.a.RemoveDashboardData(ctx, bad); err == nil {
+			t.Errorf("ref %q accepted", bad)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(data, refB)); err != nil {
+		t.Errorf("a refused ref removed something: %v", err)
+	}
+	// The project's own directory a link — Studio's uid can put one there: the
+	// link goes, what it names stays.
+	refC := strings.Repeat("c", 20)
+	if err := os.Symlink(outside, filepath.Join(data, refC)); err != nil {
+		t.Fatal(err)
+	}
+	if err := x.a.RemoveDashboardData(ctx, refC); err != nil {
+		t.Errorf("a project directory that is a link: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(data, refC)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the link in the project directory's place is still there: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(outside, "keep")); err != nil {
+		t.Errorf("removed through the project directory's link: %v", err)
+	}
+	os.RemoveAll(data)
+	if err := os.Symlink(outside, data); err != nil {
+		t.Fatal(err)
+	}
+	os.MkdirAll(filepath.Join(outside, refB), 0o700)
+	if err := x.a.RemoveDashboardData(ctx, refB); err == nil {
+		t.Error("a data directory that is a link was followed")
+	}
+	if _, err := os.Stat(filepath.Join(outside, refB)); err != nil {
+		t.Errorf("removed through the link: %v", err)
+	}
+	os.Remove(data)
+	if err := x.a.RemoveDashboardData(ctx, refB); err != nil {
+		t.Errorf("no data directory: %v", err)
 	}
 }
 
@@ -1505,7 +1741,7 @@ func TestDashFiles_OwnerAndPairChecked(t *testing.T) {
 	if err := f.inPlace(); err == nil || !strings.Contains(err.Error(), "owned by") {
 		t.Errorf("inPlace: %v", err)
 	}
-	if err := x.a.checkDashFiles(); err == nil {
+	if err := errors.Join(x.a.checkDashFiles()); err == nil {
 		t.Error("check: a copy at another owner passed")
 	}
 	x.f.resetLog()

@@ -32,7 +32,8 @@ func (x *job) stopLeftovers(ctx context.Context) error {
 // while a job container of the project exists), then the project tree and
 // the repository directories removed at the owners' uids — at every layout:
 // a switch rolled back to layout 1 leaves its directories behind — and the
-// off-site objects recorded as owed a purge.
+// off-site objects recorded as owed a purge; then its dashboard data
+// (purgeDashData).
 func (x *job) purgeTrees(ctx context.Context) error {
 	if err := x.cancelSubject(ctx); err != nil {
 		return err
@@ -40,7 +41,10 @@ func (x *job) purgeTrees(ctx context.Context) error {
 	if err := x.purgeDir(ctx); err != nil {
 		return err
 	}
-	return x.purgeRepo(ctx)
+	if err := x.purgeRepo(ctx); err != nil {
+		return err
+	}
+	return x.purgeDashData(ctx)
 }
 
 // purgeDir (P4 and abort C6): the project tree removed at the project's uid;

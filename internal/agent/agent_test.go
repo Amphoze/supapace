@@ -2305,6 +2305,16 @@ func TestNodeCheck_PlatformServiceRows(t *testing.T) {
 	if !Blocking(nodecfg.CheckResult{Name: "kek"}) || Blocking(nodecfg.CheckResult{Name: "kek", OK: true}) {
 		t.Fatal("Blocking does not follow the other rows")
 	}
+	// The dashboard's reported rows fail without blocking; its files row, an
+	// exposure, blocks.
+	for _, n := range []string{"sp-studio", "sp-pgmeta-0", "sp-pgmeta-1", "dashboard-config", "dashboard-files-present"} {
+		if Blocking(nodecfg.CheckResult{Name: n, Detail: "failing"}) {
+			t.Errorf("Blocking: %s must not block", n)
+		}
+	}
+	if !Blocking(nodecfg.CheckResult{Name: "dashboard-files", Detail: "an exposure"}) {
+		t.Error("Blocking: dashboard-files must block")
+	}
 	f.ctrs["sp-gateway"].Nets["platform"] = "10.212.0.9"
 	if r := rows(t, a)["gateway"]; r.OK {
 		t.Fatal("gateway at another platform address passes")

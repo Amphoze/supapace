@@ -1733,7 +1733,7 @@ func TestRecover_ReportLines(t *testing.T) {
 	}
 	want := []string{
 		"supapaced recover: recovered point: set " + recSet + ", reached segment " + segName(1, 9) + ", new epoch 5",
-		"supapaced recover: memberships, session revocations and service keys are as of the recovered point",
+		"supapaced recover: dashboard: memberships, session revocations and service keys are as of the recovered point (set " + recSet + ", reached segment " + segName(1, 9) + "); a member removed or a key rotated after it is in force again: review 'supapace member list' for each project and rotate where needed",
 		"supapaced recover: project bbbbbbbbbbbbbbbbbbbb: its create was undone; the off-site purge will destroy what is under bbbbbbbbbbbbbbbbbbbb/ below the projects bucket's prefix",
 		"supapaced recover: project cccccccccccccccccccc: its create was undone; the off-site purge will destroy what is under cccccccccccccccccccc/ below the projects bucket's prefix",
 	}
@@ -1748,7 +1748,7 @@ func TestRecover_ReportLines(t *testing.T) {
 	// No undone create: no such line, and nothing else said of the projects.
 	r2 := newRecNode(t)
 	r2.db.projects = []store.Project{layout2("aaaaaaaaaaaaaaaaaaaa", "active")}
-	if out := r2.mustRecover(); strings.Contains(out, "project ") || strings.Contains(out, "aaaaaaaaaaaaaaaaaaaa") {
+	if out := r2.mustRecover(); strings.Contains(out, "recover: project ") || strings.Contains(out, "aaaaaaaaaaaaaaaaaaaa") {
 		t.Fatalf("report:\n%s", out)
 	}
 	// The control-plane bucket's prefix is not where a project's objects lie:
@@ -2035,5 +2035,32 @@ func TestRecover_ASignalStillRemovesTheJobContainers(t *testing.T) {
 	// The first removal is the preparation's, before the signal; the last is the clean-up's.
 	if n := len(ag.errs); n != 2 || ag.errs[0] != nil || ag.errs[1] != nil {
 		t.Fatalf("the job containers were removed with contexts %v, want two live ones", ag.errs)
+	}
+}
+
+// TestRecoverReport_DashboardLine: the report says once that the dashboard's
+// memberships, revocations and service keys are those of the recovered
+// point — named by the set and the segment replay reached, which is all the
+// run knows of that point — that what was removed or rotated after it is in
+// force again, and what to review. No rotation is pending: there is no such
+// state, and the line says none.
+func TestRecoverReport_DashboardLine(t *testing.T) {
+	r := newRecNode(t)
+	r.db.projects = []store.Project{layout2("aaaaaaaaaaaaaaaaaaaa", "active")}
+	out := r.mustRecover()
+	want := "supapaced recover: dashboard: memberships, session revocations and service keys are as of the recovered point" +
+		" (set " + recSet + ", reached segment " + segName(1, 9) + "); a member removed or a key rotated after it is in force" +
+		" again: review 'supapace member list' for each project and rotate where needed"
+	n := 0
+	for _, l := range strings.Split(out, "\n") {
+		if strings.Contains(l, "memberships") {
+			n++
+			if l != want {
+				t.Errorf("the line:\n %q\nwant\n %q", l, want)
+			}
+		}
+	}
+	if n != 1 || strings.Contains(strings.ToLower(out), "pending") {
+		t.Fatalf("%d lines on memberships, or a pending state named:\n%s", n, out)
 	}
 }

@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/Amphoze/supapace/internal/agent"
+	"github.com/Amphoze/supapace/internal/dashcfg"
 	"github.com/Amphoze/supapace/internal/pgsock"
 	"github.com/Amphoze/supapace/internal/store"
 )
@@ -72,7 +73,18 @@ func (d *daemon) boot(ctx context.Context) (nftOK, ok bool) {
 			slog.Error("boot: removing the dashboard's containers", "err", clean(err))
 		}
 	}
-	for _, r := range d.ag.NodeCheck(ctx) {
+	// The files the dashboard's rows judge, so that a first start does not
+	// read them all absent. It starts nothing; what it could not make is the
+	// rows' to report, and stops nobody.
+	da, dash := d.ag.(dashAgent)
+	if dash {
+		if err := da.EnsureDashboardFiles(ctx); err != nil {
+			slog.Error("boot: the dashboard's files", "err", clean(err))
+		}
+	}
+	// The node check read whole before anything is stopped; a finding of the
+	// wire proxy's own removes it and reads again (readNodeCheck).
+	for _, r := range d.readNodeCheck(ctx, "boot") {
 		if agent.Blocking(r) {
 			contain("node check "+r.Name, errors.New(r.Detail))
 		}
@@ -291,6 +303,7 @@ func (d *daemon) ensureLoop(ctx context.Context) {
 // starts run on. An honoured drift hold (see hold) pauses the project
 // repairs, not the platform ensures or the pending adoptions.
 func (d *daemon) ensureActive(ctx context.Context) {
+	d.converge(ctx) // starts nothing: also while the node is not contained
 	if d.ag.ContainmentFailed() {
 		return // the gate would refuse every start; the drift timer signals when it clears
 	}
@@ -353,6 +366,12 @@ func (d *daemon) ensureActive(ctx context.Context) {
 		}()
 	}
 	wg.Wait()
+	// The read-only clean-up opens sessions to clusters: after the
+	// containment check and the projects. A round that returned early skips
+	// it; its records wait for the next.
+	if err := d.cleanupConverger(ctx, false); err != nil {
+		slog.Error("converge: the read-only clean-up; repeated at the next round", "err", clean(err))
+	}
 }
 
 // runningNames lists the containers carrying label (a key, or key=value):
@@ -380,20 +399,38 @@ const (
 func clusterOf(ref string) string   { return "pg-" + ref }
 func postgrestOf(ref string) string { return "postgrest-" + ref }
 
-// ensurePlatform ensures the control-plane database and the gateway, each
-// within the budget; running is the round's listing (nil when it failed).
+// ensurePlatform ensures, each within the budget, the control-plane
+// database, the dashboard (its files, which the gateway reads, then Studio
+// and postgres-meta), the gateway, and the wire proxy with the live projects
+// — before any adoption of the round, so a stopped proxy is started and
+// attached before a project is served. The agent's methods decide whether
+// the node has a dashboard. running is the round's listing (nil when it
+// failed). No lock is held across these calls.
 func (d *daemon) ensurePlatform(ctx context.Context, running map[string]bool) {
-	for _, p := range []struct {
+	type ensure struct {
 		name   string
 		ensure func(context.Context) error
-	}{{cpContainer, d.ag.EnsureControlPlaneDB}, {gatewayContainer, d.ag.EnsureGateway}} {
+		// quiet: the agent decides whether the node has it, so an ensure
+		// that returned nil has not shown that anything was started.
+		quiet bool
+	}
+	list := []ensure{{name: cpContainer, ensure: d.ag.EnsureControlPlaneDB}}
+	da, dash := d.ag.(dashAgent)
+	if dash {
+		list = append(list, ensure{dashcfg.StudioName, da.EnsureDashboard, true})
+	}
+	list = append(list, ensure{name: gatewayContainer, ensure: d.ag.EnsureGateway})
+	if dash {
+		list = append(list, ensure{dashcfg.PgcapName, func(ctx context.Context) error { return da.EnsureProxy(ctx, d.live) }, true})
+	}
+	for _, p := range list {
 		pctx, cancel := context.WithTimeout(ctx, d.budget)
 		err := p.ensure(pctx)
 		cancel()
 		switch {
 		case err != nil:
 			slog.Warn("repair: ensure failed; retried at the next round", "container", p.name, "err", clean(err))
-		case running != nil && !running[p.name]:
+		case !p.quiet && running != nil && !running[p.name]:
 			slog.Info("repair: started", "container", p.name)
 		}
 	}

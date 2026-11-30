@@ -100,7 +100,9 @@ func (d *daemon) driftTick(ctx context.Context) {
 	if !d.ag.ContainmentFailed() {
 		return
 	}
-	for _, r := range d.ag.NodeCheck(ctx) {
+	// As at a start: a finding of the wire proxy's own removes it first; once
+	// it is gone nothing is removed again.
+	for _, r := range d.readNodeCheck(ctx, "drift") {
 		if agent.Blocking(r) {
 			slog.Warn("drift: node check still failing", "check", r.Name, "detail", clean(errors.New(r.Detail)))
 			d.stopTenants(ctx)

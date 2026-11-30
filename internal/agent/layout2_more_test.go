@@ -38,7 +38,7 @@ func TestClusterArgs_Layout2_ProjectSettingReachesOnlyThePin(t *testing.T) {
 			if len(at) != 1 {
 				t.Fatalf("%s set %d times on the command line: %q", name, len(at), cmd)
 			}
-			if i := at[0]; i < len(cmd)-12 || cmd[i-1] != "-c" {
+			if i := at[0]; i < len(cmd)-2*len(pinned) || cmd[i-1] != "-c" {
 				t.Fatalf("%s is not among the last flags: %q", name, cmd)
 			}
 		}

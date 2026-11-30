@@ -548,7 +548,7 @@ func TestAssertPins_Layout1ReportsExtraPins(t *testing.T) {
 	}
 	c.wantFindings(r, "source-file")
 	extra := slices.DeleteFunc(pgconf.PinnedNames(2), func(n string) bool { return slices.Contains(pgconf.PinnedNames(1), n) })
-	if len(r) != len(extra) || len(extra) != 6 {
+	if len(r) != len(extra) || len(extra) != 7 {
 		t.Fatalf("findings %+v for %v", r, extra)
 	}
 	for _, n := range extra {

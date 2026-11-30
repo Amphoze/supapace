@@ -1,0 +1,168 @@
+package saga
+
+// The dashboard's side of the operation worker: what the dashboard socket
+// reads of a project (the worker holds the key that opens its sealed
+// secrets), and the purge of a project's dashboard data.
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"syscall"
+
+	"github.com/Amphoze/supapace/internal/dashcfg"
+	"github.com/Amphoze/supapace/internal/dashfile"
+	"github.com/Amphoze/supapace/internal/dashsock"
+	"github.com/Amphoze/supapace/internal/jwtx"
+	"github.com/Amphoze/supapace/internal/store"
+)
+
+// DashProjects is what the dashboard socket reads of the projects.
+func (r *Runner) DashProjects() dashsock.Projects { return dashProjects{r} }
+
+type dashProjects struct{ r *Runner }
+
+// Facts: a project placed on this node in state active, restarting or
+// restoring; any other, and one the store does not know, is ErrNotHere.
+func (d dashProjects) Facts(ctx context.Context, ref string) (dashsock.Facts, error) {
+	p, err := d.r.st.GetProject(ctx, ref)
+	if errors.Is(err, store.ErrNotFound) {
+		return dashsock.Facts{}, dashsock.ErrNotHere
+	}
+	if err != nil {
+		return dashsock.Facts{}, err
+	}
+	switch {
+	case p.NodeID != d.r.cfg.NodeID, p.SubnetIndex == nil:
+		return dashsock.Facts{}, dashsock.ErrNotHere
+	case p.State != "active" && p.State != "restarting" && p.State != "restoring":
+		return dashsock.Facts{}, dashsock.ErrNotHere
+	}
+	return dashsock.Facts{Name: p.Name, State: p.State, Generation: p.Generation, SubnetIndex: *p.SubnetIndex}, nil
+}
+
+// Passwords: the postgres role's, and the read-only login's ("" while the
+// project has none: a project made before it gets it at a restart).
+func (d dashProjects) Passwords(ctx context.Context, ref string) (rw, ro string, err error) {
+	dek, err := d.r.dek(ctx, ref, false)
+	if err != nil {
+		return "", "", err
+	}
+	defer clear(dek)
+	b, err := d.r.secret(ctx, dek, ref, "pg.postgres.password")
+	if err != nil {
+		return "", "", err
+	}
+	rw = string(b)
+	clear(b)
+	b, err = d.r.secret(ctx, dek, ref, dashcfg.SecretROPassword)
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		return rw, "", nil
+	case err != nil:
+		return "", "", err
+	}
+	ro = string(b)
+	clear(b)
+	return rw, ro, nil
+}
+
+// Keys: the anon and service_role tokens and every stored public key of the
+// project, in the store's order.
+func (d dashProjects) Keys(ctx context.Context, ref string) (anon, service string, public []jwtx.Key, err error) {
+	dek, err := d.r.dek(ctx, ref, false)
+	if err != nil {
+		return "", "", nil, err
+	}
+	defer clear(dek)
+	for _, t := range []struct {
+		dst  *string
+		name string
+	}{{&anon, "token.anon"}, {&service, "token.service_role"}} {
+		b, err := d.r.secret(ctx, dek, ref, t.name)
+		if err != nil {
+			return "", "", nil, err
+		}
+		*t.dst = string(b)
+		clear(b)
+	}
+	rows, err := d.r.st.ListKeys(ctx, ref)
+	if err != nil {
+		return "", "", nil, err
+	}
+	for _, row := range rows {
+		k, err := keyFromRow(row)
+		if err != nil {
+			return "", "", nil, fmt.Errorf("stored key %s: %w", row.KID, err)
+		}
+		public = append(public, k)
+	}
+	return anon, service, public, nil
+}
+
+// purgeDashData (purge P4, after the trees): the project's dashboard data —
+// its snippets, its audit log and Studio's cache — removed by the agent, on
+// a node with a studio domain only after the dashboard file on disk no
+// longer lists the project, so that no member is still let in to a project
+// whose data is going. An agent without the method has no dashboard data.
+func (x *job) purgeDashData(ctx context.Context) error {
+	ag, ok := x.r.ag.(interface {
+		RemoveDashboardData(context.Context, string) error
+	})
+	if !ok {
+		return nil
+	}
+	if x.r.cfg.StudioDomain != "" {
+		listed, err := dashListed(dashcfg.PathsFor(x.r.p).DashboardFile(), x.op.Ref)
+		if err != nil {
+			return fmt.Errorf("the dashboard file: %w", err)
+		}
+		if listed {
+			// The daemon's next round writes the file without it: the step is
+			// taken again, its attempt given back, until then.
+			// ponytail: no bound; a daemon whose push keeps failing holds the
+			// purge here, visibly, until the file is written.
+			first := param(x.op.Params, "dash_wait") == ""
+			if first {
+				if err := x.r.patchParams(ctx, &x.op, "dash_wait", "listed"); err != nil {
+					return err
+				}
+			}
+			return &later{d: x.r.waitEvery, first: first}
+		}
+	}
+	return ag.RemoveDashboardData(ctx, x.op.Ref)
+}
+
+// dashListed reports whether the dashboard file at path lists ref. No file
+// lists nothing; anything else that is not a file the reader accepts is an
+// error: the gateway may still hold an earlier one.
+func dashListed(path, ref string) (bool, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	if fi, err := f.Stat(); err != nil || !fi.Mode().IsRegular() {
+		return false, fmt.Errorf("%s is not a regular file", path)
+	}
+	b, err := io.ReadAll(io.LimitReader(f, dashfile.MaxBytes+1))
+	if err != nil {
+		return false, err
+	}
+	if len(b) > dashfile.MaxBytes {
+		return false, fmt.Errorf("%s is larger than %d bytes", path, dashfile.MaxBytes)
+	}
+	file, err := dashfile.Parse(b)
+	if err != nil {
+		return false, err
+	}
+	_, listed := file.Projects[ref]
+	return listed, nil
+}

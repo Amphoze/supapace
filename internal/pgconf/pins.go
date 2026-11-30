@@ -45,7 +45,9 @@ func OverridesPinned(gucs map[string]string, memMB int) ([]byte, error) {
 // command line, where no configuration file the database server can write
 // moves them: archive_mode, archive_command, restore_command, max_connections
 // (the default merged with gucs), superuser_reserved_connections and
-// reserved_connections, in that order.
+// reserved_connections, in that order, then the language of the server's
+// messages, lc_messages=C: a refused login then reads the same whatever the
+// image or a configuration file sets.
 //
 // gucs is checked as Overrides checks it. The bounds relative to the
 // container's memory are not known here: OverridesPinned checks them.
@@ -64,6 +66,7 @@ func Pins(gucs map[string]string) ([]string, error) {
 		"-c", "max_connections=" + mc,
 		"-c", "superuser_reserved_connections=" + defaultValue("superuser_reserved_connections"),
 		"-c", "reserved_connections=" + defaultValue("reserved_connections"),
+		"-c", "lc_messages=C",
 	}, nil
 }
 
@@ -77,7 +80,7 @@ func defaultValue(name string) string {
 }
 
 // PinnedNames returns the settings a cluster of the given layout takes from
-// the command line: layout 1 the two preload lists, layout 2 also the six
+// the command line: layout 1 the two preload lists, layout 2 also the seven
 // names of Pins. Any other layout has none (nil).
 func PinnedNames(layout int) []string {
 	l1 := []string{"session_preload_libraries", "shared_preload_libraries"}
@@ -86,7 +89,7 @@ func PinnedNames(layout int) []string {
 		return l1
 	case 2:
 		return append(l1, "archive_mode", "archive_command", "restore_command", "max_connections",
-			"superuser_reserved_connections", "reserved_connections")
+			"superuser_reserved_connections", "reserved_connections", "lc_messages")
 	}
 	return nil
 }

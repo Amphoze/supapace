@@ -22,6 +22,9 @@ import (
 	"github.com/Amphoze/supapace/internal/agent"
 	"github.com/Amphoze/supapace/internal/backup"
 	"github.com/Amphoze/supapace/internal/bklimit"
+	"github.com/Amphoze/supapace/internal/dashcfg"
+	"github.com/Amphoze/supapace/internal/dashpush"
+	"github.com/Amphoze/supapace/internal/dashsock"
 	"github.com/Amphoze/supapace/internal/dockerx"
 	"github.com/Amphoze/supapace/internal/nft"
 	"github.com/Amphoze/supapace/internal/nodecfg"
@@ -113,6 +116,8 @@ type backend struct {
 	escrow func(context.Context) ([]byte, error)
 	api    func(adminapi.Ops) http.Handler
 	close  func()
+	// dash writes the dashboard file; nil only in tests that write none.
+	dash dashPusher
 }
 
 // daemon is one run of `supapaced serve`. Its function values and timings
@@ -170,10 +175,19 @@ type daemon struct {
 	// compared with the record's (under mu).
 	tlDue map[string]bool
 	bg    sync.WaitGroup // advisory checks
+
+	// The dashboard: the convergers of every round, in order, and whether the
+	// first round has run; the bounds of a push and of the
+	// read-only clean-up; the dashboard socket's listener.
+	convergers            []converger
+	converged             atomic.Bool
+	pushMax               time.Duration
+	cleanBudget, cleanRun time.Duration
+	listenDash            func(dashcfg.Paths) (net.Listener, error)
 }
 
 func newDaemon(p nodecfg.Paths, ag nodeAgent) *daemon {
-	return &daemon{p: p, ag: ag,
+	d := &daemon{p: p, ag: ag,
 		nftCheck:    func(ctx context.Context) error { return nft.Check(ctx, p) },
 		bridgeNF:    nft.EnsureBridgeNF,
 		listTenants: runningTenants,
@@ -185,7 +199,9 @@ func newDaemon(p nodecfg.Paths, ag nodeAgent) *daemon {
 		archEvery: bklimit.PushInterval, archCall: 5 * time.Second, takeUpMax: 20 * time.Second,
 		pending: map[string]bool{}, drained: map[string]bool{}, wake: make(chan struct{}, 1),
 		neverPush: map[string]time.Time{}, neverRepl: map[string]time.Time{}, archFail: map[string]time.Time{},
-		tlDue: map[string]bool{}}
+		tlDue: map[string]bool{}, pushMax: pushMax, cleanBudget: cleanupBudget, cleanRun: cleanupRun, listenDash: dashsock.Listen}
+	d.convergers = []converger{{"the dashboard push", d.pushConverger}}
+	return d
 }
 
 // serveCmd runs the daemon until SIGTERM or SIGINT. Exit 0 after a signal,
@@ -259,7 +275,8 @@ func wire(d *daemon, st *store.Store, ag fullAgent, kek secrets.KEK, cfg nodecfg
 			clear(key)
 			return rest, err
 		},
-		api: func(o adminapi.Ops) http.Handler { return adminapi.New(st, kek, o, cfg.Domain, p) }}
+		api:  func(o adminapi.Ops) http.Handler { return adminapi.New(st, kek, o, cfg.Domain, p) },
+		dash: dashpush.New(st, cfg, p)}
 }
 
 // projects is the job runner's view of the projects (backup.Projects).
@@ -327,6 +344,9 @@ func (d *daemon) serve(ctx context.Context) int {
 		return 1
 	}
 	defer d.close()
+	// The slice hold and the clean-up's delay, before the worker, the
+	// convergers or the admin API can run.
+	d.setDashboardSettings()
 
 	if d.be.bk != nil {
 		// The saved address set, when it can be read, before any job; then
@@ -345,6 +365,11 @@ func (d *daemon) serve(ctx context.Context) int {
 		}
 	}
 	d.serveWake(ctx)
+	// The dashboard file before the gateway that reads it: its files are in
+	// place since boot, so the gateway is made once, with its dashboard class.
+	if _, err := d.push(ctx); err != nil {
+		slog.Error("serve: the dashboard push; repeated by every round", "err", clean(err))
+	}
 	if err := d.ag.EnsureGateway(ctx); err != nil {
 		slog.Error("gateway", "err", clean(err))
 	}
@@ -357,7 +382,7 @@ func (d *daemon) serve(ctx context.Context) int {
 		slog.Error("serve: admin socket", "err", clean(err))
 		return 1
 	}
-	srv := &http.Server{Handler: d.api(ops{d}),
+	srv := &http.Server{Handler: d.api(d.adminOps()),
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second,
 		WriteTimeout: d.verifyMax + 15*time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 64 << 10,
 		ErrorLog: slog.NewLogLogger(slog.Default().Handler(), slog.LevelWarn)}
@@ -370,6 +395,14 @@ func (d *daemon) serve(ctx context.Context) int {
 			slog.Error("admin socket", "err", clean(err))
 		}
 	})
+	dashSrv, dashLn := d.dashSocket()
+	if dashSrv != nil {
+		run(func() {
+			if err := dashSrv.Serve(dashLn); err != nil && !errors.Is(err, net.ErrClosed) {
+				slog.Error("dashboard socket", "err", clean(err))
+			}
+		})
+	}
 	run(func() { d.driftLoop(wctx) })
 	run(func() { d.rn.Run(wctx) })
 	run(func() { d.ensureLoop(wctx) })
@@ -390,6 +423,9 @@ func (d *daemon) serve(ctx context.Context) int {
 		srv.Close() // handlers still running past the grace: cut them
 	}
 	scancel()
+	if dashLn != nil {
+		dashLn.Close() // its requests are bounded at 2 s each
+	}
 	cancel()
 	wg.Wait()
 	d.bg.Wait()

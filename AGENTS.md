@@ -7512,3 +7512,149 @@ Limits
   still wakes a round. It cannot tell a project that waits for its restore from one whose
   state file was lost, and the mark outlives a restore: a state file lost later in the same
   daemon's life is logged at INFO by the adoption.
+
+### 2026-11-30 — supapaced serves a dashboard node: socket, containers, proxy, push, clean-up
+
+From this entry on a node with a studio domain serves the dashboard: the daemon writes the
+dashboard file, serves the dashboard socket, keeps `sp-studio`, `sp-pgmeta-0`, `sp-pgmeta-1` and
+the wire proxy, and works off the read-only role's owed clean-up. Everything is asserted at use on
+the agent, the worker and the store (`cmd/supapaced/dash.go`): `nodeAgent` and `runner` did not
+grow, and a fake without the methods leaves the daemon as it was.
+
+A start (`boot`), in order, before the store is open:
+- `RemoveDashboard` (a node whose dashboard is not configured keeps none of its containers);
+- `EnsureDashboardFiles` — starts nothing; its error is logged and the start goes on, the rows
+  decide;
+- `readNodeCheck(ctx, "boot")` — the node check read whole. When `proxy-networks` fails, or
+  `forwarding`, `platform-members` or `project-addresses` fails with a finding whose subject is
+  the proxy (`proxyFinding`: a detail line that begins `sp-pgcap `, is `foreign member sp-pgcap`,
+  or holds `: member rule: sp-pgcap is on it`), `RemoveProxy` is called once and the rows are
+  READ AGAIN; the second reading is what stops the tenants or does not. Logged at error level:
+  `boot: removing sp-pgcap for a containment finding: <row>: <detail>` for every blocking row
+  of the first reading, then `boot: after removing sp-pgcap: cleared` or `…: still failing:
+  <rows>`. A start at which no such row fails removes nothing: a healthy proxy keeps its
+  connections through a daemon restart.
+- The drift tick's clearing check is the same function with the prefix `drift:`; once the
+  proxy is gone it removes nothing again.
+- Not the proxy's: a finding that only lists `sp-pgcap` among what a network may hold, a
+  PostgREST's forwarding, a stranger on a network, and a capability finding of the proxy
+  (`sp-pgcap: …`). Those stop the tenants as before. The member rows report their first
+  violation only, so a finding listed before the proxy's hides it until it is gone.
+
+`serve`:
+- `setDashboardSettings`, right after `boot` and only with a studio domain: the store's
+  `SetSliceHold(dashcfg.Limits.SliceHoldSecs)` and `SetCleanupDelay(StudioHeaderMS + 2 s)`.
+- The first push of the dashboard file immediately before the daemon's own first
+  `EnsureGateway` (the files the gateway reads are in place since `boot`), so the gateway is made
+  once, with its dashboard class. A failed push is logged; every round pushes again.
+- The dashboard socket (`dashSocket`): `dashsock.Listen` and a server over the store's
+  `MemberRole` and the worker's `DashProjects()`, closed when the daemon stops. With no studio
+  domain there is none. A socket that cannot be made — a refused configuration, an assertion
+  key that cannot be read, something that is not a socket at its path — is logged
+  (`dashboard socket not served: …`) and the daemon serves on: the dashboard is down, the
+  projects are not. Nothing tries again; restart the daemon after the repair.
+- The admin API is given `adminOps()`: `ops`, plus `DropReadOnlyJobs` where the agent has it.
+
+A round (`ensureActive`):
+1. `d.converge(ctx)` first, before the containment check: the convergers in `d.convergers`, in
+   order, each a `func(ctx context.Context, first bool) error` that starts and stops nothing;
+   `first` is true once, in the first round. A failure is logged by the caller and repeated by
+   the next round. Registered: the dashboard push (`pushConverger`).
+2. Behind the containment check, `ensurePlatform`: control-plane database, `EnsureDashboard`,
+   gateway, `EnsureProxy(ctx, d.live)` — before any adoption of the round, each under the round's
+   budget for a platform ensure. The daemon asks nothing about a studio domain: the agent's
+   methods decide, and for these two the round logs no `repair: started` line.
+3. The projects, as before.
+4. Last, `cleanupConverger`. A round that returned early skips it; the records wait.
+
+`live` (the list `EnsureProxy` calls under the proxy's lock): every project of the store's list
+that holds a slice and is not `deleting`, `deleted`, `purged` or `aborted` — ref and slice
+alone, no secret read. A store error is returned, never a shorter list (what the list lacks is
+detached); bounded by `refillMax`. It takes no lock of the daemon, of a project or of the agent.
+Do not call `EnsureProxy` while holding a project's lock or `d.mu`.
+
+The push (`d.push`, `d.inForce`): one call of the writer (`*dashpush.Pusher`, in the backend's
+`dash`) within `pushMax`, 10 s; a call that has not returned is abandoned with `the dashboard
+push did not return within 10s`. The writer renders and writes under one lock, so pushes are
+serial. Generation 0 with no error means no file is in force.
+- `ops.StudioDomain()`, `ops.PushDashboard(ctx)`, `ops.DashboardInForce(ctx)`.
+- `ops.Submit` pushes after an accepted `delete`. The project is still `active` then, so that
+  push normally writes nothing; the round after the delete's first step takes the project out
+  of the file (at most one round later). Meanwhile the socket answers `not_here` for it.
+- "In force" means written: the gateway reads the file once a second.
+
+The read-only clean-up (`cleanupConverger`), each round that reaches it:
+- `ReadOnlyCleanups(ctx, 4)` first; then `DashboardInForce` — nothing is run while the file is
+  not the store's rendering; then `FixReadOnlyCleanupDue(ref, generation, seenDue)` for every
+  record not fixed; then the records in turn.
+- A run is the agent's `DropReadOnlyJobs(ctx, spec)` with the worker's `SpecFor`, started only
+  while 15 s (`cleanupRun`) of the round's 20 s (`cleanupBudget`) are left, counted from the
+  converger's start — the reads included. The rest keep their turn.
+- A failed run: `FailReadOnlyCleanup(ref, retryEvery)`. A run that succeeded:
+  `DoneReadOnlyCleanup(ref, now)` with the database's time of the first read.
+- `dashOps.DropReadOnlyJobs(ctx, ref)` is the same run for the admin API.
+
+`internal/saga/dash.go`:
+- `(*Runner).DashProjects() dashsock.Projects`. `Facts`: a project placed on this node in state
+  `active`, `restarting` or `restoring`; anything else, and an unknown ref, is
+  `dashsock.ErrNotHere`. `Passwords`: the postgres role's and the read-only login's, `""` for
+  the second while the project has no such secret. `Keys`: the anon and service tokens and every
+  stored public key.
+- `purgeDashData`, the last act of the purge's step P4: the agent's `RemoveDashboardData`. On a
+  node with a studio domain only after the dashboard file on disk no longer lists the project;
+  while it does, the step is taken again every 5 s with its attempt given back (parameter
+  `dash_wait`, logged once). There is no bound: a daemon whose push keeps failing holds the
+  purge, and with it the project's slice, and logs the push's failure every round. A file that
+  cannot be read or parsed is an error of the step.
+
+`internal/agent`:
+- `RemoveDashboardData(ctx, ref) error` — removes `<data directory>/<ref>` whole, on any node.
+  A ref not in its form is refused; the data directory must be a directory, not a link; a link
+  in the project directory's place or below it is removed, never followed; nothing there is nil.
+- `NodeCheck` appends `CheckDashboard`'s rows on a node with a studio domain: `dashboard-config`
+  alone on a refused configuration, else that row, `dashboard-files`, `dashboard-files-present`
+  and one row per container.
+- `checkDashFiles` returns two findings. `dashboard-files`: a file or directory of another
+  type (a link included), another owner, or a mode wider than its rule. `dashboard-files-present`:
+  absent or unreadable, a key not in its form, a narrower mode, a copy whose bytes differ from
+  its source, and a data directory of another mode — its owner is Studio, which can set any,
+  and `EnsureDashboard` sets it again every round. A data directory of another type or owner
+  is `dashboard-files`; one that does not exist yet is no finding.
+- `Blocking`: of the dashboard's rows only `dashboard-files` blocks. The three container rows,
+  `dashboard-config` and `dashboard-files-present` are reported (list `notBlocking`).
+- `proxyNetwork`: the start that follows its stop runs under a context of its own (60 s), so a
+  proxy it stopped is started again whatever became of the caller's context.
+
+`internal/pgconf`: `Pins` ends with `-c lc_messages=C` and `PinnedNames(2)` holds
+`lc_messages` (nine names): a refused login reads the same whatever a configuration file says.
+Layout 2 only — a layout-2 cluster is made again once at the first start of a daemon with the
+pin. A layout-1 cluster keeps the image's setting; Studio recognises a refused password by the
+severity word `FATAL` with code `28P01`, so a layout-1 server that speaks another language
+loses that recognition for its own project (nothing is admitted).
+
+`supapaced recover`'s report has one line that begins `dashboard: memberships, session
+revocations and service keys are as of the recovered point (set <set>, reached segment
+<segment>)`: a member removed or a key rotated after that point is in force again, and the line
+names `supapace member list` and a rotation as what to look at. The run knows the point by set
+and segment, not by a time.
+
+Tests and the node:
+- `test/reach/dash_smoke_test.go`, `TestDash00_Smoke` (build tags `reach dash`): sign-in through
+  the gateway, a statement through one project's SQL door, the proxy removed, stopped and
+  attached to a foreign network by hand, a member removal with the file not writable, a refused
+  password through the proxy.
+- On a node with a studio domain a purged project's slice is held: the suite's
+  `lowestFreeSlice` leaves out the rows of `slice_hold` that have not passed.
+- `supapace node check` exits 0 after the first round on a dashboard node; the row `proxy` is
+  clean from then on.
+
+Known limits:
+- The socket is not tried again after a failed start, and no row names a failed listener.
+- A purge on a dashboard node waits without a bound while the dashboard file lists its project.
+- A push that hangs in the file system keeps its goroutine, and each later attempt one more,
+  until the write returns; none of them writes an older file.
+- A capability finding of the proxy is not repaired by the start: the tenants stay stopped
+  until the container is removed by hand.
+- While the node is contained the node check is not read; a proxy attached to a foreign
+  network at run time is detached by the next round's `EnsureProxy`, which needs the store.
+
