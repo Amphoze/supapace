@@ -235,11 +235,14 @@ func TestReach54_ClientFlood(t *testing.T) {
 		if err := os.WriteFile(file, append(slices.Clone(b), []byte("sp_test_absent\n")...), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if r := checkRow(t, "kernel-modules"); r.OK || !strings.Contains(r.Detail, "sp_test_absent") {
+		// The row names the module. It fails, except on a development node,
+		// where the host-global rows only inform.
+		if r := checkRow(t, "kernel-modules"); !strings.Contains(r.Detail, "sp_test_absent") ||
+			(r.OK && !strings.HasPrefix(r.Detail, "informational (dev-mode)")) {
 			t.Errorf("a listed module that is not loaded: row %+v", r)
 		}
 		os.WriteFile(file, b, 0o644)
-		if r := checkRow(t, "kernel-modules"); !r.OK {
+		if r := checkRow(t, "kernel-modules"); !r.OK || strings.Contains(r.Detail, "sp_test_absent") {
 			t.Errorf("the name taken out: row %+v", r)
 		}
 	})
