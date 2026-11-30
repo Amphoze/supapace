@@ -8676,3 +8676,96 @@ Limits:
 - The listeners and the client flood are proven in CI on a node with a pooler label alone,
   before and after a reboot; a node with both labels was proven by hand, on a node without
   the flow-limit table.
+
+### 2026-11-30 — Dashboard suite: sign-in and cross-site in three engines
+
+test/reach/dash_browser_test.go (build tags reach, dash), and one gateway change (below).
+- TestDash14_SignIn_Browser: sign-in and log-out against the node's gateway in Chromium,
+  Firefox and WebKit, each scenario in a fresh engine. Subtest "client" is the suite's own
+  client: the flow of a browser that keeps no session cookie (5 requests, 1 authorisation
+  request, the 401 page), the Referer rule's edges, the 405s, the refusals of the relay, the
+  session endpoint and the log-out ticket.
+- TestDash15_CrossSite_Browser: a sibling origin's GET, POST and navigation to an API path are
+  refused, a navigation to a page is served; then what Studio's own guard covers with the
+  gateway bypassed.
+- TestDash15_CrossSite: no engine. The set headers exactly once, no-store (an HTML page of
+  Studio among them; a public file keeps Studio's caching), Clear-Site-Data on log-out,
+  compression, the gateway pages' policy, an escaped display name.
+- CI's listed studio domain runs -test.run Browser only: a test that claims engine behaviour
+  has Browser in its top-level name. dashEnv.listed is true on that domain (dashListedDomain,
+  the value of the CI matrix); the first log line of each test says which one ran.
+
+The gateway: no page of a dashboard back from the cache after log-out (internal/gateway):
+- filterDashResponse (dashfilter.go) now also sets Cache-Control: no-store on a forwarded
+  answer whose Content-Type names text/html (htmlDocument: the header alone, parameters and
+  letter case ignored, an exact match). Of several values, on one line or on several, any is
+  enough. It replaces whatever Studio sent. Scripts, styles,
+  images, fonts and an answer without a type keep Studio's caching. As before: no-store on
+  an API path and on a status that is neither 2xx nor 304.
+- Only the dashboard's forwarding calls it. A project's API hosts go through filterResponse
+  and are not touched.
+- signIn.clearCache (dashlogout.go): every redirect of a log-out (the start, each hop, the
+  last hop, the one without a session) and the signed-out page carry
+  Clear-Site-Data: "cache", once. Never "cookies" or "storage": the chain clears its own
+  cookies, and Studio's storage is its own. No refusal carries it (a refused ticket, 503).
+- A log-out needs no session to answer, so any site can make a browser drop its cache of a
+  dashboard host by sending it there. That costs a reload of static files, nothing else.
+- Tests: TestDashFilter_NoStoreOnHTMLDocuments, TestLogout_EveryHopClearsTheCache; on a node
+  TestDash15_CrossSite and, in the engines, Back after log-out in log_out_three_projects.
+
+Helpers, for later tests of the suite:
+- dashBrowserEnv(t): hosts, the issuer, the host map; waits until the gateway knows the issuer.
+- e.scene(t, engine, script, steps...): runs one scenario; fails on a failed step or on a
+  document that is not a secure context; prints the request trail and the gateway's sign-in
+  lines.
+- dashScript.add returns the index of a step's result. Steps: dashGoto, dashWait, dashWaitHas,
+  dashNav (a link followed), dashPost (a form another site holds), dashHold, dashClear,
+  dashCookies, dashRequests, dashClock.
+- e.count(requests): documents asked of the dashboard's hosts (each redirect hop one) and
+  authorisation requests. A valid sign-in is 5 and 1; 6 from the studio domain; a refused
+  login cookie 7 and 2; one expired at the issuer 8 and 2.
+- dashAccess(t, since, ref) and dashWithin / between: the gateway's access lines of a ref
+  between two page clocks. ms is 0 for the gateway's own refusal: assert it where a test must
+  show the gateway refused and not Studio.
+- dashShort(address): query values over 16 bytes become their length. Use it, or print a
+  dashReq with %s, in every message; never print a jar entry whole.
+- dashMemberLive(t, ref, sub, role): adds a member and waits until the gateway serves it.
+
+Rules for a new scenario:
+- The page a sign-in returns to is a public file of Studio (dashPage). Engines cache it: a
+  second visit in one scenario needs a query of its own, or it reaches no gateway.
+- The harness cannot remove a cookie from an answer. Hold the attempt at the issuer
+  (dashHold) and clear the cookie from the jar there.
+- An answer to a sibling carries Cross-Origin-Resource-Policy and the page sees a network
+  error: read the refusal from the access line.
+- Start a log-out from a page of the starting origin (dashNav or a click), never by a typed
+  address: WebKit sends no Strict cookie on a typed visit after another site.
+
+Facts recorded on a studio domain off the list:
+- A typed visit back after another site: no sign-in in Chromium and Firefox, one silent
+  sign-in in WebKit. Asserted: never more than one.
+- A reload within a minute of the session page sends that page's address as Referer again
+  in all three engines.
+- Studio's guard alone serves a sibling's GET and a POST that has neither Origin nor
+  Sec-Fetch-Site; it refuses a sibling's POST.
+- Back after log-out, from the public file the log-out was started on: Chromium and Firefox
+  ask the gateway again and are sent to sign in (asserted). WebKit shows the file it kept
+  (recorded): it does not drop a kept page on Clear-Site-Data.
+
+Known limits:
+- Log-out by a member of seventeen or eighteen projects is not run on a node. The chain's cap
+  is covered by TestLogout_AtMostSixteenOrigins and TestLogout_MoreThanSixteen (gateway) and
+  by TestBrowsers_FlowModel_LogOut (the model, three engines).
+- The reload after the minute is waited for once: Chromium, a studio domain off the list.
+- Back after log-out is tested on a public file, which is not no-store. No engine test goes
+  back to an HTML page of a project: none is stable before Studio's shell is final. WebKit
+  is the open case; it is to be checked by hand on a project page (no-store there).
+- TestDash15_CrossSite's HTML row passes on any status: a page that is not 2xx was no-store
+  before the change. The rule's own test is TestDashFilter_NoStoreOnHTMLDocuments.
+- Clear-Site-Data is honoured only by engines that know it, and Chromium may take a moment
+  to clear a large cache at each hop.
+- Three pauses of 300 ms let the gateway write a forwarded request's line before the page
+  clock that closes its window. A control that reads [200] where [200 200] is wanted is that
+  margin, not the product.
+- The log-out ticket's rows send a ticket that does not verify; the rows that need a valid
+  one are the gateway's TestLogout_TicketRefusals.

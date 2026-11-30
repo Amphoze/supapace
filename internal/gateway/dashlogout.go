@@ -61,6 +61,7 @@ func (s *signIn) logout(query string) {
 			s.clearSession()
 		}
 		s.clearShownLogins()
+		s.clearCache()
 		s.redirect(signedOut + "?ended=0")
 		return
 	}
@@ -69,6 +70,7 @@ func (s *signIn) logout(query string) {
 		if t.More {
 			signedOut += "?more=1"
 		}
+		s.clearCache()
 		s.redirect(signedOut)
 		return
 	}
@@ -77,8 +79,14 @@ func (s *signIn) logout(query string) {
 		s.refuse(http.StatusServiceUnavailable, "unavailable")
 		return
 	}
+	s.clearCache()
 	s.redirect(s.origin(t.Refs[0]) + "/-/auth/logout?t=" + tok)
 }
+
+// clearCache asks the browser to drop what it cached of this host, so that
+// Back after log-out brings no page of it back. Not "cookies" or "storage":
+// the chain clears its own cookies, and Studio's storage is its own.
+func (s *signIn) clearCache() { s.w.Header().Set("Clear-Site-Data", `"cache"`) }
 
 func (s *signIn) allHosted(refs []string) bool {
 	for _, ref := range refs {
@@ -97,6 +105,7 @@ func (s *signIn) allHosted(refs []string) bool {
 func (s *signIn) signedOut(query string) {
 	s.clearSession()
 	s.clearShownLogins()
+	s.clearCache()
 	count, written := map[string]int{}, map[string]bool{}
 	for _, kv := range strings.Split(query, "&") {
 		k, _, _ := strings.Cut(kv, "=")

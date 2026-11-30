@@ -28,6 +28,7 @@ type hop struct {
 	set    []string        // its Set-Cookie lines
 	ticket *dashtok.Ticket // the ticket its redirect carries; nil without one
 	loc    string
+	csd    string // its Clear-Site-Data
 }
 
 // chain starts a log-out at host with the cookie header given and follows
@@ -50,7 +51,7 @@ func (e *authEnv) chain(t *testing.T, host, cookie string) (hops []hop, end *htt
 		if w.Code != 302 {
 			return hops, w
 		}
-		h := hop{host: pu.Host, set: cookies(w), loc: w.Header().Get("Location")}
+		h := hop{host: pu.Host, set: cookies(w), loc: w.Header().Get("Location"), csd: strings.Join(w.Header().Values("Clear-Site-Data"), "|")}
 		lu, err := url.Parse(h.loc)
 		if err != nil || lu.Scheme != "https" {
 			t.Fatalf("%s redirects to %q", u, h.loc)
@@ -719,5 +720,41 @@ func TestSignedOut_ParametersOnlyWords(t *testing.T) {
 	}
 	if len(fixed) != 4 || fixed[words{true, false, false}] == fixed[words{true, false, true}] {
 		t.Fatal("the four fixed pages are not four")
+	}
+}
+
+// TestLogout_EveryHopClearsTheCache: every redirect of a log-out — from a
+// project origin, from the sign-in host, without a session — and the
+// signed-out page carry Clear-Site-Data: "cache" exactly once, so that Back
+// brings no page of a host back from the browser's cache. A refused ticket
+// and the picker carry none.
+func TestLogout_EveryHopClearsTheCache(t *testing.T) {
+	e := newAuthEnv(t)
+	e.setTable(t, func(f *dashfile.File) { member(f, subOwnerA, refC, refB) })
+	for name, start := range map[string]struct{ host, cookie string }{
+		"a project origin": {dhostA, e.sessionOf(t, refA, subOwnerA)},
+		"the sign-in host": {signInH, e.sessionOf(t, "_", subOwnerA)},
+		"no session":       {dhostA, ""},
+	} {
+		hops, end := e.chain(t, start.host, start.cookie)
+		if len(hops) == 0 {
+			t.Fatalf("%s: no redirect", name)
+		}
+		for _, h := range hops {
+			if h.csd != `"cache"` {
+				t.Errorf("%s: %s redirects with Clear-Site-Data %q", name, h.host, h.csd)
+			}
+		}
+		if got := end.Header().Values("Clear-Site-Data"); end.Code != 200 || !slices.Equal(got, []string{`"cache"`}) {
+			t.Errorf("%s: the signed-out page: %d, Clear-Site-Data %q", name, end.Code, got)
+		}
+	}
+	for name, r := range map[string]*http.Request{
+		"a refused ticket": get(dhostA, "/-/auth/logout?t=x", navTo("same-origin")...),
+		"the picker":       get(signInH, "/", append(navTo("same-origin"), "Cookie", e.sessionOf(t, "_", subOwnerA))...),
+	} {
+		if w := e.ask(t, r); len(w.Header().Values("Clear-Site-Data")) != 0 {
+			t.Errorf("%s: %d with Clear-Site-Data %q", name, w.Code, w.Header().Values("Clear-Site-Data"))
+		}
 	}
 }

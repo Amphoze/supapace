@@ -135,3 +135,35 @@ func TestDashFilter_NoStore(t *testing.T) {
 		}
 	}
 }
+
+// TestDashFilter_NoStoreOnHTMLDocuments: a 2xx HTML document is answered
+// no-store, whatever Studio sent and however the type is spelled, so that
+// Back after log-out brings no page back from the cache; a script, a style,
+// an image, a font and an answer without a type keep Studio's caching; an
+// API path is no-store as before. Of several Content-Type values, on lines of
+// their own ("|" below) or on one, any that names text/html is enough.
+func TestDashFilter_NoStoreOnHTMLDocuments(t *testing.T) {
+	e := newFwdEnv(t)
+	const cc = "public, max-age=31536000, immutable"
+	types := map[string]string{
+		"/page": "text/html; charset=utf-8", "/upper": "Text/HTML", "/spaced": " text/html ;charset=utf-8", "/bare": "text/html",
+		"/x.js": "text/javascript", "/x.css": "text/css", "/x.svg": "image/svg+xml", "/x.woff2": "font/woff2",
+		"/htmlish": "text/htmlx", "/none": "", "/api/page": "text/html",
+		"/last": "text/plain|text/html", "/first": "text/html; charset=utf-8|text/plain", "/joined": "text/plain, Text/HTML;charset=utf-8",
+		"/quoted": `text/plain; x="text/html"`,
+	}
+	recordStudio(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header()["Content-Type"] = strings.Split(types[r.URL.Path], "|")
+		w.Header().Set("Cache-Control", cc)
+	})
+	for target, want := range map[string]string{
+		"/page": "no-store", "/upper": "no-store", "/spaced": "no-store", "/bare": "no-store", "/api/page": "no-store",
+		"/x.js": cc, "/x.css": cc, "/x.svg": cc, "/x.woff2": cc, "/htmlish": cc, "/none": cc, "/quoted": cc,
+		"/last": "no-store", "/first": "no-store", "/joined": "no-store",
+	} {
+		w := e.do(e.owner(t, "GET", target))
+		if got := strings.Join(w.Header().Values("Cache-Control"), "|"); w.Code != 200 || got != want {
+			t.Errorf("%s (%d): Cache-Control %q, want %q", target, w.Code, got, want)
+		}
+	}
+}

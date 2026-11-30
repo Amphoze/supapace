@@ -43,14 +43,32 @@ func platformCookie(v string) bool {
 }
 
 // filterDashResponse prepares Studio's final header: the filter, no-store on
-// an API path or a status that is neither 2xx nor 304, then the gateway's
-// headers, replacing whatever Studio sent.
+// an API path, on an HTML document (so that Back after log-out brings no
+// page back from the browser's cache; scripts, styles, images and fonts keep
+// Studio's caching) or on a status that is neither 2xx nor 304, then the
+// gateway's headers, replacing whatever Studio sent.
 func filterDashResponse(h http.Header, status int, api bool) {
 	filterDash(h)
-	if api || (status < 200 || status > 299) && status != http.StatusNotModified {
+	if api || htmlDocument(h) || (status < 200 || status > 299) && status != http.StatusNotModified {
 		h.Set("Cache-Control", "no-store")
 	}
 	dashHeaders(h)
+}
+
+// htmlDocument reports whether a Content-Type value names text/html,
+// parameters ignored, in any letter case. A browser reads the last of several
+// values, on one line or on several: any of them is enough here. It reads the
+// header only.
+func htmlDocument(h http.Header) bool {
+	for _, line := range h.Values("Content-Type") {
+		for _, v := range strings.Split(line, ",") {
+			mt, _, _ := strings.Cut(v, ";")
+			if strings.EqualFold(strings.TrimSpace(mt), "text/html") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // filterDashTrailer applies the filter to trailers and drops every name the
