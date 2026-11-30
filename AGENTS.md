@@ -7992,3 +7992,96 @@ Known limits:
   three tables and fails, with the loader's line, on a kernel without the limit table's
   two modules. That job pulls the pooler's image at every run: its image cache shares a
   key with the suite's job, which saves it without the pooler's archive.
+
+### 2026-11-30 — Proof: an outbound cluster under the node's tables
+
+One node test, one CI step and one line of `make node-proof`; no product code. It closes what
+the entry "Cluster: outbound network, a project's image, IO limits; REST settings" lists as
+still owed before the option is offered.
+
+`TestNode_OutboundClusterUnderTheNodesTables` (`internal/agent`, tag `reach`):
+- The agent's own cluster with `Outbound`, made by `EnsureCluster` on the three tables as
+  `nft.EnsureRules` loads them, on a bare node started with `POOLER=1` (the outside client's
+  address is read from `/var/lib/sp/outside`; without it the test fails).
+- Every connection is made from inside the cluster's network namespace. Nothing listens
+  anywhere: "refused" is the destination's own kernel answering, an arrival; "timeout" (3 s)
+  is nothing back; any other result fails the line.
+- Members are stand-ins, sleeping containers at the real addresses, started after the
+  cluster (the start gate refuses another holder of the pooler's addresses); the two on
+  `ingress` publish 80, 443, 5432 and 6543 as the gateway and the pooler do.
+- A namespace beyond the node, on a veth pair, holds the metadata address and a private
+  address, and translates a documentation address (192.0.2.1, on no interface of the node)
+  to the node's uplink address, sending it on from that same address.
+- A table of the test's own, `inet outbound_proof`, only counts: at the uplink (where it also
+  drops, so nothing of the test leaves the node) and, after our forward chain, what the
+  translator sends back in.
+
+What it shows, twice — with the container engine's filter as it is, and with it opened for
+`spe0` (one accept in raw `PREROUTING`, one in `DOCKER-USER`; the cleanup removes both and
+fails the test if either is still there), so that only our tables stand:
+- Reached: the outside client, a documentation address and so public to the ruleset.
+- Not reached: the metadata address; the private address beyond the node; the gateway's
+  ingress address on 8080 and 8443 and the pooler's on 5432 and 6543; every address the node
+  holds — uplink, the lab's public address, `docker0`, `spi0`, `spe0`, `spb0` — on a closed
+  port and on the four published ports.
+- Not reached, and nothing sent out for them: every platform member on `platform`, and
+  another project's cluster, PostgREST and proxy. The node has no route to them (those
+  bridges hold no address of the node) and would send such a packet out of its uplink: under
+  our tables the count there stays 0.
+- A public address that is not on the node and is translated back to it: the connection
+  leaves, comes back in from that address and arrives at the gateway's and the pooler's
+  published ports, as an outside client's does — also under the limit table, whose pooler
+  rules that connection passes as one more source.
+Controls: an accept at the head of our `input` chain (the node's addresses, closed port) or
+`forward` chain (everything else) and the same connection arrives — or, for a member without
+a route, still times out and is counted at the uplink. For a published port the accept names
+the member's address and container port: the engine rewrites the destination before the
+forward hook, and that is the path taken.
+
+Facts the proof rests on, for whoever changes the ruleset:
+- `F3` and `F10` name no input interface: `F2` alone keeps `spe0`, and every other bridge,
+  from the ingress ports they accept. `I2` is what stands between a cluster and the host.
+- Docker 29 drops direct access to a member of a non-internal network from any other
+  interface (raw table). A "not reached" at an ingress member with the engine's filter in
+  place says nothing about our tables: only the second sweep does.
+- What turns it red: `F8` without its destination clause, `F2` or `I2` lifted for `spe0`,
+  the not-public set without 10.0.0.0/8 or without 169.254.0.0/16, `F9` deleted (the outside
+  client), `F3` or `F10` deleted (the translated address), a translator that does not
+  translate, an engine accept left behind.
+
+Running it:
+- `make node-proof NODE=<node> PKG=internal/agent
+  RUN='^TestNode_OutboundClusterUnderTheNodesTables$'` on a node made by
+  `make node-bare NODE=<node> POOLER=1`. About six minutes: 52 timeouts in each sweep.
+- It needs the limit table's kernel modules: on a machine without them it fails at the
+  table load with the loader's line. It never skips.
+- `make node-proof` now passes `CL_SUPAPACED=$(NODE_BIN)/supapaced` to every test binary it
+  runs: the node tests that make a cluster (`clNode`, the recovery tests) find the installed
+  daemon without anything set by hand. No other test reads the variable. A test binary run
+  by hand, without make, still wants it set.
+- CI: job `lab-limits`, step "Outbound cluster proof", on the pooler node between "Pooler
+  tests" and "Pooler node down". Red on a skip and without the test's own PASS line (a
+  pattern that matches no test passes otherwise). Its log is `outbound-reach.log` in the
+  artefact `lab-limits`.
+- When that step, or the pooler step before it, fails, "Pooler node down" removes the node
+  before the job's "Node logs" step runs: the step's own log file is what remains. It holds
+  every line of the test.
+
+Known limits:
+- "Reached" is one SYN and its answer: no later packet of a flow is sent, so `F12` is not
+  shown here, nor is `F8`'s source clause (nothing is sent from the cluster's other address).
+- The translator is the test's own namespace. Whether a provider's translator returns a
+  node's connection to its own public address, and from which source address, is that
+  node's fact; the proof shows only what the node's tables do with it.
+- One private address and the metadata address are probed; the other blocks of the
+  not-public set are held by the ruleset's unit test. TCP over IPv4 only.
+- The object-store stand-in's lab address is not probed (the step's node runs without the
+  stand-in); it is a private address on a directly attached link, as the neighbour's is.
+- A run that is killed leaves the engine's two accepts for `spe0`, the namespace, its two
+  routes and the table `inet outbound_proof` on the node until it is taken down.
+
+For the documentation: a project with outbound network opens connections to public IPv4
+addresses only — not the metadata address, no private range, no address its node holds, so
+not its own public API or pooler where the node itself holds that address. Where a
+translator in front of the node holds it and returns the connection, the call arrives as
+any outside client's does, and counts as one more source for the pooler's limit.

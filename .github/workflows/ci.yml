@@ -405,6 +405,15 @@ jobs:
           set -o pipefail
           make node-proof NODE=sp-lab POOLER=1 SP_OFFSITE=0 PKG=internal/agent RUN='^TestNode_(Pooler|ProcessNamespace)' 2>&1 | tee pooler-reach.log
           if grep -- '--- SKIP' pooler-reach.log; then echo "a node test was skipped"; exit 1; fi
+      # The agent's outbound cluster under the node's tables, on the same node (its outside
+      # client stands for the internet). A pattern that matches no test runs nothing and
+      # passes: the step wants the test's own PASS line.
+      - name: Outbound cluster proof
+        run: |
+          set -o pipefail
+          make node-proof NODE=sp-lab POOLER=1 SP_OFFSITE=0 PKG=internal/agent RUN='^TestNode_OutboundClusterUnderTheNodesTables$' 2>&1 | tee outbound-reach.log
+          if grep -- '--- SKIP' outbound-reach.log; then echo "a node test was skipped"; exit 1; fi
+          grep -q -- '--- PASS: TestNode_OutboundClusterUnderTheNodesTables ' outbound-reach.log || { echo "the outbound proof did not pass"; exit 1; }
       # Only once that node was asked for: an earlier failure leaves the limit node for the logs below.
       - name: Pooler node down
         if: always() && steps.pooler-node.outcome != 'skipped'
@@ -431,6 +440,7 @@ jobs:
             e41.log
             nft-reach.log
             pooler-reach.log
+            outbound-reach.log
           if-no-files-found: warn
 
   # A dashboard node: the node of the reach job with a studio domain and 6 GiB, the

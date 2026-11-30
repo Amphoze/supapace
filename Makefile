@@ -301,7 +301,8 @@ reach-dash: build
 	$(call node_reach,$(REACH_ARGS),$$(docker container inspect $(NODE)-s3 >/dev/null 2>&1 && echo --env SUPAPACE_STANDIN=1) $(backup_env) $(pool_env),dash.test)
 
 # A package's node tests (TestNode_…, or RUN=<pattern>), built with the reach tag, in a
-# node started bare, with the archives of $(IMAGE_CACHE)/dash loaded into it.
+# node started bare, with the archives of $(IMAGE_CACHE)/dash loaded into it; CL_SUPAPACED
+# names the installed daemon (the node tests that make a cluster mount it into task containers).
 node-proof: build
 	@[ -n "$(PKG)" ] || { echo "usage: make node-proof PKG=<directory> [RUN=<pattern>]" >&2; exit 2; }
 	@# One line under the lock: the build, the archives a dashboard node loads (so that a
@@ -311,7 +312,7 @@ node-proof: build
 	for f in "$(IMAGE_CACHE)"/dash/*.tar; do case $$f in */supapace-studio-*.tar) continue ;; esac; \
 		[ ! -e "$$f" ] || { $(call load_tar,$$f); } || exit 1; done; \
 	docker exec $(NODE) /usr/local/bin/node-init.sh install-bins || exit 1; \
-	docker exec $(NODE) $(NODE_BIN)/proof.test -test.v -test.timeout 60m -test.run '$(or $(RUN),^TestNode_)'
+	docker exec -e CL_SUPAPACED=$(NODE_BIN)/supapaced $(NODE) $(NODE_BIN)/proof.test -test.v -test.timeout 60m -test.run '$(or $(RUN),^TestNode_)'
 
 # The browser harness's own tests (test/browser), in a node started bare, with the
 # harness's image loaded into it (make browsers).
