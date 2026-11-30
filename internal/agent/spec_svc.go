@@ -1,0 +1,46 @@
+package agent
+
+// The service fields of a specification. This file declares every type it
+// names and imports nothing, so that the packages that fill and read the
+// fields compile against it in any order. A nil member is a service that is
+// off; a zero SvcSpec renders every container and route as before. Secrets
+// are left out of JSON, and Spec.String names none of these fields.
+
+type SvcSpec struct {
+	Storage   *StorageSpec
+	Realtime  *RealtimeSpec
+	Functions *FunctionsSpec
+}
+
+type StorageSpec struct {
+	QuotaMB, FileSizeLimitMB int
+	LoginPassword            string `json:"-"`
+	JWTSecret                string `json:"-"`
+	AnonToken                string `json:"-"`
+	ServiceToken             string `json:"-"`
+	Rows                     []byte `json:"-"` // the project's captured Storage rows
+	ReadOnly                 bool   // over its object quota: the route turns read_only
+	SignKID                  string // the project's URL-signing key id
+}
+
+type RealtimeSpec struct {
+	ServiceRole   bool
+	MaxSockets    int
+	LoginPassword string `json:"-"`
+}
+
+type FunctionsSpec struct {
+	MemMB  int
+	EnvGen int64
+	Env    map[string]string `json:"-"`
+	Fns    []Fn
+	Asleep bool // the runtime is stopped for idleness: the route turns asleep
+}
+
+// Fn is one deployed function.
+type Fn struct {
+	Slug      string
+	Version   int64
+	VerifyJWT bool
+	SHA256    string // hex digest of its bundle
+}

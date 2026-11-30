@@ -20,6 +20,10 @@ type File struct {
 	Domain     string             `json:"domain"`
 	Projects   map[string]Project `json:"projects"`
 	IdleStopS  int                `json:"idle_stop_s,omitempty"` // 0: the gateway reports no idle project; at most 86400
+	// The node's service upstreams: "http://<ipv4>:5000" and "http://<ipv4>:4000";
+	// empty while no project has the service.
+	Storage  string `json:"storage,omitempty"`
+	Realtime string `json:"realtime,omitempty"`
 }
 
 type Project struct {
@@ -29,6 +33,10 @@ type Project struct {
 	Keys      []Key    `json:"keys"`
 	Aud       []string `json:"aud,omitempty"`  // at most 8; an issuer token must carry one
 	Rate      *Rate    `json:"rate,omitempty"` // the project's request bucket
+	// A service's member; absent: the service is off and its paths answer 404.
+	Storage   *StorageRoute   `json:"storage,omitempty"`
+	Realtime  *RealtimeRoute  `json:"realtime,omitempty"`
+	Functions *FunctionsRoute `json:"functions,omitempty"`
 }
 
 // Rate is a token bucket: refilled at RPS a second, holding at most Burst.
@@ -36,6 +44,40 @@ type Rate struct {
 	RPS   int `json:"rps"`
 	Burst int `json:"burst"`
 }
+
+type StorageRoute struct {
+	State     string `json:"state"`     // "active" | "read_only"
+	SignKID   string `json:"sign_kid"`  // the project's URL-signing key id
+	BodyMB    int    `json:"body_mb"`   // upload cap: the project's file size limit, 1 to 5120
+	Resumable int    `json:"resumable"` // requests in flight on the resumable routes, 1 to 6
+}
+
+// RealtimeRoute: the project's socket cap, and bytes a second per socket,
+// each way.
+type RealtimeRoute struct {
+	Sockets   int `json:"sockets"`     // 1 to 2048
+	BytesPerS int `json:"bytes_per_s"` // 1 to 1<<30
+}
+
+type FunctionsRoute struct {
+	State    string        `json:"state"` // "active" | "asleep"
+	Addr     string        `json:"addr"`  // "http://<ipv4>:9000"
+	EnvGen   int64         `json:"env_gen"`
+	InFlight int           `json:"in_flight"` // 1 to 1024
+	Fns      map[string]Fn `json:"fns"`       // slug → function; at most 64
+}
+
+type Fn struct {
+	VerifyJWT bool `json:"verify_jwt"`
+}
+
+// Bounds of the service members (the services' own figures are svccfg's).
+const (
+	maxBodyMB, maxResumable, maxSockets, maxBytesPerS, maxInFlight, maxFns = 5120, 6, 2048, 1 << 30, 1024, 64
+)
+
+// slugRE is a function's slug.
+var slugRE = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_-]{0,63}$`)
 
 type Key struct {
 	KID   string `json:"kid"`
@@ -131,8 +173,75 @@ func (f File) validate() error {
 		if !anon || !service {
 			return fmt.Errorf("routes: %s: an anon and a service_role key are required", ref)
 		}
+		if err := f.validateServices(ref, p); err != nil {
+			return err
+		}
+	}
+	for _, u := range []struct{ name, url, port string }{{"storage", f.Storage, "5000"}, {"realtime", f.Realtime, "4000"}} {
+		if u.url != "" && !upstream(u.url, u.port) {
+			return fmt.Errorf("routes: %s %q is not http://<ipv4>:%s", u.name, u.url, u.port)
+		}
 	}
 	return nil
+}
+
+// validateServices: a member needs the node's upstream of its service (a
+// function's is in the member) and every figure within its bounds.
+func (f File) validateServices(ref string, p Project) error {
+	if s := p.Storage; s != nil {
+		switch {
+		case f.Storage == "":
+			return fmt.Errorf("routes: %s: a storage member without the node's storage upstream", ref)
+		case s.State != "active" && s.State != "read_only":
+			return fmt.Errorf("routes: %s: storage: bad state %q", ref, s.State)
+		case !printable(s.SignKID, 255):
+			return fmt.Errorf("routes: %s: storage: sign_kid is not 1-255 printable bytes", ref)
+		case s.BodyMB < 1 || s.BodyMB > maxBodyMB:
+			return fmt.Errorf("routes: %s: storage: body_mb %d is not 1-%d", ref, s.BodyMB, maxBodyMB)
+		case s.Resumable < 1 || s.Resumable > maxResumable:
+			return fmt.Errorf("routes: %s: storage: resumable %d is not 1-%d", ref, s.Resumable, maxResumable)
+		}
+	}
+	if r := p.Realtime; r != nil {
+		switch {
+		case f.Realtime == "":
+			return fmt.Errorf("routes: %s: a realtime member without the node's realtime upstream", ref)
+		case r.Sockets < 1 || r.Sockets > maxSockets:
+			return fmt.Errorf("routes: %s: realtime: sockets %d is not 1-%d", ref, r.Sockets, maxSockets)
+		case r.BytesPerS < 1 || r.BytesPerS > maxBytesPerS:
+			return fmt.Errorf("routes: %s: realtime: bytes_per_s %d is not 1-%d", ref, r.BytesPerS, maxBytesPerS)
+		}
+	}
+	if fn := p.Functions; fn != nil {
+		switch {
+		case fn.State != "active" && fn.State != "asleep":
+			return fmt.Errorf("routes: %s: functions: bad state %q", ref, fn.State)
+		case !upstream(fn.Addr, "9000"):
+			return fmt.Errorf("routes: %s: functions: addr %q is not http://<ipv4>:9000", ref, fn.Addr)
+		case fn.EnvGen < 0:
+			return fmt.Errorf("routes: %s: functions: env_gen %d is negative", ref, fn.EnvGen)
+		case fn.InFlight < 1 || fn.InFlight > maxInFlight:
+			return fmt.Errorf("routes: %s: functions: in_flight %d is not 1-%d", ref, fn.InFlight, maxInFlight)
+		case len(fn.Fns) > maxFns:
+			return fmt.Errorf("routes: %s: functions: %d functions, at most %d", ref, len(fn.Fns), maxFns)
+		}
+		for slug := range fn.Fns {
+			if !slugRE.MatchString(slug) {
+				return fmt.Errorf("routes: %s: functions: bad slug %.64q", ref, slug)
+			}
+		}
+	}
+	return nil
+}
+
+// upstream reports whether u is http://<ipv4>:<port>.
+func upstream(u, port string) bool {
+	host, ok := strings.CutPrefix(u, "http://")
+	if ok {
+		host, ok = strings.CutSuffix(host, ":"+port)
+	}
+	a, err := netip.ParseAddr(host)
+	return ok && err == nil && a.Is4()
 }
 
 // printable: 1 to max bytes of 0x20 to 0x7e.

@@ -32,14 +32,22 @@ STUDIO_DOMAIN ?= studio.test
 # node loads the archives of $(IMAGE_CACHE)/pool, and the lab bridge $(NODE)-out with the
 # outside client $(NODE)-client is made beside it (OUT_SUBNET, a documentation range).
 POOLER ?=
+# SVC=1: a node for the three services. make images also caches their images into
+# $(IMAGE_CACHE)/svc (the image-cache script reads SP_SVC); make node-up gives the node 4 GiB
+# more, the node loads the archives of $(IMAGE_CACHE)/svc and keeps the marker
+# /var/lib/sp/svc, by which make reach tells the suite so (SUPAPACE_SVC=1).
+SVC ?=
 # The node's memory limit in GiB; node-up and node-bare refuse to start the node
 # unless this machine has that and 2 GiB more available.
-NODE_MEM ?= $(if $(POOLER),$(if $(DASH),8,6),$(if $(DASH),6,4))
+NODE_MEM ?= $(shell expr $(if $(POOLER),$(if $(DASH),8,6),$(if $(DASH),6,4)) + $(if $(SVC),4,0))
 ifneq ($(DASH),)
 export SP_DASH := 1
 endif
 ifneq ($(POOLER),)
 export SP_POOLER := 1
+endif
+ifneq ($(SVC),)
+export SP_SVC := 1
 endif
 BROWSERS_TAR = $(IMAGE_CACHE)/browsers/supapace-browsers.tar
 LOCK := internal/nodecfg/images.lock
@@ -218,7 +226,7 @@ node-up node-bare:
 		[ "$$avail" -ge $$(($(NODE_MEM) + 2)) ] || { echo "node: $$avail GiB available; a node of $(NODE_MEM) GiB needs $$(($(NODE_MEM) + 2))" >&2; exit 1; }
 	docker build --build-arg NODE_IMAGE=$(NODE_BASE) -t $(NODE_IMAGE) test/harness/node
 	mkdir -p $(BIN) "$(IMAGE_CACHE)"
-	docker run -d --privileged --cgroupns private --memory $(NODE_MEM)g --stop-timeout 60 --name $(NODE) -e SP_NODE_MODE=$(MODE)$(if $(DASH), -e SP_STUDIO_DOMAIN=$(STUDIO_DOMAIN))$(if $(POOLER), -e POOLER=1 -e SP_POOLER_LABEL=db) \
+	docker run -d --privileged --cgroupns private --memory $(NODE_MEM)g --stop-timeout 60 --name $(NODE) -e SP_NODE_MODE=$(MODE)$(if $(DASH), -e SP_STUDIO_DOMAIN=$(STUDIO_DOMAIN))$(if $(POOLER), -e POOLER=1 -e SP_POOLER_LABEL=db)$(if $(SVC), -e SVC=1) \
 		$(if $(filter 0,$(SP_OFFSITE)),,--add-host $(S3_NAME):$(S3_ADDR1)) \
 		-v $(NODE)-docker:/var/lib/docker -v $(NODE)-state:/var/lib/sp \
 		-v "$(CURDIR)/$(BIN)":$(NODE_BUILD):ro -v "$(IMAGE_CACHE)":/images:ro $(NODE_IMAGE)
@@ -254,9 +262,11 @@ node-down:
 # backup tests instead of skipping them (reach, reach-dash, reach-reboot).
 backup_env = $(if $(SUPAPACE_BACKUP),--env SUPAPACE_BACKUP=$(SUPAPACE_BACKUP))
 # A node with a pooler label is told so (SUPAPACE_POOLER=1), and one with the outside client
-# (SUPAPACE_OUTSIDE=1): a test that needs either then fails instead of skipping.
+# (SUPAPACE_OUTSIDE=1), and one started with SVC=1 (SUPAPACE_SVC=1): a test that needs any
+# of them then fails instead of skipping.
 pool_env = $$(docker exec $(NODE) grep -qs '"pooler_label"' /etc/supapace/node.json && echo --env SUPAPACE_POOLER=1) \
-	$$(docker exec $(NODE) test -e /var/lib/sp/outside && echo --env SUPAPACE_OUTSIDE=1)
+	$$(docker exec $(NODE) test -e /var/lib/sp/outside && echo --env SUPAPACE_OUTSIDE=1) \
+	$$(docker exec $(NODE) test -e /var/lib/sp/svc && echo --env SUPAPACE_SVC=1)
 reach: build
 	$(call node_reach,$(REACH_ARGS),$$(docker container inspect $(NODE)-s3 >/dev/null 2>&1 && echo --env SUPAPACE_STANDIN=1) $(backup_env) $(pool_env))
 

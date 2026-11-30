@@ -7341,3 +7341,70 @@ Known limits:
   probe before it, is still failing. No load lies between the two probes. A flush of the
   member's neighbour table before the open probes would end it; not changed here.
 - nft older than 1.1.6 has not been run with this head.
+
+### 2026-11-30 — Services: shared contracts and the lab harness
+
+What exists (compiled contracts; the services themselves are not built yet):
+- internal/svccfg: names, uids (65523 Realtime, 65524 Storage), ports, limits and port bases of
+  the three services; For/Static give the platform addresses (subnet base + 9 Realtime, + 10
+  Storage), the functions network's fixed members (base + 2 gateway, + 3 pooler) and the two
+  port ranges; RuntimeAddr is base + 16 + slice index. Secret derives a node-level secret from
+  the node key (HKDF-SHA256, info "supapace/svc/1/<name>/<node id>"); Render gives the names of
+  Rendered as lower-case base32 at a fixed length; FnHeader is the function header secret.
+  StorageEnv/RealtimeEnv are the names a shared container is not created without, the
+  *Forbidden lists the names it must never get; RealtimeRefusedRoles are refused token roles.
+- internal/routes: File.Storage and File.Realtime (node upstreams), Project.Storage, .Realtime
+  and .Functions (a member absent: the service is off, its paths answer 404). A file without
+  them encodes byte for byte as before. Parse and Marshal hold every figure to its bounds.
+- internal/agent: Spec.SvcSpec (nil member: off; secrets never in JSON); RouteFor fills the
+  members from it; ReplaceRoute; ErrNotBuilt; stubs EnsureServices, Enable/Disable of each
+  service, ProbeService, CheckServices, the container and round stubs; svcSecret and fnKey.
+- internal/saga: the Agent interface carries those calls; (*Runner).RewriteRoute.
+- internal/store: ProjectSettings.Services (omitted while empty).
+- internal/bootstrap: AssertSvc with SvcExpect; per-service drift stubs report nothing yet.
+- internal/nodecfg: node file members edge_subnet (default 10.212.16.0/21) and
+  storage_quota_mb (default 20480); images.lock rows realtime, storage, edge_runtime with
+  both platform digests; RealtimeImage, StorageImage, EdgeRuntimeImage.
+- internal/pgconf: every cluster's extension file reserves supapace_realtime.
+- Harness: SVC=1 on make images, node-up and reach caches the three images under
+  <cache>/svc, loads them in the node, adds 4 GiB to the node and keeps the marker
+  /var/lib/sp/svc; make reach then sets SUPAPACE_SVC=1 and a test that needs it fails
+  instead of skipping. Without SVC nothing changes.
+
+Caller rules:
+- A route is written outside an operation only through (*Runner).RewriteRoute(ctx, ref). It
+  takes the project's lock without waiting and writes only while the project is active, has
+  no open operation, and its entry is there, not draining and in the state the settings give
+  it. false with a nil error means busy: answer conflict, or skip the project this round.
+- ReplaceRoute never writes over an absent or draining entry and never changes an entry's
+  state. Only an operation's step moves a project between active, stopped and draining.
+- Everything a route member shows comes from the Spec (StorageSpec.ReadOnly and SignKID,
+  FunctionsSpec.Asleep, EnvGen and Fns). A writer records its fact where the Spec is read
+  from, then calls RewriteRoute; it never edits an entry it read from the file.
+- A functions member must name the runtime address of the project's own slice; SetRoute and
+  ReplaceRoute refuse any other.
+- The settings operation carries Services through unchanged: SubmitSettings refuses a target
+  whose services differ from the base. Only the service operation switches them.
+- A node-level service secret is obtained with (*Agent).svcSecret(name), a name of
+  svccfg.Rendered; the function key with fnKey. Values go into a root-only env file or key
+  file: never into a label, a log line or an error text. They are derived at use, not stored.
+- svccfg.For is for the step that admits a service; Static is for renderers that must not
+  fail and leaves a refused member zero. Do not call For when a node is initialised.
+- A stub answers agent.ErrNotBuilt (match with errors.Is); the round stubs answer nil.
+- A cluster started before this change reserves supapace_realtime only once its extension
+  file is rendered again: the Realtime enable step checks the file before creating the login.
+
+Limits:
+- svccfg.For refuses more than 4096 slices (a proxy class has 4096 ports), a functions
+  network without an address for every slice's runtime, a service address that is the
+  gateway's or inside the Docker allocation range, and a project uid range holding 65523 or
+  65524.
+- Route bounds: body_mb 1-5120, resumable 1-6, sockets 1-2048, bytes_per_s 1-2^30,
+  in_flight 1-1024, at most 64 functions, slug ^[A-Za-z][A-Za-z0-9_-]{0,63}$, sign_kid 1-255
+  printable bytes. A member without its node upstream does not encode.
+- Parse is strict: a gateway built before these members refuses a file that has one.
+- Rendered lengths: realtime.cookie 43; realtime.api_jwt, .metrics_jwt, .secret_key_base 64;
+  realtime.db_enc_gcm 32 (used as 32 bytes); storage.admin_key 40; storage.auth_enc 32;
+  registry.realtime, registry.storage 32. fn.key is 32 bytes and is never rendered.
+- Not built here: the service operation and its admission, the admin API and CLI, the
+  containers, the gateway classes. Every service call fails with ErrNotBuilt until then.

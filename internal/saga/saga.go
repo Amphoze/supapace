@@ -73,6 +73,17 @@ type Agent interface {
 	SetReadOnlyLogin(context.Context, agent.Spec) error // restart R6
 
 	AttachProxy(context.Context, agent.Spec) error // create 7a; undone inside RemoveNetwork
+
+	// The services (service V2-V4, W1-W3; delete and purge run every Disable).
+	EnsureServices(ctx context.Context, live func(context.Context) ([]agent.Spec, error)) error
+	EnableStorage(context.Context, agent.Spec) error
+	DisableStorage(context.Context, agent.Spec) error
+	EnableRealtime(context.Context, agent.Spec) error
+	DisableRealtime(context.Context, agent.Spec) error
+	EnableFunctions(context.Context, agent.Spec) error
+	DisableFunctions(context.Context, agent.Spec) error
+	ProbeService(ctx context.Context, ref, service, anonToken string) error
+	ReplaceRoute(context.Context, string, routes.Project) (int64, bool, error) // RewriteRoute
 }
 
 // Jobs is what the steps need from the backup job runner; *backup.Runner

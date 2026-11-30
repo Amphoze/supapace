@@ -541,15 +541,15 @@ func TestRenderedDigests_EqualAfterAnEnsure(t *testing.T) {
 
 // TestRenderedDigests_AdoptedClusterKeepsItsStartedFiles: a running cluster
 // is adopted without a render, so a cluster started before the reserved
-// names gained supapace_pooler keeps its older supautils.conf until its next
+// names gained supapace_realtime keeps its older supautils.conf until its next
 // start — and that one file, alone, differs.
 func TestRenderedDigests_AdoptedClusterKeepsItsStartedFiles(t *testing.T) {
 	a, f, s := rdEnsured(t)
 	path := filepath.Join(a.p.RenderDir(s.Ref), "supautils.conf")
 	cur := string(clRead(t, path))
-	old := strings.Replace(cur, ", supapace_pooler'", "'", 1)
+	old := strings.Replace(cur, ", supapace_realtime'", "'", 1)
 	if old == cur {
-		t.Fatal("no supapace_pooler in the rendered reserved names")
+		t.Fatal("no supapace_realtime in the rendered reserved names")
 	}
 	os.Remove(path)
 	invWrite(t, path, []byte(old))

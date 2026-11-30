@@ -52,6 +52,8 @@ type Config struct {
 	RestIdleStopS    int      `json:"rest_idle_stop_s,omitempty"` // 0: the REST service is never stopped for idleness
 	OffsiteWindowS   int      `json:"offsite_window_s,omitempty"` // development nodes only; 0: the built-in window
 	RekeySettleS     int      `json:"rekey_settle_s,omitempty"`   // development nodes only; 0: the built-in wait
+	EdgeSubnet       string   `json:"edge_subnet,omitempty"`      // the functions network; empty: defaultEdgeSubnet
+	StorageQuotaMB   int      `json:"storage_quota_mb,omitempty"` // every project's objects together; 0: defaultStorageQuotaMB
 }
 
 type Images struct {
@@ -345,11 +347,19 @@ func (c Config) Validate() error {
 			bad("egress_subnet: %s is not private-use address space", egress)
 		}
 	}
-	// The six networks are separate bridges and address pools; none may share an address.
+	edge := prefix("edge_subnet", c.Edge())
+	if edge.IsValid() {
+		// Whether it holds a runtime for each slice is svccfg.For's refusal.
+		last := addOffset(edge.Addr(), uint32(uint64(1)<<(32-edge.Bits())-1))
+		if !edge.Addr().IsPrivate() || !last.IsPrivate() {
+			bad("edge_subnet: %s is not private-use address space", edge)
+		}
+	}
+	// The seven networks are separate bridges and address pools; none may share an address.
 	nets := []struct {
 		name string
 		p    netip.Prefix
-	}{{"project_block", block}, {"platform_subnet", platform}, {"ingress_subnet", ingress}, {"docker_pool", pool}, {"backup_subnet", backup}, {"egress_subnet", egress}}
+	}{{"project_block", block}, {"platform_subnet", platform}, {"ingress_subnet", ingress}, {"docker_pool", pool}, {"backup_subnet", backup}, {"egress_subnet", egress}, {"edge_subnet", edge}}
 	var valid []netip.Prefix
 	for i, a := range nets {
 		if a.p.IsValid() {
@@ -504,6 +514,29 @@ func (c Config) Egress() string {
 	return c.EgressSubnet
 }
 
+// defaultEdgeSubnet is the functions network beside the egress subnet: a /21
+// holds the 1,024 runtimes of a default node above its 16 fixed addresses.
+const defaultEdgeSubnet = "10.212.16.0/21"
+
+// defaultStorageQuotaMB bounds the objects of every project of a node together.
+const defaultStorageQuotaMB = 20480
+
+// Edge is the functions network's subnet: edge_subnet, or the default.
+func (c Config) Edge() string {
+	if c.EdgeSubnet == "" {
+		return defaultEdgeSubnet
+	}
+	return c.EdgeSubnet
+}
+
+// StorageQuota is storage_quota_mb, or the default, in MiB.
+func (c Config) StorageQuota() int {
+	if c.StorageQuotaMB == 0 {
+		return defaultStorageQuotaMB
+	}
+	return c.StorageQuotaMB
+}
+
 // labelRE is one lowercase DNS label; refShapeRE is a project ref's shape.
 var (
 	labelRE    = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
@@ -552,7 +585,7 @@ func (c Config) validatePooler(nets []netip.Prefix, bad func(string, ...any)) {
 	for _, f := range []struct {
 		name string
 		v    int
-	}{{"proxy_max_conns", c.ProxyMaxConns}, {"offsite_window_s", c.OffsiteWindowS}, {"rekey_settle_s", c.RekeySettleS}} {
+	}{{"proxy_max_conns", c.ProxyMaxConns}, {"offsite_window_s", c.OffsiteWindowS}, {"rekey_settle_s", c.RekeySettleS}, {"storage_quota_mb", c.StorageQuotaMB}} {
 		if f.v < 0 {
 			bad("%s: %d must not be negative", f.name, f.v)
 		}

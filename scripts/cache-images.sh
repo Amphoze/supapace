@@ -14,6 +14,10 @@
 # ("supavisor"), saved under DIR/pool, which only a node with a pooler label
 # loads; pulled by its index digest in the pull-only mode.
 #
+# SP_SVC=1 (make images SVC=1): likewise the images of the three services
+# ("realtime", "storage", "edge_runtime"), saved under DIR/svc, which only a node
+# started with SVC=1 loads; pulled by their index digests in the pull-only mode.
+#
 # An archive is cached when its index.json names the lock's index digest as the
 # digest of its manifest entry and as the image's name: one saved for a single
 # platform names that platform's manifest instead, resolves by that digest only,
@@ -99,6 +103,7 @@ entries=$(sed -n 's/^ *"\([a-z_]*\|postgres@[0-9]\+\(\.[0-9]\+\)\+\)": *{"tag": 
 	grep -Ev '^(node|s3_standin|worker_base|worker_source) ' || true)
 [[ ${SP_DASH:-} == 1 ]] || entries=$(grep -Ev '^pgmeta ' <<<"$entries" || true)
 [[ ${SP_POOLER:-} == 1 ]] || entries=$(grep -Ev '^supavisor ' <<<"$entries" || true)
+[[ ${SP_SVC:-} == 1 ]] || entries=$(grep -Ev '^(realtime|storage|edge_runtime) ' <<<"$entries" || true)
 if [[ $(wc -l <<<"$entries") -lt 3 ]]; then
 	echo "cache-images: cannot read the image entries of $lock" >&2
 	exit 1
@@ -117,6 +122,7 @@ while read -r key tag digest; do
 	case $key in
 	pgmeta) sub=$dir/dash ;;
 	supavisor) sub=$dir/pool ;;
+	realtime | storage | edge_runtime) sub=$dir/svc ;;
 	esac
 	mkdir -p "$sub"
 	tar=$sub/$key-${digest:7:12}.tar

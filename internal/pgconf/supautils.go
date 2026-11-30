@@ -10,13 +10,14 @@ import (
 var networkExtensions = []string{"pg_net", "http", "dblink", "postgres_fdw", "wrappers"}
 
 // Supautils renders the extension template from the image's supautils.conf:
-// the backup role and the pooler's manager role are added to reserved_roles and, unless outbound, the network
-// extensions are dropped from privileged_extensions. Every other line is kept
+// the backup role, the pooler's manager role and Realtime's login are added
+// to reserved_roles and, unless outbound, the network extensions are dropped
+// from privileged_extensions. Every other line is kept
 // byte for byte. Either line missing, repeated or unquoted is ErrTemplate.
 func Supautils(image []byte, outbound bool) ([]byte, error) {
 	lines := strings.Split(string(image), "\n")
 	err := editList(lines, "supautils.reserved_roles", func(l []string) []string {
-		return append(l, "supapace_backup", "supapace_pooler")
+		return append(l, "supapace_backup", "supapace_pooler", "supapace_realtime")
 	})
 	if err != nil {
 		return nil, err

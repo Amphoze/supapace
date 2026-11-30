@@ -97,3 +97,23 @@ func TestSupautils_ReservesTheManagersName(t *testing.T) {
 		t.Fatalf("the role exists: %q", out)
 	}
 }
+
+// Realtime's login is reserved on every cluster, beside the pooler's manager
+// role, with or without the outbound option, whether or not the project ever
+// enables Realtime: no project role can take its name first.
+func TestSupautils_ReservesRealtimeLogin(t *testing.T) {
+	img := image(t, "supautils.conf")
+	if l := listOf(t, img, "supautils.reserved_roles"); slices.Contains(l, "supapace_realtime") {
+		t.Fatal("control: the image's own list already holds the name")
+	}
+	for _, outbound := range []bool{false, true} {
+		got, err := Supautils(img, outbound)
+		if err != nil {
+			t.Fatal(err)
+		}
+		l := listOf(t, got, "supautils.reserved_roles")
+		if !slices.Contains(l, "supapace_realtime") || !slices.Contains(l, "supapace_pooler") {
+			t.Errorf("outbound=%v: %q", outbound, l)
+		}
+	}
+}

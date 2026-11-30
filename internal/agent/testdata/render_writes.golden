@@ -9,7 +9,7 @@ write var/lib/supapace/platform/projects/abcdefghij0123456789/group 444 self 34f
 write var/lib/supapace/platform/projects/abcdefghij0123456789/passwd 444 self 2a96d51eb0bf87a5ca1284fdec44d84daf51a1fe1f86283d121980016a05d5cb
 write var/lib/supapace/platform/projects/abcdefghij0123456789/pg_hba.conf 444 self 4dd48620d4758b85170e1b670fc3c5b802556f9b9739170e1e7eabac1f281719
 write var/lib/supapace/platform/projects/abcdefghij0123456789/pg_ident.conf 444 self eee7f8bd9bd308836c0a8c19ee2fee5025f9224c29a0c4da4004b6551e02eaac
-write var/lib/supapace/platform/projects/abcdefghij0123456789/supautils.conf 444 self d5bc8e075009605d2ac6c65ae187eefe67b50e6ee48d48b5c5ddf220684ce4f8
+write var/lib/supapace/platform/projects/abcdefghij0123456789/supautils.conf 444 self 5668317c6c76ad859d693c9aecd94879ef7bfa830edab1f95d5bd959082d11b3
 write var/lib/supapace/platform/projects/abcdefghij0123456789/pgsodium_root.key 400 700005:700005 271a413bd339c5709fdceaec41f14f11e9fbfb5042d72d331c65f32b284cd09a
 == cluster layout 1, OpsSpec
 write var/lib/supapace/platform/projects/abcdefghij0123456789/conf.d/auto_explain.conf 444 self e935ea7f9e0ef48878eaff3ac261488b587a7079c11103b9cbab555e26dae2d0
@@ -22,7 +22,7 @@ write var/lib/supapace/platform/projects/abcdefghij0123456789/group 444 self 34f
 write var/lib/supapace/platform/projects/abcdefghij0123456789/passwd 444 self 2a96d51eb0bf87a5ca1284fdec44d84daf51a1fe1f86283d121980016a05d5cb
 write var/lib/supapace/platform/projects/abcdefghij0123456789/pg_hba.conf 444 self 4dd48620d4758b85170e1b670fc3c5b802556f9b9739170e1e7eabac1f281719
 write var/lib/supapace/platform/projects/abcdefghij0123456789/pg_ident.conf 444 self eee7f8bd9bd308836c0a8c19ee2fee5025f9224c29a0c4da4004b6551e02eaac
-write var/lib/supapace/platform/projects/abcdefghij0123456789/supautils.conf 444 self f23fd730378330d809843461fd15e1ccdacda2e48de76f5e0606f6df85046ac6
+write var/lib/supapace/platform/projects/abcdefghij0123456789/supautils.conf 444 self 9f924f4529d4b87763acb14f35eb4586cc8677a914f8f0b72d96b6eaebe519fb
 write var/lib/supapace/platform/projects/abcdefghij0123456789/pgsodium_root.key 400 700005:700005 271a413bd339c5709fdceaec41f14f11e9fbfb5042d72d331c65f32b284cd09a
 == cluster layout 1, rendered again: the root key stays
 write var/lib/supapace/platform/projects/abcdefghij0123456789/conf.d/auto_explain.conf 444 self e935ea7f9e0ef48878eaff3ac261488b587a7079c11103b9cbab555e26dae2d0
@@ -35,7 +35,7 @@ write var/lib/supapace/platform/projects/abcdefghij0123456789/group 444 self 34f
 write var/lib/supapace/platform/projects/abcdefghij0123456789/passwd 444 self 2a96d51eb0bf87a5ca1284fdec44d84daf51a1fe1f86283d121980016a05d5cb
 write var/lib/supapace/platform/projects/abcdefghij0123456789/pg_hba.conf 444 self 4dd48620d4758b85170e1b670fc3c5b802556f9b9739170e1e7eabac1f281719
 write var/lib/supapace/platform/projects/abcdefghij0123456789/pg_ident.conf 444 self eee7f8bd9bd308836c0a8c19ee2fee5025f9224c29a0c4da4004b6551e02eaac
-write var/lib/supapace/platform/projects/abcdefghij0123456789/supautils.conf 444 self d5bc8e075009605d2ac6c65ae187eefe67b50e6ee48d48b5c5ddf220684ce4f8
+write var/lib/supapace/platform/projects/abcdefghij0123456789/supautils.conf 444 self 5668317c6c76ad859d693c9aecd94879ef7bfa830edab1f95d5bd959082d11b3
 == cluster layout 2, zero OpsSpec
 write var/lib/supapace/platform/projects/abcdefghij0123456789/conf.d/auto_explain.conf 444 self e935ea7f9e0ef48878eaff3ac261488b587a7079c11103b9cbab555e26dae2d0
 write var/lib/supapace/platform/projects/abcdefghij0123456789/conf.d/custom_overrides.conf 444 self e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
@@ -47,7 +47,7 @@ write var/lib/supapace/platform/projects/abcdefghij0123456789/group 444 self 34f
 write var/lib/supapace/platform/projects/abcdefghij0123456789/passwd 444 self 2a96d51eb0bf87a5ca1284fdec44d84daf51a1fe1f86283d121980016a05d5cb
 write var/lib/supapace/platform/projects/abcdefghij0123456789/pg_hba.conf 444 self 4dd48620d4758b85170e1b670fc3c5b802556f9b9739170e1e7eabac1f281719
 write var/lib/supapace/platform/projects/abcdefghij0123456789/pg_ident.conf 444 self eee7f8bd9bd308836c0a8c19ee2fee5025f9224c29a0c4da4004b6551e02eaac
-write var/lib/supapace/platform/projects/abcdefghij0123456789/supautils.conf 444 self d5bc8e075009605d2ac6c65ae187eefe67b50e6ee48d48b5c5ddf220684ce4f8
+write var/lib/supapace/platform/projects/abcdefghij0123456789/supautils.conf 444 self 5668317c6c76ad859d693c9aecd94879ef7bfa830edab1f95d5bd959082d11b3
 write var/lib/supapace/platform/projects/abcdefghij0123456789/tools/supapace-arch 555 self 1864a06b6c5592888a6b100ba97d434c0d733a8329a55892c497eb82427738cf
 write var/lib/supapace/platform/projects/abcdefghij0123456789/pgsodium_root.key 400 700005:700005 271a413bd339c5709fdceaec41f14f11e9fbfb5042d72d331c65f32b284cd09a
 == rest, zero OpsSpec

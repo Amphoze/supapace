@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"reflect"
 	"regexp"
 	"strings"
 	"time"
@@ -25,6 +26,33 @@ type ProjectSettings struct {
 	Rate    *RateSettings   `json:"rate,omitempty"`
 	Aud     []string        `json:"aud,omitempty"`
 	Stopped bool            `json:"stopped,omitempty"`
+	// Services: the services the project has enabled; written by the
+	// operation service only.
+	Services ServiceSettings `json:"services,omitzero"`
+}
+
+// ServiceSettings: a nil member is a service that is off.
+type ServiceSettings struct {
+	Storage   *StorageSettings   `json:"storage,omitempty"`
+	Realtime  *RealtimeSettings  `json:"realtime,omitempty"`
+	Functions *FunctionsSettings `json:"functions,omitempty"`
+}
+
+// StorageSettings: zero members are the defaults, 1024 and 50.
+type StorageSettings struct {
+	QuotaMB         int `json:"quota_mb,omitempty"`
+	FileSizeLimitMB int `json:"file_size_limit_mb,omitempty"`
+}
+
+// RealtimeSettings: a zero MaxSockets is the default, 200.
+type RealtimeSettings struct {
+	ServiceRole bool `json:"service_role,omitempty"`
+	MaxSockets  int  `json:"max_sockets,omitempty"`
+}
+
+// FunctionsSettings: a zero MemMB is svccfg.RuntimeMemMB.
+type FunctionsSettings struct {
+	MemMB int `json:"mem_mb,omitempty"`
 }
 
 // APISettings: nil or zero members leave the REST service as built.
@@ -158,8 +186,12 @@ func (s *Store) GetSettings(ctx context.Context, ref string) (ProjectSettings, e
 
 // SubmitSettings queues the operation settings for an active project with no
 // open operation whose stored document equals base; target is the whole new
-// document. The caller has validated target.
+// document. The caller has validated target. A target whose services differ
+// from base's is refused: the operation service alone switches them.
 func (s *Store) SubmitSettings(ctx context.Context, ref string, base, target ProjectSettings) (opID int64, err error) {
+	if !reflect.DeepEqual(base.Services, target.Services) {
+		return 0, fmt.Errorf("%w: a project's services are switched by the service operation, not by its settings", ErrConflict)
+	}
 	params, err := json.Marshal(struct {
 		Base   ProjectSettings `json:"base"`
 		Target ProjectSettings `json:"target"`

@@ -87,6 +87,7 @@ type Spec struct {
 	Stanza      string // "<ref>-<incarnation>"
 	StanzaPass  string `json:"-"` // the stanza's cipher passphrase; never printed
 	OpsSpec            // the operability fields (spec_ops.go)
+	SvcSpec            // the service fields (spec_svc.go)
 }
 
 // String, GoString and Format keep the secrets out of every fmt verb and log

@@ -1,0 +1,142 @@
+package saga
+
+import (
+	"context"
+	"testing"
+
+	"github.com/Amphoze/supapace/internal/agent"
+	"github.com/Amphoze/supapace/internal/routes"
+)
+
+// The service calls of the fake: recorded, then as the stubs answer.
+func (f *fakeAgent) EnsureServices(ctx context.Context, live func(context.Context) ([]agent.Spec, error)) error {
+	if err := f.enter(ctx, call{Method: "EnsureServices"}, nil); err != nil {
+		return err
+	}
+	return agent.ErrNotBuilt
+}
+
+func (f *fakeAgent) svc(ctx context.Context, method string, s agent.Spec) error {
+	if err := f.enter(ctx, sc(method, s), &s); err != nil {
+		return err
+	}
+	return agent.ErrNotBuilt
+}
+
+func (f *fakeAgent) EnableStorage(ctx context.Context, s agent.Spec) error {
+	return f.svc(ctx, "EnableStorage", s)
+}
+func (f *fakeAgent) DisableStorage(ctx context.Context, s agent.Spec) error {
+	return f.svc(ctx, "DisableStorage", s)
+}
+func (f *fakeAgent) EnableRealtime(ctx context.Context, s agent.Spec) error {
+	return f.svc(ctx, "EnableRealtime", s)
+}
+func (f *fakeAgent) DisableRealtime(ctx context.Context, s agent.Spec) error {
+	return f.svc(ctx, "DisableRealtime", s)
+}
+func (f *fakeAgent) EnableFunctions(ctx context.Context, s agent.Spec) error {
+	return f.svc(ctx, "EnableFunctions", s)
+}
+func (f *fakeAgent) DisableFunctions(ctx context.Context, s agent.Spec) error {
+	return f.svc(ctx, "DisableFunctions", s)
+}
+
+func (f *fakeAgent) ProbeService(ctx context.Context, ref, service, anonToken string) error {
+	if err := f.enter(ctx, call{Method: "ProbeService", Ref: ref, State: service}, nil); err != nil {
+		return err
+	}
+	return agent.ErrNotBuilt
+}
+
+// ReplaceRoute, as the agent's: only over an entry that is there, not
+// draining and in r's state.
+func (f *fakeAgent) ReplaceRoute(ctx context.Context, ref string, r routes.Project) (int64, bool, error) {
+	if err := f.enter(ctx, call{Method: "ReplaceRoute", Ref: ref, State: r.State}, nil); err != nil {
+		return 0, false, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if cur, ok := f.route[ref]; !ok || cur.State == "draining" || cur.State != r.State {
+		return 0, false, nil
+	}
+	f.routeGen++
+	f.route[ref] = r
+	f.effects["replace "+ref]++
+	return f.routeGen, true, nil
+}
+
+// A route writer outside an operation writes only under the project's
+// lock, with no operation open, over an entry that is there and not
+// draining: an open operation, a lock held elsewhere, a draining entry and
+// a removed one each leave the route as it is. Control: the same call on
+// the same project, with none of these, writes the entry.
+func TestRouteWriters_NeverUndoADrainOrARemoval(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	ref := e.active()
+	r := e.runner()
+	replaced := func() int {
+		e.ag.mu.Lock()
+		defer e.ag.mu.Unlock()
+		return e.ag.effects["replace "+ref]
+	}
+
+	// Control: active entry, no operation, lock free.
+	if ok, err := r.RewriteRoute(ctx, ref); !ok || err != nil || replaced() != 1 {
+		t.Fatalf("control: written %v, %v, %d writes", ok, err, replaced())
+	}
+
+	// The lock held elsewhere (an operation's step): busy, nothing read.
+	unlock, err := e.st.LockRef(ctx, ref)
+	must(t, err)
+	if ok, err := r.RewriteRoute(ctx, ref); ok || err != nil {
+		t.Errorf("lock held: written %v, %v", ok, err)
+	}
+	unlock()
+
+	// A draining entry, then a removed one.
+	e.ag.mu.Lock()
+	p := e.ag.route[ref]
+	p.State = "draining"
+	e.ag.route[ref] = p
+	e.ag.mu.Unlock()
+	if ok, err := r.RewriteRoute(ctx, ref); ok || err != nil || e.ag.route[ref].State != "draining" {
+		t.Errorf("draining entry: written %v, %v, state %q", ok, err, e.ag.route[ref].State)
+	}
+	e.ag.mu.Lock()
+	delete(e.ag.route, ref)
+	e.ag.mu.Unlock()
+	if ok, err := r.RewriteRoute(ctx, ref); ok || err != nil {
+		t.Errorf("removed entry: written %v, %v", ok, err)
+	}
+	e.ag.mu.Lock()
+	_, back := e.ag.route[ref]
+	e.ag.mu.Unlock()
+	if back || replaced() != 1 {
+		t.Errorf("a route was written back: present %v, %d writes", back, replaced())
+	}
+
+	// The entry back, the project not active (left restarting by a failed
+	// restart): nothing written.
+	e.ag.mu.Lock()
+	p.State = "active"
+	e.ag.route[ref] = p
+	e.ag.mu.Unlock()
+	sql(t, "update project set state = 'restarting' where ref = $1", ref)
+	if ok, err := r.RewriteRoute(ctx, ref); ok || err != nil || replaced() != 1 {
+		t.Errorf("project not active: written %v, %v, %d writes", ok, err, replaced())
+	}
+	sql(t, "update project set state = 'active' where ref = $1", ref)
+
+	// Control on the same path again: the write happens.
+	if ok, err := r.RewriteRoute(ctx, ref); !ok || err != nil || replaced() != 2 {
+		t.Errorf("control after: written %v, %v, %d writes", ok, err, replaced())
+	}
+
+	// An open operation (a restart queued, not yet taken).
+	e.restart(r, ref, defaultConfig)
+	if ok, err := r.RewriteRoute(ctx, ref); ok || err != nil || replaced() != 2 {
+		t.Errorf("open operation: written %v, %v, %d writes", ok, err, replaced())
+	}
+}

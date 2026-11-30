@@ -75,7 +75,7 @@ func cacheRunLock(t *testing.T, lock []byte, env []string, args ...string) (int,
 	}
 	calls := filepath.Join(t.TempDir(), "calls")
 	cmd := exec.Command("bash", append([]string{filepath.Join(tree, "scripts/cache-images.sh")}, args...)...)
-	cmd.Env = append(os.Environ(), "PATH="+stub+":"+os.Getenv("PATH"), "CALLS="+calls, "SP_POOLER=", "SP_DASH=")
+	cmd.Env = append(os.Environ(), "PATH="+stub+":"+os.Getenv("PATH"), "CALLS="+calls, "SP_POOLER=", "SP_DASH=", "SP_SVC=")
 	cmd.Env = append(cmd.Env, env...)
 	out, err := cmd.CombinedOutput()
 	code := 0

@@ -212,13 +212,23 @@ done
 if [ -n "$pooler" ]; then
 	ls /images/pool/*.tar 2>/dev/null | grep -qv '^/images/pool/lab-' || { log "a node started with POOLER=1 has no pooler image archive: run make images POOLER=1"; exit 1; }
 fi
+# A node started with SVC=1 needs the three services' archives (make images SVC=1),
+# and keeps the marker $STATE/svc, by which make reach tells the suite so.
+svc=''
+if [ "${SVC:-}" = 1 ]; then
+	svc=1
+	[ "$(ls /images/svc/*.tar 2>/dev/null | wc -l)" -ge 3 ] || { log "a node started with SVC=1 lacks the services' image archives: run make images SVC=1"; exit 1; }
+	: >"$STATE/svc"
+else
+	rm -f "$STATE/svc"
+fi
 # Each archive's index.json names its image (scripts/cache-images.sh); load what
 # this daemon lacks, then require every name to resolve. docker load can exit 0
 # after an unpack error, leaving a name that inspects but cannot run and that
 # every later boot would skip: an error in its output fails the boot too, after
 # removing that name.
 loaded=0 refs=
-for tar in /images/*.tar ${studio:+/images/dash/*.tar} ${pooler:+/images/pool/*.tar /images/dash/supapace-pgcap.tar}; do
+for tar in /images/*.tar ${studio:+/images/dash/*.tar} ${pooler:+/images/pool/*.tar /images/dash/supapace-pgcap.tar} ${svc:+/images/svc/*.tar}; do
 	[ -e "$tar" ] || continue
 	# A Studio variant (supapace-studio-NAME.tar) is loaded only by the test that wants it.
 	case $tar in /images/dash/supapace-studio-*.tar) continue ;; esac

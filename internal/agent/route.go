@@ -74,6 +74,7 @@ func (a *Agent) RouteFor(s Spec, state string) routes.Project {
 		}
 		r.Keys = append(r.Keys, rk)
 	}
+	a.routeSvc(s, &r)
 	return r
 }
 
@@ -175,7 +176,7 @@ func (a *Agent) checkRoute(f routes.File, ref string, r routes.Project) error {
 		}
 		kids = append(kids, k.KID)
 	}
-	return nil
+	return a.checkSvcRoute(ref, r)
 }
 
 // checkAudRate refuses audiences and a rate outside the route file's bounds:
@@ -261,6 +262,7 @@ func (a *Agent) writeRoutes(f routes.File) (int64, error) {
 	}
 	f.Generation++
 	f.Domain = a.cfg.Domain
+	a.svcUpstreams(&f)
 	b, err := f.Marshal()
 	if err != nil {
 		return 0, err

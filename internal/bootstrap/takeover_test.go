@@ -121,7 +121,7 @@ func TestEnsurePoolerLogin_KeepsNothingOfARoleAndSchemaAnotherRoleMade(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(p, []byte(strings.Replace(string(b), ", supapace_pooler'", "'", 1)), 0o444); err != nil {
+	if err := os.WriteFile(p, []byte(strings.Replace(string(b), ", supapace_pooler, ", ", ", 1)), 0o444); err != nil {
 		t.Fatal(err)
 	}
 	c.restart()
@@ -167,9 +167,9 @@ func TestEnsurePoolerLogin_KeepsNothingOfARoleMadeBeforeItsNameWasReserved(t *te
 	if err != nil {
 		t.Fatal(err)
 	}
-	without := strings.Replace(string(with), ", supapace_pooler'", "'", 1)
+	without := strings.Replace(string(with), ", supapace_pooler, ", ", ", 1)
 	if without == string(with) {
-		t.Fatal("fixture: the rendered file does not reserve the manager's name last")
+		t.Fatal("fixture: the rendered file does not reserve the manager's name before Realtime's")
 	}
 	write := func(b string) {
 		t.Helper()

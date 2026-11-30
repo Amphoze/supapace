@@ -430,7 +430,7 @@ func TestSupautils_ReservedRolesAddsBackupAndPooler(t *testing.T) {
 			t.Fatal(err)
 		}
 		before, after := listOf(t, img, "supautils.reserved_roles"), listOf(t, got, "supautils.reserved_roles")
-		if !slices.Equal(append(before, "supapace_backup", "supapace_pooler"), after) {
+		if !slices.Equal(append(before, "supapace_backup", "supapace_pooler", "supapace_realtime"), after) {
 			t.Errorf("outbound=%v: %q", outbound, after)
 		}
 	}

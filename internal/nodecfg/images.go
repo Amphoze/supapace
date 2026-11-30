@@ -98,6 +98,13 @@ func PgMetaImage() (string, error) { return lockedRef("pgmeta") }
 // "<repository>@<index digest>". Only a node with a pooler label uses it.
 func SupavisorImage() (string, error) { return lockedRef("supavisor") }
 
+// RealtimeImage, StorageImage and EdgeRuntimeImage return the pinned images
+// of the three services, "<repository>@<index digest>". A node runs each only
+// while a project has the service enabled.
+func RealtimeImage() (string, error)    { return lockedRef("realtime") }
+func StorageImage() (string, error)     { return lockedRef("storage") }
+func EdgeRuntimeImage() (string, error) { return lockedRef("edge_runtime") }
+
 // PostgresImages maps every cluster image of the lock to its version: the
 // "postgres" row, at LockedPostgresVersion, and each "postgres@<version>"
 // row, whose tag must carry that version. Two rows naming one image are an
