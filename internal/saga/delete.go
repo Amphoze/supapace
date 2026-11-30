@@ -16,9 +16,11 @@ import (
 // job steps take a final backup while the cluster runs (Db), then push the
 // stopped cluster's spool (Dp) and replicate (Dr): each outcome is written
 // into the operation's result and none fails the delete. The data directory
-// and the repository stay until the purge.
+// and the repository stay until the purge. Ds, after the route, undoes what
+// the project's services left (svcLeftovers).
 var deleteSteps = []step{
 	{"D1", (*job).unroute},
+	{"Ds", (*job).svcLeftovers},
 	{"D2", func(x *job, ctx context.Context) error { return x.r.ag.StopPostgREST(ctx, x.op.Ref) }},
 	{"Db", func(x *job, ctx context.Context) error { return x.finalJob(ctx, "final_backup", x.finalBackup) }},
 	{"D3", func(x *job, ctx context.Context) error { return x.r.ag.StopCluster(ctx, x.op.Ref) }},

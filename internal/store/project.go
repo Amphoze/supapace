@@ -301,6 +301,11 @@ func admit(ctx context.Context, q pgx.Tx, node, ref string, unplaced bool, mem, 
 		node, ref, unplaced).Scan(&n, &usedMem, &usedPids); err != nil {
 		return err
 	}
+	svcMem, svcPids, err := svcTerm(ctx, q, node, unplaced) // the services: each project's shares and the shared containers
+	if err != nil {
+		return err
+	}
+	usedMem, usedPids = usedMem+svcMem, usedPids+svcPids
 	switch {
 	case usedMem+mem > memAlloc:
 		return fmt.Errorf("%w: admission ceiling reached: %d projects hold %d of the node's %d MiB; a project needs %d MiB",

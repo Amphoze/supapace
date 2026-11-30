@@ -1661,3 +1661,6 @@ func TestServe_ShutdownCutsStalledRequests(t *testing.T) {
 		t.Fatal("a stalled request outlived the shutdown")
 	}
 }
+
+// CheckServices, as the stubs answer: no rows.
+func (a *fakeAgent) CheckServices(_ context.Context, s agent.Spec) []nodecfg.CheckResult { return nil }

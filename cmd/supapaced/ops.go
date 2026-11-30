@@ -74,6 +74,7 @@ func (o ops) VerifyProject(ctx context.Context, ref string) (code, message strin
 	var host []string
 	if err == nil {
 		rows := o.d.ag.CheckHost(ctx, spec)
+		rows = append(rows, o.d.ag.CheckServices(ctx, spec)...)
 		for _, r := range rows {
 			if !r.OK {
 				host = append(host, r.Name+": "+r.Detail)

@@ -2,25 +2,35 @@ package saga
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/Amphoze/supapace/internal/agent"
 	"github.com/Amphoze/supapace/internal/routes"
 )
 
-// The service calls of the fake: recorded, then as the stubs answer.
+// The service calls of the fake: recorded, each succeeding unless the
+// fake's error function fails it. live is called as the agent's would, and
+// the projects it returns are recorded.
 func (f *fakeAgent) EnsureServices(ctx context.Context, live func(context.Context) ([]agent.Spec, error)) error {
-	if err := f.enter(ctx, call{Method: "EnsureServices"}, nil); err != nil {
+	specs, err := live(ctx)
+	if err != nil {
 		return err
 	}
-	return agent.ErrNotBuilt
+	var refs []string
+	for _, s := range specs {
+		if s.SvcSpec != (agent.SvcSpec{}) {
+			refs = append(refs, s.Ref)
+		}
+	}
+	if err := f.enter(ctx, call{Method: "EnsureServices", Token: strings.Join(refs, ",")}, nil); err != nil {
+		return err
+	}
+	return nil
 }
 
 func (f *fakeAgent) svc(ctx context.Context, method string, s agent.Spec) error {
-	if err := f.enter(ctx, sc(method, s), &s); err != nil {
-		return err
-	}
-	return agent.ErrNotBuilt
+	return f.enter(ctx, sc(method, s), &s)
 }
 
 func (f *fakeAgent) EnableStorage(ctx context.Context, s agent.Spec) error {
@@ -43,10 +53,11 @@ func (f *fakeAgent) DisableFunctions(ctx context.Context, s agent.Spec) error {
 }
 
 func (f *fakeAgent) ProbeService(ctx context.Context, ref, service, anonToken string) error {
-	if err := f.enter(ctx, call{Method: "ProbeService", Ref: ref, State: service}, nil); err != nil {
-		return err
-	}
-	return agent.ErrNotBuilt
+	return f.enter(ctx, call{Method: "ProbeService", Ref: ref, State: service}, nil)
+}
+
+func (f *fakeAgent) ServiceImage(ctx context.Context, service string) error {
+	return f.enter(ctx, call{Method: "ServiceImage", State: service}, nil)
 }
 
 // ReplaceRoute, as the agent's: only over an entry that is there, not
@@ -139,4 +150,11 @@ func TestRouteWriters_NeverUndoADrainOrARemoval(t *testing.T) {
 	if ok, err := r.RewriteRoute(ctx, ref); ok || err != nil || replaced() != 2 {
 		t.Errorf("open operation: written %v, %v, %d writes", ok, err, replaced())
 	}
+}
+
+// RouteState, as the agent's: the entry's state, "" when there is none.
+func (f *fakeAgent) RouteState(ref string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.route[ref].State, nil
 }

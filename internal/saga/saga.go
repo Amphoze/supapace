@@ -84,6 +84,8 @@ type Agent interface {
 	DisableFunctions(context.Context, agent.Spec) error
 	ProbeService(ctx context.Context, ref, service, anonToken string) error
 	ReplaceRoute(context.Context, string, routes.Project) (int64, bool, error) // RewriteRoute
+	ServiceImage(context.Context, string) error                                // service V1
+	RouteState(string) (string, error)                                         // service V4, V5, W1, W4; RewriteRoute: an asleep entry stays asleep
 }
 
 // Jobs is what the steps need from the backup job runner; *backup.Runner

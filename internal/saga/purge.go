@@ -7,9 +7,11 @@ import "context"
 // directory purge that can never finish keeps no secret alive beside the
 // data. Only P5 frees the slice, and with it the platform address. The
 // project's jobs are cancelled first in P1 and again in P4, before its
-// trees go; nothing is deleted off-site (P4 records the obligation).
+// trees go; nothing is deleted off-site (P4 records the obligation). Ps undoes
+// what the project's services left, while its keys still exist (svcLeftovers).
 var purgeSteps = []step{
 	{"P1", (*job).stopLeftovers},
+	{"Ps", (*job).svcLeftovers},
 	{"P2", func(x *job, ctx context.Context) error { return x.r.st.DestroyKeys(ctx, x.op.Ref) }},
 	{"P3", func(x *job, ctx context.Context) error { return x.r.ag.RemoveRender(ctx, x.op.Ref) }},
 	{"P4", (*job).purgeTrees},

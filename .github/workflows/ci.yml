@@ -10,6 +10,8 @@
 #   dash        the dashboard: the Studio image (cached), the browser harness's own
 #               tests in a bare node, then the suite on a node with a studio domain,
 #               for a studio domain off the public suffix list and one on it
+#   svc         the services: a node started DASH=1 SVC=1 (the three service images
+#               loaded) and the services' suite tests (TestReach70 to TestReach89)
 #   lab-limits  by dispatch and on master only: the connection-limit experiment, the
 #               ruleset package's own node tests and the suite's reboot run, on a
 #               runner that has loaded the limit table's kernel modules. On a dispatch
@@ -611,6 +613,64 @@ jobs:
       - name: Skipped suite tests
         if: always() && (env.CONFIG == 'unlisted' || env.DASH_TESTS == '1')
         run: echo "::notice title=skipped suite tests (dash ${{ matrix.config }})::$(grep -c -- '--- SKIP' "$RUNNER_TEMP/reach.log" 2>/dev/null) skipped"
+      - name: Node logs
+        if: failure()
+        run: |
+          docker logs --tail 50 sp-node || true
+          docker exec sp-node tail -n 200 /var/log/supapaced.log || true
+      - name: Node down
+        if: always()
+        run: make node-down
+  svc:
+    needs: [public, unit]
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: svc-${{ github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+      - name: Kernel modules
+        run: |
+          sudo modprobe nft_connlimit
+          grep -qw xfs /proc/filesystems || sudo modprobe xfs
+          sudo modprobe nf_conntrack_bridge
+      - name: Containerd image store
+        run: |
+          f=/etc/docker/daemon.json
+          sudo test -s "$f" || echo '{}' | sudo tee "$f" >/dev/null
+          sudo jq '.features["containerd-snapshotter"] = true' "$f" | sudo tee "$f.new" >/dev/null
+          sudo mv "$f.new" "$f"
+          sudo systemctl restart docker
+      # The reach job's image cache and the dash job's Studio archive, restored only.
+      - uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/supapace/images
+          key: images-${{ runner.arch }}-${{ hashFiles('internal/nodecfg/images.lock') }}
+      - id: studio
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cache/supapace/images/dash/supapace-studio.tar
+            ~/.cache/supapace/images/dash/supapace-studio.build-record.json
+          key: studio-${{ runner.arch }}-${{ hashFiles('studio/**', 'internal/dashcfg/**', 'internal/dashtok/testdata/**', 'cmd/sp-dashstub/limits.go', 'cmd/sp-dashstub/main.go', 'internal/nodecfg/**', 'go.mod', 'go.sum') }}
+      - name: make studio
+        if: steps.studio.outputs.cache-hit != 'true'
+        run: make studio
+      - name: make images DASH=1 SVC=1
+        run: make images DASH=1 SVC=1
+      - name: make node-up DASH=1 SVC=1
+        run: make node-up DASH=1 SVC=1
+      - name: the services' suite tests
+        run: |
+          set -o pipefail
+          make reach DASH=1 SVC=1 REACH_ARGS="-test.run 'TestReach(7[0-9]|8[0-9])_'" 2>&1 | tee "$RUNNER_TEMP/reach.log"
+          grep -q -- '--- PASS: TestReach70_' "$RUNNER_TEMP/reach.log" || { echo "TestReach70 did not pass" >&2; exit 1; }
       - name: Node logs
         if: failure()
         run: |

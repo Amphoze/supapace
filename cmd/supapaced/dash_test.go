@@ -1179,8 +1179,10 @@ func TestSocket_ServedWhileTheDaemonRuns(t *testing.T) {
 	}
 	sock := filepath.Join(t.TempDir(), "dash.sock")
 	x.d.listenDash = func(p dashcfg.Paths) (net.Listener, error) {
+		// Noted once the socket is there: the test dials as soon as it sees this.
+		l, err := net.Listen("unix", sock)
 		x.c.add("listen")
-		return net.Listen("unix", sock)
+		return l, err
 	}
 	stop := x.start()
 	eventually(t, 5*time.Second, "listening", func() bool { return x.c.index("listen") >= 0 })

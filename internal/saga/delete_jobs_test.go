@@ -16,7 +16,7 @@ import (
 	"github.com/Amphoze/supapace/internal/store"
 )
 
-var deleteSteps2 = []string{"D1", "D2", "Db", "D3", "Dp", "Dr", "D4", "D5"}
+var deleteSteps2 = []string{"D1", "Ds", "D2", "Db", "D3", "Dp", "Dr", "D4", "D5"}
 
 // resultOf is operation id's result document as strings.
 func (e *env) resultOf(id int64) map[string]string {
@@ -100,7 +100,7 @@ func TestDelete_Order_DbD3DpDr(t *testing.T) {
 	id := e.deleteOf(r, ref)
 	wantSeq(t, e.steps(id), deleteSteps2)
 	wantSeq(t, e.jobSteps(id), []string{"Db/backup", "Dp/push", "Dr/replicate"})
-	wantSeq(t, e.ag.methods(ref), []string{"Jobs.CancelSubject", "SetRoute", "StopPostgREST", "StopCluster", "RemoveNetwork"})
+	wantSeq(t, e.ag.methods(ref), []string{"Jobs.CancelSubject", "SetRoute", "DisableStorage", "DisableRealtime", "DisableFunctions", "StopPostgREST", "StopCluster", "RemoveNetwork"})
 	for kind, want := range map[string]bool{"backup": true, "push": false, "replicate": false} {
 		if v, ok := clusterAt.Load(kind); !ok || v.(bool) != want {
 			t.Errorf("%s job ran with the cluster running %v (seen %v), want %v", kind, v, ok, want)
@@ -182,7 +182,7 @@ func TestDelete_D1CancelsSubjectJobs(t *testing.T) {
 	queued := e.schedulerJob(ref, "push", "replicate")
 	keep := e.schedulerJob(other, "backup", "backup")
 	e.ag.reset()
-	e.failpoint("delete:D2")
+	e.failpoint("delete:Ds")
 	del, err := r.Submit(ctx, "delete", ref, nil)
 	must(t, err)
 	e.wait(del, "past D1", func(op store.Operation) bool { return op.Step == "D1" })
@@ -459,7 +459,7 @@ func TestDelete_Layout1SkipsJobs(t *testing.T) {
 	r.SetJobs(nil) // no job runner: a layout-1 delete needs none
 	e.start(r)
 	id := e.deleteOf(r, ref)
-	wantSeq(t, e.steps(id), []string{"D1", "D2", "D3", "D4", "D5"})
+	wantSeq(t, e.steps(id), []string{"D1", "Ds", "D2", "D3", "D4", "D5"})
 	if len(e.jobsOf(id)) != 0 || len(e.op(id).Result) != 0 {
 		t.Fatalf("jobs %v, result %s", e.jobSteps(id), e.op(id).Result)
 	}
@@ -509,7 +509,7 @@ func TestPurge_CancelsQueuedJobsFirst(t *testing.T) {
 	must(t, e.st.SetPurgeNow(context.Background(), ref))
 	e.start(e.runner())
 	e.waitState(purge, "done")
-	wantSeq(t, e.ag.methods(ref), []string{"Jobs.CancelSubject", "StopPostgREST", "StopCluster", "RemoveRender",
+	wantSeq(t, e.ag.methods(ref), []string{"Jobs.CancelSubject", "StopPostgREST", "StopCluster", "DisableStorage", "DisableRealtime", "DisableFunctions", "RemoveRender",
 		"Jobs.CancelSubject", "PurgeDir", "PurgeRepo"})
 	if p1Done.Load() != "cancelled" || jobState(t, atP1) != "cancelled" || jobState(t, atP4.Load()) != "cancelled" {
 		t.Fatalf("at P3 %v; jobs %s, %s", p1Done.Load(), jobState(t, atP1), jobState(t, atP4.Load()))

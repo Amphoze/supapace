@@ -173,6 +173,8 @@ func New(st *store.Store, kek secrets.KEK, ops Ops, domain string, p nodecfg.Pat
 	m.HandleFunc("DELETE /v1/projects/{ref}", a.mutation(a.delete))
 	m.HandleFunc("POST /v1/projects/{ref}/purge", a.mutation(a.purge))
 	m.HandleFunc("POST /v1/projects/{ref}/abort", a.mutation(a.abort))
+	m.HandleFunc("GET /v1/projects/{ref}/services", read(a.services))
+	m.HandleFunc("PUT /v1/projects/{ref}/services/{name}", a.mutation(a.setService))
 	m.HandleFunc("GET /v1/operations", read(a.listOperations))
 	m.HandleFunc("GET /v1/operations/{id}", read(a.showOperation))
 	m.HandleFunc("POST /v1/operations/{id}/retry", a.mutation(a.retry))
@@ -499,6 +501,7 @@ const showUsageWait = 5 * time.Second
 type showJSON struct {
 	projectJSON
 	DiskUsedBytes *int64                `json:"disk_used_bytes"`
+	Services      []string              `json:"services"` // the services enabled
 	Settings      store.ProjectSettings `json:"settings"`
 }
 
@@ -770,6 +773,9 @@ func (a *api) showProject(r *http.Request) (any, error) {
 		return nil, err
 	}
 	out := showJSON{projectJSON: toProject(p, a.domain, a.caCert())}
+	if out.Services, err = a.enabledServices(r, ref); err != nil {
+		return nil, err
+	}
 	if out.Settings, err = a.st.GetSettings(r.Context(), ref); err != nil {
 		return nil, err
 	}

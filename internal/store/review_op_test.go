@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -140,6 +141,7 @@ func TestMigration4_ChangesOnlyWhatItNames(t *testing.T) {
 		case len(f) < 3:
 			t.Errorf("unexpected line: %s", l)
 		case f[1] == "restore_point" || f[1] == "alert" || f[1] == "issuance":
+		case f[1] == "function" || f[0] == "column" && f[1] == "project" && slices.Contains(migration5Columns, f[2]): // migration 5, applied after it
 		case f[0] == "column" && columns[f[1]+" "+f[2]]:
 			delete(columns, f[1]+" "+f[2])
 		case f[0] == "constraint" && (replaced.MatchString(l) || f[2] == "backup_timeline_launch_check"):
@@ -255,3 +257,6 @@ func TestRecordUploads_AnAdoptionKeepsTheRowsLaunch(t *testing.T) {
 		t.Fatalf("adopted row: hash %v, launch %d", hashed, launch)
 	}
 }
+
+// migration5Columns are the project columns migration 5 adds.
+var migration5Columns = []string{"svc_admit", "storage_read_only", "storage_sign_kid", "functions_asleep"}

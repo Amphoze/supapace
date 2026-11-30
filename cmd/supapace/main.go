@@ -250,7 +250,7 @@ Dashboard (a node with a studio domain):
                            revocation changes. It exits 0 only when
                            the gateway reads the file the store renders
 
-Operations:
+` + svcUsage + `Operations:
   op list [REF]
   op show ID
   op retry ID [--no-wait]          put a failed operation back in the queue
@@ -405,6 +405,7 @@ var arity = map[string][2]int{
 	"dashboard issuer set": {0, 0}, "dashboard issuer show": {0, 0}, "dashboard revoke": {2, 2}, "dashboard show": {0, 0},
 	"project rotate-key": {1, 1}, "project audit": {1, 1},
 	"project logs": {1, 1}, "node logs": {0, 0},
+	"service show": {1, 1}, "service enable": {2, 2}, "service disable": {2, 2},
 	"project settings": {1, 1}, "project stop": {1, 1}, "project start": {1, 1},
 }
 
@@ -427,7 +428,7 @@ func parse(args []string) (c call, err error) {
 	if len(args) > 0 && isHelp(args[0]) {
 		return call{}, errHelp
 	}
-	if len(args) > 1 && isHelp(args[1]) && slices.Contains([]string{"project", "op", "node", "member", "dashboard"}, args[0]) {
+	if len(args) > 1 && isHelp(args[1]) && slices.Contains([]string{"project", "op", "node", "member", "dashboard", "service"}, args[0]) {
 		return call{}, errHelp
 	}
 	if len(args) < 2 {
@@ -509,6 +510,9 @@ func parse(args []string) (c call, err error) {
 	build := dashCall(verb, fs)
 	if build == nil {
 		build = logsCall(verb, fs)
+	}
+	if build == nil {
+		build = svcCall(verb, fs)
 	}
 	if build == nil {
 		build = settingsCall(verb, fs)

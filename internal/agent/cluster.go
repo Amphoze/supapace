@@ -507,6 +507,11 @@ func (a *Agent) CheckCluster(ctx context.Context, s Spec) ([]nodecfg.CheckResult
 	if err != nil {
 		return drift, fmt.Errorf("agent: %s: %w", s.Ref, err)
 	}
+	svc, err := bootstrap.AssertSvc(ctx, conn, svcExpect(s))
+	if err != nil {
+		return drift, fmt.Errorf("agent: %s: %w", s.Ref, err)
+	}
+	drift = append(drift, svc...)
 	if s.Secrets.PoolerPassword != "" {
 		rows, err := bootstrapAssertServices(ctx, conn, true)
 		drift = append(drift, rows...)

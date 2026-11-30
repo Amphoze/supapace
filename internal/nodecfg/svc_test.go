@@ -127,3 +127,19 @@ func TestValidate_EdgeSubnetAndStorageQuota(t *testing.T) {
 		t.Errorf("a negative storage quota: %v", err)
 	}
 }
+
+// A pull that fails is tried again, three times in all, and the image is
+// cached once one succeeds; three failures end the script, after exactly
+// three tries of that image.
+func TestCacheScript_PullRetriedThreeTimes(t *testing.T) {
+	dir := t.TempDir()
+	code, out, calls := cacheRun(t, []string{"FAIL_PULL_TIMES=2"}, dir)
+	first := strings.Fields(strings.SplitN(strings.Split(calls, "pull -q ")[1], "\n", 2)[0])[0]
+	if code != 0 || strings.Count(calls, "pull -q "+first+"\n") != 3 {
+		t.Fatalf("two failures then a success: exit %d, %d pulls of %s\n%s\n%s", code, strings.Count(calls, "pull -q "+first+"\n"), first, out, calls)
+	}
+	code, out, calls = cacheRun(t, []string{"FAIL_PULL=postgrest"}, "--pull-only")
+	if code == 0 || strings.Count(calls, "pull -q postgrest/postgrest@") != 3 || !strings.Contains(out, "failed three times") {
+		t.Fatalf("always failing: exit %d\n%s\n%s", code, out, calls)
+	}
+}

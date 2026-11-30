@@ -222,6 +222,9 @@ func (r *Runner) spec(ctx context.Context, p store.Project, epoch, gen int64, cf
 			return s, err
 		}
 	}
+	if s.SvcSpec, err = r.storedSvcSpec(ctx, dek, p.Ref); err != nil {
+		return s, err
+	}
 	rows, err := r.st.ListKeys(ctx, p.Ref)
 	if err != nil {
 		return s, err

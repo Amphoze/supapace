@@ -53,6 +53,7 @@ type nodeAgent interface {
 	EnsurePostgREST(context.Context, agent.Spec) error
 	CheckCluster(context.Context, agent.Spec) ([]nodecfg.CheckResult, error)
 	CheckHost(context.Context, agent.Spec) []nodecfg.CheckResult
+	CheckServices(context.Context, agent.Spec) []nodecfg.CheckResult // project check: svc-storage, svc-realtime, svc-functions
 	RouteFor(agent.Spec, string) routes.Project
 	SetRoute(context.Context, string, *routes.Project) (int64, error)
 

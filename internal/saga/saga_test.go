@@ -404,7 +404,18 @@ func (f *fakeAgent) RouteFor(s agent.Spec, state string) routes.Project {
 	for _, k := range s.Keys {
 		keys = append(keys, routes.Key{KID: k.KID, Class: string(k.Class), Kty: "RSA"})
 	}
-	return routes.Project{State: state, Rest: "http://10.212.6.16:3000", UserRoles: s.UserRoles, Keys: keys}
+	rt := routes.Project{State: state, Rest: "http://10.212.6.16:3000", UserRoles: s.UserRoles, Keys: keys}
+	// The service members, as the agent's RouteFor carries them.
+	if s.Storage != nil {
+		rt.Storage = &routes.StorageRoute{State: "active"}
+	}
+	if s.Realtime != nil {
+		rt.Realtime = &routes.RealtimeRoute{Sockets: s.Realtime.MaxSockets}
+	}
+	if s.Functions != nil {
+		rt.Functions = &routes.FunctionsRoute{State: "active"}
+	}
+	return rt
 }
 
 func (f *fakeAgent) SetRoute(ctx context.Context, ref string, r *routes.Project) (int64, error) {
@@ -426,6 +437,8 @@ func (f *fakeAgent) SetRoute(ctx context.Context, ref string, r *routes.Project)
 	case r != nil && (!had || old.State != r.State):
 		f.route[ref] = *r
 		f.effects["route "+ref+" "+r.State]++
+	case r != nil:
+		f.route[ref] = *r // the same state: the members may differ
 	}
 	return f.routeGen, nil
 }
@@ -1071,12 +1084,13 @@ func TestStepIDs_Fixed(t *testing.T) {
 	}
 	wantSeq(t, ids(tables["create"]), createIDs2)
 	wantSeq(t, ids(tables["restart"]), []string{"R0", "R1", "S1", "R2", "R3", "R4", "R5", "S2", "S3", "S4", "S5", "S6", "R6"})
-	wantSeq(t, ids(tables["delete"]), []string{"D1", "D2", "Db", "D3", "Dp", "Dr", "D4", "D5"})
-	wantSeq(t, ids(tables["purge"]), []string{"P1", "P2", "P3", "P4", "P5"})
+	wantSeq(t, ids(tables["delete"]), []string{"D1", "Ds", "D2", "Db", "D3", "Dp", "Dr", "D4", "D5"})
+	wantSeq(t, ids(tables["purge"]), []string{"P1", "Ps", "P2", "P3", "P4", "P5"})
 	wantSeq(t, ids(compensation), []string{"C0", "C1", "C2", "C3", "C4", "C5", "C6", "C7"})
 	wantSeq(t, ids(tables["restore"]), restoreIDs)
+	wantSeq(t, ids(tables["service"]), []string{"V1", "V2", "V3", "V4", "V5", "W1", "W2", "W3", "W4"})
 	wantSeq(t, ids(tables["settings"]), []string{"G1", "G2", "G3", "G4"})
-	if len(tables) != 6 {
+	if len(tables) != 7 {
 		t.Fatalf("tables %v", tables)
 	}
 }
@@ -2294,7 +2308,7 @@ func TestDelete_KeepsUIDAndSlice(t *testing.T) {
 	r := e.runner()
 	e.start(r)
 	del, purge := e.deleted(r, ref)
-	wantSeq(t, e.steps(del), []string{"D1", "D2", "D3", "D4", "D5"})
+	wantSeq(t, e.steps(del), []string{"D1", "Ds", "D2", "D3", "D4", "D5"})
 	p := e.project(ref)
 	if p.State != "deleted" || *p.UID != *before.UID || *p.SubnetIndex != *before.SubnetIndex {
 		t.Fatalf("project %+v", p)
@@ -2319,7 +2333,7 @@ func TestDelete_RouteRemovedFirst(t *testing.T) {
 	r := e.runner()
 	e.start(r)
 	e.deleted(r, ref)
-	wantSeq(t, e.ag.methods(ref), []string{"SetRoute", "StopPostgREST", "StopCluster", "RemoveNetwork"})
+	wantSeq(t, e.ag.methods(ref), []string{"SetRoute", "DisableStorage", "DisableRealtime", "DisableFunctions", "StopPostgREST", "StopCluster", "RemoveNetwork"})
 	if c := e.ag.callsOf(ref, "SetRoute"); c[0].State != "" || stateAtRoute.Load() != "deleting" {
 		t.Fatalf("route %+v, state %v", c, stateAtRoute.Load())
 	}
@@ -2367,7 +2381,7 @@ func TestPurge_NotBefore(t *testing.T) {
 	}
 	must(t, e.st.SetPurgeNow(context.Background(), ref))
 	e.waitState(purge, "done")
-	wantSeq(t, e.steps(purge), []string{"P1", "P2", "P3", "P4", "P5"})
+	wantSeq(t, e.steps(purge), []string{"P1", "Ps", "P2", "P3", "P4", "P5"})
 	if p := e.project(ref); p.State != "purged" || p.SubnetIndex != nil || p.UID == nil {
 		t.Fatalf("project %+v", p)
 	}
