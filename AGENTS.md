@@ -6872,3 +6872,141 @@ internal/agent (platformdb.go; nodecheck.go, gate.go).
   TestGate_ForeignHolderOfThePlatformDBAddressRefuses; on a bare node, as root:
   make node-proof PKG=internal/agent RUN='TestPlatformDB_|TestNode_PlatformDB'
   (no CI job runs it).
+
+### 2026-11-30 — Cluster: outbound network, a project's image, IO limits; REST settings
+
+What the specification's newer fields do in `internal/agent`, with the pieces of
+`internal/pgconf`, `internal/nodecfg`, `internal/store` and the image cache that go with them.
+Nothing fills the fields yet: until a caller does, no cluster has the outbound option, an
+image of its own or IO limits, and no route carries audiences, a rate or `stopped`.
+
+Provided by `internal/agent`:
+- `EnsureEgressNetwork(ctx)` — makes `tenant-egress`: a bridge `spe0` on `cfg.Egress()`, IPv6
+  off, not internal, no other option. A network of that name with anything else is never
+  adopted, re-created or removed: `ErrContainment`. Nothing calls it yet.
+- `EnsureImageFilesFor(ctx, image)` — a cluster image's `passwd`, `group`, `supautils.conf`,
+  `conf.d` and `postgresql.conf` into `platform/image/<first 12 hex of the digest>/` (root;
+  directories 0755, files 0444), once per digest, through a container that is created and
+  never started. `image` is `name@sha256:<64 hex>`, anything else is refused.
+  `EnsureImageFiles` is the seccomp profile and then this, for the node's image.
+- `ImageVersion(ctx, image)` — the version an image is admitted with: the version of the row
+  of the image lock that names it (`nodecfg.PostgresImages`), or, only on a node with the
+  dev-mode marker, the image's own label `supapace.pg_version` (numbers joined by dots). The
+  image must be pinned by digest and present in the node's Docker. The lock's version wins
+  over a label; every refusal says which condition failed.
+- `ApplyIOLimits(ctx, s)`, `CheckIOLimits(ctx, s)` — write, and read back, `io.max` of
+  `pg-<ref>`'s cgroup for the device of the projects filesystem: one line
+  `<major>:<minor> rbps=… wbps=… riops=… wiops=…` from `s.IO`. A zero `s.IO` writes and
+  checks nothing; a non-zero one with a zero member is refused. The device is the
+  filesystem's block device, or its disk when that is a partition (read from
+  `/sys/dev/block`): the kernel takes no limit for a partition. A filesystem on no block
+  device is refused before anything is written. `EnsureCluster` applies the limits after
+  every start and every adoption, and a failure there fails the ensure. `CheckHost` has the
+  row `io-limits`.
+
+How a specification is rendered:
+- `s.Image` (empty: the node's) is read wherever the node's cluster image was: the create's
+  image and image label, the files the cluster is rendered from, the candidate's `conf.d`,
+  the configuration label, the task containers, the recovery start. `s.ImageVersion` (empty:
+  the locked one) chooses the embedded baseline (`bootstrap.BaselineFor`) for the arguments,
+  the restart check and the assertion; a version without a baseline is an error, never the
+  node's baseline. An image that is not pinned by digest is refused before anything is made.
+  The agent does not ask the lock again: admission is the caller's, with `ImageVersion`.
+  A first boot bootstraps against the locked baseline: a project gets another image only by
+  a later start. The caller runs `EnsureImageFilesFor` before the first render.
+- `s.Outbound`: the networked start is create on `proj-<ref>` with the settings of
+  `dashcfg.NoForwardArgs()`, `docker network connect tenant-egress pg-<ref>`, the start gate,
+  start. A failed attach, a refusal of the gate and a failed start remove the created
+  container (a full network fails the start: the runtime gives the address there). The
+  supautils file lists the five network extensions. The configuration label covers the
+  settings, the file and the attach: changing the option makes a new container. The first
+  boot and the recovery start have no network, whatever the option.
+- `s.API`: `postgrest.conf` takes the schemas, the extra search path and `db-max-rows`; each
+  zero value renders the line as before. `pgconf.PostgREST` refuses a list that is not names
+  of `[a-z_][a-z0-9_]*` (at most 63 bytes) joined by `", "`, and a negative row limit.
+- `s.Aud`, `s.Rate`, `s.Stopped`: `RouteFor` writes the audiences and the rate on every
+  rewrite of the entry, and `stopped` where it was asked for `active`; `draining` stays
+  `draining`. `SetRoute` accepts `stopped` and refuses audiences or a rate outside the route
+  file's bounds before it reads the file. `DrainAllRoutes` drains a stopped entry too.
+  `EnsurePostgREST` of a stopped project is `StopPostgREST`.
+
+Containment:
+- Start gate, condition 8. For a project with the option: `tenant-egress` is as
+  `EnsureEgressNetwork` makes it, and every member of it is a cluster — named `pg-<ref>`,
+  role label `cluster`, ref label `<ref>` — without a capability and created with every
+  setting of `dashcfg.NoForwardArgs()`. For every project: its own cluster is on
+  `tenant-egress` only with the option, and no other container the gate reads (the gateway,
+  a PostgREST, the wire proxy, the platform database) is ever on it. The first boot of such
+  a project is gated too.
+- Node check: `docker-networks` accepts `tenant-egress` by its name. `forwarding` (blocking)
+  also reads the settings of every container labelled a cluster and of every running member
+  of `tenant-egress`, and holds each container on that network to the gate's member rule: one
+  that is no cluster fails the row by name, whatever its settings.
+- `CheckHost` expects an outbound cluster on its project network and at an address of the
+  egress subnet. For a stopped project `rest-container` passes without a container and fails
+  with one, and `route` passes on `stopped` and fails on any other state; a project that is
+  not stopped is judged as before.
+- On the node's tables as they are, nothing is routed out of `spe0`, nothing crosses between
+  its members and nothing from it reaches the host: an outbound cluster reaches nothing until
+  the ruleset carries rules for `spe0`. Its default route is the outbound network's gateway.
+- Every cluster's supautils file reserves `supapace_pooler` beside `supapace_backup`, with
+  and without the option. The recorded renderings were re-recorded with that one name.
+
+Other packages:
+- `nodecfg.Validate`: `egress_subnet` is at least a `/27` and lies, first address to last, in
+  one private-use block; each refusal begins `egress_subnet:`. A node file without the member
+  takes the default and loads as before.
+- `store.CheckEgress(ctx, ref, capacity)`: `ErrConflict` ("the node's egress subnet has no
+  free address (room for N projects, M outbound projects)") when `capacity` or more other
+  projects of the node count. Counted, each once: a project not `deleted`, `purged` or
+  `aborted` whose stored configuration has the option, and a project with an open restart
+  that turns it on. `capacity` is the caller's: the subnet's host addresses less two. The
+  text does not name the subnet. An unknown ref is `ErrNotFound`.
+- `scripts/cache-images.sh` also reads a lock row `postgres@<version>` (two or more numbers
+  joined by dots, as the Go reader admits): saved as `postgres@<version>-<digest12>.tar`,
+  pulled by its index digest in the pull-only mode. The node loads every archive of the
+  cache directory; the Makefile reads lock rows by exact key.
+
+What the next packages must do:
+- Fill `s.IO`, `s.Image`, `s.ImageVersion`, `s.Outbound`, `s.API`, `s.Aud`, `s.Rate` and
+  `s.Stopped` where the specification is built from the store. The first suite run after
+  `s.IO` is filled is the first proof of the default limits on every cluster.
+- Call `EnsureEgressNetwork` with the platform's networks at the daemon's start and in the
+  repair round, before any outbound start; without the network the gate refuses the start.
+- Admit the option: `CheckEgress` and the submit of a restart that turns it on (and the
+  retry of a failed one) run under one lock of the caller's — the check reads a fresh count
+  and reserves nothing. Admit an image with `ImageVersion`, check the baseline and the
+  major, store the version beside the image, and run `EnsureImageFilesFor` before the submit.
+- A caller that rewrites a route takes it from `RouteFor`, or the entry loses its limits.
+- A route state added later (a project put to sleep) needs its own rule in `CheckHost`, as
+  `stopped` has: without one its rows fail.
+- Still owed before the option is offered to a tenant: one proof on a node with the
+  ruleset's rules for `spe0` loaded that the agent's own outbound cluster reaches a public
+  address and is refused, each with a control, at another project's cluster and PostgREST,
+  at every platform member, at the node's own addresses on every bridge and uplink, at the
+  metadata address and at a private address beyond the node. Until then the two halves are
+  proven apart: the rules with stand-in members, the cluster on tables that pass nothing.
+
+Known limits:
+- An existing cluster is adopted as it runs: it keeps the supautils file it was started with
+  until its next start, so until then a project role can still make a role of the reserved
+  name there. Neither `project check` nor `node check` reports that. A role named
+  `supapace_pooler` that a data directory already holds stays; `EnsurePoolerLogin` and the
+  row `service-logins` deal with it.
+- `tenant-egress` is the runtime's network: its resolver answers a member the name and the
+  reverse lookup of every other member, so an outbound project can learn which other
+  projects of the node have the option. Name lookups leave as the host's own traffic.
+- The IO limit is the cgroup's, not the container's configuration: it is not in the
+  configuration label and is written again after every start. It needs cgroup v2 and the
+  container's cgroup at `system.slice/docker-<id>.scope` or `docker/<id>`; elsewhere the
+  apply fails, and with it the ensure. Proven on a real kernel for the plain directory, a
+  loop device, and a partition of a loop device and of an NVMe disk; the systemd scope
+  form, device-mapper, LVM and md devices are held by reasoning and unit tests only.
+- The gate judges one project: a container made by hand that is named and labelled as a
+  cluster and created with the settings passes as a member of `tenant-egress`. A member
+  that is stopped is not listed by the runtime: a stopped foreign container attached there
+  is seen only when it runs.
+- A cluster that starts and exits at once is kept for its logs until the next ensure, as
+  before; it is then still recorded on both networks, and is no member while it is down.
+- `ImageVersion` trusts the label only on a development node; an image directory is keyed
+  by 12 hex digits of the digest.

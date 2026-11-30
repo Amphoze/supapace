@@ -117,3 +117,31 @@ func (s *Store) SetNodeAllocs(ctx context.Context, connAlloc int, descAlloc int6
 	}
 	return s.update(ctx, "update node set conn_alloc = $1, desc_alloc = $2", connAlloc, descAlloc)
 }
+
+// CheckEgress answers whether the project may be given the outbound option on
+// a node whose egress subnet has capacity addresses for projects (its host
+// addresses less the gateway's and the probe's). It counts, on the project's
+// node and besides the project itself, every project not yet deleted, purged
+// or aborted whose stored configuration has the option, and every project
+// with an open restart that turns it on — each project once. The count is the
+// store's intent, never the node's attachments; a full subnet is ErrConflict.
+func (s *Store) CheckEgress(ctx context.Context, ref string, capacity int) error {
+	return s.tx(ctx, func(tx pgx.Tx) error {
+		var node string
+		if err := tx.QueryRow(ctx, "select node_id from project where ref = $1", ref).Scan(&node); err != nil {
+			return err
+		}
+		var n int
+		if err := tx.QueryRow(ctx, `select count(*) from project p where p.node_id = $1 and p.ref <> $2 and (
+			(p.state not in ('deleted', 'purged', 'aborted') and coalesce((p.config->>'outbound')::boolean, false))
+			or exists (select 1 from operation o where o.ref = p.ref and o.kind = 'restart'
+				and o.state in `+openStates+`
+				and coalesce((o.params->'next'->>'outbound')::boolean, false)))`, node, ref).Scan(&n); err != nil {
+			return err
+		}
+		if n >= capacity {
+			return fmt.Errorf("%w: the node's egress subnet has no free address (room for %d projects, %d outbound projects)", ErrConflict, capacity, n)
+		}
+		return nil
+	})
+}

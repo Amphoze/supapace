@@ -19,7 +19,7 @@ import (
 
 // The task containers — the phase-A data wipe, the restart's configuration
 // check, the purge of a project's tree, the spool directories of a project
-// made before them and the purges of its repository directories — run the cluster image at the
+// made before them and the purges of its repository directories — run the project's cluster image at the
 // project's uid (a repository's fetch/ at the replicator's) with the hardening of every container, no network and no
 // restart policy, detached and named task-<ref>-<kind>. They attach to
 // nothing, so they are not gated. Each is polled, and removed by name when
@@ -48,7 +48,7 @@ func (o taskOutput) String() string { return "stdout: " + o.stdout + "; stderr: 
 // runTask runs one task container to its end and returns its exit code and
 // its output. flags are added to the common ones; cmd follows the image.
 func (a *Agent) runTask(ctx context.Context, s Spec, kind string, flags []string, entrypoint string, cmd ...string) (int, taskOutput, error) {
-	return a.runTaskImage(ctx, s, a.cfg.Images.Postgres, kind, flags, entrypoint, cmd...)
+	return a.runTaskImage(ctx, s, a.pgImage(s), kind, flags, entrypoint, cmd...)
 }
 
 // runTaskImage is runTask on another image.
@@ -177,11 +177,11 @@ func (a *Agent) Prevalidate(ctx context.Context, s Spec) error {
 	if err := a.renderConfD(filepath.Join(cand, "conf.d"), s); err != nil {
 		return err
 	}
-	bl, err := clusterBaseline()
+	bl, err := baseline(s)
 	if err != nil {
 		return err
 	}
-	cmdline, err := a.imageCommandLine()
+	cmdline, err := a.imageCommandLine(s)
 	if err != nil {
 		return err
 	}

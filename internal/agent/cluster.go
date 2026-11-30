@@ -12,6 +12,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -19,6 +20,7 @@ import (
 	"time"
 
 	"github.com/Amphoze/supapace/internal/bootstrap"
+	"github.com/Amphoze/supapace/internal/dashcfg"
 	"github.com/Amphoze/supapace/internal/dockerx"
 	"github.com/Amphoze/supapace/internal/nodecfg"
 	"github.com/Amphoze/supapace/internal/pgconf"
@@ -53,6 +55,30 @@ const clusterHealthWait = 120 * time.Second
 
 var clusterBaseline = sync.OnceValues(bootstrap.LoadBaseline)
 
+// baselineFor is the embedded baseline of an image version (a seam: a test
+// gives a second version without embedding one in the product).
+var baselineFor = bootstrap.BaselineFor
+
+// imageRefRE is the form of a project's own cluster image: pinned by digest.
+var imageRefRE = regexp.MustCompile(`^[a-z0-9][a-z0-9._/:-]*@sha256:[0-9a-f]{64}$`)
+
+// pgImage is the cluster image of s: its own, or the node's.
+func (a *Agent) pgImage(s Spec) string {
+	if s.Image != "" {
+		return s.Image
+	}
+	return a.cfg.Images.Postgres
+}
+
+// baseline is the settings baseline of s's image version: the embedded one of
+// the locked image when s names no version.
+func baseline(s Spec) (bootstrap.Baseline, error) {
+	if s.ImageVersion == "" {
+		return clusterBaseline()
+	}
+	return baselineFor(s.ImageVersion)
+}
+
 // clusterSpec checks what a cluster container is built from.
 func (a *Agent) clusterSpec(s Spec) error {
 	if err := s.valid(a.cfg); err != nil {
@@ -60,6 +86,9 @@ func (a *Agent) clusterSpec(s Spec) error {
 	}
 	if s.UID <= 0 || s.GID <= 0 || s.MemMB <= 0 || s.Pids <= 0 {
 		return fmt.Errorf("agent: %s: spec lacks the project's ids or limits", s.Ref)
+	}
+	if s.Image != "" && !imageRefRE.MatchString(s.Image) {
+		return fmt.Errorf("agent: %s: image %q is not pinned by digest", s.Ref, s.Image)
 	}
 	return nil
 }
@@ -183,6 +212,9 @@ func (a *Agent) clusterPhaseB(ctx context.Context, s Spec, st State) error {
 				// containment check.
 				return a.removeRefusedCluster(ctx, s.Ref, err)
 			}
+			if err := a.ApplyIOLimits(ctx, s); err != nil {
+				return err
+			}
 			return a.waitHealthy(ctx, s, st, s.HealthWait)
 		}
 		// A running networked cluster gets its grace period; a first-boot
@@ -210,6 +242,9 @@ func (a *Agent) clusterPhaseB(ctx context.Context, s Spec, st State) error {
 		if err := a.writeState(s.Ref, nst); err != nil {
 			return err
 		}
+		if err := a.ApplyIOLimits(ctx, s); err != nil {
+			return err
+		}
 		return a.waitHealthy(ctx, s, nst, s.HealthWait)
 	}
 	// First phase-B start: nothing is recorded as B before the assertion,
@@ -227,7 +262,10 @@ func (a *Agent) clusterPhaseB(ctx context.Context, s Spec, st State) error {
 	if err != nil {
 		return fmt.Errorf("agent: %s: first start: %w", s.Ref, err)
 	}
-	return a.writeState(s.Ref, nst)
+	if err := a.writeState(s.Ref, nst); err != nil {
+		return err
+	}
+	return a.ApplyIOLimits(ctx, s)
 }
 
 // clusterAdoptable: the running container is the one state.json (phase B,
@@ -258,10 +296,20 @@ func (a *Agent) clusterAdoptable(s Spec, st State, c *dockerx.Container) bool {
 // gate, or its address held by another container at start) removes the
 // created container, so nothing refused stays behind (in the first boot its
 // recorded environment holds the throwaway password); any other failed
-// start keeps it for its logs until the next ensure.
+// start keeps it for its logs until the next ensure. A networked start of an
+// outbound cluster attaches it to the outbound network between the create
+// and the gate. Docker takes the outbound address at the start, not at the
+// attach: a full network fails the start. A failed attach or a failed start
+// of such a cluster removes the container, so nothing stays recorded on the
+// two networks.
 func (a *Agent) startCluster(ctx context.Context, s Spec, args []string) (State, error) {
 	if _, err := dockerRun(ctx, args...); err != nil {
 		return State{}, err
+	}
+	if s.Outbound && labelValue(args, labelPhase) == "B" {
+		if _, err := dockerRun(ctx, "network", "connect", "--", nodecfg.EgressNetwork, clusterName(s.Ref)); err != nil {
+			return State{}, a.removeRefusedCluster(ctx, s.Ref, fmt.Errorf("agent: %s: attach to %s: %w", s.Ref, nodecfg.EgressNetwork, err))
+		}
 	}
 	if err := a.CheckContainment(ctx, s); err != nil {
 		return State{}, a.removeRefusedCluster(ctx, s.Ref, err)
@@ -269,6 +317,9 @@ func (a *Agent) startCluster(ctx context.Context, s Spec, args []string) (State,
 	if _, err := dockerRun(ctx, "start", "--", clusterName(s.Ref)); err != nil {
 		if strings.Contains(err.Error(), "Address already in use") {
 			return State{}, a.removeRefusedCluster(ctx, s.Ref, refuse(err, "start %s", clusterName(s.Ref)))
+		}
+		if s.Outbound && labelValue(args, labelPhase) == "B" {
+			return State{}, a.removeRefusedCluster(ctx, s.Ref, fmt.Errorf("agent: %s: start on %s: %w", s.Ref, nodecfg.EgressNetwork, err))
 		}
 		return State{}, err
 	}
@@ -379,7 +430,7 @@ func closeSession(c *pgx.Conn) {
 // line (layout 0 is rendered as layout 1), and the check of the read-only
 // login's verifier against the spec's secrets.
 func (a *Agent) clusterAssert(ctx context.Context, conn *pgx.Conn, s Spec, hba bool) ([]nodecfg.CheckResult, error) {
-	bl, err := clusterBaseline()
+	bl, err := baseline(s)
 	if err != nil {
 		return nil, err
 	}
@@ -510,7 +561,7 @@ func (a *Agent) clusterLabels(s Spec, phase string) map[string]string {
 	l := map[string]string{labelRole: "cluster", labelRef: s.Ref, labelPhase: phase,
 		labelGeneration: strconv.FormatInt(s.Generation, 10), labelEpoch: strconv.FormatInt(s.Epoch, 10)}
 	if phase == "B" {
-		l[labelImage] = a.cfg.Images.Postgres
+		l[labelImage] = a.pgImage(s)
 	}
 	return l
 }
@@ -533,11 +584,11 @@ func (a *Agent) removeRefusedCluster(ctx context.Context, ref string, refusal er
 // pinned settings (pgconf.Pins) after the image's; layouts 0 and 1 are
 // rendered as before archiving existed.
 func (a *Agent) clusterRunArgs(s Spec, phaseB bool) ([]string, error) {
-	bl, err := clusterBaseline()
+	bl, err := baseline(s)
 	if err != nil {
 		return nil, err
 	}
-	cmdline, err := a.imageCommandLine()
+	cmdline, err := a.imageCommandLine(s)
 	if err != nil {
 		return nil, err
 	}
@@ -556,10 +607,16 @@ func (a *Agent) clusterRunArgs(s Spec, phaseB bool) ([]string, error) {
 	for _, k := range slices.Sorted(maps.Keys(labels)) {
 		args = append(args, "--label", k+"="+labels[k])
 	}
-	if phaseB {
+	switch {
+	case phaseB && s.Outbound:
+		// Attached to the outbound network too: nothing is forwarded between
+		// the two (IPv6 off is one of these settings).
+		args = append(append(args, "--network", networkName(s.Ref), "--ip", a.cfg.ClusterAddr(s.SubnetIndex).String(),
+			"--sysctl", "net.ipv4.ping_group_range=1 0"), dashcfg.NoForwardArgs()...)
+	case phaseB:
 		args = append(args, "--network", networkName(s.Ref), "--ip", a.cfg.ClusterAddr(s.SubnetIndex).String(),
 			"--sysctl", "net.ipv6.conf.all.disable_ipv6=1", "--sysctl", "net.ipv4.ping_group_range=1 0")
-	} else {
+	default:
 		// initdb needs a password; bootstrap replaces every password and the
 		// container is removed after phase A.
 		pw := make([]byte, 32)
@@ -587,11 +644,11 @@ func (a *Agent) clusterRunArgs(s Spec, phaseB bool) ([]string, error) {
 	if phaseB {
 		args = append(args, "-v", r+"/pg_hba.conf:"+f.HBAFile+":ro", "-v", r+"/pg_ident.conf:"+f.IdentFile+":ro")
 	}
-	args = append(append(args, "--", a.cfg.Images.Postgres, "postgres", "-D", "/etc/postgresql"), cmdline...)
+	args = append(append(args, "--", a.pgImage(s), "postgres", "-D", "/etc/postgresql"), cmdline...)
 	if !phaseB {
 		return args, nil
 	}
-	label, err := a.clusterConfigLabel(s.Ref, args)
+	label, err := a.clusterConfigLabel(s, args)
 	if err != nil {
 		return nil, err
 	}
@@ -599,17 +656,17 @@ func (a *Agent) clusterRunArgs(s Spec, phaseB bool) ([]string, error) {
 	return slices.Concat(args[:i], []string{"--label", labelConfig + "=" + label}, args[i:]), nil
 }
 
-// imageFile reads a file EnsureImageFiles extracted from the cluster image.
-func (a *Agent) imageFile(name string) ([]byte, error) {
-	b, err := os.ReadFile(filepath.Join(a.p.ImageDir(a.cfg.Images.Postgres), name))
+// imageFile reads a file EnsureImageFilesFor extracted from s's cluster image.
+func (a *Agent) imageFile(s Spec, name string) ([]byte, error) {
+	b, err := os.ReadFile(filepath.Join(a.p.ImageDir(a.pgImage(s)), name))
 	if err != nil {
 		return nil, fmt.Errorf("agent: image file %s: %w", name, err)
 	}
 	return b, nil
 }
 
-func (a *Agent) imageCommandLine() ([]string, error) {
-	conf, err := a.imageFile("postgresql.conf")
+func (a *Agent) imageCommandLine(s Spec) ([]string, error) {
+	conf, err := a.imageFile(s, "postgresql.conf")
 	if err != nil {
 		return nil, err
 	}
@@ -623,7 +680,7 @@ func (a *Agent) imageCommandLine() ([]string, error) {
 func (a *Agent) renderCluster(s Spec) error {
 	img := map[string][]byte{}
 	for _, n := range []string{"passwd", "group", "supautils.conf"} {
-		b, err := a.imageFile(n)
+		b, err := a.imageFile(s, n)
 		if err != nil {
 			return err
 		}
@@ -637,7 +694,7 @@ func (a *Agent) renderCluster(s Spec) error {
 	if err != nil {
 		return err
 	}
-	supa, err := pgconf.Supautils(img["supautils.conf"], false)
+	supa, err := pgconf.Supautils(img["supautils.conf"], s.Outbound)
 	if err != nil {
 		return err
 	}
@@ -688,7 +745,7 @@ func (a *Agent) renderCluster(s Spec) error {
 // the platform's override file (which must sort after every one of them),
 // all root 0444, and nothing else.
 func (a *Agent) renderConfD(dir string, s Spec) error {
-	src := filepath.Join(a.p.ImageDir(a.cfg.Images.Postgres), "conf.d")
+	src := filepath.Join(a.p.ImageDir(a.pgImage(s)), "conf.d")
 	ents, err := os.ReadDir(src)
 	if err != nil {
 		return fmt.Errorf("agent: image file conf.d: %w", err)
@@ -745,13 +802,18 @@ func (a *Agent) renderConfD(dir string, s Spec) error {
 // digests of the rendered files as now on disk, the image's postgresql.conf
 // (the source of the command-line pins) and the seccomp profile. A container
 // created with other arguments, files or profile is therefore not adopted.
-func (a *Agent) clusterConfigLabel(ref string, args []string) (string, error) {
-	r := a.p.RenderDir(ref)
+// An outbound cluster's label also names its attachment to the outbound
+// network, which is made after the create.
+func (a *Agent) clusterConfigLabel(s Spec, args []string) (string, error) {
+	r := a.p.RenderDir(s.Ref)
 	digests, err := fileDigests(filepath.Join(r, "conf.d", pgconf.OverrideFile), filepath.Join(r, "supautils.conf"),
 		filepath.Join(r, "pg_hba.conf"), filepath.Join(r, "pg_ident.conf"), filepath.Join(r, "passwd"), filepath.Join(r, "group"),
-		filepath.Join(a.p.ImageDir(a.cfg.Images.Postgres), "postgresql.conf"), a.seccompFile())
+		filepath.Join(a.p.ImageDir(a.pgImage(s)), "postgresql.conf"), a.seccompFile())
 	if err != nil {
 		return "", err
+	}
+	if s.Outbound {
+		digests = append(digests, "connect "+nodecfg.EgressNetwork)
 	}
 	i := slices.Index(args, "--")
 	return configHash(args[:i], args[i+1:], digests...), nil

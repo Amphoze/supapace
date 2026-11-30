@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -172,8 +173,9 @@ func (a *Agent) checkPlatformContainer(ctx context.Context, name string, addrs m
 // CheckHost reports the host-side facts of s's project, read from Docker,
 // state.json and the route file, never from a tenant process: its cluster
 // and PostgREST containers exist, run, carry the labels and addresses an
-// adoption requires, and its route is active. Rows: cluster-container,
-// rest-container, route.
+// adoption requires, and its route is active (a stopped project: no PostgREST
+// and a stopped route); its cluster's IO limits are as
+// s states. Rows: cluster-container, rest-container, route, io-limits.
 func (a *Agent) CheckHost(ctx context.Context, s Spec) []nodecfg.CheckResult {
 	var rows []nodecfg.CheckResult
 	add := func(name string, err error) {
@@ -189,7 +191,8 @@ func (a *Agent) CheckHost(ctx context.Context, s Spec) []nodecfg.CheckResult {
 	}
 	add("cluster-container", a.checkClusterHost(ctx, s))
 	add("rest-container", a.checkRESTHost(ctx, s))
-	add("route", a.checkRouteHost(s.Ref))
+	add("route", a.checkRouteHost(s))
+	add("io-limits", a.CheckIOLimits(ctx, s))
 	return rows
 }
 
@@ -212,6 +215,13 @@ func (a *Agent) checkClusterHost(ctx context.Context, s Spec) error {
 		return fmt.Errorf("%s is not the container state.json records at generation %d", name, s.Generation)
 	}
 	want := map[string]string{networkName(s.Ref): a.cfg.ClusterAddr(s.SubnetIndex).String()}
+	if s.Outbound { // any address of the egress subnet: Docker gives one at the attach
+		if ip, err := netip.ParseAddr(c.IPs[nodecfg.EgressNetwork]); err == nil && netPrefix(a.cfg.Egress()).Contains(ip) {
+			want[nodecfg.EgressNetwork] = c.IPs[nodecfg.EgressNetwork]
+		} else {
+			want[nodecfg.EgressNetwork] = "<an address of " + a.cfg.Egress() + ">"
+		}
+	}
 	if !maps.Equal(c.IPs, want) {
 		return fmt.Errorf("%s on networks %v, want %v", name, c.IPs, want)
 	}
@@ -224,6 +234,10 @@ func (a *Agent) checkRESTHost(ctx context.Context, s Spec) error {
 	switch {
 	case err != nil:
 		return err
+	case s.Stopped && len(confs) == 0:
+		return nil
+	case s.Stopped:
+		return fmt.Errorf("%s exists, and the project is stopped", name)
 	case len(confs) == 0:
 		return fmt.Errorf("%s absent", name)
 	case !confs[0].Running:
@@ -244,7 +258,8 @@ func (a *Agent) checkRESTHost(ctx context.Context, s Spec) error {
 	return nil
 }
 
-func (a *Agent) checkRouteHost(ref string) error {
+func (a *Agent) checkRouteHost(s Spec) error {
+	ref := s.Ref
 	f, err := a.readRoutes()
 	if err != nil {
 		return err
@@ -253,6 +268,10 @@ func (a *Agent) checkRouteHost(ref string) error {
 	switch {
 	case !ok:
 		return errors.New("no route: requests answer 404")
+	case s.Stopped && r.State != "stopped":
+		return fmt.Errorf("route %s, and the project is stopped", r.State)
+	case s.Stopped:
+		return nil
 	case r.State != "active":
 		return fmt.Errorf("route %s: requests answer 503", r.State)
 	}
@@ -436,7 +455,8 @@ func (a *Agent) links(ctx context.Context) (map[string]string, error) {
 	return m, nil
 }
 
-// checkNetworks: only the platform's networks (the backup network among them)
+// checkNetworks: only the platform's networks (the backup and the outbound
+// network among them)
 // and Docker's defaults exist,
 // all with the bridge, host or null driver, and no macvlan or ipvlan
 // interface besides the uplinks.
@@ -444,7 +464,7 @@ func (a *Agent) checkNetworks(nets []dockerNet, links map[string]string) error {
 	for _, n := range nets {
 		ref, isProject := strings.CutPrefix(n.name, "proj-")
 		known := n.name == "bridge" || n.name == "host" || n.name == "none" || n.name == platformNet ||
-			n.name == ingressNet || n.name == nodecfg.BackupNetwork || (isProject && refRE.MatchString(ref))
+			n.name == ingressNet || n.name == nodecfg.BackupNetwork || n.name == nodecfg.EgressNetwork || (isProject && refRE.MatchString(ref))
 		if !known {
 			return fmt.Errorf("network %s is not the platform's", n.name)
 		}
@@ -825,10 +845,12 @@ func (a *Agent) checkProjectAddresses(ctx context.Context, nets []dockerNet) err
 	return nil
 }
 
-// checkForwarding: Docker's record of every platform container with
-// interfaces on two networks — sp-gateway, every PostgREST and, where it
-// exists, sp-pgcap — holds the settings of dashcfg.NoForwardArgs, each at
-// its value. The gateway and a PostgREST are judged when they carry the
+// checkForwarding: Docker's record of every container with interfaces on
+// two networks — sp-gateway, every PostgREST, where it exists sp-pgcap, and
+// every container on the outbound network — holds the settings of
+// dashcfg.NoForwardArgs, each at its value; every container on the outbound
+// network is also held to the start gate's member rule there
+// (egressViolation): a cluster of a project's ref, and nothing else. The gateway and a PostgREST are judged when they carry the
 // configuration label this daemon gives them now: one with another label
 // (an older daemon's, or of a file that changed since) is never adopted and
 // is made again at its next ensure, and the rows gateway and rest-container
@@ -851,20 +873,44 @@ func (a *Agent) checkForwarding(ctx context.Context) error {
 	for _, c := range rest {
 		ids = append(ids, c.ID)
 	}
+	// Every cluster (running or not) and every running member of the outbound
+	// network: whatever is on that network is judged, whatever its label.
+	clusters, err := dockerListContainers(ctx, labelRole+"=cluster")
+	if err != nil {
+		return err
+	}
+	for _, c := range clusters {
+		ids = append(ids, c.ID)
+	}
+	if eg, err := dockerInspectNetwork(ctx, nodecfg.EgressNetwork); err != nil {
+		return err
+	} else if eg != nil {
+		m, err := memberIDs(ctx, nodecfg.EgressNetwork)
+		if err != nil {
+			return err
+		}
+		ids = append(ids, m...)
+	}
 	slices.Sort(ids)
 	confs, err := inspectConfigs(ctx, slices.Compact(ids))
 	if err != nil {
 		return err
 	}
 	for _, c := range confs {
+		_, outbound := c.addr(nodecfg.EgressNetwork)
+		if outbound { // the gate's member rule, for every project
+			if why := egressViolation(c, Spec{}); why != "" {
+				return errors.New(why)
+			}
+		}
 		switch c.name() {
 		case dashcfg.PgcapName:
 		case gatewayName:
-			if _, _, conf, err := a.gatewayConfig(ctx); err != nil || c.Labels[labelConfig] != conf {
+			if _, _, conf, err := a.gatewayConfig(ctx); !outbound && (err != nil || c.Labels[labelConfig] != conf) {
 				continue
 			}
 		default:
-			if !a.ownPostgREST(c) {
+			if !outbound && !a.ownPostgREST(c) {
 				continue
 			}
 		}

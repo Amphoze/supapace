@@ -55,11 +55,18 @@ func jwkMembers(k jwtx.Key) (n, e string) {
 }
 
 // RouteFor is the route entry of s in state: its upstream is
-// PlatformAddr(s.SubnetIndex), computed, never read from Docker; keys and
-// user roles come from s.
+// PlatformAddr(s.SubnetIndex), computed, never read from Docker; keys, user
+// roles, audiences and the rate come from s, on every rewrite of the entry.
+// A stopped project's entry is "stopped" where state would make it active.
 func (a *Agent) RouteFor(s Spec, state string) routes.Project {
+	if s.Stopped && state == "active" {
+		state = "stopped"
+	}
 	r := routes.Project{State: state, Rest: "http://" + a.cfg.PlatformAddr(s.SubnetIndex).String() + ":3000",
-		UserRoles: append([]string{}, s.UserRoles...), Keys: []routes.Key{}}
+		UserRoles: append([]string{}, s.UserRoles...), Keys: []routes.Key{}, Aud: slices.Clone(s.Aud)}
+	if s.Rate != nil {
+		r.Rate = &routes.Rate{RPS: s.Rate.RPS, Burst: s.Rate.Burst}
+	}
 	for _, k := range s.Keys {
 		rk := routes.Key{KID: k.KID, Class: string(k.Class), Kty: "RSA"}
 		if k.Pub != nil && k.Pub.N != nil {
@@ -84,6 +91,11 @@ func (a *Agent) RouteFor(s Spec, state string) routes.Project {
 func (a *Agent) SetRoute(ctx context.Context, ref string, r *routes.Project) (int64, error) {
 	if err := checkRef(ref); err != nil {
 		return 0, err
+	}
+	if r != nil {
+		if err := a.checkAudRate(ref, *r); err != nil {
+			return 0, err
+		}
 	}
 	if r != nil && r.State == "active" {
 		if err := a.checkUpstream(ctx, ref, r.Rest); err != nil {
@@ -110,7 +122,9 @@ func (a *Agent) SetRoute(ctx context.Context, ref string, r *routes.Project) (in
 	return a.writeRoutes(f)
 }
 
-// DrainAllRoutes sets every entry to draining in one generation step. It
+// DrainAllRoutes sets every entry to draining in one generation step, a
+// stopped one included: the round that rebuilds the routes writes each from
+// its project, a stopped one as stopped. It
 // always writes: a route file that does not parse is replaced by an empty
 // table (fail closed; every entry is rebuilt from the store later). A file
 // that exists but cannot be read for another reason (not a regular file, an
@@ -135,7 +149,7 @@ func (a *Agent) DrainAllRoutes(ctx context.Context) (int64, error) {
 // checkRoute refuses an entry the gateway would ignore or that could reach
 // another project's PostgREST.
 func (a *Agent) checkRoute(f routes.File, ref string, r routes.Project) error {
-	if r.State != "active" && r.State != "draining" {
+	if r.State != "active" && r.State != "draining" && r.State != "stopped" {
 		return fmt.Errorf("agent: route %s: bad state %q", ref, r.State)
 	}
 	host, ok := strings.CutPrefix(r.Rest, "http://")
@@ -160,6 +174,18 @@ func (a *Agent) checkRoute(f routes.File, ref string, r routes.Project) error {
 			return fmt.Errorf("agent: route %s: duplicate key %q", ref, k.KID)
 		}
 		kids = append(kids, k.KID)
+	}
+	return nil
+}
+
+// checkAudRate refuses audiences and a rate outside the route file's bounds:
+// an entry that holds only r's two, beside a placeholder of each required
+// member, must pass the route file's own check.
+func (a *Agent) checkAudRate(ref string, r routes.Project) error {
+	probe := routes.Project{State: "draining", Rest: "http://" + a.cfg.PlatformAddr(0).String() + ":3000",
+		Keys: []routes.Key{{KID: "a", Class: "anon", Kty: "RSA"}, {KID: "s", Class: "service_role", Kty: "RSA"}}, Aud: r.Aud, Rate: r.Rate}
+	if _, err := (routes.File{Generation: 1, Domain: a.cfg.Domain, Projects: map[string]routes.Project{ref: probe}}).Marshal(); err != nil {
+		return fmt.Errorf("agent: route %s: %w", ref, err)
 	}
 	return nil
 }

@@ -422,7 +422,7 @@ func TestSupautils_OutboundKeepsThem(t *testing.T) {
 	}
 }
 
-func TestSupautils_ReservedRolesAddsBackup(t *testing.T) {
+func TestSupautils_ReservedRolesAddsBackupAndPooler(t *testing.T) {
 	img := image(t, "supautils.conf")
 	for _, outbound := range []bool{false, true} {
 		got, err := Supautils(img, outbound)
@@ -430,7 +430,7 @@ func TestSupautils_ReservedRolesAddsBackup(t *testing.T) {
 			t.Fatal(err)
 		}
 		before, after := listOf(t, img, "supautils.reserved_roles"), listOf(t, got, "supautils.reserved_roles")
-		if !slices.Equal(append(before, "supapace_backup"), after) {
+		if !slices.Equal(append(before, "supapace_backup", "supapace_pooler"), after) {
 			t.Errorf("outbound=%v: %q", outbound, after)
 		}
 	}
@@ -828,4 +828,44 @@ func TestPostgREST_DbURIRoundTrip(t *testing.T) {
 			}
 		}
 	}
+}
+
+// The project's API settings render their lines; zero values render the
+// golden as before; a value that could leave its quotes is refused.
+func TestPostgREST_SettingsRenderOrDefault(t *testing.T) {
+	base := PostgRESTConfig{ClusterAddr: netip.MustParseAddr("10.213.3.66"), AuthenticatorPassword: "synthetic-test-password-0000"}
+	got, err := PostgREST(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	golden(t, "postgrest.conf", got)
+	c := base
+	c.Schemas, c.ExtraSearchPath, c.MaxRows = "public, api_v2", "extensions, _x", 1000
+	got, err = PostgREST(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := strings.NewReplacer(`db-schemas = "public, graphql_public"`, `db-schemas = "public, api_v2"`,
+		`db-extra-search-path = "public, extensions"`, `db-extra-search-path = "extensions, _x"`).Replace(string(golden0(t))) + "db-max-rows = 1000\n"
+	if string(got) != want {
+		t.Fatalf("got\n%s\nwant\n%s", got, want)
+	}
+	for _, bad := range []PostgRESTConfig{
+		{Schemas: `a"`}, {Schemas: "1a"}, {Schemas: "a,b"}, {Schemas: "a, "}, {Schemas: "A"}, {Schemas: "a\nb"}, {Schemas: "$x"},
+		{ExtraSearchPath: `x" db-config = true`}, {Schemas: strings.Repeat("a", 64)}, {MaxRows: -1},
+	} {
+		bad.ClusterAddr, bad.AuthenticatorPassword = base.ClusterAddr, base.AuthenticatorPassword
+		if _, err := PostgREST(bad); err == nil {
+			t.Errorf("%+v rendered", bad)
+		}
+	}
+}
+
+func golden0(t *testing.T) []byte {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join("testdata", "golden", "postgrest.conf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
 }

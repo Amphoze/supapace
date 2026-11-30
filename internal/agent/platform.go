@@ -475,9 +475,7 @@ var imageFiles = []struct{ src, dst string }{
 }
 
 // EnsureImageFiles writes the seccomp profile (every call), and extracts the
-// cluster image's passwd, group, supautils.conf, conf.d and postgresql.conf
-// into image/<digest12>/ once per digest, through a container that is
-// created, never started. Only regular files are accepted from the image.
+// node's cluster image's files (EnsureImageFilesFor).
 func (a *Agent) EnsureImageFiles(ctx context.Context) error {
 	plat := a.p.PlatformDir()
 	if err := a.ensurePlatformDir(); err != nil {
@@ -486,7 +484,21 @@ func (a *Agent) EnsureImageFiles(ctx context.Context) error {
 	if err := writeFile(a.p, plat, "seccomp.json", seccompProfile, 0o444, os.Geteuid(), os.Getegid()); err != nil {
 		return err
 	}
-	dir := a.p.ImageDir(a.cfg.Images.Postgres)
+	return a.EnsureImageFilesFor(ctx, a.cfg.Images.Postgres)
+}
+
+// EnsureImageFilesFor extracts a cluster image's passwd, group,
+// supautils.conf, conf.d and postgresql.conf into image/<digest12>/ once per
+// digest, through a container that is created, never started. Only regular
+// files are accepted from the image; image must be pinned by digest.
+func (a *Agent) EnsureImageFilesFor(ctx context.Context, image string) error {
+	if !imageRefRE.MatchString(image) {
+		return fmt.Errorf("agent: image %q is not pinned by digest", image)
+	}
+	if err := a.ensurePlatformDir(); err != nil {
+		return err
+	}
+	dir := a.p.ImageDir(image)
 	if fi, err := os.Lstat(filepath.Join(dir, "postgresql.conf")); err == nil && fi.Mode().IsRegular() {
 		return nil
 	}
@@ -500,7 +512,7 @@ func (a *Agent) EnsureImageFiles(ctx context.Context) error {
 		return err
 	}
 	if _, err := dockerRun(ctx, "create", "--name", name, "--network", "none", "--label", labelRole+"=task",
-		"--", a.cfg.Images.Postgres); err != nil {
+		"--", image); err != nil {
 		return err
 	}
 	err := a.extract(ctx, name, dir)

@@ -161,3 +161,68 @@ func TestCheckAdmission_CountsTheNewProjectsShare(t *testing.T) {
 		t.Fatalf("ProjectShare = %d, %v", n, err)
 	}
 }
+
+// The outbound option is admitted against the egress subnet: a /27 holds 28
+// outbound projects (its 30 host addresses less the gateway's and the
+// probe's). What counts is the store's intent, one address a project.
+func TestCheckEgress_RefusesWhenTheSubnetIsFull(t *testing.T) {
+	s := newStore(t, testConfig())
+	ctx := context.Background()
+	const slash27, slash26 = 30 - 2, 62 - 2
+	outbound := func(r string, on bool) {
+		sqlExec(t, s, "update project set config = jsonb_set(config, '{outbound}', to_jsonb($2::boolean)) where ref = $1", r, on)
+	}
+	restart := func(r, state string, prev, next bool) {
+		sqlExec(t, s, `insert into operation (ref, kind, state, params, epoch, generation)
+			values ($1, 'restart', $2, jsonb_build_object('base_generation', 1, 'prev', jsonb_build_object('outbound', $3::boolean),
+				'next', jsonb_build_object('outbound', $4::boolean)), 1, 2)`, r, state, prev, next)
+	}
+	for i := 1; i <= 28; i++ {
+		outbound(newActive(t, s, i), true)
+	}
+	next := newActive(t, s, 29)
+	err := s.CheckEgress(ctx, next, slash27)
+	if !errors.Is(err, ErrConflict) || !strings.Contains(err.Error(), "the node's egress subnet has no free address") || !strings.Contains(err.Error(), "28 outbound projects") {
+		t.Fatalf("the 29th: %v", err)
+	}
+	// Control: a /26.
+	must(t, s.CheckEgress(ctx, next, slash26))
+	// A project that has the option is not counted against itself.
+	must(t, s.CheckEgress(ctx, ref(1), slash27))
+
+	// An open restart that turns the option on counts as one; a failed one
+	// that left the configuration off counts nowhere.
+	outbound(ref(1), false)
+	must(t, s.CheckEgress(ctx, next, slash27))
+	restart(ref(1), "pending", false, true)
+	wantErr(t, s.CheckEgress(ctx, next, slash27), ErrConflict)
+	sqlExec(t, s, "update operation set state = 'failed' where ref = $1 and kind = 'restart'", ref(1))
+	must(t, s.CheckEgress(ctx, next, slash27))
+	for _, open := range []string{"running", "waiting_job", "aborting"} {
+		sqlExec(t, s, "update operation set state = $2 where ref = $1 and kind = 'restart'", ref(1), open)
+		wantErr(t, s.CheckEgress(ctx, next, slash27), ErrConflict)
+	}
+	sqlExec(t, s, "update operation set state = 'done' where ref = $1 and kind = 'restart'", ref(1))
+	// A restart that leaves the option off is not counted.
+	restart(ref(1), "pending", true, false)
+	must(t, s.CheckEgress(ctx, next, slash27))
+
+	// A project that has the option and an open restart that keeps it on is
+	// one address, not two: 27 + 1 = 28 fits 28, and 29 would not.
+	restart(ref(2), "pending", true, true)
+	must(t, s.CheckEgress(ctx, next, slash27+1))
+	wantErr(t, s.CheckEgress(ctx, next, slash27-1), ErrConflict)
+	outbound(ref(1), true) // 28 again
+
+	// deleting still counts; deleted, purged and aborted do not.
+	sqlExec(t, s, "update project set state = 'deleting' where ref = $1", ref(3))
+	wantErr(t, s.CheckEgress(ctx, next, slash27), ErrConflict)
+	for _, gone := range []string{"deleted", "purged", "aborted"} {
+		sqlExec(t, s, "update project set state = $2 where ref = $1", ref(3), gone)
+		must(t, s.CheckEgress(ctx, next, slash27))
+	}
+	// An unknown ref is an error.
+	wantErr(t, s.CheckEgress(ctx, ref(99), slash27), ErrNotFound)
+	// No room: refused, whatever the count.
+	wantErr(t, s.CheckEgress(ctx, ref(1), 0), ErrConflict)
+}

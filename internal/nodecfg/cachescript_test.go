@@ -47,6 +47,12 @@ esac
 // recorded docker calls.
 func cacheRun(t *testing.T, env []string, args ...string) (int, string, string) {
 	t.Helper()
+	return cacheRunLock(t, imagesLock, env, args...)
+}
+
+// cacheRunLock is cacheRun with lock in place of the real lock.
+func cacheRunLock(t *testing.T, lock []byte, env []string, args ...string) (int, string, string) {
+	t.Helper()
 	if _, err := exec.LookPath("bash"); err != nil {
 		t.Skip("no bash")
 	}
@@ -55,7 +61,7 @@ func cacheRun(t *testing.T, env []string, args ...string) (int, string, string) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	for rel, b := range map[string][]byte{"scripts/cache-images.sh": src, "internal/nodecfg/images.lock": imagesLock} {
+	for rel, b := range map[string][]byte{"scripts/cache-images.sh": src, "internal/nodecfg/images.lock": lock} {
 		p := filepath.Join(tree, rel)
 		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 			t.Fatal(err)
@@ -239,5 +245,56 @@ func TestNodeInit_PoolerNodeWithoutTheArchiveStops(t *testing.T) {
 	i, j := strings.Index(ni, guard), strings.Index(ni, "\nloaded=0 refs=\n")
 	if i < 0 || j < 0 || i > j {
 		t.Error("node-init.sh does not stop a POOLER=1 node without the pooler's archive before the image load")
+	}
+}
+
+// A lock row "postgres@<version>" — an admitted image of another version —
+// is cached, loaded and pulled as every row is; a key of any other shape is
+// still not read.
+func TestCacheScript_AVersionedPostgresRowIsCachedAndPulled(t *testing.T) {
+	const digest = "sha256:" + "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	const other = "sha256:" + "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+	rows := `  "postgres@18.1": {"tag": "supabase/postgres:18.1", "digest": "` + digest + `"},
+  "postgres@x1": {"tag": "supabase/postgres:x1", "digest": "` + other + `"},
+  "postgres@18": {"tag": "supabase/postgres:18", "digest": "` + other + `"},
+  "postgres@.5": {"tag": "supabase/postgres:.5", "digest": "` + other + `"},
+  "postgrest@16.6": {"tag": "postgrest/postgrest:v16.6", "digest": "` + other + `"},
+  "Postgres": {"tag": "supabase/postgres:18.2", "digest": "` + other + `"},
+`
+	lock := strings.Replace(string(imagesLock), "{\n", "{\n"+rows, 1)
+	if !strings.Contains(lock, `"postgres@18.1"`) {
+		t.Fatal("fixture: the row was not added")
+	}
+	dir := t.TempDir()
+	code, out, calls := cacheRunLock(t, []byte(lock), nil, dir)
+	if code != 0 {
+		t.Fatalf("exit %d\n%s", code, out)
+	}
+	name := "postgres@18.1-" + digest[7:19] + ".tar"
+	if idx := archiveIndex(t, filepath.Join(dir, name)); !strings.Contains(idx, `"digest":"`+digest+`"`) {
+		t.Errorf("%s does not name the index: %s", name, idx)
+	}
+	if !strings.Contains(calls, "save -o "+filepath.Join(dir, name)+".tmp supabase/postgres@"+digest) {
+		t.Errorf("the versioned row was not saved by its index:\n%s", calls)
+	}
+	// The locked row keeps its own archive beside it.
+	if !strings.Contains(calls, "save -o "+filepath.Join(dir, "postgres-")) {
+		t.Errorf("control: the locked postgres row was not saved:\n%s", calls)
+	}
+	if strings.Contains(calls, other) {
+		t.Errorf("a key of another shape was read:\n%s", calls)
+	}
+
+	code, out, calls = cacheRunLock(t, []byte(lock), nil, "--pull-only")
+	if code != 0 {
+		t.Fatalf("pull-only: exit %d\n%s", code, out)
+	}
+	if !strings.Contains(calls, "pull -q supabase/postgres@"+digest) || strings.Contains(calls, other) {
+		t.Errorf("pull-only:\n%s", calls)
+	}
+	// The Makefile reads lock rows by their exact key only: no key pattern
+	// there to leave such a row out.
+	if mk := readText(t, "../../Makefile"); strings.Contains(mk, `[a-z_]*`) || !strings.Contains(mk, `"$(1)": *{"tag"`) {
+		t.Error("the Makefile reads lock keys by a pattern")
 	}
 }

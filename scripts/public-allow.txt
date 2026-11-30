@@ -27,3 +27,4 @@ paths.in          # the dashboard build's path-vector input file, studio/prove/p
 my-db-host.example.com # test value in an unchanged upstream line that a dashboard patch carries as context (studio/patches)
 HH24              # PostgreSQL to_char hour field (a reach test's recovery target time)
 tl64              # a reach test's 64-bit timeline variable
+s.IO              # a specification's IO limits member (internal/agent), a selector, not a host name

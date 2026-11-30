@@ -49,9 +49,13 @@ func (a *Agent) postgrestDir(ref string) string {
 // and leaves it running. Any other postgrest-<ref> is removed, and a new
 // one created, connected, passed through the start gate and started. It has
 // no restart policy, and no secret is in its argv or environment.
+// A stopped project (s.Stopped) has none: EnsurePostgREST is StopPostgREST.
 func (a *Agent) EnsurePostgREST(ctx context.Context, s Spec) error {
 	if err := s.valid(a.cfg); err != nil {
 		return err
+	}
+	if s.Stopped {
+		return a.StopPostgREST(ctx, s.Ref)
 	}
 	fileHash, err := a.renderPostgREST(s)
 	if err != nil {
@@ -186,7 +190,8 @@ func (a *Agent) renderPostgREST(s Spec) (string, error) {
 		return "", err
 	}
 	conf, err := pgconf.PostgREST(pgconf.PostgRESTConfig{ClusterAddr: a.cfg.ClusterAddr(s.SubnetIndex),
-		AuthenticatorPassword: s.Secrets.AuthenticatorPassword})
+		AuthenticatorPassword: s.Secrets.AuthenticatorPassword, Schemas: strings.Join(s.API.Schemas, ", "),
+		ExtraSearchPath: strings.Join(s.API.ExtraSearchPath, ", "), MaxRows: s.API.MaxRows})
 	if err != nil {
 		return "", err
 	}

@@ -92,8 +92,10 @@ fi
 lock=$(dirname "$0")/../internal/nodecfg/images.lock
 [[ -n $pull_only ]] || mkdir -p "$dir"
 
-# images.lock keeps one entry per line: "key": {"tag": "…", "digest": "sha256:…", …}
-entries=$(sed -n 's/^ *"\([a-z_]*\)": *{"tag": *"\([^"]*\)", *"digest": *"\(sha256:[0-9a-f]\{64\}\)".*/\1 \2 \3/p' "$lock" |
+# images.lock keeps one entry per line: "key": {"tag": "…", "digest": "sha256:…", …}; a key is
+# [a-z_]* or, for an admitted cluster image of another version, postgres@<version> with
+# the version as the Go reader admits it: two or more dot-separated numbers.
+entries=$(sed -n 's/^ *"\([a-z_]*\|postgres@[0-9]\+\(\.[0-9]\+\)\+\)": *{"tag": *"\([^"]*\)", *"digest": *"\(sha256:[0-9a-f]\{64\}\)".*/\1 \3 \4/p' "$lock" |
 	grep -Ev '^(node|s3_standin|worker_base|worker_source) ' || true)
 [[ ${SP_DASH:-} == 1 ]] || entries=$(grep -Ev '^pgmeta ' <<<"$entries" || true)
 [[ ${SP_POOLER:-} == 1 ]] || entries=$(grep -Ev '^supavisor ' <<<"$entries" || true)

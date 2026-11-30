@@ -2036,3 +2036,126 @@ func TestPostgRESTArgs_ForwardingSettings(t *testing.T) {
 		}
 	}
 }
+
+// ───────── the project's API settings, audiences, rate and stop ─────────
+
+// RouteFor writes the audiences and the rate of the specification on every
+// rewrite of the entry, and the state stopped for a stopped project where the
+// entry would be active.
+func TestRouteFor_AudRateAndStopped(t *testing.T) {
+	a, _, s := prAgent(t, 14)
+	s.Aud, s.Rate = []string{"app-1", "app-2"}, &Rate{RPS: 50, Burst: 100}
+	for _, state := range []string{"active", "draining"} {
+		r := a.RouteFor(s, state)
+		if r.State != state || !slices.Equal(r.Aud, s.Aud) || r.Rate == nil || *r.Rate != (routes.Rate{RPS: 50, Burst: 100}) {
+			t.Fatalf("%s: %+v", state, r)
+		}
+	}
+	// The entry holds its own copy.
+	r := a.RouteFor(s, "active")
+	s.Aud[0], s.Rate.RPS = "changed", 1
+	if r.Aud[0] != "app-1" || r.Rate.RPS != 50 {
+		t.Fatalf("the entry shares the spec's memory: %+v", r)
+	}
+	s.Stopped = true
+	if r := a.RouteFor(s, "active"); r.State != "stopped" {
+		t.Fatalf("a stopped project's active entry: %q", r.State)
+	}
+	if r := a.RouteFor(s, "draining"); r.State != "draining" {
+		t.Fatalf("a stopped project's draining entry: %q", r.State)
+	}
+	// Control: none set, none written.
+	s.Aud, s.Rate, s.Stopped = nil, nil, false
+	if r := a.RouteFor(s, "active"); r.Aud != nil || r.Rate != nil || r.State != "active" {
+		t.Fatalf("control: %+v", r)
+	}
+}
+
+// SetRoute accepts a stopped entry; audiences and a rate outside the route
+// file's bounds are refused before the file is read; a drain turns a stopped
+// entry draining.
+func TestSetRoute_StoppedAudAndRate(t *testing.T) {
+	a, _, _ := prRouteAgent(t)
+	ctx := context.Background()
+	r := prRoute(t, a, 1, "stopped")
+	r.Aud, r.Rate = []string{"app"}, &routes.Rate{RPS: 10, Burst: 100}
+	if _, err := a.SetRoute(ctx, prRef(1), r); err != nil {
+		t.Fatalf("a stopped entry: %v", err)
+	}
+	if p := prReadRoutes(t, a).Projects[prRef(1)]; p.State != "stopped" || p.Rate.Burst != 100 || p.Aud[0] != "app" {
+		t.Fatalf("written %+v", p)
+	}
+	if _, err := a.DrainAllRoutes(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if p := prReadRoutes(t, a).Projects[prRef(1)]; p.State != "draining" || p.Rate == nil || len(p.Aud) != 1 {
+		t.Fatalf("drained %+v", p)
+	}
+	// A file that does not parse: the bounds refuse first.
+	os.Remove(prRoutePath(a))
+	if err := os.WriteFile(prRoutePath(a), []byte("{"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for name, bad := range map[string]func(*routes.Project){
+		"nine audiences":    func(p *routes.Project) { p.Aud = []string{"1", "2", "3", "4", "5", "6", "7", "8", "9"} },
+		"an empty audience": func(p *routes.Project) { p.Aud = []string{""} },
+		"a control byte":    func(p *routes.Project) { p.Aud = []string{"a\nb"} },
+		"rps 0":             func(p *routes.Project) { p.Rate = &routes.Rate{RPS: 0, Burst: 1} },
+		"burst below rps":   func(p *routes.Project) { p.Rate = &routes.Rate{RPS: 10, Burst: 9} },
+		"burst over 10x":    func(p *routes.Project) { p.Rate = &routes.Rate{RPS: 10, Burst: 101} },
+	} {
+		p := prRoute(t, a, 2, "draining")
+		bad(p)
+		_, err := a.SetRoute(ctx, prRef(2), p)
+		if err == nil || errors.Is(err, errUnparsable) {
+			t.Errorf("%s: %v, want the bound's refusal", name, err)
+		}
+	}
+	// Control: within bounds the unparsable file is what refuses.
+	if _, err := a.SetRoute(ctx, prRef(2), prRoute(t, a, 2, "draining")); !errors.Is(err, errUnparsable) {
+		t.Fatalf("control: %v", err)
+	}
+}
+
+// A stopped project has no REST container: EnsurePostgREST stops it.
+func TestEnsurePostgREST_StoppedProjectIsStopped(t *testing.T) {
+	a, f, s := prAgent(t, 14)
+	prRunning(t, a, f, s)
+	s.Stopped = true
+	f.resetLog()
+	if err := a.EnsurePostgREST(context.Background(), s); err != nil {
+		t.Fatal(err)
+	}
+	if m := f.mutations(); !slices.Equal(m, []string{"docker stop -t 10 -- postgrest-" + s.Ref, "docker rm -- postgrest-" + s.Ref}) {
+		t.Fatalf("mutations %q", m)
+	}
+	// Absent: nothing to do, nothing created.
+	f.resetLog()
+	if err := a.EnsurePostgREST(context.Background(), s); err != nil || len(f.mutations()) != 0 {
+		t.Fatalf("absent: %v %q", err, f.mutations())
+	}
+	// Control: not stopped, it is made.
+	s.Stopped = false
+	if err := a.EnsurePostgREST(context.Background(), s); err != nil || f.ctrs["postgrest-"+s.Ref] == nil {
+		t.Fatalf("control: %v", err)
+	}
+}
+
+// The API settings reach postgrest.conf.
+func TestEnsurePostgREST_APISettingsRendered(t *testing.T) {
+	a, f, s := prAgent(t, 14)
+	s.API = APISpec{Schemas: []string{"public", "api"}, ExtraSearchPath: []string{"extensions"}, MaxRows: 500}
+	if err := a.EnsurePostgREST(context.Background(), s); err != nil {
+		t.Fatal(err)
+	}
+	conf := string(f.writes[filepath.Join(a.postgrestDir(s.Ref), postgrestConf)].Data)
+	for _, l := range []string{`db-schemas = "public, api"`, `db-extra-search-path = "extensions"`, "db-max-rows = 500\n"} {
+		if !strings.Contains(conf, l) {
+			t.Errorf("postgrest.conf lacks %q:\n%s", l, conf)
+		}
+	}
+	s.API.Schemas = []string{`x"; db-config = true; "`}
+	if err := a.EnsurePostgREST(context.Background(), s); err == nil {
+		t.Fatal("a schema name that leaves the quoted value was rendered")
+	}
+}

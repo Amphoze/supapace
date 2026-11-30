@@ -3,6 +3,7 @@ package nodecfg
 import (
 	"bufio"
 	"encoding/json"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -286,5 +287,65 @@ func TestValidate_RefusalsInAFixedOrder(t *testing.T) {
 		if got := c.Validate().Error(); got != want {
 			t.Fatalf("%q, then %q", want, got)
 		}
+	}
+}
+
+// The outbound network's subnet holds the bridge's gateway, the node check's
+// probe and one address for each project a default node admits: at least a
+// /27, and private-use, since its members reach public addresses through it.
+func TestValidate_EgressSubnetSizeAndKind(t *testing.T) {
+	egress := func(s string) Config { c := valid(); c.EgressSubnet = s; return c }
+	// masked names a block by an address in it.
+	masked := func(s string) string { return netip.MustParsePrefix(s).Masked().String() }
+	for _, ok := range []string{"10.212.11.0/27", "10.212.11.0/24", masked("172.16.0.1/27"), masked("192.168.0.1/26")} {
+		if err := egress(ok).Validate(); err != nil {
+			t.Errorf("%s refused: %v", ok, err)
+		}
+	}
+	if err := valid().Validate(); err != nil {
+		t.Errorf("the default refused: %v", err)
+	}
+	for name, s := range map[string]string{
+		"a /28": "10.212.11.0/28", "a /32": "10.212.11.5/32",
+		"loopback": "127.0.0.0/24", "link-local": "169.254.0.0/24", "multicast": "224.0.0.0/24",
+		"shared address": masked("100.64.0.1/24"), "public": "198.51.100.0/24", "spans private and public": masked("172.16.0.1/8"),
+		"larger than a private block": masked("192.168.0.1/15"),
+	} {
+		err := egress(s).Validate()
+		if err == nil {
+			t.Errorf("%s (%s) passed", name, s)
+			continue
+		}
+		for _, line := range strings.Split(err.Error(), "\n") {
+			if !strings.HasPrefix(line, "egress_subnet: ") {
+				t.Errorf("%s (%s): a refusal that does not begin with the member's name: %q", name, s, line)
+			}
+		}
+	}
+	// A node file without the member loads as before.
+	p := filepath.Join(t.TempDir(), "node.json")
+	c := valid()
+	c.EgressSubnet = ""
+	b, _ := json.Marshal(c)
+	if strings.Contains(string(b), "egress_subnet") {
+		t.Fatalf("fixture carries the member: %s", b)
+	}
+	if err := os.WriteFile(p, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(p); err != nil {
+		t.Errorf("a node file without egress_subnet: %v", err)
+	}
+}
+
+// A block that begins in public address space and only ends in a private one
+// is refused as one that begins private and ends public is: both ends count.
+func TestValidate_EgressSubnetEndsInAPrivateBlock(t *testing.T) {
+	// The /11 around a private /12: its upper half is that /12, its lower half public.
+	block := netip.MustParsePrefix("172.16.0.1/11").Masked().String()
+	c := valid()
+	c.EgressSubnet = block
+	if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "egress_subnet: "+block+" is not private-use") {
+		t.Errorf("a block that only ends in private-use space: %v", err)
 	}
 }

@@ -53,9 +53,10 @@ func fixedKey() jwtx.Key {
 
 // The recordings were taken on the code before the operability fields
 // existed. A change that means to alter a rendering re-records them; a zero
-// OpsSpec must never be the cause.
+// OpsSpec must never be the cause. The cluster's was re-recorded when the
+// pooler's manager joined the reserved roles of every supautils file.
 const (
-	recordedCluster = "a3c52bfb551e5ad945cdb5ad991f2eb19c82ebec89f5cf034d013df09a5a4f90"
+	recordedCluster = "69d180677110fe1a7e1f6f0c995262a22ffd65dd3b7afe343c5e205a8012fa2c"
 	recordedREST    = "e20095f29427d2ef18eb180909433d68223197430168f085d6e394ac179bddc9"
 )
 

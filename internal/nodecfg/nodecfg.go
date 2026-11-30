@@ -334,6 +334,17 @@ func (c Config) Validate() error {
 	}
 	backup := prefix("backup_subnet", c.BackupSubnet)
 	egress := prefix("egress_subnet", c.Egress())
+	if egress.IsValid() {
+		// The bridge's gateway, the node check's probe and the 28 projects of a
+		// default node; its members reach public addresses through it.
+		if egress.Bits() > minEgressBits {
+			bad("egress_subnet: %s is smaller than a /%d", egress, minEgressBits)
+		}
+		last := addOffset(egress.Addr(), uint32(uint64(1)<<(32-egress.Bits())-1))
+		if !egress.Addr().IsPrivate() || !last.IsPrivate() {
+			bad("egress_subnet: %s is not private-use address space", egress)
+		}
+	}
 	// The six networks are separate bridges and address pools; none may share an address.
 	nets := []struct {
 		name string
@@ -481,6 +492,9 @@ func endsInNumber(s string) bool {
 const EgressBridge, EgressNetwork = "spe0", "tenant-egress"
 
 const defaultEgressSubnet = "10.212.10.0/24"
+
+// minEgressBits is the smallest egress subnet a node file may name.
+const minEgressBits = 27
 
 // Egress is the outbound network's subnet: egress_subnet, or the default.
 func (c Config) Egress() string {

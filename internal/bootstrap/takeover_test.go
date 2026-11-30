@@ -3,6 +3,8 @@ package bootstrap
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -100,10 +102,29 @@ func TestWriteCanary_KeepsNothingOfATableAnotherRoleMade(t *testing.T) {
 // manager's role and the helper's schema were made by a project role first,
 // the call either fails or leaves a manager no role holds a membership in and
 // a schema with the platform's two access entries alone; the drift check
-// agrees.
+// agrees. A cluster whose supautils file reserves the manager's name refuses
+// the role to a project role, so the case is a cluster started before its
+// file did.
 func TestEnsurePoolerLogin_KeepsNothingOfARoleAndSchemaAnotherRoleMade(t *testing.T) {
 	c := startCluster(t)
 	c.withPooler()
+	ctx, cancel := pgsock.Stmt(context.Background(), pgsock.DefaultBudget)
+	defer cancel()
+	if _, err := c.dial("postgres").Exec(ctx, "create role supapace_pooler"); err == nil {
+		t.Fatal("a project role made the manager's role on a cluster whose file reserves it")
+	}
+	p := filepath.Join(c.render, "supautils.conf")
+	if err := os.Chmod(p, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte(strings.Replace(string(b), ", supapace_pooler'", "'", 1)), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	c.restart()
 	adm := c.dial("supabase_admin")
 	pg := c.dial("postgres")
 	for _, s := range []string{
@@ -127,6 +148,65 @@ func TestEnsurePoolerLogin_KeepsNothingOfARoleAndSchemaAnotherRoleMade(t *testin
 	}
 	if got := c.str(adm, state); got != "0 {supabase_admin=UC/supabase_admin,supapace_pooler=U/supabase_admin}" {
 		t.Errorf("after the call: %s", got)
+	}
+	c.wantServices(c.assertServices(adm))
+}
+
+// TestEnsurePoolerLogin_KeepsNothingOfARoleMadeBeforeItsNameWasReserved: a
+// project role made the manager's role while its cluster's supautils file
+// did not reserve the name, and the cluster then started with a file that
+// does (its first start after the file gained the name; a data directory
+// restored from that time). The role is still there, its maker can no longer
+// alter it and can still grant it; the call either fails or leaves a manager
+// no role holds a membership in, and the drift check agrees.
+func TestEnsurePoolerLogin_KeepsNothingOfARoleMadeBeforeItsNameWasReserved(t *testing.T) {
+	c := startCluster(t)
+	c.withPooler()
+	p := filepath.Join(c.render, "supautils.conf")
+	with, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	without := strings.Replace(string(with), ", supapace_pooler'", "'", 1)
+	if without == string(with) {
+		t.Fatal("fixture: the rendered file does not reserve the manager's name last")
+	}
+	write := func(b string) {
+		t.Helper()
+		if err := os.Chmod(p, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(b), 0o444); err != nil {
+			t.Fatal(err)
+		}
+		c.restart()
+	}
+	write(without)
+	pg := c.dial("postgres")
+	c.exec(pg, "create role supapace_pooler")
+	c.exec(pg, "create role t_friend")
+	write(string(with))
+	adm := c.dial("supabase_admin")
+	pg = c.dial("postgres")
+	ctx, cancel := pgsock.Stmt(context.Background(), pgsock.DefaultBudget)
+	defer cancel()
+	if _, err := pg.Exec(ctx, "alter role supapace_pooler login"); err == nil {
+		t.Fatal("control: the cluster does not reserve the manager's name after its restart")
+	}
+	c.exec(pg, "grant supapace_pooler to t_friend")
+	const members = `select count(*)::text from pg_catalog.pg_auth_members m join pg_catalog.pg_roles r on r.oid in (m.roleid, m.member)
+	  where r.rolname = 'supapace_pooler'`
+	if got := c.str(adm, members); got != "2" {
+		t.Fatalf("control: memberships of the role its maker made and granted: %s", got)
+	}
+	if err := EnsurePoolerLogin(context.Background(), adm, c.secrets); err != nil {
+		if len(c.assertServices(adm)) == 0 {
+			t.Fatalf("the call fails (%v) and the drift check reports nothing", err)
+		}
+		return // refused
+	}
+	if got := c.str(adm, members); got != "0" {
+		t.Errorf("memberships after the call: %s", got)
 	}
 	c.wantServices(c.assertServices(adm))
 }

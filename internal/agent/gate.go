@@ -52,9 +52,14 @@ func refuse(cause error, format string, args ...any) error {
 //     whose dashboard is configured, sp-pgcap, each at its address there,
 //     and nothing else, whatever its capabilities (memberViolation); and
 //     each of the dashboard's addresses on platform is held by its own
-//     container or by none.
+//     container or by none;
+//  8. for a project with the outbound option, tenant-egress is ours (bridge
+//     spe0, the egress subnet, IPv6 off, no other option) and every member
+//     of it is a cluster created with the settings of dashcfg.NoForwardArgs;
+//     for any project, its cluster is on tenant-egress only with the option
+//     and its PostgREST never (egressViolation).
 //
-// It takes the spec, not a container name: conditions 3, 4, 6 and 7 cover
+// It takes the spec, not a container name: conditions 3, 4, 6, 7 and 8 cover
 // both tenant containers whenever each exists. Everything is read from Docker's
 // record of container configuration and from the host; nothing from a
 // tenant process. Any error on the way is a refusal.
@@ -88,7 +93,7 @@ func (a *Agent) CheckAdopted(ctx context.Context, s Spec) error {
 	return a.checkProject(ctx, s)
 }
 
-// checkProject is conditions 2, 3, 4, 6 and 7.
+// checkProject is conditions 2, 3, 4, 6, 7 and 8.
 func (a *Agent) checkProject(ctx context.Context, s Spec) error {
 	i := s.SubnetIndex
 	// 2: the project network, from Docker and from the interface itself.
@@ -136,6 +141,23 @@ func (a *Agent) checkProject(ctx context.Context, s Spec) error {
 	if ing != nil {
 		nets = append(nets, ingressNet)
 	}
+	// 8: the outbound network, for a project that has the option.
+	if s.Outbound {
+		eg, err := dockerInspectNetwork(ctx, nodecfg.EgressNetwork)
+		if err != nil {
+			return refuse(incomplete{err}, "inspect %s", nodecfg.EgressNetwork)
+		}
+		if eg == nil {
+			return refuse(nil, "%s absent", nodecfg.EgressNetwork)
+		}
+		if why := a.egressNetMismatch(eg); why != "" {
+			return refuse(nil, "%s: %s", nodecfg.EgressNetwork, why)
+		}
+		if err := refuseIPv6(ctx, nodecfg.EgressNetwork); err != nil {
+			return err
+		}
+		nets = append(nets, nodecfg.EgressNetwork)
+	}
 	var ids []string
 	for _, n := range nets {
 		m, err := memberIDs(ctx, n)
@@ -168,6 +190,10 @@ func (a *Agent) checkProject(ctx context.Context, s Spec) error {
 		}
 		// 7
 		if why := a.memberViolation(c, s.Ref, i); why != "" {
+			return refuse(nil, "%s", why)
+		}
+		// 8
+		if why := egressViolation(c, s); why != "" {
 			return refuse(nil, "%s", why)
 		}
 		// 4
