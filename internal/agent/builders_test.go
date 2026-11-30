@@ -111,7 +111,7 @@ func builderOutputs(t *testing.T) map[string][]string {
 	out["gateway"] = slices.Concat(opts, cmd)
 
 	// The job launcher, each kind.
-	for _, kind := range []string{"push", "stanza-create", "backup", "check", "restore", "serve", "seed", "replicate", "fetch", "probe"} {
+	for _, kind := range []string{"push", "stanza-create", "backup", "check", "restore", "serve", "seed", "replicate", "fetch", "probe", "expire", "verify", "drop-spool"} {
 		e := newJobEnv(t)
 		j := e.spec(t, kind, testRef, 9)
 		if kind == "probe" {
