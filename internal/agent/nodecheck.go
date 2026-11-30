@@ -174,7 +174,7 @@ func (a *Agent) checkPlatformContainer(ctx context.Context, name string, addrs m
 // state.json and the route file, never from a tenant process: its cluster
 // and PostgREST containers exist, run, carry the labels and addresses an
 // adoption requires, and its route is active (a stopped project: no PostgREST
-// and a stopped route); its cluster's IO limits are as
+// and a stopped route; a project whose route is asleep: no PostgREST); its cluster's IO limits are as
 // s states. Rows: cluster-container, rest-container, route, io-limits.
 func (a *Agent) CheckHost(ctx context.Context, s Spec) []nodecfg.CheckResult {
 	var rows []nodecfg.CheckResult
@@ -238,6 +238,15 @@ func (a *Agent) checkRESTHost(ctx context.Context, s Spec) error {
 		return nil
 	case s.Stopped:
 		return fmt.Errorf("%s exists, and the project is stopped", name)
+	}
+	asleep, err := a.RouteState(s.Ref)
+	switch {
+	case err != nil:
+		return err
+	case asleep == "asleep" && len(confs) == 0:
+		return nil
+	case asleep == "asleep":
+		return fmt.Errorf("%s exists, and the project is asleep", name)
 	case len(confs) == 0:
 		return fmt.Errorf("%s absent", name)
 	case !confs[0].Running:
@@ -270,7 +279,7 @@ func (a *Agent) checkRouteHost(s Spec) error {
 		return errors.New("no route: requests answer 404")
 	case s.Stopped && r.State != "stopped":
 		return fmt.Errorf("route %s, and the project is stopped", r.State)
-	case s.Stopped:
+	case s.Stopped, r.State == "asleep":
 		return nil
 	case r.State != "active":
 		return fmt.Errorf("route %s: requests answer 503", r.State)

@@ -7408,3 +7408,59 @@ Limits:
   registry.realtime, registry.storage 32. fn.key is 32 bytes and is never rendered.
 - Not built here: the service operation and its admission, the admin API and CLI, the
   containers, the gateway classes. Every service call fails with ErrNotBuilt until then.
+
+### 2026-11-30 — Lazy wake: the daemon's wake path
+
+On a node whose node file sets `rest_idle_stop_s`, a project's REST container is stopped when
+the gateway reports it idle, and started again by the first request that passed the gateway's
+key check. Off (0) by default: no project then sleeps.
+
+What is built
+- `cmd/supapaced/wake.go`: `serveWake` serves `internal/wakesock` at
+  `<platform dir>/wake/wake.sock` (root, group the gateway's uid, 0660; a peer of another uid is
+  closed unanswered) and starts one sleeper goroutine. The daemon must be root for the group.
+- `internal/agent`: `SetWakeDir(dir)` (the gateway then mounts dir read-only at `/run/wake`;
+  its configuration label covers the mount, so the gateway is re-created once);
+  `GatewayUID`; `SleepPostgREST(ctx, spec)`; `WakePostgREST(ctx, spec)`; `RouteState(ref)`.
+  The route state `asleep` is accepted; every route write carries `idle_stop_s` from the node
+  file (absent when 0: bytes as before).
+- Sleep: route `asleep`, wait until the gateway serves that generation, then stop and remove
+  the container. A gateway that does not get there within the context: nothing is stopped.
+- Wake: `EnsurePostgREST`, then a probe until it passes (GET / on 127.0.0.1:3000 from inside
+  the container's own network namespace, 200, 2 s a try, every 200 ms), then route `active`.
+  On any error or when the context ends: the container is stopped again on a context of its
+  own (30 s) and the route stays `asleep`.
+
+Rules the handler keeps
+- Nothing is woken or put to sleep while containment has failed.
+- A wake: at most 4 in flight on the node, the stop after a failed one included; the ref lock
+  is only tried. A fifth wake, a held lock, a project not yet adopted or an open operation
+  (pending, running, waiting_job, aborting) is `wakesock.ErrBusy`. The project must be active
+  and not stopped. Route `active`: nil, nothing started. Any state but `asleep`: failed.
+- An idle report returns at once. Its refs wait (at most 1,024, each at most 30 s after its
+  last report) for the sleeper, which takes them one at a time in ref order, each within 60 s,
+  under the same lock and checks, and only when the route is `active`.
+- The repair round leaves a sleeping project's REST container stopped and its route as it is;
+  its cluster is still ensured. `CheckHost` passes a sleeping project (`rest-container` passes
+  absent and fails present; `route` passes on `asleep`).
+
+Caller rules
+- `d.setWakeDir()` runs before `boot`; `d.serveWake(ctx)` before the first `EnsureGateway`.
+- Whoever rewrites a route entry takes it from `RouteFor`, or it loses audiences and rate.
+- Whoever makes a sleeping project's route `active` ensures its REST container first.
+- A new state in which an operation owns its project is added to `claim`'s loop in `wake.go`.
+- Another kind of wake passes its own function to `(*waker).wake`; it shares the four places.
+- Nothing may make a project's REST service answer GET / with anything but 200.
+
+Limits
+- Sleeping is not kept across a daemon start or a containment stop: every route is drained
+  and adoption starts every project's REST container again; they sleep after the idle period.
+- A failed wake holds its place, its ref lock and one store connection until its stop ends.
+- A request that meets its project while it is being put to sleep is answered 503 at once.
+- A sleep the gateway did not follow leaves the route `asleep` with the container running
+  until the next request or daemon start; `CheckHost` reports it.
+- The wake does not check that its lock's connection lived before it writes the route.
+- A project whose root document does not answer within 2 s cannot be woken.
+- The socket is served, and idle reports honoured, also when `rest_idle_stop_s` is 0.
+- The wake directory is root 0755 under a root 0700 tree; only the socket's mode, its group
+  and the peer check decide who is answered.

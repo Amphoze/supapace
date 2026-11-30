@@ -1,12 +1,15 @@
 package agent
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -17,7 +20,9 @@ import (
 
 	"github.com/Amphoze/supapace/internal/dashcfg"
 	"github.com/Amphoze/supapace/internal/jwtx"
+	"github.com/Amphoze/supapace/internal/nsdial"
 	"github.com/Amphoze/supapace/internal/pgconf"
+	"github.com/Amphoze/supapace/internal/pgsock"
 )
 
 const (
@@ -325,4 +330,127 @@ func (a *Agent) goneOr(ctx context.Context, name string, err error) error {
 		return nil
 	}
 	return err
+}
+
+// wakePoll is the interval of the wake's probe and of the sleep's wait for
+// the gateway (a seam: the tests shorten it).
+var wakePoll = 200 * time.Millisecond
+
+// SleepPostgREST puts s's project to sleep: its route asleep, the gateway
+// serving that generation, then StopPostgREST — so the gateway never
+// forwards to a container that is going away. A gateway that does not reach
+// the generation within ctx leaves the container running (the route stays
+// asleep; a request wakes it again through the ensure, which adopts it).
+// It writes no key-set file and sends no signal of its own.
+func (a *Agent) SleepPostgREST(ctx context.Context, s Spec) error {
+	if err := s.valid(a.cfg); err != nil {
+		return err
+	}
+	if s.Stopped {
+		return fmt.Errorf("agent: %s is stopped: nothing to put to sleep", s.Ref)
+	}
+	r := a.RouteFor(s, "asleep")
+	gen, err := a.SetRoute(ctx, s.Ref, &r)
+	if err != nil {
+		return err
+	}
+	for {
+		got, err := a.GatewayGeneration(ctx)
+		if err == nil && got >= gen {
+			break
+		}
+		if ctx.Err() != nil {
+			return fmt.Errorf("agent: gateway not at route generation %d: %w", gen, errors.Join(err, ctx.Err()))
+		}
+		if err := pause(ctx, wakePoll); err != nil {
+			return err
+		}
+	}
+	return a.StopPostgREST(ctx, s.Ref)
+}
+
+// WakePostgREST wakes s's sleeping project: EnsurePostgREST, the probe until
+// it passes, then the route active. On an error, or when ctx ends first,
+// the container is stopped again (StopPostgREST, on a fresh bounded
+// context) and the route left as it was. It writes no key-set file and
+// sends no signal of its own: the ensure renders the set, and a container
+// it starts reads it.
+func (a *Agent) WakePostgREST(ctx context.Context, s Spec) error {
+	if s.Stopped {
+		return fmt.Errorf("agent: %s is stopped: no wake", s.Ref)
+	}
+	err := a.EnsurePostgREST(ctx, s)
+	for err == nil {
+		pctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		perr := restReady(pctx, s.Ref)
+		cancel()
+		if perr == nil {
+			break
+		}
+		if err = pause(ctx, wakePoll); err != nil {
+			err = fmt.Errorf("agent: %s not ready (%w): %w", s.Ref, perr, err)
+		}
+	}
+	if err == nil {
+		r := a.RouteFor(s, "active")
+		if _, err = a.SetRoute(ctx, s.Ref, &r); err == nil {
+			return nil
+		}
+	}
+	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	return errors.Join(err, a.StopPostgREST(sctx, s.Ref))
+}
+
+// restReady is the wake's probe (a seam): one GET / from inside
+// postgrest-<ref>'s own network namespace to its port on loopback, which no
+// bridge carries; a 200 is nil. PostgREST answers 200 only once it serves
+// from its database. The answer decides this project's wake alone.
+var restReady = func(ctx context.Context, ref string) error {
+	name := postgrestName(ref)
+	target := func(ctx context.Context) (nsdial.Target, error) {
+		c, err := dockerInspectContainer(ctx, name)
+		if err != nil {
+			return nsdial.Target{}, err
+		}
+		if c == nil || !c.Running || c.Pid <= 1 {
+			return nsdial.Target{}, fmt.Errorf("agent: %s not running", name)
+		}
+		return nsdial.TargetOf(c.Pid)
+	}
+	t, err := target(ctx)
+	if err != nil {
+		return err
+	}
+	conn, err := nsdial.DialTCP(ctx, t, target, netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), 3000))
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if d, ok := ctx.Deadline(); ok {
+		conn.SetDeadline(d)
+	}
+	if _, err := io.WriteString(conn, "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"); err != nil {
+		return err
+	}
+	line, err := bufio.NewReader(io.LimitReader(conn, 256)).ReadString('\n')
+	if err != nil {
+		return fmt.Errorf("agent: probe %s: %w", ref, err)
+	}
+	if !strings.HasPrefix(line, "HTTP/1.1 200 ") {
+		return fmt.Errorf("agent: probe %s: %q", ref, pgsock.Sanitize(line, 128))
+	}
+	return nil
+}
+
+// pause waits d, or until ctx ends (its error).
+func pause(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
 }

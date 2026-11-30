@@ -126,6 +126,7 @@ type Agent struct {
 	cfg    nodecfg.Config
 	p      nodecfg.Paths
 	failed atomic.Bool
+	wake   string // SetWakeDir: the directory mounted into the gateway at /run/wake
 }
 
 func New(c nodecfg.Config, p nodecfg.Paths) *Agent { return &Agent{cfg: c, p: p} }

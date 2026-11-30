@@ -415,7 +415,7 @@ func (d *daemon) repairs(ctx context.Context, running map[string]bool) []string 
 	var refs []string
 	for _, p := range ps {
 		if p.State == "active" && !d.pending[p.Ref] && !d.refillDue &&
-			(!running[clusterOf(p.Ref)] || !running[postgrestOf(p.Ref)] || d.drained[p.Ref]) {
+			(!running[clusterOf(p.Ref)] || !running[postgrestOf(p.Ref)] && !d.asleep(p.Ref) || d.drained[p.Ref]) {
 			refs = append(refs, p.Ref)
 		}
 	}
@@ -545,6 +545,9 @@ func (d *daemon) adoptOne(ctx context.Context, ref string, repair bool) {
 	if err := d.ag.EnsureCluster(actx, s); err != nil {
 		fail("cluster", err)
 		return
+	}
+	if repair && d.asleep(ref) {
+		return // asleep: its REST container stays stopped, its route as it is
 	}
 	if err := d.ag.EnsurePostgREST(actx, s); err != nil {
 		fail("PostgREST", err)

@@ -318,6 +318,7 @@ func (d *daemon) serve(ctx context.Context) int {
 		return 1
 	}
 	defer lock.Close()
+	d.setWakeDir()
 	nftOK, ok := d.boot(ctx)
 	if !ok {
 		if ctx.Err() != nil {
@@ -343,6 +344,7 @@ func (d *daemon) serve(ctx context.Context) int {
 			slog.Error("serve: the control plane's stanza; tried again by the backup round", "err", clean(err))
 		}
 	}
+	d.serveWake(ctx)
 	if err := d.ag.EnsureGateway(ctx); err != nil {
 		slog.Error("gateway", "err", clean(err))
 	}

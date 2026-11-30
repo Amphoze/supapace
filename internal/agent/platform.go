@@ -48,6 +48,15 @@ const (
 	gatewayUID = 65531                   // the gateway image's user; nothing else runs as it
 )
 
+// GatewayUID is the gateway container's uid and gid: the wake socket's group.
+const GatewayUID = gatewayUID
+
+// SetWakeDir names the directory EnsureGateway mounts into the gateway at
+// /run/wake, read-only, where the gateway dials the wake socket. "" (the
+// default) creates the gateway as before. Called once, before the first
+// EnsureGateway.
+func (a *Agent) SetWakeDir(path string) { a.wake = path }
+
 // EnsurePlatformNetworks creates `platform` (internal, isolated: no host
 // address, no routed path; Docker allocates only from platform_ip_range) and
 // `ingress`, both with IPv6 off. A network of either name with other options
@@ -429,6 +438,9 @@ func (a *Agent) gatewayConfig(ctx context.Context) (opts, cmd []string, conf str
 		"--stop-timeout", "15", "--restart", "unless-stopped", "--label", labelRole + "=gateway",
 		"--network", ingressNet, "--ip", a.cfg.GatewayIngressIP, "-p", "0.0.0.0:443:8443", "-p", "0.0.0.0:80:8080",
 		"-v", gw + ":/etc/supapace/gateway:ro"}
+	if a.wake != "" {
+		opts = append(opts, "-v", a.wake+":/run/wake:ro")
+	}
 	opts = append(opts, dashcfg.NoForwardArgs()...) // on ingress and platform: nothing is forwarded between them
 	cmd = []string{a.cfg.Images.Gateway}
 	extra, err := fileDigests(filepath.Join(gw, "tls", "cert.pem"), a.seccompFile())

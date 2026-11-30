@@ -147,10 +147,20 @@ func (a *Agent) DrainAllRoutes(ctx context.Context) (int64, error) {
 	return a.writeRoutes(f)
 }
 
+// RouteState is ref's state in the route file, "" when it has no entry. The
+// file is replaced by rename, so a read needs no lock.
+func (a *Agent) RouteState(ref string) (string, error) {
+	f, err := a.readRoutes()
+	if err != nil {
+		return "", err
+	}
+	return f.Projects[ref].State, nil
+}
+
 // checkRoute refuses an entry the gateway would ignore or that could reach
 // another project's PostgREST.
 func (a *Agent) checkRoute(f routes.File, ref string, r routes.Project) error {
-	if r.State != "active" && r.State != "draining" && r.State != "stopped" {
+	if r.State != "active" && r.State != "draining" && r.State != "stopped" && r.State != "asleep" {
 		return fmt.Errorf("agent: route %s: bad state %q", ref, r.State)
 	}
 	host, ok := strings.CutPrefix(r.Rest, "http://")
@@ -261,7 +271,7 @@ func (a *Agent) writeRoutes(f routes.File) (int64, error) {
 		f.Generation = max(nowMilli(), lastGen)
 	}
 	f.Generation++
-	f.Domain = a.cfg.Domain
+	f.Domain, f.IdleStopS = a.cfg.Domain, a.cfg.RestIdleStopS
 	a.svcUpstreams(&f)
 	b, err := f.Marshal()
 	if err != nil {
