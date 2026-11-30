@@ -260,7 +260,7 @@ func TestPlatformDB_RegistryRoleAndRevokes(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !login || super || createdb || createrole || repl || limit != 30 || !strings.HasPrefix(verifier, "SCRAM-SHA-256$4096:") ||
-		owner != "supavisor_meta" || hbaFile != "/etc/sp/pg_hba.conf" || rules != 2 || badRules != 0 {
+		owner != "supavisor_meta" || hbaFile != "/etc/sp/pg_hba.conf" || rules != 3 || badRules != 0 {
 		t.Fatalf("role %v %v %v %v %v %d %q, owner %q, hba %q %d %d", login, super, createdb, createrole, repl, limit,
 			verifier[:min(len(verifier), 20)], owner, hbaFile, rules, badRules)
 	}

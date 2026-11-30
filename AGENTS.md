@@ -8085,3 +8085,139 @@ addresses only — not the metadata address, no private range, no address its no
 not its own public API or pooler where the node itself holds that address. Where a
 translator in front of the node holds it and returns the connection, the call arrives as
 any outside client's does, and counts as one more source for the pooler's limit.
+
+### 2026-11-30 — agent: pooler tenant calls, the registry read, sessions into a cluster
+
+internal/agent gains the pooler's tenant calls and the registry read (poolertenant.go) and
+five sessions into a project's cluster (sessions.go). CheckCluster also returns the pooler's
+service-logins rows. The platform database's two access files gain one line each.
+
+Tenant calls
+- func (a *Agent) RegisterPoolerTenant(ctx context.Context, s Spec) error
+  Registers or updates s's tenant. A specification with Stopped is RemovePoolerTenant, judged
+  first. Otherwise it reads the registry and makes no call when a row equals the desired
+  one; else one PUT. A registry that cannot be read is the error and nothing is sent. A PUT
+  of an existing tenant cuts that project's pooled sessions.
+- func (a *Agent) TerminatePoolerTenant(ctx context.Context, ref string) error
+  Stops the tenant's pools and cuts its client sessions; nil when there is no tenant. A
+  statement already running on the cluster runs to its end (measured: the client is cut
+  2.5 s after the call began, the backend ends with its statement).
+- func (a *Agent) RemovePoolerTenant(ctx context.Context, ref string) error
+  Terminate, then delete; no delete after a failed terminate; nil when there is no tenant.
+- func (a *Agent) ClearPoolerBans(ctx context.Context, ref string) error
+  Every network ban of the tenant. pooler.ErrRefused (no such tenant, or a refusal: the
+  caller judges the project first) and pooler.ErrTooLarge (a list over the client's read
+  bound; nothing cleared) are passed up as they are; match with errors.Is.
+- func (a *Agent) PoolerTenants(ctx context.Context) ([]PoolerTenantRow, error)
+  The registry's tenant rows, sorted by Ref. The pooler is never asked.
+  type PoolerTenantRow struct { Ref, DBHost, AuthQuery, SNI string
+      DBPort, PoolSize, MaxClients int; AllowList []string; RequireUser, EnforceSSL bool }
+- func (a *Agent) DesiredPoolerTenant(s Spec) PoolerTenantRow
+  The row a registration of s is compared with, from the one builder of the desired tenant.
+  It does not read Stopped or the label: a stopped project has no desired tenant, and the
+  caller judges that.
+- On a node without a pooler label the first five return nil (PoolerTenants: no rows) at
+  once: no inspection, no dial, no read, no secret read.
+
+The desired tenant
+- DBHost the wire proxy's platform address (dashcfg.Static(c).Pgcap), DBPort
+  poolcfg.PoolPort(s.SubnetIndex); never a cluster's address or name.
+- PoolSize and MaxClients of s, or poolcfg.DefaultPoolSize and DefaultMaxClients where s
+  holds zero; AllowList of s, or poolcfg.OpenAllowList() where it is empty (an empty list is
+  never sent); the manager's password s.Secrets.PoolerPassword.
+- A ref that is no ref and a slice outside the node's are refused before the registry is
+  read; what poolcfg.Tenant.Body refuses (a size below 1, an entry that is no canonical IPv4
+  network, more than 32 entries, no password) is refused before any request.
+- "Equals" compares the row's ten members, the list in order. Not compared: the manager's
+  password, the database name, the address family, the user's mode.
+
+Caller rules
+- After a manager password was newly generated or changed, call RemovePoolerTenant before
+  RegisterPoolerTenant: a row left with another password equals the desired one, so the
+  registration alone would make no call and pooled logins would keep failing.
+- Hand the allow list over in a stable order, or every pass registers again and cuts the
+  project's pooled sessions.
+- PoolerTenantRow.Ref is the registry's text, not a checked ref: validate it before it
+  names anything.
+- The five session calls have no label rule: on a node without a label, or for a
+  specification without a manager password, SetPoolerLogin is an error, not a no-op.
+  SetReadOnly on such a node sets the signal and terminates nothing.
+
+The dial and the secret
+- Every request reads api.secret again and dials afresh: an inspection of sp-pooler,
+  nsdial.TargetOf of its process, nsdial.DialTCP to 127.0.0.1 and poolcfg.AdminPort with the
+  same inspection as the recheck (two inspections a request). The caller's context bounds
+  all of it. A pooler that is not running is pooler.ErrUnavailable and is not dialled.
+- Bounds are the client's: 30 s a PUT, 75 s a terminate, 150 s a removal, 30 s a ban
+  request. A registration adds the registry read's 10 s.
+- No error carries the API secret, the manager's password or any part of an answer.
+
+The registry read
+- It is the registry role's own session: a login as supavisor_meta by peer authentication
+  over the socket in PlatformDir()/pdb/sock to the database supavisor, with
+  pgsock.StartupParams(false), the simple protocol, 10 s for all of it and at most 64 KiB a
+  message; it does not start when a PG* variable is set. It sends one constant statement
+  over _supavisor.tenants, every name with its schema, and nothing of the users table.
+- For that login the platform database's access file holds, between its two older lines,
+  `local supavisor supavisor_meta peer map=agent`, and its ident file a second line,
+  `agent root supavisor_meta`: root, over the socket, to that one database. No other
+  database, no other system user and no network rule is touched. The files' digests are in
+  the container's configuration label, so a node made before this change has
+  sp-platform-db re-created once at its next ensure (logged: its access files were changed
+  on disk); its data stay.
+- No session of the platform database's superuser enters the registry database. Keep it
+  so: that database and everything in it belong to the pooler's login.
+- More than 4,096 rows, a row that does not scan, a message over the bound and a read that
+  ends early are errors, never a shorter list. A NULL query or name is the empty string.
+- The login counts against the registry role's 30 connections, which the pooler shares.
+
+Sessions into a cluster
+Each is one fresh pgsock.Dial session as supabase_admin with the superuser start-up list
+to a cluster started in phase B: the call's statement first, the statement statistics
+reset last (best effort, logged), the session closed at the end.
+- func (a *Agent) SetPoolerLogin(ctx context.Context, s Spec) error
+  bootstrap.EnsurePoolerLogin with s.Secrets; its read-back error is passed up as it is.
+- func (a *Agent) WriteCanary(ctx context.Context, s Spec) error
+  bootstrap.WriteCanary. One attempt: a failure gates nothing and is not retried in the
+  call (an attempt under a held lock costs the cluster a waiting backend).
+- func (a *Agent) RekeyLogin(ctx context.Context, s Spec, role, password string)
+      (bootstrap.RekeyResult, error)
+  The platform's verifier of the new password with s.Secrets.ScramSalts[role], then
+  bootstrap.RekeyLogin. A role without a salt opens no session. The zero result beside an
+  error.
+- func (a *Agent) SetReadOnly(ctx context.Context, s Spec, on bool) error
+  bootstrap.SetReadOnlySignal, then TerminatePoolerTenant once. A failed signal terminates
+  nothing; a failed terminate is the call's error although the signal is set: the caller
+  repeats the call (both parts are idempotent).
+- func (a *Agent) CreateRestorePoint(ctx context.Context, s Spec, name string)
+      (lsn string, tli int, err error)
+  The restore point and the timeline in one session; zero values beside an error.
+- After an error nothing more is sent on the session, the statistics reset neither.
+- Every result is that cluster's word, for that project alone.
+
+CheckCluster
+- With s.Secrets.PoolerPassword set it appends bootstrap.AssertServices(ctx, conn, true)'s
+  rows (check name service-logins) after the assertion's; they gate nothing.
+
+Tests
+- Unit: fakes of the namespace dial, the admin API and the registry read; a small wire
+  server on a Unix socket for the registry read itself and for the sessions' close.
+- Node, bare with the pooler's image: make node-proof PKG=internal/agent
+  RUN='^TestRegistryRead_' (a stand-in server at the wire proxy's platform address and the
+  slice's pool port). TestNode_TenantCallsOnAKitCluster needs the node's three tables, so
+  their kernel modules, and CL_SUPAPACED naming the daemon binary.
+- CI: the lab job's step "Tenant tests" runs both on its pooler node, on a runner that has
+  the modules, and fails on a skip or a missing pass. It is the only place where the
+  kit-cluster test runs: the manager's login set again on a real cluster, the
+  service-logins rows (none, then one after a foreign grant of the helper), the canary, a
+  restore point, a registration through a forwarder, a pooled login in each mode, the
+  read-only signal as a login made after it sees it, a terminate under a running
+  statement, the removal.
+
+Known limits
+- An allow list of several entries is not shown against the pinned pooler (its order and
+  text as the registry returns them); the node tests register the open list only.
+- The namespace dial is written twice: here and in the pooler container's health call.
+- The path through the wire proxy's own pooler class is not exercised here: the node tests
+  put a stand-in or a forwarder at its address.
+- The 10 s bound of the registry read is held by no test.

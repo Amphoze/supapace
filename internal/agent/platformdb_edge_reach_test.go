@@ -49,14 +49,14 @@ func TestNode_PlatformDBAccessAsTheServerReadsIt(t *testing.T) {
 	if err := rows.Err(); err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"local|all|postgres|||peer|map=agent|",
+	want := []string{"local|all|postgres|||peer|map=agent|", "local|supavisor|supavisor_meta|||peer|map=agent|",
 		"host|supavisor|supavisor_meta|" + ad.Pooler.String() + "|255.255.255.255|scram-sha-256||"}
 	if !slices.Equal(rules, want) {
 		t.Errorf("rules as read:\n got %q\nwant %q", rules, want)
 	}
 	var maps string
-	if err := root.QueryRow(ctx, `select string_agg(map_name || ' ' || sys_name || ' ' || pg_username || ' ' || coalesce(error, ''), ';')
-		from pg_catalog.pg_ident_file_mappings`).Scan(&maps); err != nil || maps != "agent root postgres " {
+	if err := root.QueryRow(ctx, `select string_agg(map_name || ' ' || sys_name || ' ' || pg_username || ' ' || coalesce(error, ''), ';' order by line_number)
+		from pg_catalog.pg_ident_file_mappings`).Scan(&maps); err != nil || maps != "agent root postgres ;agent root supavisor_meta " {
 		t.Errorf("mappings as read: %q, %v", maps, err)
 	}
 

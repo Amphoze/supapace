@@ -480,7 +480,8 @@ func (a *Agent) blockingAssert(ctx context.Context, conn *pgx.Conn, s Spec, hba 
 
 // CheckCluster runs, in one session to the recorded postmaster, the
 // operational fact — the SCRAM login within its bounds — and the assertion
-// with the names the layout pins. The error is the operational verdict (or a
+// with the names the layout pins, and — when the specification carries a
+// manager password — the pooler's service-logins rows. The error is the operational verdict (or a
 // failed statement); the findings are the project's drift and gate nothing.
 // Nothing the server says about its archiving is read.
 func (a *Agent) CheckCluster(ctx context.Context, s Spec) ([]nodecfg.CheckResult, error) {
@@ -505,6 +506,13 @@ func (a *Agent) CheckCluster(ctx context.Context, s Spec) ([]nodecfg.CheckResult
 	drift, err := a.clusterAssert(ctx, conn, s, true)
 	if err != nil {
 		return drift, fmt.Errorf("agent: %s: %w", s.Ref, err)
+	}
+	if s.Secrets.PoolerPassword != "" {
+		rows, err := bootstrapAssertServices(ctx, conn, true)
+		drift = append(drift, rows...)
+		if err != nil {
+			return drift, fmt.Errorf("agent: %s: %w", s.Ref, err)
+		}
 	}
 	return drift, nil
 }

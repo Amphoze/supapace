@@ -414,6 +414,18 @@ jobs:
           make node-proof NODE=sp-lab POOLER=1 SP_OFFSITE=0 PKG=internal/agent RUN='^TestNode_OutboundClusterUnderTheNodesTables$' 2>&1 | tee outbound-reach.log
           if grep -- '--- SKIP' outbound-reach.log; then echo "a node test was skipped"; exit 1; fi
           grep -q -- '--- PASS: TestNode_OutboundClusterUnderTheNodesTables ' outbound-reach.log || { echo "the outbound proof did not pass"; exit 1; }
+      # The tenant calls on the same node: the registry read's tests, then the kit cluster's
+      # (it needs the daemon binary, which make node-proof installed, and the node's tables).
+      - name: Tenant tests
+        run: |
+          set -o pipefail
+          make node-proof NODE=sp-lab POOLER=1 SP_OFFSITE=0 PKG=internal/agent RUN='^TestRegistryRead_' 2>&1 | tee tenant-reach.log
+          flock "${TMPDIR:-/tmp}/sp-node-tests-sp-lab.lock" docker exec -e CL_SUPAPACED=/opt/supapace/bin/supapaced sp-lab \
+            /opt/supapace/bin/proof.test -test.v -test.timeout 30m -test.run '^TestNode_TenantCallsOnAKitCluster$' 2>&1 | tee -a tenant-reach.log
+          if grep -- '--- SKIP' tenant-reach.log; then echo "a node test was skipped"; exit 1; fi
+          for t in TestRegistryRead_SessionIsTheRegistryRolesOwnLogin TestRegistryRead_ShapeAtThePin TestNode_TenantCallsOnAKitCluster; do
+            grep -q -- "--- PASS: $t " tenant-reach.log || { echo "$t did not pass"; exit 1; }
+          done
       # Only once that node was asked for: an earlier failure leaves the limit node for the logs below.
       - name: Pooler node down
         if: always() && steps.pooler-node.outcome != 'skipped'
@@ -441,6 +453,7 @@ jobs:
             nft-reach.log
             pooler-reach.log
             outbound-reach.log
+            tenant-reach.log
           if-no-files-found: warn
 
   # A dashboard node: the node of the reach job with a studio domain and 6 GiB, the

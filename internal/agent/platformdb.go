@@ -252,7 +252,8 @@ func makeSecret(dir, p string) error {
 
 // ensurePDBDirs makes PlatformDir()/pdb (root 0700) with data and sock
 // (PlatformDBUID, 0700) and etc (root 0755) holding the two access files
-// (root 0444): peer for root as postgres over the socket; SCRAM for the
+// (root 0444): peer for root as postgres over the socket, and as the
+// registry role to its database alone (the registry read); SCRAM for the
 // registry role from the pooler's address, to its database alone. rewrote:
 // an access file was on disk with other content (a server may have read it).
 func (a *Agent) ensurePDBDirs(ad poolcfg.Addrs) (rewrote bool, err error) {
@@ -277,8 +278,9 @@ func (a *Agent) ensurePDBDirs(ad poolcfg.Addrs) (rewrote bool, err error) {
 	}
 	etc := filepath.Join(pd, "etc")
 	hba := "local all postgres peer map=agent\n" +
+		"local " + poolcfg.RegistryDB + " " + poolcfg.RegistryRole + " peer map=agent\n" +
 		"host " + poolcfg.RegistryDB + " " + poolcfg.RegistryRole + " " + ad.Pooler.String() + "/32 scram-sha-256\n"
-	for _, f := range []struct{ name, content string }{{"pg_hba.conf", hba}, {"pg_ident.conf", "agent root postgres\n"}} {
+	for _, f := range []struct{ name, content string }{{"pg_hba.conf", hba}, {"pg_ident.conf", "agent root postgres\nagent root " + poolcfg.RegistryRole + "\n"}} {
 		if old, err := os.ReadFile(filepath.Join(etc, f.name)); err == nil && string(old) != f.content {
 			rewrote = true
 		}
