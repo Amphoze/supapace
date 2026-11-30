@@ -1,20 +1,498 @@
 package agent
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"log/slog"
+	"maps"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"syscall"
 
+	"github.com/Amphoze/supapace/deploy/edge"
+	"github.com/Amphoze/supapace/internal/jwtx"
 	"github.com/Amphoze/supapace/internal/nodecfg"
+	"github.com/Amphoze/supapace/internal/svccfg"
 )
 
-// EnableFunctions prepares s's function runtime.
-func (a *Agent) EnableFunctions(ctx context.Context, s Spec) error { return ErrNotBuilt }
+// A project's function runtime: fn-<ref>, one edge-runtime container at the
+// project's uid on the functions network, serving the project's deployed
+// bundles through the main service the daemon ships (deploy/edge). Host
+// side, mounted read-only and always as directories (a file replaced by
+// rename behind a file mount is not seen):
+//
+//	<platform>/edge/main/index.ts                 the main service, root 0444
+//	<platform>/edge/ca/ca.pem                     the node CA, when the node has one
+//	<render>/fn/{env.json,gw}                     environment and header secret, 0400 at the uid
+//	<project>/functions/manifest.json             {slug: {version, verify_jwt}}, 0400 at the uid
+//	<project>/functions/<slug>/<version>/bundle.eszip
 
-// DisableFunctions removes s's function runtime.
-func (a *Agent) DisableFunctions(ctx context.Context, s Spec) error { return ErrNotBuilt }
+const (
+	fnRole     = "fn"
+	fnTmpfs    = "/tmp:rw,noexec,nosuid,size=128m"
+	fnCAFile   = "ca.pem"
+	fnEnvFile  = "env.json"
+	fnGwFile   = "gw"
+	fnManifest = "manifest.json"
+	// exit137 is a runtime killed by the kernel: on cgroup v2 Docker's
+	// OOMKilled flag stays false, so the exit status is the signal.
+	exit137 = 137
+)
 
-// roundFunctions is the service round's part for the function runtimes;
-// nothing to do until they are built.
-func (a *Agent) roundFunctions(ctx context.Context, specs []Spec) error { return nil }
+var (
+	fnSlugRE    = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_-]{0,63}$`)
+	fnEnvNameRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,255}$`)
+	// The two tokens the platform passes under their own names; every other
+	// name of the platform's prefixes is refused.
+	fnPlatformVars = []string{"SUPABASE_ANON_KEY", "SUPABASE_SERVICE_ROLE_KEY"}
+)
 
-// checkFunctions is the row svc-functions of a project check.
-func (a *Agent) checkFunctions(ctx context.Context, s Spec) []nodecfg.CheckResult { return nil }
+func runtimeName(ref string) string { return svccfg.RuntimePrefix + ref }
+
+func (a *Agent) edgeDir() string               { return filepath.Join(a.p.PlatformDir(), "edge") }
+func (a *Agent) fnRenderDir(ref string) string { return filepath.Join(a.p.RenderDir(ref), "fn") }
+func (a *Agent) fnDir(ref string) string       { return filepath.Join(a.p.ProjectDir(ref), "functions") }
+func (a *Agent) nodeCA() string                { return filepath.Join(a.p.CADir(), fnCAFile) }
+
+// EnableFunctions renders s's runtime files and starts its runtime: the
+// runtime runs from the enable on and the service round keeps it.
+func (a *Agent) EnableFunctions(ctx context.Context, s Spec) error {
+	if err := a.fnSpec(s); err != nil {
+		return err
+	}
+	if err := a.EnsureEdgeNetwork(ctx); err != nil {
+		return err
+	}
+	if err := a.renderFunctions(s); err != nil {
+		return err
+	}
+	return a.StartRuntime(ctx, s)
+}
+
+// DisableFunctions removes s's runtime and its environment and header
+// secret. The deployed bundles stay with the project.
+func (a *Agent) DisableFunctions(ctx context.Context, s Spec) error {
+	if err := checkRef(s.Ref); err != nil {
+		return err
+	}
+	if err := a.StopRuntime(ctx, s.Ref); err != nil {
+		return err
+	}
+	return os.RemoveAll(a.fnRenderDir(s.Ref))
+}
+
+func (a *Agent) fnSpec(s Spec) error {
+	if err := s.valid(a.cfg); err != nil {
+		return err
+	}
+	if s.Functions == nil {
+		return fmt.Errorf("agent: %s: functions are not enabled in the spec", s.Ref)
+	}
+	if !svccfg.RuntimeAddr(a.cfg, s.SubnetIndex).IsValid() {
+		return fmt.Errorf("agent: %s: no runtime address for slice %d", s.Ref, s.SubnetIndex)
+	}
+	return nil
+}
+
+// StartRuntime makes fn-<ref> run: a running runtime of the current
+// configuration at its address is left alone; anything else of that name is
+// removed, and a new one created (never pulling), passed through the
+// runtime's start gate and started. It has no restart policy.
+func (a *Agent) StartRuntime(ctx context.Context, s Spec) error {
+	if err := a.fnSpec(s); err != nil {
+		return err
+	}
+	flags, tail, err := a.runtimeArgs(s)
+	if err != nil {
+		return err
+	}
+	label, err := a.runtimeLabel(flags, tail)
+	if err != nil {
+		return err
+	}
+	name := runtimeName(s.Ref)
+	c, err := dockerInspectContainer(ctx, name)
+	if err != nil {
+		return err
+	}
+	if c != nil {
+		if c.Running && c.Labels[labelConfig] == label && c.Labels[labelRole] == fnRole &&
+			c.IPs[svccfg.EdgeNetwork] == svccfg.RuntimeAddr(a.cfg, s.SubnetIndex).String() {
+			return nil
+		}
+		if _, err := dockerRun(ctx, "rm", "-f", "--", name); err != nil {
+			return err
+		}
+	}
+	// Docker makes a missing mount source itself, as an empty directory of
+	// root: a runtime is created only over the files an enable rendered.
+	for _, d := range []string{a.fnDir(s.Ref), a.fnRenderDir(s.Ref)} {
+		if fi, err := os.Lstat(d); err != nil || !fi.IsDir() {
+			return fmt.Errorf("agent: %s: the runtime's files are not rendered: %s", s.Ref, d)
+		}
+	}
+	if _, err := dockerRun(ctx, slices.Concat(flags, []string{"--label", labelConfig + "=" + label}, tail)...); err != nil {
+		return err
+	}
+	if err := a.checkRuntime(ctx, s); err != nil {
+		return a.removeRefused(ctx, name, err)
+	}
+	if _, err := dockerRun(ctx, "start", "--", name); err != nil {
+		if strings.Contains(err.Error(), "Address already in use") {
+			return a.removeRefused(ctx, name, refuse(err, "start %s", name))
+		}
+		return err
+	}
+	return nil
+}
+
+// StopRuntime removes fn-<ref> (it holds no state); nil when absent.
+func (a *Agent) StopRuntime(ctx context.Context, ref string) error {
+	if err := checkRef(ref); err != nil {
+		return err
+	}
+	name := runtimeName(ref)
+	c, err := dockerInspectContainer(ctx, name)
+	if err != nil || c == nil {
+		return err
+	}
+	if _, err := dockerRun(ctx, "rm", "-f", "--", name); err != nil {
+		if c, ierr := dockerInspectContainer(ctx, name); ierr == nil && c == nil {
+			return nil
+		}
+		return err
+	}
+	return nil
+}
+
+// runtimeEnded reports whether fn-<ref> exists and has stopped, and whether
+// it ended out of memory (exit status 137).
+func runtimeEnded(ctx context.Context, ref string) (ended, oom bool, err error) {
+	out, err := dockerRun(ctx, "container", "inspect", "--format", "{{.State.Running}} {{.State.ExitCode}}", "--", runtimeName(ref))
+	if err != nil {
+		if c, ierr := dockerInspectContainer(ctx, runtimeName(ref)); ierr == nil && c == nil {
+			return false, false, nil
+		}
+		return false, false, err
+	}
+	running, code, ok := strings.Cut(strings.TrimSpace(out), " ")
+	n, cerr := strconv.Atoi(code)
+	if !ok || cerr != nil || (running != "true" && running != "false") {
+		return false, false, fmt.Errorf("agent: %s: unreadable state %q", runtimeName(ref), out)
+	}
+	return running == "false", running == "false" && n == exit137, nil
+}
+
+// roundFunctions is the service round's part for the function runtimes:
+// every project of specs with functions that is neither stopped nor asleep
+// has its runtime running (one that ended out of memory is logged and started again), and
+// every other container of the role is removed.
+func (a *Agent) roundFunctions(ctx context.Context, specs []Spec) error {
+	want := map[string]Spec{}
+	for _, s := range specs {
+		if s.Functions != nil && !s.Stopped && !s.Functions.Asleep {
+			want[s.Ref] = s
+		}
+	}
+	cs, err := dockerListContainers(ctx, labelRole+"="+fnRole)
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, c := range cs {
+		ref := c.Labels[labelRef]
+		if _, ok := want[ref]; ok && c.Name == runtimeName(ref) {
+			continue
+		}
+		if _, err := dockerRun(ctx, "rm", "-f", "--", c.Name); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	for _, ref := range slices.Sorted(maps.Keys(want)) {
+		if _, oom, err := runtimeEnded(ctx, ref); err != nil {
+			errs = append(errs, err)
+			continue
+		} else if oom {
+			slog.Warn("function runtime ended out of memory; starting it again", "ref", ref)
+		}
+		if err := a.StartRuntime(ctx, want[ref]); err != nil {
+			errs = append(errs, fmt.Errorf("agent: runtime of %s: %w", ref, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// checkFunctions is the row svc-functions of a project check: the runtime
+// runs while functions are enabled, and none exists otherwise.
+func (a *Agent) checkFunctions(ctx context.Context, s Spec) []nodecfg.CheckResult {
+	row := func(ok bool, detail string) []nodecfg.CheckResult {
+		return []nodecfg.CheckResult{{Name: "svc-functions", OK: ok, Detail: detail}}
+	}
+	c, err := dockerInspectContainer(ctx, runtimeName(s.Ref))
+	switch {
+	case err != nil:
+		return row(false, "not known: "+err.Error())
+	case s.Functions == nil && c == nil:
+		return row(true, "off")
+	case s.Functions == nil:
+		return row(false, runtimeName(s.Ref)+" exists and functions are off")
+	case c == nil:
+		return row(false, runtimeName(s.Ref)+" absent")
+	case !c.Running:
+		if _, oom, _ := runtimeEnded(ctx, s.Ref); oom {
+			return row(false, runtimeName(s.Ref)+" ended out of memory")
+		}
+		return row(false, runtimeName(s.Ref)+" stopped")
+	}
+	return row(true, "running")
+}
+
+// runtimeArgs is fn-<ref>'s create options (without its configuration
+// label) and, from "--" on, image and command: the cluster's hardening at
+// the project's uid, the runtime's limits, the functions network only, the
+// project's API host resolved to the gateway's edge address, and three
+// read-only directory mounts (four with the node CA). No event worker, no
+// inspector, one listener at the runtime's address.
+func (a *Agent) runtimeArgs(s Spec) (flags, tail []string, err error) {
+	img, err := nodecfg.EdgeRuntimeImage()
+	if err != nil {
+		return nil, nil, err
+	}
+	name, addr := runtimeName(s.Ref), svccfg.RuntimeAddr(a.cfg, s.SubnetIndex).String()
+	memMB := svccfg.RuntimeMemMB
+	if s.Functions.MemMB > 0 {
+		memMB = s.Functions.MemMB
+	}
+	mem := strconv.Itoa(memMB) + "m"
+	flags = []string{"create", "--pull", "never", "--name", name, "--hostname", name, "--user", fmt.Sprintf("%d:%d", s.UID, s.GID),
+		"--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--security-opt", "seccomp=" + a.seccompFile(),
+		"--read-only", "--tmpfs", fnTmpfs,
+		"--memory", mem, "--memory-swap", mem, "--cpus", "1", "--pids-limit", strconv.Itoa(svccfg.RuntimePids),
+		"--ulimit", "core=0", "--ulimit", fmt.Sprintf("nofile=%d:%d", svccfg.RuntimeNofile, svccfg.RuntimeNofile),
+		"--no-healthcheck", "--ipc", "private",
+		"--network", svccfg.EdgeNetwork, "--ip", addr,
+		"--sysctl", "net.ipv6.conf.all.disable_ipv6=1", "--sysctl", "net.ipv4.ping_group_range=1 0",
+		"--add-host", s.Ref + "." + a.cfg.Domain + ":" + svccfg.Static(a.cfg).GatewayEdge.String(),
+		"--label", labelRole + "=" + fnRole, "--label", labelRef + "=" + s.Ref,
+		"-e", "DENO_DIR=/tmp/deno"}
+	if _, err := os.Stat(a.nodeCA()); err == nil {
+		flags = append(flags, "-e", "DENO_TLS_CA_STORE=mozilla,system", "-e", "SSL_CERT_FILE=/srv/ca/"+fnCAFile,
+			"-v", filepath.Join(a.edgeDir(), "ca")+":/srv/ca:ro")
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return nil, nil, err
+	}
+	flags = append(flags, "-v", filepath.Join(a.edgeDir(), "main")+":/srv/main:ro",
+		"-v", a.fnDir(s.Ref)+":/srv/functions:ro", "-v", a.fnRenderDir(s.Ref)+":/srv/fn:ro")
+	tail = []string{"--", img, "start", "--main-service", "/srv/main", "-p", strconv.Itoa(svccfg.RuntimePort), "-i", addr}
+	return flags, tail, nil
+}
+
+// runtimeLabel is the configuration label over the create arguments, the
+// seccomp profile and the main service as on disk: a runtime created with
+// other ones is created again. The files whose changes the main reads
+// without a restart (environment, header secret, manifest) are not in it.
+func (a *Agent) runtimeLabel(flags, tail []string) (string, error) {
+	digests, err := fileDigests(a.seccompFile(), filepath.Join(a.edgeDir(), "main", "index.ts"))
+	if err != nil {
+		return "", err
+	}
+	return configHash(flags, tail[1:], digests...), nil
+}
+
+// renderFunctions writes s's runtime files: the main service and the node
+// CA (root, world-readable), the environment and the header secret (0400 at
+// the project's uid), the functions directory (0700 at the uid) and the
+// manifest of s's functions (0400 at the uid). Everything is checked before
+// the first write.
+func (a *Agent) renderFunctions(s Spec) error {
+	key, err := a.fnKey()
+	if err != nil {
+		return err
+	}
+	files, err := a.fnFiles(s, key)
+	if err != nil {
+		return err
+	}
+	man, err := fnManifestJSON(s.Functions.Fns)
+	if err != nil {
+		return err
+	}
+	if err := a.ensurePlatformDir(); err != nil {
+		return err
+	}
+	edgeDir := a.edgeDir()
+	for _, d := range []string{edgeDir, filepath.Join(edgeDir, "main")} {
+		if err := ensureDir(d, 0o755, -1, -1); err != nil {
+			return err
+		}
+	}
+	main := filepath.Join(edgeDir, "main")
+	if have, err := os.ReadFile(filepath.Join(main, "index.ts")); err != nil || !bytes.Equal(have, edge.Main) {
+		if err := writeFile(a.p, main, "index.ts", edge.Main, 0o444, os.Geteuid(), os.Getegid()); err != nil {
+			return err
+		}
+	}
+	if ca, err := os.ReadFile(a.nodeCA()); err == nil {
+		if err := ensureDir(filepath.Join(edgeDir, "ca"), 0o755, -1, -1); err != nil {
+			return err
+		}
+		if err := writeFile(a.p, filepath.Join(edgeDir, "ca"), fnCAFile, ca, 0o444, os.Geteuid(), os.Getegid()); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	r := a.p.RenderDir(s.Ref)
+	for _, d := range []string{filepath.Dir(r), r, a.fnRenderDir(s.Ref)} {
+		if err := ensureDir(d, 0o755, -1, -1); err != nil {
+			return err
+		}
+	}
+	for _, f := range files {
+		if err := writeFile(a.p, f.dir, f.name, f.data, f.mode, f.uid, f.gid); err != nil {
+			return err
+		}
+	}
+	return a.writeManifest(s, man)
+}
+
+// fnEnv is env.json: the environment's generation, the ref, the variables a
+// function is given and the project's verification keys.
+type fnEnv struct {
+	Gen  int64             `json:"gen"`
+	Ref  string            `json:"ref"`
+	Vars map[string]string `json:"vars"`
+	JWKS json.RawMessage   `json:"jwks,omitempty"`
+}
+
+// fnFiles renders env.json and gw in memory: the variables are the
+// project's API URL, the two platform tokens and the project's own
+// variables (a name of the platform's prefixes refused, at most EnvMaxBytes
+// of names and values together); gw is the header secret of the current
+// generation, derived from fnKey.
+func (a *Agent) fnFiles(s Spec, fnKey []byte) ([]renderedFile, error) {
+	fn := s.Functions
+	if fn.EnvGen < 0 {
+		return nil, fmt.Errorf("agent: %s: environment generation %d", s.Ref, fn.EnvGen)
+	}
+	vars := map[string]string{"SUPABASE_URL": "https://" + s.Ref + "." + a.cfg.Domain}
+	size := 0
+	for k, v := range fn.Env {
+		up := strings.ToUpper(k)
+		switch {
+		case !fnEnvNameRE.MatchString(k):
+			return nil, fmt.Errorf("agent: %s: environment name %q", s.Ref, k)
+		case (strings.HasPrefix(up, "SUPABASE_") || strings.HasPrefix(up, "SP_")) && !slices.Contains(fnPlatformVars, k):
+			return nil, fmt.Errorf("agent: %s: environment name %q is the platform's", s.Ref, k)
+		case strings.IndexByte(v, 0) >= 0:
+			return nil, fmt.Errorf("agent: %s: environment value of %q holds a NUL byte", s.Ref, k)
+		}
+		size += len(k) + len(v)
+		vars[k] = v
+	}
+	if size > svccfg.EnvMaxBytes {
+		return nil, fmt.Errorf("agent: %s: environment of %d bytes, at most %d", s.Ref, size, svccfg.EnvMaxBytes)
+	}
+	env := fnEnv{Gen: fn.EnvGen, Ref: s.Ref, Vars: vars}
+	var keys []jwtx.Key
+	for _, k := range s.Keys {
+		if k.Class != jwtx.ClassDashboard {
+			keys = append(keys, k)
+		}
+	}
+	if len(keys) > 0 {
+		jwks, err := renderJWKS(keys)
+		if err != nil {
+			return nil, err
+		}
+		env.JWKS = jwks
+	}
+	b, err := json.Marshal(env)
+	if err != nil {
+		return nil, err
+	}
+	dir := a.fnRenderDir(s.Ref)
+	return []renderedFile{{dir, fnEnvFile, b, 0o400, s.UID, s.GID},
+		{dir, fnGwFile, []byte(svccfg.FnHeader(fnKey, s.Ref, fn.EnvGen)), 0o400, s.UID, s.GID}}, nil
+}
+
+// fnManifestJSON is manifest.json of fns: each slug once, of the route's
+// form, at a version from 1, at most FnMax of them.
+func fnManifestJSON(fns []Fn) ([]byte, error) {
+	if len(fns) > svccfg.FnMax {
+		return nil, fmt.Errorf("agent: %d functions, at most %d", len(fns), svccfg.FnMax)
+	}
+	type entry struct {
+		Version   int64 `json:"version"`
+		VerifyJWT bool  `json:"verify_jwt"`
+	}
+	m := map[string]entry{}
+	for _, f := range fns {
+		if !fnSlugRE.MatchString(f.Slug) || f.Version < 1 {
+			return nil, fmt.Errorf("agent: function %q version %d", f.Slug, f.Version)
+		}
+		if _, dup := m[f.Slug]; dup {
+			return nil, fmt.Errorf("agent: function %q listed twice", f.Slug)
+		}
+		m[f.Slug] = entry{f.Version, f.VerifyJWT}
+	}
+	return json.Marshal(m)
+}
+
+// writeManifest makes <project>/functions a directory of the project's uid
+// (0700) and replaces its manifest.json by rename (0400 at the uid). Nothing
+// a tenant runs can write the project directory itself (its containers see
+// only their mounts below it); links are refused, never followed.
+func (a *Agent) writeManifest(s Spec, data []byte) error {
+	dir := a.fnDir(s.Ref)
+	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
+		return err
+	}
+	fi, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	st, _ := fi.Sys().(*syscall.Stat_t)
+	if !fi.IsDir() || st == nil || (st.Uid != 0 && int(st.Uid) != s.UID) {
+		return fmt.Errorf("agent: %s is not a directory of the project", dir)
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		return err
+	}
+	if err := chown(dir, s.UID, s.GID); err != nil {
+		return err
+	}
+	tmp := filepath.Join(dir, "."+fnManifest+".tmp")
+	if err := os.Remove(tmp); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o400)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(data)
+	if err == nil {
+		err = f.Chown(s.UID, s.GID)
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(tmp, filepath.Join(dir, fnManifest))
+	}
+	if err != nil {
+		os.Remove(tmp)
+	}
+	return err
+}

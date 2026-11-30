@@ -220,14 +220,15 @@ const (
 	stopAllMax       = 60 * time.Second
 )
 
-// StopAllTenants first disconnects every running cluster and PostgREST
-// container from all its networks, every call in parallel and none waiting on
-// a tenant. Only when every disconnect has returned are the containers
-// stopped, in parallel: a cluster with its grace period (Docker kills it at
+// StopAllTenants first disconnects every running cluster, PostgREST and
+// function runtime container from all its networks, every call in parallel
+// and none waiting on a tenant. Only when every disconnect has returned are
+// the containers stopped, in parallel: a cluster with its grace period (Docker kills it at
 // the end of it), so it shuts down cleanly and needs no crash recovery at its
 // next start; a PostgREST container is killed (it holds no state and, as pid
-// 1, ignores the stop signal); a container whose disconnect failed is killed
-// too. Each kill has its own short bound, so a kill still runs when the
+// 1, ignores the stop signal), and so is a function runtime (it holds no
+// state and runs a tenant's code); a container whose disconnect failed is
+// killed too. Each kill has its own short bound, so a kill still runs when the
 // disconnect failed on the call's bound. The whole call takes at most
 // stopAllMax plus killMax. The stopped containers are left for the next
 // ensure. Used on containment failure only.
@@ -235,7 +236,7 @@ func (a *Agent) StopAllTenants(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, stopAllMax)
 	defer cancel()
 	var running []dockerx.Container
-	for _, role := range []string{"cluster", "postgrest"} {
+	for _, role := range []string{"cluster", "postgrest", fnRole} {
 		cs, err := dockerListContainers(ctx, labelRole+"="+role)
 		if err != nil {
 			return err

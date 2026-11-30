@@ -8300,3 +8300,117 @@ Node tests (reach tag, bare node): `TestExpireAndVerify_OnTheWorkerImage`,
 `TestDropSpool_OnTheWorkerImage`, `TestRunJob_DeviceRateHoldsOnAJobContainer`. The job node
 tests' roots sit on the projects filesystem with a `sys` link (`jobRoot`): a job's mounts
 must be on a block device.
+
+### 2026-11-30 — Edge Functions: the per-project runtime and its main worker
+
+A project with functions gets one container, `fn-<ref>` (label `supapace.role=fn`, ref label):
+the pinned edge runtime at the project's uid, serving that project's deployed bundles through
+the main service the daemon ships. Whoever can deploy a function is assumed to run native code
+at that uid inside it; the container and the network are the boundary, the main's checks and
+the workers' permissions are a second line.
+
+NOT IN FORCE YET. The functions bridge (`spx0`, network `edge`) has no rows of its own in the
+node ruleset. Until they land:
+- nothing reaches a runtime, not the gateway either, and a runtime reaches nothing: not the
+  project's API, not the internet. A function can be run only by a test from inside the
+  runtime's network namespace;
+- no admin route or CLI verb calls `EnableFunctions`; the service round is not wired;
+- the node check does not know the network `edge`: on a daemon node its `docker-networks` row
+  fails as soon as the network exists. Do not enable functions on a real node;
+- no admission of the runtime's memory, no `fn-<ref>` in a project's logs, no removal of the
+  runtime by delete or purge, the gateway is not on `edge`.
+What holds today holds by the generic rows: everything between members of an unnamed bridge
+is dropped, nothing is routed out of a bridge, no bridge member opens anything on the node.
+
+Agent (`internal/agent/functions.go`, `edge.go`):
+- `EnableFunctions(ctx, Spec)` — makes the network, renders the files, starts the runtime.
+- `DisableFunctions(ctx, Spec)` — removes the runtime and `<render>/fn`; bundles stay.
+- `StartRuntime(ctx, Spec)` — a running runtime of the current configuration at its address is
+  left alone; anything else of that name is removed, a new one created, passed through the
+  gate, started. Refuses when `<project>/functions` or `<render>/fn` is missing (Docker would
+  make a missing mount source itself, empty, as root).
+- `StopRuntime(ctx, ref)` — `rm -f`; nil when absent. The runtime holds no state.
+- `roundFunctions(ctx, []Spec)` — keeps the runtime of every project with functions that is
+  neither stopped nor asleep (one that ended is started again; exit 137 is logged as out of
+  memory — Docker's flag stays false on cgroup v2) and removes every other container of role
+  `fn` in the node's Docker daemon. At most one restart a round; no back-off, no alert.
+- `EnsureEdgeNetwork(ctx)` — bridge `spx0` on the node's edge subnet, IPv6 off, not internal,
+  no other option; a network of that name with anything else is `ErrContainment`.
+- `checkRuntime` (the start gate) — `ErrContainment` unless: not containment_failed, bridge-nf
+  off, tables verified, `edge` as above, every member one of gateway (at its edge address),
+  pooler (at its) or a runtime `fn-<x>` with role and ref labels at an address of the
+  runtimes' range, this project's address held by this project's runtime only, no member or
+  namespace sharer with a capability, `fn-<ref>` on `edge` alone without restart policy.
+  `edgeViolation(c, Spec{})` is the same rule without a project, for a node check.
+- `StopAllTenants` disconnects and kills runtimes with the clusters and PostgREST containers.
+- `checkFunctions` — row `svc-functions` of a project check.
+
+Container: `--pull never`, uid:gid of the project, read-only root, no capabilities,
+no-new-privileges, the node's seccomp profile, private IPC, 512 MiB (= swap; or
+`FunctionsSpec.MemMB`), 1 CPU, 256 processes, 4096 descriptors, no core, tmpfs `/tmp` 128 MiB
+noexec (holds `DENO_DIR`), network `edge` only at `svccfg.RuntimeAddr`, IPv6 off, no restart
+policy, `--add-host <ref>.<domain>:<gateway's edge address>`, command
+`start --main-service /srv/main -p 9000 -i <address>`. No inspector, no event worker, one
+listener. Mounts, all read-only DIRECTORIES (a file replaced by rename behind a file mount is
+not seen):
+    <platform>/edge/main      -> /srv/main        index.ts, root 0444 (embedded: deploy/edge)
+    <project>/functions       -> /srv/functions   0700 at the uid
+    <render>/fn               -> /srv/fn          0755 root
+    <platform>/edge/ca        -> /srv/ca          only when the node has a CA
+The configuration label covers the create arguments, the seccomp profile and the main; a
+change of any re-creates the runtime at the next start. Environment, secret and manifest are
+not in it: the main reads them without a restart.
+
+Files:
+- `<render>/fn/env.json` 0400 at the uid: `{gen, ref, vars, jwks}`. `vars` is what a function
+  gets: `SUPABASE_URL`, and from `FunctionsSpec.Env` the two platform tokens
+  (`SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`) and the project's own variables. Any other
+  name beginning `SUPABASE_` or `SP_` (any case) is refused; names
+  `^[A-Za-z_][A-Za-z0-9_]{0,255}$`, no NUL in a value, names and values at most
+  `svccfg.EnvMaxBytes`. Caller rule: a user-facing call must refuse the two token names too;
+  only the platform puts them into the spec. `jwks` holds the project's verification keys
+  without the dashboard class.
+- `<render>/fn/gw` 0400 at the uid: `svccfg.FnHeader(fn key, ref, EnvGen)`.
+- `<project>/functions/manifest.json` 0400 at the uid: `{slug: {version, verify_jwt}}`, slugs
+  `^[A-Za-z][A-Za-z0-9_-]{0,63}$`, versions from 1, at most `svccfg.FnMax`; written by rename,
+  links refused. One writer: `writeManifest`.
+- `<project>/functions/<slug>/<version>/bundle.eszip`: a deploy's (not built yet); 0400 at the
+  uid in 0700 directories; never rewrite a version in place — the worker pool is keyed by it.
+
+The main (`deploy/edge/main/index.ts`):
+- header `x-supapace-fn` must equal `gw` on every path, `/_internal/health` and upgrades
+  included, else 403; the file is read again once before a refusal, so after a new generation
+  the old value is accepted until the first request with the new one, then refused. The
+  header is removed before a function sees the request.
+- `/<slug>/...`: 404 unless the slug is in the manifest; 401 `invalid_jwt` unless the entry
+  says `verify_jwt: false` or the request carries `Authorization: Bearer` with an RS256 token
+  signed by a key of `jwks` and an `exp` in the future (no audience or role check: the gateway
+  is the authority); 429 beyond 32 requests in flight and 32 queued for 5 s; 502
+  `function_error` when the worker fails.
+- a worker is made from the eszip bundle only, never from a directory; pool key
+  `<ref>:<slug>:<version>:<gen>`; environment = `vars` plus `SUPABASE_FUNCTION_SLUG`; it may
+  read and write its own `/tmp` (16 MiB) and open any connection, nothing else; 150 MiB,
+  CPU 1 s soft / 2 s hard, 400 s wall.
+
+Known limits:
+- Docker's resolver on `edge` answers for every member: a function can resolve `fn-<ref>` and
+  reverse-resolve the runtimes' addresses, so the refs of projects with a running runtime are
+  visible to each other. It also forwards to the host's resolvers.
+- The main reads the whole bundle for every request; a slot is released when the response
+  head arrives, so streams and sockets are not counted; a session ends with its worker's wall
+  time; a refused upgrade is an empty 502 from the runtime.
+- With one CPU a CPU-bound function delays the project's other functions for seconds.
+- A function cannot reach another project's public host on the same node (only its own
+  `<ref>.<domain>` is mapped to the gateway's edge address).
+
+Tests: `TestRuntimeArgs_Hardening`, `TestRuntime_NeverGivenASourcePath`,
+`TestMain_NoEmptyPermissionList`, `TestMain_GuardsAsShipped` (the main's guards by text),
+`TestFnFiles_*`, `TestFnManifest_Refusals`, `TestWriteManifest_RefusesALink`,
+`TestGate_EdgeMembers*`, `TestStartRuntime_*`, `TestCheckRuntime_RefusesWhatTheStartNeverMakes`,
+`TestEnsureEdgeNetwork_ForeignRefused`, `TestRuntimeEnded_Exit137IsOutOfMemory`,
+`TestRoundFunctions_KeepsWantedRemovesOthers`, `TestDisableFunctions_RemovesRuntimeAndSecrets`,
+`TestStopAllTenants_KillsFunctionRuntimes`. Node (bare node, the pinned runtime image loaded
+under its digest name): `make node-proof PKG=internal/agent RUN='^TestNode_Runtime'` —
+`TestNode_RuntimeStartsServesAndHoldsItsGuards`: two projects' runtimes and a hostile function
+(`testdata/edge/probe`); it dials from inside each runtime's network namespace, because no
+other path exists before the bridge's rows.
