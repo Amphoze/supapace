@@ -9,7 +9,8 @@ import (
 	"github.com/Amphoze/supapace/internal/pgsock"
 )
 
-var allKinds = []string{"push", "stanza-create", "backup", "check", "restore", "serve", "seed", "replicate", "fetch", "probe"}
+var allKinds = []string{"push", "stanza-create", "backup", "check", "restore", "serve", "seed", "replicate", "fetch", "probe",
+	"expire", "verify", "drop-spool"}
 
 // The pgBackRest options every job sets, with their pinned values.
 var common = map[string]string{
@@ -45,6 +46,9 @@ func TestEnv_EveryPinnedOption(t *testing.T) {
 			fallthrough
 		case "restore", "serve":
 			want["PGBACKREST_PG1_PATH"] = "/var/lib/postgresql/data"
+		case "expire":
+			want["PGBACKREST_REPO1_RETENTION_FULL"] = "2"
+			want["PGBACKREST_REPO1_RETENTION_FULL_TYPE"] = "count"
 		}
 		if got := Env("ref-1", kind, false); !maps.Equal(got, want) {
 			t.Errorf("Env(%s):\n got %v\nwant %v", kind, got, want)
@@ -83,7 +87,7 @@ func TestEnv_ControlPlaneUser(t *testing.T) {
 // Env never holds the passphrase; Environ adds it for the six kinds that use
 // the stanza's encryption and for no other, whatever is handed to it.
 func TestEnv_PassphraseNameOnlyForTheSixWorkerKinds(t *testing.T) {
-	six := []string{"push", "stanza-create", "backup", "check", "restore", "serve"}
+	six := []string{"push", "stanza-create", "backup", "check", "restore", "serve", "expire", "verify"}
 	for _, kind := range allKinds {
 		if _, ok := Env("ref-1", kind, false)[PassName]; ok {
 			t.Errorf("Env(%s) holds the passphrase's name", kind)

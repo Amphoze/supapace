@@ -44,7 +44,7 @@ func TestDeadline_Table(t *testing.T) {
 }
 
 func TestDeadline_UnknownKindIsAnError(t *testing.T) {
-	for _, k := range []string{"", "Push", "copy", "rebuild", "expire", "verify", "push "} {
+	for _, k := range []string{"", "Push", "copy", "rebuild", "Expire", "drop_spool", "push "} {
 		if d, err := Deadline(k, 8192, 8192); err == nil {
 			t.Errorf("Deadline(%q) = %v, nil; want an error", k, d)
 		}
@@ -172,6 +172,46 @@ func TestConstants_All(t *testing.T) {
 	} {
 		if c[0] != c[1] {
 			t.Errorf("%s = %d, want %d", name, c[0], c[1])
+		}
+	}
+}
+
+// The windows of the off-site expire: one fewer newer full than the window
+// holds days of fulls, never negative.
+func TestOffsiteMinNewer_Table(t *testing.T) {
+	for _, tc := range []struct {
+		window time.Duration
+		want   int
+	}{
+		{7 * 24 * time.Hour, 6}, {8 * 24 * time.Hour, 7}, {2 * 24 * time.Hour, 1},
+		{FullEvery, 0}, {FullEvery - time.Second, 0}, {30 * time.Second, 0}, {0, 0},
+	} {
+		if got := OffsiteMinNewer(tc.window); got != tc.want {
+			t.Errorf("OffsiteMinNewer(%v) = %d, want %d", tc.window, got, tc.want)
+		}
+	}
+}
+
+func TestDeadline_OperationKinds(t *testing.T) {
+	for _, tc := range []struct {
+		kind string
+		want time.Duration // repository quota 8,192 MiB, disk quota 2,000
+	}{
+		{"expire", 180 * time.Second}, {"verify", 710 * time.Second}, // 300 + ceil(Qr/20)
+		{"drop-spool", 120 * time.Second}, {"offsite-expire", 300 * time.Second},
+	} {
+		if got, err := Deadline(tc.kind, 2000, 8192); err != nil || got != tc.want {
+			t.Errorf("Deadline(%q, 2000, 8192) = %v, %v; want %v", tc.kind, got, err, tc.want)
+		}
+	}
+}
+
+// Both lanes carry the cluster's default device rates until they are measured.
+func TestJobIO_Lanes(t *testing.T) {
+	want := IOLimits{ReadBPS: 128 << 20, WriteBPS: 64 << 20, ReadIOPS: 2000, WriteIOPS: 1000}
+	for _, l := range []string{"push", "backup"} {
+		if got := JobIO(l); got != want {
+			t.Errorf("JobIO(%q) = %+v, want %+v", l, got, want)
 		}
 	}
 }

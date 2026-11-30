@@ -32,6 +32,9 @@ var jobKinds = map[string]func(ctx context.Context, in jobio.Input) (any, error)
 	"restore":       func(ctx context.Context, in jobio.Input) (any, error) { return bkjob.Restore(ctx, in) },
 	"serve":         func(ctx context.Context, in jobio.Input) (any, error) { return bkjob.Serve(ctx, in, "/rspool") },
 	"seed":          func(ctx context.Context, in jobio.Input) (any, error) { return bkjob.Seed(ctx, "/repo", "/fetch") },
+	"expire":        func(ctx context.Context, in jobio.Input) (any, error) { return bkjob.Expire(ctx, in) },
+	"verify":        func(ctx context.Context, in jobio.Input) (any, error) { return bkjob.Verify(ctx, in) },
+	"drop-spool":    func(ctx context.Context, in jobio.Input) (any, error) { return bkjob.DropSpool(ctx, in, jobSpool) },
 }
 
 // jobCmd runs one job program inside its job container: supapaced job KIND.

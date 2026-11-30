@@ -30,7 +30,11 @@ const (
 	newestMax       = 64
 	serveNoneMax    = 64
 	rebuildPageRows = 4000
-	replMaxEntries  = 250000
+	// An off-site expire marks at most bklimit.OffsiteExpireMaxKeys keys a run and
+	// returns at most 2,000 unrecorded rows.
+	offsiteExpireMaxKeys = 2000
+	unrecordedMax        = 2000
+	replMaxEntries       = 250000
 )
 
 // Input is /job/input.json. Members of other kinds are omitted when zero.
@@ -70,7 +74,8 @@ type ReplInput struct {
 }
 
 var inputKinds = map[string]bool{"push": true, "stanza-create": true, "backup": true, "check": true, "restore": true,
-	"serve": true, "seed": true, "replicate": true, "fetch": true, "probe": true}
+	"serve": true, "seed": true, "replicate": true, "fetch": true, "probe": true,
+	"expire": true, "verify": true, "drop-spool": true}
 
 func (in Input) check() error {
 	if !inputKinds[in.Kind] {
@@ -193,6 +198,48 @@ type SeedResult struct {
 	OK    bool  `json:"ok"`
 	Files int   `json:"files"`
 	Bytes int64 `json:"bytes"`
+}
+
+// ExpireResult: the sets the repository holds after the expire, by label.
+type ExpireResult struct {
+	OK        bool     `json:"ok"`
+	Remaining []string `json:"remaining"`
+}
+
+// VerifyResult is ok alone: a verify is valid when the tool exits 0 and
+// prints nothing; nothing it printed travels in the result.
+type VerifyResult struct {
+	OK bool `json:"ok"`
+}
+
+// DropResult: the WAL segments a spool drop removed, the lowest and highest
+// of their names ("" when none), and the other entries it left.
+type DropResult struct {
+	OK           bool   `json:"ok"`
+	Removed      int    `json:"removed"`
+	First        string `json:"first"`
+	Last         string `json:"last"`
+	OtherEntries int    `json:"other_entries"`
+}
+
+// OffsiteExpireResult is the result of an off-site expire run.
+type OffsiteExpireResult struct {
+	OK             bool               `json:"ok"`
+	Complete       bool               `json:"complete"`
+	Marked         []string           `json:"marked"`
+	Listed         int                `json:"listed"`
+	Unrecorded     []UnrecordedObject `json:"unrecorded"`
+	UnrecordedMore int                `json:"unrecorded_more"`
+	Unexpected     int                `json:"unexpected"`
+}
+
+// UnrecordedObject is a listed current key the record does not hold, with its
+// oldest version.
+type UnrecordedObject struct {
+	Key     string    `json:"key"`
+	Version string    `json:"version"`
+	At      time.Time `json:"at"`
+	Size    int64     `json:"size"`
 }
 
 // Row is one uploaded or listed object: a rebuilt row has no hash, inode or ctime.
@@ -437,7 +484,8 @@ func MarshalResult(v any) ([]byte, error) {
 // ParseResult reads a job's result line (with or without its newline) for
 // kind. It returns either the kind's result as a value (PushResult,
 // CheckJobResult for check and stanza-create, BackupResult, RestoreResult,
-// ServeResult, SeedResult, ReplResult for replicate and probe, FetchResult)
+// ServeResult, SeedResult, ReplResult for replicate and probe, FetchResult,
+// ExpireResult, VerifyResult, DropResult for drop-spool, OffsiteExpireResult)
 // or the failure. Decoding is strict, and the counts a job promises are
 // bounds. Callers store the parsed value re-encoded with MarshalResult, never
 // the line as received. There is no kind recover (RecoverResult is the
@@ -516,6 +564,21 @@ func ParseResult(kind string, line []byte) (v any, fail *Failure, err error) {
 		var r FetchResult
 		if err = decode(&r); err == nil && r.Histories != nil {
 			err = errors.New("histories are the daemon's")
+		}
+		v = r
+	case "expire":
+		var r ExpireResult
+		err, v = decode(&r), r
+	case "verify":
+		var r VerifyResult
+		err, v = decode(&r), r
+	case "drop-spool":
+		var r DropResult
+		err, v = decode(&r), r
+	case "offsite-expire":
+		var r OffsiteExpireResult
+		if err = decode(&r); err == nil && (len(r.Marked) > offsiteExpireMaxKeys || len(r.Unrecorded) > unrecordedMax) {
+			err = fmt.Errorf("%d marked and %d unrecorded, at most %d and %d", len(r.Marked), len(r.Unrecorded), offsiteExpireMaxKeys, unrecordedMax)
 		}
 		v = r
 	default:

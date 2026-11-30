@@ -87,7 +87,7 @@ func TestInput_StrictRoundTrip(t *testing.T) {
 		"unknown repl member":    `{"job":1,"kind":"replicate","subject":"cp","stanza":"s","uid":1,"timelines":null,"repl":{"mode":"copy","x":1}}`,
 		"trailing data":          good + `{}`,
 		"trailing garbage":       good + ` x`,
-		"unknown kind":           strings.Replace(good, `"push"`, `"expire"`, 1),
+		"unknown kind":           strings.Replace(good, `"push"`, `"offsite-expire"`, 1),
 		"recover is no job kind": strings.Replace(good, `"push"`, `"recover"`, 1),
 		"not an object":          `[]`,
 		"empty":                  ``,

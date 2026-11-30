@@ -81,6 +81,9 @@ var codes = map[string][]string{
 	"restore":       {restoreTablespace, restoreHistory, restoreSetInvalid, restoreTool},
 	"serve":         {serveRspool},
 	"seed":          {seedFailed},
+	"expire":        {CodePgbackrest},
+	"verify":        {CodeDamaged},
+	"drop-spool":    {CodeSpool},
 }
 
 // Codes returns the failure codes kind's program can end with, and whether

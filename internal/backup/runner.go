@@ -75,6 +75,7 @@ type Runner struct {
 	mu         sync.Mutex
 	decl       offsite.Declaration
 	state      offsite.State
+	handed     bool // SetOffsite was called: until then the state is not known
 	addrs      []netip.AddrPort
 	active     map[int64]*activeJob // running jobs of this process, by id
 	lastHourly time.Time            // the scheduler's goroutine only
@@ -128,7 +129,18 @@ func (r *Runner) Run(ctx context.Context) {
 func (r *Runner) SetOffsite(d offsite.Declaration, st offsite.State, addrs []netip.AddrPort) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.decl, r.state, r.addrs = d, st, slices.Clone(addrs)
+	r.decl, r.state, r.addrs, r.handed = d, st, slices.Clone(addrs), true
+}
+
+// offsiteUndeclared reports that the daemon handed over a declaration state
+// and that state is undeclared. Before the first hand-over the state is not
+// known — a declaration or an address set that cannot be read hands nothing
+// over — and Offsite shows it as undeclared: what must not act on a store
+// that only looks undeclared asks here.
+func (r *Runner) offsiteUndeclared() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.handed && r.state == offsite.StateUndeclared
 }
 
 // Offsite is the declaration's state: undeclared, partial or declared.

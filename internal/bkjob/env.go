@@ -8,8 +8,10 @@ package bkjob
 import (
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 
+	"github.com/Amphoze/supapace/internal/bklimit"
 	"github.com/Amphoze/supapace/internal/pgsock"
 )
 
@@ -19,7 +21,8 @@ const PassName = "PGBACKREST_REPO1_CIPHER_PASS"
 
 // passKinds are the kinds whose tool uses the stanza's encryption: only they
 // are handed the passphrase.
-var passKinds = map[string]bool{"push": true, "stanza-create": true, "backup": true, "check": true, "restore": true, "serve": true}
+var passKinds = map[string]bool{"push": true, "stanza-create": true, "backup": true, "check": true, "restore": true, "serve": true,
+	"expire": true, "verify": true}
 
 // Env is the tool's environment for a job of kind, without the passphrase.
 // Every option is pinned here, and PGBACKREST_CONFIG=/dev/null keeps any
@@ -60,11 +63,15 @@ func Env(stanza, kind string, controlPlane bool) map[string]string {
 		fallthrough
 	case "restore", "serve":
 		e["PGBACKREST_PG1_PATH"] = "/var/lib/postgresql/data"
+	case "expire":
+		// By count: the newest RetentionFull full sets and the archive they need.
+		e["PGBACKREST_REPO1_RETENTION_FULL"] = strconv.Itoa(bklimit.RetentionFull)
+		e["PGBACKREST_REPO1_RETENTION_FULL_TYPE"] = "count"
 	}
 	return e
 }
 
-// Environ is Env with the passphrase pass for the six kinds that take one; an
+// Environ is Env with the passphrase pass for the kinds that take one; an
 // empty pass is not set.
 func Environ(stanza, kind string, controlPlane bool, pass string) map[string]string {
 	e := Env(stanza, kind, controlPlane)

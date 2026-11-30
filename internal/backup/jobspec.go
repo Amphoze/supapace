@@ -114,11 +114,12 @@ func stanzaAdmits(s subject, kind string) subject {
 }
 
 // passKinds are the kinds that take the stanza passphrase. seed, replicate,
-// fetch and probe never do.
-var passKinds = map[string]bool{"push": true, "stanza-create": true, "backup": true, "check": true, "restore": true, "serve": true}
+// fetch, probe and drop-spool never do.
+var passKinds = map[string]bool{"push": true, "stanza-create": true, "backup": true, "check": true, "restore": true, "serve": true,
+	"expire": true, "verify": true}
 
 // jobSpec builds the container of job j: its input, its ids, its deadline,
-// and the secrets by kind — the passphrase in the environment for the six
+// and the secrets by kind — the passphrase in the environment for the
 // kinds that take one, for replicate the write and for fetch the read-only
 // credential of the subject's own bucket as a file, never both, never a
 // passphrase beside a credential — and for those two the loaded address set,
@@ -133,6 +134,20 @@ func (r *Runner) jobSpec(ctx context.Context, j store.Job, s subject) (agent.Job
 		spec.SecretEnv = map[string]string{"PGBACKREST_REPO1_CIPHER_PASS": s.pass}
 	}
 	switch j.Kind {
+	case "expire":
+		// Never past an unreplicated file: unless the daemon said the off-site
+		// store is undeclared, a complete copy must have been launched after the
+		// newest job that wrote the repository (the store's rule, on its own
+		// records). A state not handed over yet is not "undeclared": the rule holds.
+		if !r.offsiteUndeclared() {
+			ok, err := r.st.ExpireAllowed(ctx, s.name, j.ID)
+			if err != nil {
+				return agent.JobSpec{}, err
+			}
+			if !ok {
+				return agent.JobSpec{}, jobErr("unreplicated", "no complete off-site copy since the repository was last written")
+			}
+		}
 	case "push":
 		in.MaxEntries = bklimit.PushMaxEntries
 	case "backup":

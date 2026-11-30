@@ -182,6 +182,23 @@ func newJobEnv(t *testing.T) *jobEnv {
 		return fi, err
 	}))
 	t.Cleanup(swap(&daemonExe, func() (string, error) { return e.exe, nil }))
+	// The projects filesystem on loop3, the repository filesystem on loop4.
+	t.Cleanup(swap(&statDev, func(path string) (uint64, error) {
+		switch path {
+		case p.ProjectsDir():
+			return 7<<8 | 3, nil
+		case p.RepoRoot():
+			return 7<<8 | 4, nil
+		}
+		return 0, fmt.Errorf("no device for %s", path)
+	}))
+	for _, n := range []string{"3", "4"} {
+		sys := filepath.Join(p.Root, "sys/dev/block/7:"+n)
+		mkdirs(t, sys)
+		if err := os.WriteFile(filepath.Join(sys, "uevent"), []byte("MAJOR=7\nMINOR="+n+"\nDEVNAME=loop"+n+"\nDEVTYPE=disk\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
 	t.Cleanup(swap(&ensureFetchDir, func(p nodecfg.Paths, subject string, uid, gid int) error {
 		e.fetch = append(e.fetch, fmt.Sprintf("%s %d:%d", subject, uid, gid))
 		return nil
@@ -246,7 +263,7 @@ func (e *jobEnv) spec(t *testing.T, kind, subject string, id int64) JobSpec {
 	in := jobio.Input{Job: id, Kind: kind, Subject: subject, Stanza: subject + "-1", UID: uid, Timelines: []uint32{1}}
 	j := JobSpec{ID: id, Subject: subject, Kind: kind, UID: uid, GID: gid, Deadline: time.Hour}
 	switch kind {
-	case "push", "stanza-create", "backup", "check", "restore", "serve":
+	case "push", "stanza-create", "backup", "check", "restore", "serve", "expire", "verify":
 		j.SecretEnv = map[string]string{"PGBACKREST_REPO1_CIPHER_PASS": "pass-" + strings.Repeat("s", 20)}
 	}
 	switch kind {

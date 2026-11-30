@@ -176,3 +176,47 @@ func TestJobCmd_TestsLeaveNoToolVariableBehind(t *testing.T) {
 		t.Fatalf("after a test that ran the job command: %v", err)
 	}
 }
+
+// The three same-location kinds run their programs: drop-spool on the
+// spool, verify judged by the tool's exit, expire with the retention by
+// count and the passphrase, no data directory.
+func TestJobCmd_OperationKinds(t *testing.T) {
+	l := newJobLab(t, "drop-spool")
+	code, out, _ := runJob(t, "drop-spool")
+	if v, _, err := jobio.ParseResult("drop-spool", []byte(out)); code != 0 || err != nil || v.(jobio.DropResult).Removed != 1 {
+		t.Errorf("drop-spool: exit %d, %q, %v", code, out, err)
+	}
+	if es, _ := os.ReadDir(filepath.Join(l.dir, "spool")); len(es) != 0 {
+		t.Errorf("drop-spool left %d entries", len(es))
+	}
+
+	l = newJobLab(t, "verify")
+	t.Setenv(bkjob.PassName, "the-pass")
+	os.WriteFile(filepath.Join(l.tool, "exit"), []byte("1"), 0o600)
+	code, out, _ = runJob(t, "verify")
+	if _, fail, err := jobio.ParseResult("verify", []byte(out)); code != 1 || err != nil || fail == nil || fail.Code != bkjob.CodeDamaged {
+		t.Errorf("verify, tool exit 1: exit %d, %q, %v", code, out, err)
+	}
+
+	l = newJobLab(t, "expire")
+	os.WriteFile(filepath.Join(l.tool, "exit"), []byte("50"), 0o600)
+	code, out, _ = runJob(t, "expire")
+	if _, fail, err := jobio.ParseResult("expire", []byte(out)); code != 1 || err != nil || fail == nil || fail.Code != bkjob.CodePgbackrest {
+		t.Errorf("expire, tool exit 50: exit %d, %q, %v", code, out, err)
+	}
+	b, err := os.ReadFile(filepath.Join(l.tool, "env"))
+	if err != nil {
+		t.Fatal("control: the tool did not run")
+	}
+	env := strings.Split(string(b), "\n")
+	for _, want := range []string{"PGBACKREST_REPO1_RETENTION_FULL=2", "PGBACKREST_REPO1_RETENTION_FULL_TYPE=count", bkjob.PassName + "=the-pass"} {
+		if !slices.Contains(env, want) {
+			t.Errorf("expire's environment lacks %s", want)
+		}
+	}
+	for _, e := range env {
+		if strings.HasPrefix(e, "PGBACKREST_PG1_") {
+			t.Errorf("expire's environment names a data directory: %s", e)
+		}
+	}
+}

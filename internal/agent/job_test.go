@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Amphoze/supapace/internal/bklimit"
 	"github.com/Amphoze/supapace/internal/dockerx"
 	"github.com/Amphoze/supapace/internal/nodecfg"
 )
@@ -25,6 +26,7 @@ type kindArgs struct {
 	mem, pids   string
 	tmpfs       string
 	cmd         []string // after the image
+	devs        []string // the devices of the filesystems it mounts, rate-limited in this order
 }
 
 // jobTable pins every kind's argument list. A change that adds per-kind flags
@@ -39,7 +41,8 @@ func jobTable(e *jobEnv, subject string) map[string]kindArgs {
 	}
 	cred := p.JobsDir() + "/9.cred:/cred:ro"
 	work := func(m ...string) []string { return m }
-	return map[string]kindArgs{
+	both, repo := []string{"/dev/loop3", "/dev/loop4"}, []string{"/dev/loop4"}
+	t := map[string]kindArgs{
 		"push": {user: ug, mounts: work(pd+"/spool:/spool", rd+"/repo:/repo"), mem: "512m", pids: "256", tmpfs: "128m", cmd: []string{"job", "push"}},
 		"stanza-create": {user: ug, mounts: work(pd+"/data:/var/lib/postgresql/data:ro", sock+":/var/run/postgresql", pd+"/spool:/spool", rd+"/repo:/repo"),
 			mem: "512m", pids: "256", tmpfs: "128m", cmd: []string{"job", "stanza-create"}},
@@ -58,7 +61,22 @@ func jobTable(e *jobEnv, subject string) map[string]kindArgs {
 			cmd: []string{"replicate", "fetch"}},
 		"probe": {user: "65530:65530", networked: true, mounts: work(p.JobsDir() + "/probe-projects.cred:/cred:ro"), mem: "256m", pids: "64", tmpfs: "64m",
 			cmd: []string{"replicate", "probe"}},
+		"expire": {user: ug, mounts: work(rd + "/repo:/repo"), mem: "512m", pids: "256", tmpfs: "128m", cmd: []string{"job", "expire"}},
+		"verify": {user: ug, mounts: work(rd + "/repo:/repo:ro"), mem: "512m", pids: "256", tmpfs: "128m", cmd: []string{"job", "verify"}},
+		"drop-spool": {user: ug, mounts: work(pd + "/spool:/spool"), mem: "128m", pids: "64", tmpfs: "16m", cmd: []string{"job", "drop-spool"},
+			devs: []string{"/dev/loop3"}},
 	}
+	for _, k := range []string{"push", "stanza-create", "backup", "check", "restore", "serve"} {
+		ka := t[k]
+		ka.devs = both
+		t[k] = ka
+	}
+	for _, k := range []string{"seed", "replicate", "fetch", "expire", "verify"} {
+		ka := t[k]
+		ka.devs = repo
+		t[k] = ka
+	}
+	return t
 }
 
 // wantArgv is the whole `docker run` argv of a kind.
@@ -81,6 +99,11 @@ func wantArgv(e *jobEnv, kind, subject string) []string {
 			"--dns", "192.0.2.1")
 	} else {
 		args = append(args, "--network", "none")
+	}
+	io := bklimit.JobIO(jobLane(kind))
+	for _, d := range k.devs {
+		args = append(args, "--device-read-bps", d+":"+strconv.FormatInt(io.ReadBPS, 10), "--device-write-bps", d+":"+strconv.FormatInt(io.WriteBPS, 10),
+			"--device-read-iops", d+":"+strconv.FormatInt(io.ReadIOPS, 10), "--device-write-iops", d+":"+strconv.FormatInt(io.WriteIOPS, 10))
 	}
 	mem, _ := strconv.Atoi(strings.TrimSuffix(k.mem, "m"))
 	args = append(args, "--env-file", e.a.p.JobsDir()+"/"+base+".env", "-e", fmt.Sprintf("GOMEMLIMIT=%dMiB", mem-32))
@@ -190,7 +213,7 @@ func jobFlags(args []string) map[string][]string {
 }
 
 func TestRunJob_EveryKindCarriesTheClusterFlags(t *testing.T) {
-	for _, kind := range []string{"push", "stanza-create", "backup", "check", "restore", "serve", "seed", "replicate", "fetch", "probe"} {
+	for _, kind := range []string{"push", "stanza-create", "backup", "check", "restore", "serve", "seed", "replicate", "fetch", "probe", "expire", "verify", "drop-spool"} {
 		t.Run(kind, func(t *testing.T) {
 			e := newJobEnv(t)
 			clImageFiles(t, e.a)
@@ -221,6 +244,10 @@ func TestRunJob_EveryKindCarriesTheClusterFlags(t *testing.T) {
 			want["--memory"], want["--memory-swap"], want["--pids-limit"] = []string{k.mem}, []string{k.mem}, []string{k.pids}
 			want["--tmpfs"] = []string{"/tmp:rw,noexec,nosuid,size=" + k.tmpfs}
 			want["--ipc"] = []string{"none"}
+			// The device rates, which a cluster has as its cgroup's io.max instead.
+			for f, v := range deviceFlags(wantArgv(e, kind, subject)) {
+				want[f] = v
+			}
 			for _, f := range []string{"--shm-size", "--stop-timeout", "--hostname"} {
 				delete(want, f)
 			}

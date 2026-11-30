@@ -83,6 +83,14 @@ func Deadline(kind string, diskMB, repoMB int) (time.Duration, error) {
 		s = 120 + ceilDiv(qr, 50) // 50 MiB/s local copy
 	case "recover", "serve":
 		s = 600 + ceilDiv(qr*11, 16) // 16 MiB/s of raw WAL, 11 raw bytes per archived byte
+	case "expire":
+		s = 180
+	case "verify":
+		s = 300 + ceilDiv(qr, 20) // 20 MiB/s read back
+	case "drop-spool":
+		s = 120
+	case "offsite-expire":
+		s = 300
 	default:
 		return 0, fmt.Errorf("bklimit: unknown job kind %q", kind)
 	}
@@ -123,4 +131,53 @@ func FetchMargin(archiveTimeout time.Duration, extra int) time.Duration {
 		return WholeArchive
 	}
 	return (archiveTimeout + PushLagShown + ReplLagShown) << max(extra, 0)
+}
+
+// The backup operations: what is due when, the retention, the off-site
+// window and its lock, the guards of the node's clock, the spool drop and
+// the bound of the fulls a day.
+const (
+	FullEvery          = 24 * time.Hour
+	CheckEvery         = 24 * time.Hour
+	VerifyEvery        = 168 * time.Hour
+	OffsiteExpireEvery = 24 * time.Hour
+	CanaryEvery        = time.Hour
+	DeadmanEvery       = time.Hour
+	DeadmanMaxAge      = 26 * time.Hour
+
+	RetentionFull = 2 // full sets kept at the same location, by count
+
+	OffsiteWindow        = 168 * time.Hour
+	OffsiteLock          = 360 * time.Hour // the target the operator is told; the figure used is the provider's
+	OffsiteLockMargin    = 24 * time.Hour
+	OffsiteExpireMaxKeys = 2000
+	OffsiteHeldByLocal   = 3 * FullEvery
+	OffsiteNotice        = 168 * time.Hour // the least delay a lifecycle rule may give a noncurrent version
+
+	ClockLate         = time.Hour
+	ClockHold         = 24 * time.Hour
+	ProviderClockSkew = 5 * time.Minute
+
+	DiskHalf           = 50 // per cent of the disk quota
+	SpoolDropAt        = 70 // per cent of the disk quota
+	SpoolDropShare     = 10 // per cent of the disk quota the spool must hold
+	SpoolDropLag       = 900 * time.Second
+	SpoolDropEvery     = 6 * time.Hour
+	SpoolDropPerHour   = 4
+	FullAttemptsPerDay = 3
+	ExpireHeldAfter    = 600 * time.Second
+)
+
+// OffsiteMinNewer is how many newer fulls a set needs before the off-site
+// expire may remove it at window: window ÷ FullEvery − 1, never negative.
+func OffsiteMinNewer(window time.Duration) int { return max(0, int(window/FullEvery)-1) }
+
+// IOLimits are a job container's device rates: bytes and operations a second.
+type IOLimits struct{ ReadBPS, WriteBPS, ReadIOPS, WriteIOPS int64 }
+
+// JobIO is the device rate of a job of lane (push or backup), applied to the
+// device of each filesystem the job mounts. Both lanes have the cluster's
+// default figures until they are measured.
+func JobIO(lane string) IOLimits {
+	return IOLimits{ReadBPS: 128 << 20, WriteBPS: 64 << 20, ReadIOPS: 2000, WriteIOPS: 1000}
 }

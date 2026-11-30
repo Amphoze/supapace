@@ -90,6 +90,9 @@ var (
 		"replicate":     {0, 64, "64m", true, false, []mountKind{mRepo(true), mIndex}},
 		"fetch":         {256, 64, "64m", true, false, []mountKind{mFetch(false)}},
 		"probe":         {256, 64, "64m", true, false, nil},
+		"expire":        {512, 256, "128m", false, true, []mountKind{mRepo(false)}},
+		"verify":        {512, 256, "128m", false, true, []mountKind{mRepo(true)}},
+		"drop-spool":    {128, 64, "16m", false, false, []mountKind{mSpool}},
 	}
 
 	// envNameRE: the caller's environment names; the launcher sets GOMEMLIMIT
@@ -334,6 +337,10 @@ func (a *Agent) RunJob(ctx context.Context, j JobSpec) (JobResult, error) {
 		return JobResult{}, fmt.Errorf("agent: own executable: %w", err)
 	}
 	srcs, vs := a.sources(x, exe)
+	rates, err := a.deviceRates(x)
+	if err != nil {
+		return JobResult{}, err
+	}
 	// A fetch job's fetch/ is made by root when absent, and only once every other
 	// source has passed, so that a refusal leaves nothing made.
 	fetch := ""
@@ -374,7 +381,7 @@ func (a *Agent) RunJob(ctx context.Context, j JobSpec) (JobResult, error) {
 	// it. The job is started within the removals' bound; a ctx that has ended
 	// then stops and removes it as it does any running job.
 	lctx, lcancel := context.WithTimeout(context.WithoutCancel(ctx), jobCleanup)
-	_, err = dockerRun(lctx, a.jobArgs(x, env, vs)...)
+	_, err = dockerRun(lctx, a.jobArgs(x, env, vs, rates)...)
 	lcancel()
 	if rerr := os.Remove(env); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
 		err = errors.Join(err, rerr)
@@ -436,8 +443,9 @@ func (a *Agent) writeJobFiles(x job) (string, error) {
 }
 
 // jobArgs is the `docker run` argv: the cluster's hardening flags with the
-// kind's sizes, the labels, the network, the environment file, the mounts.
-func (a *Agent) jobArgs(x job, env string, vs []string) []string {
+// kind's sizes, the labels, the network, the device rates, the environment
+// file, the mounts.
+func (a *Agent) jobArgs(x job, env string, vs, rates []string) []string {
 	mem := strconv.Itoa(x.memMB) + "m"
 	args := []string{"run", "-d", "--name", x.name, "--user", x.user}
 	if x.group != "" {
@@ -454,6 +462,7 @@ func (a *Agent) jobArgs(x job, env string, vs []string) []string {
 	} else {
 		args = append(args, "--network", "none")
 	}
+	args = append(args, rates...)
 	args = append(args, "--env-file", env, "-e", "GOMEMLIMIT="+strconv.Itoa(goMemLimitMB(x.memMB))+"MiB")
 	for _, v := range vs {
 		args = append(args, "-v", v)
@@ -618,4 +627,89 @@ func (a *Agent) KillJobs(ctx context.Context, subject string) error {
 // filesystem (what its fetch/ directories may hold); 0 clears it.
 func (a *Agent) SetReplicatorQuota(ctx context.Context, quotaMB int) error {
 	return repoSetQuota(a.p.RepoRoot(), nodecfg.ReplicatorUID, quotaMB)
+}
+
+// jobIO is the device rate of a lane's jobs (a seam: tests set their own).
+var jobIO = bklimit.JobIO
+
+// jobLane is the lane a kind runs in: push and replicate in the push lane,
+// every other kind in the backup lane (the runner's and the store's rule).
+func jobLane(kind string) string {
+	if kind == "push" || kind == "replicate" {
+		return "push"
+	}
+	return "backup"
+}
+
+// deviceRates are Docker's four device-rate flags with the job's lane's
+// figures, once for the device of each filesystem the job mounts: the
+// projects filesystem for the project's directories, the repository
+// filesystem for repo/ and fetch/. The index file, the credential, the
+// executable and the job's directory are small reads of the platform's
+// files and add none. A kind without a mount gets none.
+func (a *Agent) deviceRates(x job) ([]string, error) {
+	io := jobIO(jobLane(x.Kind))
+	var out, seen []string
+	for _, m := range x.k.mounts {
+		dir := a.p.ProjectsDir()
+		switch m.src {
+		case "index":
+			continue
+		case "repo", "fetch":
+			dir = a.p.RepoRoot()
+		}
+		dev, err := a.blockDevice(dir)
+		if err != nil {
+			return nil, err
+		}
+		if slices.Contains(seen, dev) {
+			continue
+		}
+		seen = append(seen, dev)
+		for _, f := range []struct {
+			flag string
+			n    int64
+		}{{"--device-read-bps", io.ReadBPS}, {"--device-write-bps", io.WriteBPS}, {"--device-read-iops", io.ReadIOPS},
+			{"--device-write-iops", io.WriteIOPS}} {
+			out = append(out, f.flag, dev+":"+strconv.FormatInt(f.n, 10))
+		}
+	}
+	return out, nil
+}
+
+// devNameRE: a kernel device name as sysfs gives it.
+var devNameRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.+-]*(/[A-Za-z0-9][A-Za-z0-9_.+-]*)*$`)
+
+// blockDevice is the device node of the disk that holds dir's filesystem,
+// as Docker takes it for a device rate: the filesystem's block device, or
+// its disk when that is a partition (the kernel limits whole disks only),
+// named by the kernel's DEVNAME. A filesystem on no block device cannot be
+// limited and is an error.
+func (a *Agent) blockDevice(dir string) (string, error) {
+	d, err := statDev(dir)
+	if err != nil {
+		return "", fmt.Errorf("agent: device of %s: %w", dir, err)
+	}
+	major := (d>>8)&0xfff | (d>>32)&^uint64(0xfff)
+	minor := d&0xff | (d>>12)&^uint64(0xff)
+	if major == 0 {
+		return "", fmt.Errorf("agent: %s is on no block device (%d:%d): a job there cannot be rate-limited", dir, major, minor)
+	}
+	// The path goes through sysfs's link, so it is not cleaned.
+	sys := a.host(fmt.Sprintf("/sys/dev/block/%d:%d", major, minor))
+	if _, err := os.Stat(sys + "/partition"); err == nil {
+		sys += "/.."
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return "", err
+	}
+	b, err := os.ReadFile(sys + "/uevent")
+	if err != nil {
+		return "", fmt.Errorf("agent: the device of %s: %w", dir, err)
+	}
+	for l := range strings.SplitSeq(string(b), "\n") {
+		if n, ok := strings.CutPrefix(l, "DEVNAME="); ok && devNameRE.MatchString(n) {
+			return "/dev/" + n, nil
+		}
+	}
+	return "", fmt.Errorf("agent: the device %d:%d of %s has no name", major, minor, dir)
 }

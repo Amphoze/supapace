@@ -8221,3 +8221,82 @@ Known limits
 - The path through the wire proxy's own pooler class is not exercised here: the node tests
   put a stand-in or a forwarder at its address.
 - The 10 s bound of the registry read is held by no test.
+
+### 2026-11-30 — Backup jobs: expire, verify, spool drop; device rates on job containers
+
+Three job programs for a subject's repository and spool, their kinds in the launcher, and a
+device rate on every job container. Nothing submits these kinds yet; a finished one is stored
+as `done` with its result and no other record.
+
+Job programs (`internal/bkjob`, run as `supapaced job <kind>`):
+- `Expire(ctx, in)` - `pgbackrest expire` with the repository alone (no data directory); the
+  environment adds `PGBACKREST_REPO1_RETENTION_FULL=2` (`bklimit.RetentionFull`) and
+  `..._FULL_TYPE=count`; then `info --output=json`. Result `{"ok","remaining":[labels]}`: the
+  full sets left, sorted. The answer must hold exactly the job's stanza and only full-set
+  labels. Failure code `pgbackrest` - also when the expire ran and the info call failed: the
+  sets are then already gone.
+- `Verify(ctx, in)` - `pgbackrest --output=text verify`. Valid only when the tool exits 0 and
+  prints nothing; a non-zero exit or any output (kept: the last 64 KiB) is code `damaged`.
+  Nothing printed is read. pgBackRest 2.58 exits 0 on a checksum mismatch and prints the
+  finding; without `--output=text` it prints nothing at all. A tool that cannot be started
+  or is killed (memory, a stop) is a plain error, never `damaged`: the job ends `crashed`.
+  The tool's limits: it reports nothing for a set whose directory or both manifests are
+  gone, for a missing WAL segment, or for a repository emptied beside usable info files.
+  "ok" is not "restorable".
+- `DropSpool(ctx, in, spool)` - unlinks, by name through the spool's descriptor, every
+  regular file whose name is a WAL segment's. Never a history file, a backup label, a link
+  or a directory (left, counted in `other_entries`). `.tmp-*` entries as the push job: older
+  than `bklimit.SpoolTmpAge`, at most 1,024 a run, in no count. Result
+  `{"ok","removed","first","last","other_entries"}`; `first` and `last` are the lowest and
+  highest names removed, in string order across timelines. The cluster writes the spool
+  while the job runs: a name swapped for a link loses the link, for a directory nothing.
+  It stops after 60 s (`dropBudget`) or when asked to, and still returns what it removed (a
+  failure only when nothing was removed and the listing failed); the rest goes with a later
+  drop. Failure code `spool`.
+
+Launcher (`internal/agent`, `RunJob`):
+- Kinds: `expire` (repo; passphrase; 512m, 256 pids, 128m tmpfs), `verify` (repo read-only;
+  passphrase; same sizes), `drop-spool` (spool; no secret; 128m, 64, 16m). No network, the
+  subject's ids, never a credential.
+- Every kind gets Docker's four `--device-{read,write}-{bps,iops}` flags with
+  `bklimit.JobIO(lane)` (both lanes 128 MiB/s and 2,000 read, 64 MiB/s and 1,000 written),
+  once per disk: the projects filesystem's for data, sock, spool and rspool, the repository
+  filesystem's for repo and fetch, none for the index file - so `probe` has none. The device
+  is `/dev/<DEVNAME>` from `/sys/dev/block/<major>:<minor>/uevent`, the parent disk's for a
+  partition. A directory on no block device (major 0) refuses the job before anything is
+  made (a plain error, recorded `internal`); XFS, which the node check demands of both
+  filesystems, is always on one. Where the io controller is off, Docker drops the flags with
+  a warning and the job runs unlimited.
+- `jobLane(kind)` repeats the runner's lane rule, for the rates only.
+
+Launch rule (`internal/backup`, `jobSpec`): an `expire` is launched only when
+`store.ExpireAllowed` says so - the record rebuilt in this epoch and a done, complete copy
+launched after the newest launched job that writes the repository - unless the daemon has
+handed over the state `undeclared` (`SetOffsite`). Before the first hand-over the state is
+unknown and the rule holds, although `Offsite()` shows `undeclared`. A refused expire ends
+`failed` with code `unreplicated` before any container exists. `expire` and `verify` get the
+passphrase.
+
+`internal/jobio`: `ExpireResult`, `VerifyResult` (`ok` alone), `DropResult`,
+`OffsiteExpireResult` with `UnrecordedObject`; inputs of kind expire, verify, drop-spool.
+`ParseResult` is strict for all four and bounds only the off-site result (`marked` and
+`unrecorded` at most 2,000 each). Labels, segment names and counts of the other three are
+not checked there: whoever records them checks them first.
+
+`internal/bklimit`: `Deadline` for expire (180 s), verify (300 s + repository MiB / 20),
+drop-spool (120 s), offsite-expire (300 s); the schedule's constants; `OffsiteMinNewer`;
+`IOLimits` and `JobIO`.
+
+Owed by whoever submits these kinds:
+- expire done: `MarkExpiredLocal` with `remaining`, `MarkSchedule("expire")`. Failed:
+  nothing marked, and the sets may be gone all the same. `unreplicated`: nothing removed.
+- verify: only `done` and the code `damaged` are verdicts; any other end says nothing.
+- drop-spool done with removals: a gap from `first` to `last` (check both as segment names
+  first) and a full due. An end without a result: removals unknown, a full due.
+- No kind `offsite-expire` exists in the launcher, the inputs or `Codes`: only its result
+  type and its deadline do.
+
+Node tests (reach tag, bare node): `TestExpireAndVerify_OnTheWorkerImage`,
+`TestDropSpool_OnTheWorkerImage`, `TestRunJob_DeviceRateHoldsOnAJobContainer`. The job node
+tests' roots sit on the projects filesystem with a `sys` link (`jobRoot`): a job's mounts
+must be on a block device.

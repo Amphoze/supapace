@@ -39,6 +39,8 @@ import (
 //	        SUPAPACE_JOBPROBE_HOLD=1 then wait for the stop signal
 //	line    (after SUPAPACE_JOBPROBE_SLEEP seconds) print a result line, exit 0
 //	listen  accept TCP connections on port 7075 for ever
+//	write   write SUPAPACE_JOBPROBE_MIB MiB, synced, into /spool and /repo;
+//	        print the seconds each took
 func init() {
 	mode := os.Getenv("SUPAPACE_JOBPROBE")
 	if mode == "" {
@@ -79,6 +81,29 @@ func init() {
 		if os.Getenv("SUPAPACE_JOBPROBE_HOLD") == "1" {
 			<-term
 		}
+	case "write":
+		// SUPAPACE_JOBPROBE_MIB MiB written through the page cache, then
+		// synced, into /spool and then /repo; the seconds each took.
+		n, _ := strconv.Atoi(os.Getenv("SUPAPACE_JOBPROBE_MIB"))
+		out := map[string]float64{}
+		for _, dir := range []string{"/spool", "/repo"} {
+			start := time.Now()
+			f, err := os.Create(dir + "/sp-test-rate")
+			if err != nil {
+				os.Exit(3)
+			}
+			buf := make([]byte, 1<<20)
+			for range n {
+				f.Write(buf)
+			}
+			if f.Sync() != nil || f.Close() != nil {
+				os.Exit(3)
+			}
+			os.Remove(dir + "/sp-test-rate")
+			out[dir[1:]] = time.Since(start).Seconds()
+		}
+		b, _ := json.Marshal(map[string]any{"ok": true, "seconds": out})
+		fmt.Println(string(b))
 	case "listen":
 		ln, err := net.Listen("tcp", ":7075")
 		if err != nil {
@@ -152,6 +177,22 @@ func jobNode(t *testing.T, root string) *reachNode {
 		n.port = u.Port()
 	}
 	return n
+}
+
+// jobRoot is a test root on the node's projects filesystem, removed at the
+// end: a job's mounts must be on a block device, which its device rates name.
+func jobRoot(t *testing.T) string {
+	t.Helper()
+	d, err := os.MkdirTemp(nodecfg.Paths{}.ProjectsDir(), "sp-test-jobroot-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The agent reads the devices' names from sysfs below its root.
+	if err := os.Symlink("/sys", filepath.Join(d, "sys")); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(d) })
+	return d
 }
 
 func (n *reachNode) job(t *testing.T, kind string, id int64, env map[string]string) JobSpec {
@@ -302,7 +343,7 @@ func dialFromNode(addr string) bool {
 }
 
 func TestJobReach_PushAndReplicateFromOutside(t *testing.T) {
-	n := jobNode(t, t.TempDir())
+	n := jobNode(t, jobRoot(t))
 	if len(n.addrs) != 2 || n.port == "" {
 		t.Fatal("no object-store stand-in on this node (/var/lib/sp/s3)")
 	}
@@ -536,7 +577,11 @@ func TestJobReach_PushAndReplicateFromOutside(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	args := n.a.jobArgs(x, env, vs)
+	rates, err := n.a.deviceRates(x)
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := n.a.jobArgs(x, env, vs, rates)
 	i := slices.Index(args, "--dns")
 	args = slices.Delete(args, i, i+2)
 	args[slices.Index(args, x.name)] = "sp-test-job-nodns"
@@ -573,7 +618,7 @@ func TestJobReach_Launcher(t *testing.T) {
 }
 
 func TestJobReach_LeftoverOfAKilledLauncherRemovedFirst(t *testing.T) {
-	root := t.TempDir()
+	root := jobRoot(t)
 	n := jobNode(t, root)
 	t.Cleanup(func() { n.a.KillJobs(context.Background(), "") })
 	cmd := exec.Command(os.Args[0], "-test.run=^TestJobReach_Launcher$", "-test.v")
@@ -619,7 +664,7 @@ func TestJobReach_LeftoverOfAKilledLauncherRemovedFirst(t *testing.T) {
 // itself after 90 s keeps its result; one stopped after 95 s ends by the stop
 // signal (it prints its line on the signal only), not by a kill.
 func TestJobReach_JobsLongerThanTheCleanupBound(t *testing.T) {
-	n := jobNode(t, t.TempDir())
+	n := jobNode(t, jobRoot(t))
 	t.Cleanup(func() { n.a.KillJobs(context.Background(), "") })
 	t0 := time.Now()
 	r, err := n.a.RunJob(context.Background(), n.job(t, "restore", 1, map[string]string{"SUPAPACE_JOBPROBE": "line", "SUPAPACE_JOBPROBE_SLEEP": "90"}))
@@ -642,7 +687,7 @@ func TestJobReach_JobsLongerThanTheCleanupBound(t *testing.T) {
 // owned by another uid is refused before anything is launched.
 func TestJobReach_TheDaemonsExecutableAndItsOwner(t *testing.T) {
 	const real = "/opt/supapace/bin/supapaced"
-	n := jobNode(t, t.TempDir())
+	n := jobNode(t, jobRoot(t))
 	t.Cleanup(func() { n.a.KillJobs(context.Background(), "") })
 	inner := daemonExe
 	t.Cleanup(func() { daemonExe = inner })
