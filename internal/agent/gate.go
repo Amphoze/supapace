@@ -629,7 +629,7 @@ func readConfs(ctx context.Context, names []string) ([]ctrConf, error) {
 // memberViolation says why container c may not be on the project network of
 // ref (slice i) as Docker records it, or "": that network holds pg-<ref> at
 // the cluster's address, postgrest-<ref> at the REST address and, on a node
-// whose dashboard is configured, sp-pgcap at the proxy's address — at most
+// that runs the wire proxy (proxyWanted), sp-pgcap at the proxy's address — at most
 // those, each there, and nothing else. A member's capabilities do not enter
 // into it. The text names the member, its address on this network and what
 // the network may hold, nothing of another network.
@@ -644,7 +644,7 @@ func (a *Agent) memberViolation(c ctrConf, ref string, i int) string {
 		addr netip.Addr
 	}
 	may := []slot{{clusterName(ref), a.cfg.ClusterAddr(i)}, {postgrestName(ref), a.cfg.PostgRESTAddr(i)}}
-	if _, dash, _ := a.dashAddrs(); dash {
+	if a.proxyWanted() {
 		may = append(may, slot{dashcfg.PgcapName, dashcfg.ProxyAddr(a.cfg, i)})
 	}
 	var list []string

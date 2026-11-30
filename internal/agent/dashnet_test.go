@@ -706,11 +706,11 @@ func TestProxyMemoryRule(t *testing.T) {
 func TestProxyTable_RefusesAFileAboveOneMiB(t *testing.T) {
 	x := newProxyFix(t, "studio.test")
 	tb := mustTable(t, x)
-	if _, err := proxyTableBytes(tb); err != nil {
+	if _, err := x.a.proxyTableBytes(tb); err != nil {
 		t.Fatalf("control: %v", err)
 	}
 	tb.Classes[0].Name = strings.Repeat("m", 1<<20)
-	if _, err := proxyTableBytes(tb); err == nil || !strings.Contains(err.Error(), "1 MiB") {
+	if _, err := x.a.proxyTableBytes(tb); err == nil || !strings.Contains(err.Error(), "1 MiB") {
 		t.Errorf("a table above 1 MiB: %v", err)
 	}
 }

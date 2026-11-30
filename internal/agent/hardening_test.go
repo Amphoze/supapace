@@ -1378,7 +1378,7 @@ func TestGate_ProjectNetworkMembers(t *testing.T) {
 		}, ""},
 		{"no proxy on a node with a studio domain", domain, func(a *Agent, f *fakeHost, s Spec) {}, ""},
 		{"the proxy at its address", domain, func(a *Agent, f *fakeHost, s Spec) { proxyCtr(a, f, s) }, ""},
-		{"the proxy on a node without a studio domain", "", func(a *Agent, f *fakeHost, s Spec) { proxyCtr(a, f, s) }, dashcfg.PgcapName},
+		{"the proxy on a node with neither a studio domain nor a pooler label", "", func(a *Agent, f *fakeHost, s Spec) { proxyCtr(a, f, s) }, dashcfg.PgcapName},
 		{"the proxy at another address", domain, func(a *Agent, f *fakeHost, s Spec) {
 			proxyCtr(a, f, s).Nets[proj] = at(a, 12)
 		}, dashcfg.PgcapName},
@@ -1963,7 +1963,7 @@ func TestNodeCheck_ProjectAddresses(t *testing.T) {
 		}, ""},
 		{"the proxy at its address", "studio.test", func(a *Agent, f *fakeHost) { proxyCtr(a, f, s) }, ""},
 		{"the proxy missing on a node with a studio domain", "studio.test", func(a *Agent, f *fakeHost) {}, ""},
-		{"the proxy on a node without a studio domain", "", func(a *Agent, f *fakeHost) { proxyCtr(a, f, s) }, dashcfg.PgcapName},
+		{"the proxy on a node with neither a studio domain nor a pooler label", "", func(a *Agent, f *fakeHost) { proxyCtr(a, f, s) }, dashcfg.PgcapName},
 		{"the proxy at another address", "studio.test", func(a *Agent, f *fakeHost) {
 			proxyCtr(a, f, s).Nets[proj] = "10.213.3.140"
 		}, dashcfg.PgcapName},

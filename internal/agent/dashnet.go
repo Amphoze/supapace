@@ -6,8 +6,8 @@ package agent
 // interfaces sit on networks of projects that are hostile to each other.
 // Hence the two orders kept everywhere below: a slice enters the table only
 // after the proxy holds its address on that slice's network, and leaves the
-// table before the proxy leaves the network. On a node without a studio
-// domain nothing here acts.
+// table before the proxy leaves the network. On a node with neither a studio
+// domain nor a pooler label nothing here acts.
 
 import (
 	"context"
@@ -29,6 +29,7 @@ import (
 	"github.com/Amphoze/supapace/internal/dashcfg"
 	"github.com/Amphoze/supapace/internal/dockerx"
 	"github.com/Amphoze/supapace/internal/pgcap"
+	"github.com/Amphoze/supapace/internal/poolcfg"
 )
 
 const (
@@ -39,7 +40,7 @@ const (
 
 	proxyTableName = "pgcap.json"
 	proxyConfMount = "/etc/pgcap"
-	proxyClass     = "meta" // the one class this table has: postgres-meta's connections
+	proxyClass     = "meta" // postgres-meta's connections, on a node with a studio domain
 
 	// proxyOverhead is the fixed part of the memory rule: the runtime and the
 	// idle listening sockets.
@@ -63,8 +64,9 @@ var proxyMu sync.Mutex
 // that must be made again starts from a table without slices; each slice is
 // attached before the table names it, and a slice that leaves the table has
 // left it before its network is detached. A table whose terms pass the
-// ceiling or the memory rule is refused before anything changes. Without a
-// studio domain, or on a configuration dashcfg.For refuses, it does nothing.
+// ceiling or the memory rule is refused before anything changes. On a node
+// that runs no proxy (proxyAddrs) it does nothing; on a pooler node whose
+// configuration gives the proxy no address it returns that reason.
 //
 // list returns the live projects. It is called once, with the table's lock
 // held, so that no create's attach falls between the reading of the list and
@@ -75,9 +77,9 @@ var proxyMu sync.Mutex
 // promptly (give it a deadline): every attach, detach, removal and node check
 // waits behind it.
 func (a *Agent) EnsureProxy(ctx context.Context, list func(context.Context) ([]Spec, error)) error {
-	ad, ok, _ := a.dashAddrs()
-	if !ok {
-		return nil
+	ad, ok, err := a.proxyAddrs()
+	if !ok || err != nil {
+		return err
 	}
 	if list == nil {
 		return errors.New("agent: EnsureProxy without a list of the live projects")
@@ -101,9 +103,9 @@ func (a *Agent) EnsureProxy(ctx context.Context, list func(context.Context) ([]S
 	full := t
 	full.Slices = map[string]map[string]int{}
 	for _, s := range live {
-		full.Slices[strconv.Itoa(s.SubnetIndex)] = proxyAllowance()
+		full.Slices[strconv.Itoa(s.SubnetIndex)] = a.proxyAllowance(s)
 	}
-	if _, err := proxyTableBytes(full); err != nil {
+	if _, err := a.proxyTableBytes(full); err != nil {
 		return err
 	}
 	opts, cmd, conf, err := a.proxyConfig(ctx, ad, t)
@@ -151,7 +153,7 @@ func (a *Agent) EnsureProxy(ctx context.Context, list func(context.Context) ([]S
 			attached = on && at == dashcfg.ProxyAddr(a.cfg, s.SubnetIndex).String()
 		}
 		if attached {
-			t.Slices[strconv.Itoa(s.SubnetIndex)] = proxyAllowance()
+			t.Slices[strconv.Itoa(s.SubnetIndex)] = a.proxyAllowance(s)
 			keep[name] = true
 		}
 	}
@@ -171,12 +173,12 @@ func (a *Agent) EnsureProxy(ctx context.Context, list func(context.Context) ([]S
 // step. It makes sp-pgcap first when the node has none, from the table on
 // disk (one without slices when there is no file). A slice the ceiling or
 // the memory rule has no room for is refused before the attach. Calling it
-// again changes nothing. Without a studio domain, or on a configuration
-// dashcfg.For refuses, it does nothing.
+// again rewrites the slice's entries where s's figures differ, and changes
+// nothing else. Where the node runs no proxy it does nothing, as EnsureProxy.
 func (a *Agent) AttachProxy(ctx context.Context, s Spec) error {
-	ad, ok, _ := a.dashAddrs()
-	if !ok {
-		return nil
+	ad, ok, err := a.proxyAddrs()
+	if !ok || err != nil {
+		return err
 	}
 	if err := s.valid(a.cfg); err != nil {
 		return err
@@ -194,8 +196,8 @@ func (a *Agent) AttachProxy(ctx context.Context, s Spec) error {
 	}
 	with := t
 	with.Slices = cloneSlices(t.Slices)
-	with.Slices[strconv.Itoa(s.SubnetIndex)] = proxyAllowance()
-	if _, err := proxyTableBytes(with); err != nil {
+	with.Slices[strconv.Itoa(s.SubnetIndex)] = a.proxyAllowance(s)
+	if _, err := a.proxyTableBytes(with); err != nil {
 		return err
 	}
 	c, err := a.proxyContainer(ctx)
@@ -236,11 +238,11 @@ func (a *Agent) AttachProxy(ctx context.Context, s Spec) error {
 // before it removes the network. The slice is the one the network is, read
 // from the network itself; a network of that name that is not a project
 // network of this node names no slice, and the proxy still leaves it. Nil
-// when the network is absent, and when nothing is left to do. Without a
-// studio domain, or on a configuration dashcfg.For refuses, it does nothing.
+// when the network is absent, and when nothing is left to do. Where the
+// node runs no proxy it does nothing, as EnsureProxy.
 func (a *Agent) DetachProxy(ctx context.Context, ref string) error {
-	if _, ok, _ := a.dashAddrs(); !ok {
-		return nil
+	if _, ok, err := a.proxyAddrs(); !ok || err != nil {
+		return err
 	}
 	if err := checkRef(ref); err != nil {
 		return err
@@ -372,8 +374,55 @@ func proxyNetwork(ctx context.Context, args ...string) error {
 
 // ───────── the table ─────────
 
-func proxyAllowance() map[string]int {
-	return map[string]int{proxyClass: dashcfg.Limits.Proxy.ConnsPerProject}
+// proxyAddrs is the wire proxy's addresses where the node runs it
+// (poolcfg.ProxyWanted). With a studio domain they are dashAddrs': a
+// configuration dashcfg.For refuses runs none (ok false). With a pooler label
+// alone they are dashcfg.Static's, without the dashboard's refusals; a
+// configuration that gives the proxy no address there is the error, and
+// nothing is made.
+func (a *Agent) proxyAddrs() (ad dashcfg.Addrs, ok bool, err error) {
+	if a.cfg.StudioDomain != "" {
+		ad, ok, _ = a.dashAddrs()
+		return ad, ok, nil
+	}
+	if !poolcfg.ProxyWanted("", a.cfg.PoolerLabel) {
+		return dashcfg.Addrs{}, false, nil
+	}
+	ad = dashcfg.Static(a.cfg)
+	if !ad.Pgcap.IsValid() {
+		return dashcfg.Addrs{}, false, errors.New("agent: the node's configuration gives the wire proxy no address on platform: nothing is made")
+	}
+	return ad, true, nil
+}
+
+// proxyWanted says whether the node runs the wire proxy at an address its
+// configuration gives.
+func (a *Agent) proxyWanted() bool {
+	_, ok, _ := a.proxyAddrs()
+	return ok
+}
+
+// proxyAllowance is a slice's entries: the class meta's figure where the
+// node has a studio domain, the class pooler's — the specification's
+// allowance — where it has a pooler label.
+func (a *Agent) proxyAllowance(s Spec) map[string]int {
+	m := map[string]int{}
+	if a.cfg.StudioDomain != "" {
+		m[proxyClass] = dashcfg.Limits.Proxy.ConnsPerProject
+	}
+	if a.cfg.PoolerLabel != "" {
+		m[proxyPoolerClass] = s.PoolerAllowance
+	}
+	return m
+}
+
+// proxyMemMB is the proxy container's memory limit: the dashboard's figure,
+// or poolcfg.ProxyMemMB on a node with a pooler label.
+func (a *Agent) proxyMemMB() int {
+	if a.cfg.PoolerLabel != "" {
+		return poolcfg.ProxyMemMB
+	}
+	return dashcfg.Limits.PgcapMemMB
 }
 
 func cloneSlices(m map[string]map[string]int) map[string]map[string]int {
@@ -385,8 +434,9 @@ func cloneSlices(m map[string]map[string]int) map[string]map[string]int {
 }
 
 // renderProxyTable is this daemon's table without slices: the node's
-// addresses and the class meta from the bounds table, which must pass its
-// own check.
+// addresses, the class meta from the bounds table, which must pass its own
+// check, where the node has a studio domain, and the class pooler where it has
+// a pooler label. With a label the ceiling is the node file's.
 func (a *Agent) renderProxyTable(ad dashcfg.Addrs) (pgcap.Table, error) {
 	l := dashcfg.Limits
 	if err := l.Check(); err != nil {
@@ -397,10 +447,13 @@ func (a *Agent) renderProxyTable(ad dashcfg.Addrs) (pgcap.Table, error) {
 		return pgcap.Table{}, fmt.Errorf("agent: project_block: %w", err)
 	}
 	p := l.Proxy
-	return pgcap.Table{
+	t := pgcap.Table{
 		Listen: ad.Pgcap, ProjectBlock: block.Masked(), SlicePrefix: a.cfg.SlicePrefix,
 		MaxConns: p.MaxConns, PreambleMS: p.PreambleMS,
-		Classes: []pgcap.Class{{
+		Slices: map[string]map[string]int{},
+	}
+	if a.cfg.StudioDomain != "" {
+		t.Classes = append(t.Classes, pgcap.Class{
 			Name: proxyClass, PortBase: ad.MetaPortLo, Peers: []netip.Addr{ad.PgMeta0, ad.PgMeta1},
 			ConnsPerPeer: p.ConnsPerPeer, CancelsPerProject: p.CancelsPerProject, CancelsPerPeer: p.CancelsPerPeer, CancelMS: p.CancelMS,
 			ConnsPerSecond: p.ConnsPerSecond, ConnsBurst: p.ConnsBurst, RefusalsMax: p.RefusalsMax,
@@ -409,9 +462,30 @@ func (a *Agent) renderProxyTable(ad dashcfg.Addrs) (pgcap.Table, error) {
 			DialMS: l.ProxyDialMS, AuthMS: l.ProxyAuthMS, WallMS: l.ProxyWallMS,
 			ScramIterMin: p.ScramIter, ScramIterMax: p.ScramIter,
 			ParamStatusMax: p.ParamStatusMax, RowFieldsMax: p.RowFieldsMax, DropNotices: true,
-		}},
-		Slices: map[string]map[string]int{},
-	}, nil
+		})
+	}
+	if a.cfg.PoolerLabel != "" {
+		pooler := poolcfg.Static(a.cfg).Pooler
+		if !pooler.IsValid() {
+			return pgcap.Table{}, errors.New("agent: the node's configuration gives the pooler no platform address: no class pooler")
+		}
+		t.MaxConns = a.cfg.ProxyMaxConns
+		if t.MaxConns == 0 {
+			t.MaxConns = poolcfg.DefaultProxyMaxConns
+		}
+		v := poolcfg.PoolClass
+		t.Classes = append(t.Classes, pgcap.Class{
+			Name: proxyPoolerClass, PortBase: poolcfg.PoolPortBase, Peers: []netip.Addr{pooler},
+			CancelsPerProject: v.CancelsPerProject, CancelMS: v.CancelMS,
+			ConnsPerSecond: v.ConnsPerSecond, ConnsBurst: v.ConnsBurst, RefusalsMax: v.RefusalsMax,
+			CopyBufBytes: v.CopyBufBytes, SockBufBytes: v.SockBufBytes, Window: pgcap.WindowNone,
+			DialMS: v.DialMS, AuthMS: v.AuthMS,
+			// No floor: the proxy's parser wants a positive one, and 1 admits every verifier.
+			ScramIterMin: 1, ScramIterMax: v.ScramIterMax,
+			ParamStatusMax: v.ParamStatusMax, RowFieldsMax: v.RowFieldsMax, NoticesMax: v.NoticesMax,
+		})
+	}
+	return t, nil
 }
 
 // proxyMemory is what the memory rule charges a table: each class's
@@ -435,7 +509,7 @@ func proxyMemory(t pgcap.Table) int64 {
 // among them, since an allowance is a placement resource —, a file above
 // what the proxy reads, or the memory rule (proxyMemory within 80 % of the
 // container's memory limit).
-func proxyTableBytes(t pgcap.Table) ([]byte, error) {
+func (a *Agent) proxyTableBytes(t pgcap.Table) ([]byte, error) {
 	b, err := t.Marshal()
 	if err != nil {
 		return nil, err
@@ -446,9 +520,9 @@ func proxyTableBytes(t pgcap.Table) ([]byte, error) {
 	if len(b) > proxyTableMax {
 		return nil, fmt.Errorf("agent: the wire proxy's table is %d bytes, above the 1 MiB the proxy reads", len(b))
 	}
-	if need, limit := proxyMemory(t), int64(dashcfg.Limits.PgcapMemMB)<<20*8/10; need > limit {
+	if need, limit := proxyMemory(t), int64(a.proxyMemMB())<<20*8/10; need > limit {
 		return nil, fmt.Errorf("agent: the wire proxy's table is refused: its terms and the fixed overhead need %d MiB of memory, above 80 %% of the container's %d MiB",
-			(need+1<<20-1)>>20, dashcfg.Limits.PgcapMemMB)
+			(need+1<<20-1)>>20, a.proxyMemMB())
 	}
 	return b, nil
 }
@@ -478,7 +552,7 @@ func (a *Agent) readProxyTable() (t pgcap.Table, have bool, err error) {
 // proxyTableBytes; a file already holding those bytes is left alone (the
 // proxy reloads on a change of the file).
 func (a *Agent) writeProxyTable(t pgcap.Table) error {
-	b, err := proxyTableBytes(t)
+	b, err := a.proxyTableBytes(t)
 	if err != nil {
 		return err
 	}
@@ -552,7 +626,7 @@ func (a *Agent) proxyConfig(ctx context.Context, ad dashcfg.Addrs, t pgcap.Table
 			noForward = append(noForward, args[i], args[i+1])
 		}
 	}
-	mb := dashcfg.Limits.PgcapMemMB
+	mb := a.proxyMemMB()
 	mem, nofile := strconv.Itoa(mb)+"m", strconv.Itoa(proxyNofile(t))
 	opts = slices.Concat([]string{"create", "--name", dashcfg.PgcapName, "--user", fmt.Sprintf("%d:%d", dashcfg.PgcapUID, dashcfg.PgcapUID)},
 		hard, noForward, []string{"--memory", mem, "--memory-swap", mem, "--pids-limit", "64", "--ulimit", "nofile=" + nofile + ":" + nofile,

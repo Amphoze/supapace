@@ -85,9 +85,12 @@ func (a *Agent) NodeCheck(ctx context.Context) []nodecfg.CheckResult {
 	add("forwarding", a.checkForwarding(ctx))
 	// The wire proxy, where the node has one: where it sits and what its table
 	// serves (blocking), and below, with the platform's services, its liveness.
-	ad, dash, _ := a.dashAddrs()
+	ad, proxied, proxyErr := a.proxyAddrs()
 	var proxyLive error
-	if dash {
+	if proxyErr != nil {
+		add(rowProxy, proxyErr)
+	}
+	if proxied {
 		var proxyNets error
 		proxyLive, proxyNets = a.checkProxy(ctx, ad)
 		add(rowProxyNetworks, proxyNets)
@@ -125,7 +128,7 @@ func (a *Agent) NodeCheck(ctx context.Context) []nodecfg.CheckResult {
 			_, _, conf, err := a.gatewayConfig(ctx)
 			return conf, err
 		}))
-	if dash {
+	if proxied {
 		add(rowProxy, proxyLive)
 	}
 	// The dashboard's rows, on a node with a studio domain: dashboard-config
@@ -710,7 +713,7 @@ func (a *Agent) checkKEK() error {
 // checkPlatformMembers: every container on platform is sp-gateway at the
 // gateway's address, the PostgREST of a project at PlatformAddr of its
 // project network's slice, on a node whose dashboard is configured one of
-// the dashboard's four, or on a node with a pooler label sp-platform-db or
+// the dashboard's four (on a node with a pooler label alone, sp-pgcap only), or on a node with a pooler label sp-platform-db or
 // sp-pooler, each with its role label at its address; and none could hold a
 // capability or has a process namespace that is not its own.
 func (a *Agent) checkPlatformMembers(ctx context.Context) error {
@@ -732,6 +735,8 @@ func (a *Agent) checkPlatformMembers(ctx context.Context) error {
 	var dash []dashMember
 	if ad, ok, _ := a.dashAddrs(); ok {
 		dash = dashMembers(ad)
+	} else if ad, ok, _ := a.proxyAddrs(); ok {
+		dash = []dashMember{{dashcfg.PgcapName, "pgcap", ad.Pgcap.String()}} // Studio and postgres-meta stay foreign
 	}
 	pdb, pdbOK, _ := a.poolAddrs()
 	for _, c := range confs {

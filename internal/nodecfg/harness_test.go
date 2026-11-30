@@ -256,6 +256,36 @@ func TestReset_FlushesTheLimitSets(t *testing.T) {
 	}
 }
 
+// The reset also removes every alert sink a killed run left, with its log,
+// and asks the outside helper to close what it holds — only where the node
+// has the lab file, with the lab's token; each failure fails the reset.
+func TestReset_RemovesTheSinksAndAsksTheHelper(t *testing.T) {
+	reset := makeMacro(t, "reset")
+	for _, s := range []string{
+		`{ pkill -x -f "$(NODE_BIN)/sp-probe sink .*"; [ $$? -le 1 ]; } || s=1;`,
+		`rm -f /run/sp-sink-*.log || s=1;`,
+		`[ ! -e /var/lib/sp/outside ] || wget -q -O /dev/null -T 40 --header "X-Outside-Token: $$(cat /var/lib/sp/outside.token)"`,
+		`--post-data "{\"probe\":\"reset\"}" "http://$$(cat /var/lib/sp/outside):7071/" || s=1;`,
+	} {
+		if strings.Count(reset, s) != 1 {
+			t.Errorf("the reset does not hold, once, %q:\n%s", s, reset)
+		}
+	}
+	// The macro runs inside sh -c '…': it holds no single quote.
+	if strings.Contains(reset, "'") {
+		t.Errorf("a single quote in the reset:\n%s", reset)
+	}
+	// The lab line starts the client with the helper, bound read-only, and hands
+	// the token to both.
+	out := makeN(t, "node-up", "POOLER=1")
+	for _, s := range []string{"-o bin/sp-outside ./test/harness/outside/cmd/sp-outside", `/sp-outside:ro"`, `:/token:ro"`,
+		"--entrypoint /sp-outside", "--token-file /token", "ip addr add", "cat >/var/lib/sp/outside.token"} {
+		if !strings.Contains(out, s) {
+			t.Errorf("the lab line holds no %q", s)
+		}
+	}
+}
+
 // The node's container sees its host's /sys/module and not its /lib/modules:
 // the running kernel's list of built-in modules is bound into it, read-only,
 // only when it is a regular file on the host — by --mount, since -v would

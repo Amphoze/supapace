@@ -35,9 +35,13 @@ const (
 	TierReserved      = 50
 	CancelsPerProject = 2
 	// ProxyFixedConns: class "meta" 32 and its cancels 16, and the two pools
-	// of refusals in flight, 16 and 48.
-	ProxyFixedConns              = 112
-	DefaultProxyMaxConns         = 2128 // 28 × ProjectConns(Allowance(120)) + ProxyFixedConns
+	// of refusals in flight, 32 and 48.
+	ProxyFixedConns      = 128
+	DefaultProxyMaxConns = 2144 // 28 × ProjectConns(Allowance(120)) + ProxyFixedConns
+	// ProxyMemMB is the wire proxy's memory limit on a node with a pooler
+	// label: its terms at the default ceiling, 364 MiB by the proxy's memory
+	// rule, within 80 %. Derived from the buffer sizes, not measured.
+	ProxyMemMB                   = 464
 	ScramIterMax                 = 32768
 	SourceConnMax                = 64   // concurrent connections from one source address to the pooler's two ports
 	EgressFlowMax                = 4096 // tracked flows of one cluster with outbound network; a default until measured

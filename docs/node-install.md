@@ -117,12 +117,15 @@ The node's firewall tables and checks assume nothing else runs on the host:
   256 MiB). A 4 GiB host admits 4 projects.
 - **Connections.** Admission also counts each project's share of the node's connection proxy:
   72 connections at the default `max_connections` (120), more above it (`max_connections`
-  − 48), against a node ceiling of 2,128. So a node admits at most 28 projects at the default
+  − 48), against a node ceiling of 2,144 (28 × 72 and 128 for the proxy's own terms). So a node admits at most 28 projects at the default
   connection settings, and fewer when projects raise `max_connections` (5 at 400), whatever
   its memory. A create beyond that is refused with `409 node_full` and a message such as
-  "admission ceiling reached: 28 projects hold 2016 of the node's 2128 connections through
-  the proxy; a project needs 72". This release has no setting for the ceiling; a per-node
-  override arrives with a later release.
+  "admission ceiling reached: 28 projects hold 2016 of the node's 2144 connections through
+  the proxy; a project needs 72". The ceiling is the node file's `proxy_max_conns` (2,144 when
+  it gives none); the daemon writes it into its store at every start. On a node with a pooler
+  label the proxy's memory limit (464 MiB) holds about 2,190 connections: above that figure
+  the setting admits projects whose create then fails at the proxy's step, so do not raise it
+  past 2,190.
 - Go 1.25 and make to build the binaries (`make build`), or the binaries from a release.
 
 ## Install

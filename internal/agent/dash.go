@@ -177,18 +177,22 @@ func (a *Agent) CheckDashboard(ctx context.Context) []nodecfg.CheckResult {
 // removed only under its exact name with its role label; one of that name
 // without the label is not the platform's and is left to those rows (the
 // proxy's name so held is also an error here: RemoveProxy). The keys and
-// Studio's data stay. On a configured node it does nothing. Every container
-// is tried; the errors are joined.
+// Studio's data stay. On a configured node it does nothing. On a node that
+// runs the wire proxy for its pooler label alone the proxy, its attachments
+// and its table stay. Every container is tried; the errors are joined.
 func (a *Agent) RemoveDashboard(ctx context.Context) error {
 	if _, ok, _ := a.dashAddrs(); ok {
 		return nil
 	}
+	keepProxy := a.proxyWanted()
 	proxyMu.Lock() // the proxy and its table have one hand at a time
 	defer proxyMu.Unlock()
 	var errs []error
 	for _, m := range dashMembers(dashcfg.Addrs{}) {
 		if m.name == dashcfg.PgcapName {
-			errs = append(errs, removeProxy(ctx))
+			if !keepProxy {
+				errs = append(errs, removeProxy(ctx))
+			}
 			continue
 		}
 		c, err := dockerInspectContainer(ctx, m.name)
@@ -199,6 +203,9 @@ func (a *Agent) RemoveDashboard(ctx context.Context) error {
 		errs = append(errs, err)
 	}
 	// A node given a dashboard again starts its proxy from no slice.
+	if keepProxy {
+		return errors.Join(errs...)
+	}
 	if err := os.Remove(a.proxyTablePath()); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		errs = append(errs, err)
 	}

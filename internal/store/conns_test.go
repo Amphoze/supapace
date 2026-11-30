@@ -46,7 +46,7 @@ func TestAdmit_ConnectionsTerm(t *testing.T) {
 	// The refusal carries the figures.
 	mustCreate(t, s, ref(999))
 	_, err := s.Place(ctx, ref(999))
-	want := "50 projects hold 3600 of the node's 3712 connections through the proxy; a project needs 72"
+	want := "50 projects hold 3600 of the node's 3728 connections through the proxy; a project needs 72"
 	if !errors.Is(err, ErrNodeFull) || !strings.Contains(err.Error(), want) {
 		t.Fatalf("Place: %v, want %q", err, want)
 	}
@@ -84,7 +84,7 @@ func TestCheckConns_LargerShareRefusedAtTheCeiling(t *testing.T) {
 	must(t, s.SetNodeAllocs(ctx, ceiling, 1<<40))
 	must(t, s.CheckConns(ctx, b, defaultShare+10))
 	err := s.CheckConns(ctx, b, defaultShare+11)
-	want := "1 projects hold 72 of the node's 266 connections through the proxy; a project needs 83"
+	want := "1 projects hold 72 of the node's 282 connections through the proxy; a project needs 83"
 	if !errors.Is(err, ErrNodeFull) || !strings.Contains(err.Error(), want) {
 		t.Fatalf("CheckConns over the ceiling: %v, want %q", err, want)
 	}

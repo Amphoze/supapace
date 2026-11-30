@@ -8563,3 +8563,116 @@ Known limits: the pool size and client count are stored and read back but reach 
 only for a project that has one; a settings change on a stopped project drains its route
 for a moment before writing it stopped again; schemas are not checked against the cluster
 (a schema that does not exist is accepted).
+
+### 2026-11-30 — The pooler on the node: the proxy's class and the daemon's round
+
+internal/agent (dashnet.go, dash.go, gate.go, nodecheck.go), internal/poolcfg,
+cmd/supapaced/opsnode.go with single lines in boot.go, dash.go, serve.go and drift.go,
+test/harness/outside, cmd/sp-probe/sink.go, the Makefile's lab line and one step of the CI
+job lab-limits. On a node with a pooler label the wire proxy carries the pooler's server
+connections, the daemon keeps the proxy, the platform database and the pooler running, and
+stops the pooler wherever it stops the tenants. No project is registered with the pooler yet.
+
+The proxy's class "pooler" (renderProxyTable; the name is proxyPoolerClass):
+- Rendered where the node has a pooler label; the class "meta" where it has a studio domain.
+  A node with both has both; with a studio domain alone the table is what it was, byte for
+  byte.
+- Port poolcfg.PoolPortBase + slice (24096+), one peer: the pooler's platform address. A
+  connection goes from host 4 of the slice to its cluster's 5432 and nowhere else. No window,
+  no message cap, no wall clock; 7 connections a second with a burst of 70; a pool of 48
+  refusals in flight; 2 cancels a project; iteration cap 32768 and floor 1 (the parser takes
+  no 0, and 1 refuses nothing).
+- A slice's entries are {"meta": 5} and {"pooler": Spec.PoolerAllowance}, each where its
+  class exists. A slice without a "pooler" entry has no port of the class; an entry of 0 has
+  the port and admits nothing.
+- With a label the ceiling is the node file's proxy_max_conns (2,144 without one: 28 x 72 and
+  poolcfg.ProxyFixedConns = 128) and the container's memory limit poolcfg.ProxyMemMB = 464.
+  Both are in the container's label: a node that gains a label, or whose ceiling changes,
+  gets its proxy made again, which cuts every connection through it.
+- proxyAddrs / proxyWanted: the node runs the proxy with a studio domain (the dashboard's
+  addresses) or with a pooler label alone (dashcfg.Static's). EnsureProxy, AttachProxy,
+  DetachProxy, the gate's member rule, the rows proxy and proxy-networks, and
+  platform-members (sp-pgcap alone of the dashboard's four on a label-only node) follow it.
+  RemoveDashboard keeps the proxy, its attachments and its table where the proxy is wanted.
+
+The daemon:
+- The round's platform ensures, in order: the control-plane database, the dashboard, the
+  gateway, the wire proxy, then ensureOps (opsnode.go): the outbound network, the platform
+  database, the pooler once the platform database has been ensured since this start. A
+  failure is logged and tried next round; none holds the next one back.
+- EnsureProxy has one caller, in ensurePlatform, on every node (the agent decides whether the
+  node runs the proxy), with one list: live (dash.go) — every project that holds a slice and
+  is not deleting or later, from the store's list alone. On a node with a pooler label each
+  entry carries the pooler allowance of the stored configuration: max_connections less 50,
+  not below 0 (70 at the default) — store.ProjectShare less poolcfg.CancelsPerProject. No
+  secret is opened. A configuration without a connection count fails the whole list: the
+  proxy is not ensured that round and nothing is changed.
+- ensurePlatformDB is the one way to EnsurePlatformDB: one call at a time, a success
+  remembered.
+- A pooler found ended is a log line at the pooler's first ensure after the daemon's start
+  and the alert pooler-ended (subject "node", raised into the store) from the second. Ended
+  is read before the error.
+- stopTenants stops the pooler beside the tenants, in parallel, at every containment stop:
+  the start's and each of the drift tick's. The platform database keeps running.
+- startOps, before the worker: SetNodeAllocs with the ceiling above and half of fs.file-max;
+  on a node with a label SetSliceHold (25 h, or the dashboard's 8 days where the node has a
+  studio domain too) and SetAbortSliceHold (25 h).
+- agent.Blocking exempts the services' rows of both kinds of node: control-plane-db,
+  gateway, proxy, platform-db, pooler, process-visibility, the dashboard's three containers,
+  dashboard-config and dashboard-files-present.
+
+Caller rules:
+- The list's allowance and the specification's must come from one function. Until a
+  specification carries the figure, a create's attach writes 0 for its slice and the next
+  round writes the list's. A rule that gives a restarting project another figure goes into
+  that one function, or the entry flips every round while the restart lasts.
+- Keep one caller of EnsureProxy a round. A list of refs and slices alone, on a node with a
+  label, writes 0 for every project and refuses every new server connection.
+- Never leave a project out of the list for an error: its slice leaves the table and its
+  sessions are cut. Fail the list.
+- AttachProxy again changes one project's allowance: the file is rewritten, no container or
+  network is touched, no connection is cut.
+- Stop tenants for containment through the daemon's stopTenants only.
+- The pooler is ensured after the proxy, not only when the proxy's ensure succeeded: a
+  pooler without the proxy reaches no cluster, and its ports are closed by the rules.
+- A new row of the node check that is a service's liveness joins agent.Blocking's
+  exceptions; a pooler row that blocked would keep the pooler down.
+- pooler-ended is not delivered anywhere yet.
+
+The outside helper (test/harness/outside, cmd sp-outside; in no image):
+- make node-up POOLER=1 runs it in the client container on the lab bridge, at the client's
+  address, port 7071; a second source address beside it. The node keeps the client's address
+  in /var/lib/sp/outside and the token in /var/lib/sp/outside.token (root 0600).
+- It answers POSTs from the node's lab address that carry the token (header
+  X-Outside-Token) and closes every other connection unanswered. Probes: connect, tls (the
+  certificate's names, cleaned, 256 bytes), hold (up to 256 connections for up to 120 s,
+  plain or logged in), arrivals, reset. The target is the node's lab address, the source 1 or
+  2. Outcomes: open, refused, timeout, reset, tls, auth, or "sqlstate" and a code.
+- A project with outbound network reaches the helper too, and arrives from the node's
+  address: only the token tells the suite from it. Never hand the token to a container.
+- Port 7072 answers any source one line and records up to 256 sources (the arrivals probe).
+- The suite's reset asks the helper to close what it holds; make node-down removes the lab
+  and the token.
+- A run pattern with brackets or a bar is quoted inside the variable:
+  REACH_ARGS="-test.run 'TestReach(52|54)'".
+- Suite helpers (test/reach/poolhelp_test.go): needPooler, needOutside (skip, or fail where
+  SUPAPACE_POOLER=1 / SUPAPACE_OUTSIDE=1 say the node has it), outside, pool, poolerMem,
+  refusedAfterControl, waitUntil.
+- sp-probe sink --listen ADDR --log FILE records each POSTed JSON document of at most 64 KiB
+  as one line. It takes any source and its file is not bounded: bind it where no project
+  reaches.
+
+Limits:
+- The proxy's memory limit holds about 2,190 connections. Nothing refuses a larger
+  proxy_max_conns: above it the store admits a project whose create then fails at the proxy.
+- A node with a studio domain and a pooler label whose dashboard configuration is refused
+  runs no proxy at all, and no row says the pooler has no path.
+- A finding of the proxy's own (an attachment outside the project networks, a slice no
+  network accounts for) removes the proxy at a start and at the drift tick's clearing check:
+  every connection through it is cut until the round makes it again.
+- A failed list is a warning a round; nothing alerts.
+- A session-mode client is cut by a restart of the proxy; a new login is served at once.
+- The 464 MiB is computed from the buffer sizes, not measured.
+- The listeners and the client flood are proven in CI on a node with a pooler label alone,
+  before and after a reboot; a node with both labels was proven by hand, on a node without
+  the flow-limit table.

@@ -126,6 +126,7 @@ type daemon struct {
 	p   nodecfg.Paths
 	cfg nodecfg.Config
 	ag  nodeAgent
+	on  opsState // the round's pooler state (opsnode.go)
 
 	// nftEnsure renders the ruleset from the saved address set, writes the
 	// file when it differs, loads when it wrote or the check fails, and

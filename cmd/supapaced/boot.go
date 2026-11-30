@@ -47,9 +47,7 @@ func (d *daemon) boot(ctx context.Context) (nftOK, ok bool) {
 		if _, err := d.ag.DrainAllRoutes(ctx); err != nil {
 			slog.Error("boot: draining routes", "err", clean(err))
 		}
-		if err := d.ag.StopAllTenants(ctx); err != nil {
-			slog.Error("boot: stopping tenants", "err", clean(err))
-		}
+		d.stopTenants(ctx)
 	}
 	if err := d.ensureRules(ctx); err != nil {
 		contain("firewall tables", err)
@@ -65,6 +63,7 @@ func (d *daemon) boot(ctx context.Context) (nftOK, ok bool) {
 	if err := d.ag.EnsurePlatformNetworks(ctx); err != nil {
 		contain("platform networks", err)
 	}
+	d.ensureEgress(ctx)
 	d.bootRecord(ctx, nftOK)
 	// A node whose dashboard is not configured keeps none of the dashboard's
 	// containers: the node check's member rows refuse them.
@@ -118,6 +117,7 @@ func (d *daemon) boot(ctx context.Context) (nftOK, ok bool) {
 	// The network of the jobs that reach the object store. Without it the
 	// launcher refuses those jobs; the round tries again.
 	d.ensureBackupNetwork(ctx)
+	d.startOps(ctx)
 
 	// 4. Every route draining before any tenant container is touched.
 	if _, err := d.ag.DrainAllRoutes(ctx); err != nil {
@@ -434,6 +434,7 @@ func (d *daemon) ensurePlatform(ctx context.Context, running map[string]bool) {
 			slog.Info("repair: started", "container", p.name)
 		}
 	}
+	d.ensureOps(ctx)
 }
 
 // repairs lists, in ref order, the active projects outside the pending set

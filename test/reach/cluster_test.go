@@ -1534,18 +1534,18 @@ func TestReach14_SagaAndIdentity(t *testing.T) {
 		if *p4.UID <= maxUID {
 			t.Errorf("uid %d after the purge; the highest uid ever placed is %d", *p4.UID, maxUID)
 		}
-		// On a node with a studio domain a purged project's slice is held
-		// (the dashboard may still hold connections for its addresses): the
-		// next create is not given it. The suite's own purges hold slices the
+		// On a node with a studio domain or a pooler label a purged project's
+		// slice is held (the dashboard or the pooler may still hold connections
+		// for its addresses): the next create is not given it. The suite's own purges hold slices the
 		// lowest-free reading cannot see, so that comparison is not made there.
 		var dash struct {
 			StudioDomain string `json:"studio_domain"`
 		}
 		out, _ = cli(t, "dashboard", "show")
 		json.Unmarshal([]byte(out), &dash)
-		if dash.StudioDomain != "" {
+		if dash.StudioDomain != "" || nodeConf(t).PoolerLabel != "" {
 			if *p4.SubnetIndex == *p1.SubnetIndex {
-				t.Errorf("on a node with a studio domain the next create got the purged project's slice %d", *p1.SubnetIndex)
+				t.Errorf("on a node with a studio domain or a pooler label the next create got the purged project's slice %d", *p1.SubnetIndex)
 			}
 		} else if lowest != *p1.SubnetIndex || *p4.SubnetIndex != lowest {
 			// S1 received the lowest free slice and nothing below it was

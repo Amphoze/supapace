@@ -452,8 +452,8 @@ func TestFits_RefusesWithFigures(t *testing.T) {
 
 func TestCeiling_IsTwentyEightSharesAndTheFixedTerms(t *testing.T) {
 	// The wire proxy's fixed terms: class "meta" 32 and its cancels 16, the two
-	// pools of refusals in flight, 16 (meta) and 48 (pooler).
-	const metaConns, metaCancels, metaRefusals, poolRefusals = 32, 16, 16, 48
+	// pools of refusals in flight, 32 (meta) and 48 (pooler).
+	const metaConns, metaCancels, metaRefusals, poolRefusals = 32, 16, 32, 48
 	if ProxyFixedConns != metaConns+metaCancels+metaRefusals+poolRefusals {
 		t.Errorf("ProxyFixedConns %d", ProxyFixedConns)
 	}
@@ -476,8 +476,8 @@ func TestCeiling_IsTwentyEightSharesAndTheFixedTerms(t *testing.T) {
 		t.Errorf("largest pool %d", MaxPoolSize(allowance))
 	}
 	// The figures as written (spot checks).
-	if TierReserved != 50 || allowance != 70 || ProjectConns(allowance) != 72 || ProxyFixedConns != 112 ||
-		DefaultProxyMaxConns != 2128 || PoolClass.ConnsBurst != 70 {
+	if TierReserved != 50 || allowance != 70 || ProjectConns(allowance) != 72 || ProxyFixedConns != 128 ||
+		DefaultProxyMaxConns != 2144 || PoolClass.ConnsBurst != 70 {
 		t.Errorf("figures: %d %d %d %d %d %d", TierReserved, allowance, ProjectConns(allowance), ProxyFixedConns, DefaultProxyMaxConns, PoolClass.ConnsBurst)
 	}
 }

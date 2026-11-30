@@ -306,7 +306,7 @@ func TestNode_GateProjectNetworkMembers(t *testing.T) {
 	// The proxy's stand-in at the proxy's address: only with a studio domain.
 	proxy := dashcfg.ProxyAddr(a.cfg, i).String()
 	member(dashcfg.PgcapName, proxy)
-	want(dashcfg.PgcapName, "sp-pgcap at "+proxy+" on a node without a studio domain")
+	want(dashcfg.PgcapName, "sp-pgcap at "+proxy+" on a node with neither a studio domain nor a pooler label")
 	a.cfg.StudioDomain = "studio.test"
 	want("", "sp-pgcap at "+proxy+" on a node with a studio domain")
 	run("rm", "-f", dashcfg.PgcapName)

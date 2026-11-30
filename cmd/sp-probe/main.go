@@ -29,6 +29,7 @@
 //	                                            object-store calls for the harness
 //	                                            (s3.go)
 //	sp-probe mgmt --listen ADDR --log FILE --token FILE
+//	sp-probe sink --listen ADDR --log FILE           an alert sink: each JSON document POSTed, one line (sink.go)
 //	                                            Management API stand-in for the
 //	                                            upstream CLI (mgmt.go)
 //	sp-probe sys                                which system calls and socket types this
@@ -249,6 +250,9 @@ func command(args []string, stdout io.Writer) verdict {
 	}
 	if args[0] == "mgmt" {
 		return mgmtCommand(args[1:], stdout)
+	}
+	if args[0] == "sink" {
+		return sinkCommand(args[1:], stdout)
 	}
 	fs := flag.NewFlagSet("sp-probe "+args[0], flag.ContinueOnError)
 	fs.SetOutput(io.Discard)

@@ -21,7 +21,6 @@ import (
 	"github.com/Amphoze/supapace/internal/dockerx"
 	"github.com/Amphoze/supapace/internal/nodecfg"
 	"github.com/Amphoze/supapace/internal/pgcap"
-	"github.com/Amphoze/supapace/internal/poolcfg"
 	"github.com/Amphoze/supapace/internal/routes"
 )
 
@@ -284,17 +283,18 @@ func invWrite(t *testing.T, path string, b []byte) {
 // slices given.
 func invTable(t *testing.T, a *Agent, slices map[string]map[string]int) []byte {
 	t.Helper()
+	// Both classes, as a node with a studio domain and a pooler label renders them.
+	saved := a.cfg
+	a.cfg.StudioDomain, a.cfg.PoolerLabel = "studio.test", "db"
 	ad, err := dashcfg.For(a.cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	tb, err := a.renderProxyTable(ad)
+	a.cfg = saved
 	if err != nil {
 		t.Fatal(err)
 	}
-	pool := tb.Classes[0]
-	pool.Name, pool.PortBase = proxyPoolerClass, poolcfg.PoolPortBase
-	tb.Classes = append(tb.Classes, pool)
 	tb.Slices, tb.MaxConns = slices, 1024
 	b, err := tb.Marshal()
 	if err != nil {

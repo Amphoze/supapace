@@ -89,18 +89,27 @@ S3_LAB = S3_SLOT=$(S3_SLOT) S3_NET1=$(S3_NET1) S3_NET2=$(S3_NET2) S3_ADDR1=$(S3_
 # POOLER=1: the lab bridge $(NODE)-out, a /28 of 198.51.100.0/24 chosen by the lab slot
 # (pass OUT_SUBNET when two nodes collide), internal and without an address of this machine
 # on it; the node at its base + 8, the outside client $(NODE)-client (the control-plane
-# image, only sleeping) at base + 9, whose address the node keeps in /var/lib/sp/outside.
+# image running the outside helper, test/harness/outside, bound read-only and in no image) at
+# base + 9 and base + 10. The node keeps the client's address in /var/lib/sp/outside and the
+# lab's token (32 random bytes, also handed to the helper) in /var/lib/sp/outside.token.
 OUT_SUBNET ?= 198.51.100.$(shell echo $$(( ($(S3_SLOT) % 15 + 1) * 16 )))/28
 CP_IMAGE = $(call lock_ref,control_plane)
 out_lab = b=$$(echo '$(OUT_SUBNET)' | cut -d/ -f1); p=$$(echo $$b | cut -d. -f1-3); o=$$(echo $$b | cut -d. -f4); \
+	tok=$${TMPDIR:-/tmp}/sp-outside-$(NODE).token; \
+	CGO_ENABLED=0 $(GO) build -buildvcs=false -trimpath -o $(BIN)/sp-outside ./test/harness/outside/cmd/sp-outside && \
+	(umask 077 && head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' >"$$tok") || exit 1; \
 	docker network create --label supapace.test=1 --internal -o com.docker.network.bridge.inhibit_ipv4=true \
 		--subnet '$(OUT_SUBNET)' --ip-range $$p.$$o/29 $(NODE)-out >/dev/null || \
 		{ echo "node: cannot create $(NODE)-out on $(OUT_SUBNET); pass another OUT_SUBNET (make node-down NODE=$(NODE) first)" >&2; exit 1; }; \
 	docker run -d --name $(NODE)-client --label supapace.test=1 --network $(NODE)-out --ip $$p.$$((o + 9)) \
 		--cap-drop ALL --cap-add NET_ADMIN --security-opt no-new-privileges --memory 512m --pids-limit 1024 \
-		--init --entrypoint sleep $(CP_IMAGE) infinity >/dev/null && \
+		--init --user $$(id -u):$$(id -g) -v "$(CURDIR)/$(BIN)/sp-outside:/sp-outside:ro" -v "$$tok:/token:ro" \
+		--entrypoint /sp-outside $(CP_IMAGE) --listen $$p.$$((o + 9)) --source2 $$p.$$((o + 10)) --node $$p.$$((o + 8)) \
+		--token-file /token >/dev/null && \
+	docker exec -u 0 $(NODE)-client ip addr add $$p.$$((o + 10))/32 dev eth0 && \
 	docker network connect --ip $$p.$$((o + 8)) $(NODE)-out $(NODE) && \
-	docker exec $(NODE) sh -c 'echo "$$0" >/var/lib/sp/outside' $$p.$$((o + 9))
+	docker exec $(NODE) sh -c 'echo "$$0" >/var/lib/sp/outside' $$p.$$((o + 9)) && \
+	docker exec -i $(NODE) sh -c 'umask 077 && cat >/var/lib/sp/outside.token' <"$$tok"
 REACH_FLAGS := -test.v -test.parallel 1
 REACH_ARGS ?=
 
@@ -109,7 +118,9 @@ REACH_ARGS ?=
 # two sets (the sources a run left counted), remove every scratch object
 # labelled supapace.test=1, every probe listener a killed run left behind (they
 # keep scratch namespaces alive) and the routed neighbour's veth, and the second
-# source address of test 17. A failed rules
+# source address of test 17, every alert sink a killed run left with its log
+# (/run/sp-sink-*.log), and what the outside helper still holds (one reset
+# request, where the node has the lab). A failed rules
 # load stops at once; any other failed step fails the reset after the rest has run.
 # $(1) is the supapaced binary.
 reset = s=0; rm -f /run/supapace/failpoint || s=1; $(1) nft load || exit 1; \
@@ -120,6 +131,9 @@ reset = s=0; rm -f /run/supapace/failpoint || s=1; $(1) nft load || exit 1; \
 	{ ! ip link show sp-nb0 >/dev/null 2>&1 || ip link del sp-nb0; } || s=1; \
 	rm -f /run/supapace/drift-hold /run/sp-hold || s=1; \
 	ip -o addr show to 198.51.100.7/32 | while read -r _ d _; do ip addr del 198.51.100.7/32 dev "$$d" || exit 1; done || s=1; \
+	{ pkill -x -f "$(NODE_BIN)/sp-probe sink .*"; [ $$? -le 1 ]; } || s=1; rm -f /run/sp-sink-*.log || s=1; \
+	[ ! -e /var/lib/sp/outside ] || wget -q -O /dev/null -T 40 --header "X-Outside-Token: $$(cat /var/lib/sp/outside.token)" \
+		--post-data "{\"probe\":\"reset\"}" "http://$$(cat /var/lib/sp/outside):7071/" || s=1; \
 	exit $$s
 
 # Node tests of different packages share the node's networks, bridges and tables:
@@ -274,7 +288,7 @@ node-down:
 	-@for n in $(NODE)-net $(NODE)-net2; do docker network disconnect -f $$n $(NODE) >/dev/null 2>&1; done; \
 		docker rm -f -v $(NODE)-s3 >/dev/null 2>&1; docker network rm $(NODE)-net $(NODE)-net2 >/dev/null 2>&1; true
 	-@docker network disconnect -f $(NODE)-out $(NODE) >/dev/null 2>&1; docker rm -f -v $(NODE)-client >/dev/null 2>&1; \
-		docker network rm $(NODE)-out >/dev/null 2>&1; true
+		docker network rm $(NODE)-out >/dev/null 2>&1; rm -f "$${TMPDIR:-/tmp}/sp-outside-$(NODE).token"; true
 	-docker rm -f $(NODE)
 	-docker volume rm $(NODE)-docker $(NODE)-state
 

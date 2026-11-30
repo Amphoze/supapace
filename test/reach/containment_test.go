@@ -25,6 +25,7 @@ import (
 
 	"github.com/Amphoze/supapace/internal/dashcfg"
 	"github.com/Amphoze/supapace/internal/nodecfg"
+	"github.com/Amphoze/supapace/internal/poolcfg"
 )
 
 const (
@@ -168,14 +169,14 @@ func clusterEgress(t *testing.T, A, B Project) {
 	t.Run("bridge_members_d", func(t *testing.T) {
 		// Every other member of A's bridge, on every TCP port it listens on: dropped
 		// by the bridge policy (B3 admits only the cluster's 5432), reached once an
-		// accept for that bridge is inserted. On a node with a studio domain the
-		// wire proxy is the third member, at host 4, where it listens on nothing:
+		// accept for that bridge is inserted. On a node that runs the wire proxy (a
+		// studio domain or a pooler label) it is the third member, at host 4, where it listens on nothing:
 		// the ports it has open on its platform address are dropped there by the
 		// same policy, and refused once the accept is inserted.
 		var dsts, closed []string
 		members := networkMembers(t, "proj-"+A.Ref)
 		want := []string{pgA, restA}
-		if conf.StudioDomain != "" {
+		if poolcfg.ProxyWanted(conf.StudioDomain, conf.PoolerLabel) {
 			want = append(want, dashcfg.PgcapName)
 		}
 		if !slices.Equal(members, want) {
@@ -212,7 +213,7 @@ func clusterEgress(t *testing.T, A, B Project) {
 		if len(dsts) == 0 {
 			t.Fatalf("no other member of %s listens on TCP: the member probe would have nothing to reach", brA)
 		}
-		if conf.StudioDomain != "" && len(closed) == 0 {
+		if poolcfg.ProxyWanted(conf.StudioDomain, conf.PoolerLabel) && len(closed) == 0 {
 			t.Fatalf("%s has no port open on its platform address: nothing shows that it is closed on %s", dashcfg.PgcapName, brA)
 		}
 		for _, d := range dsts {

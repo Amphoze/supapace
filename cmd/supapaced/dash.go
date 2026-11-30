@@ -213,7 +213,11 @@ func (d *daemon) live(ctx context.Context) ([]agent.Spec, error) {
 		case p.SubnetIndex == nil:
 		case p.State == "deleting", p.State == "deleted", p.State == "purged", p.State == "aborted":
 		default:
-			out = append(out, agent.Spec{Ref: p.Ref, SubnetIndex: *p.SubnetIndex})
+			s := agent.Spec{Ref: p.Ref, SubnetIndex: *p.SubnetIndex}
+			if err := d.withPoolerAllowance(p, &s); err != nil {
+				return nil, err // the whole list, never a shorter one
+			}
+			out = append(out, s)
 		}
 	}
 	return out, nil

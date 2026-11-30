@@ -115,9 +115,11 @@ func (d *daemon) driftTick(ctx context.Context) {
 }
 
 func (d *daemon) stopTenants(ctx context.Context) {
-	if err := d.ag.StopAllTenants(ctx); err != nil {
-		slog.Error("drift: stopping tenants", "err", clean(err))
-	}
+	d.stopForContainment(ctx, func() {
+		if err := d.ag.StopAllTenants(ctx); err != nil {
+			slog.Error("containment: stopping tenants", "err", clean(err))
+		}
+	})
 }
 
 // hold reads the drift hold file: honoured when present, not dated in the

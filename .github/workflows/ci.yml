@@ -320,7 +320,7 @@ jobs:
     needs: [public, unit]
     if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 100
     steps:
       - uses: actions/checkout@v4
         with:
@@ -436,6 +436,48 @@ jobs:
           make node-up NODE=sp-lab
           make reach NODE=sp-lab REACH_ARGS='-test.run TestReach03'
           make reach-reboot NODE=sp-lab
+      # A full node with a pooler label, made fresh: before any create the node check
+      # exits 0 with the rows proxy and platform-db clean (the start makes the wire
+      # proxy, the round the platform database and the pooler); then the pooler's
+      # listeners and the client flood from every network and from outside, the reboot
+      # run on that node, and the listeners and the flood once more after it.
+      - name: Pooler node suite
+        run: |
+          set -o pipefail
+          make images POOLER=1
+          make node-down NODE=sp-lab
+          make node-up NODE=sp-lab POOLER=1 SP_OFFSITE=0
+          ok=
+          for i in $(seq 90); do
+            if docker exec sp-lab /opt/supapace/bin/supapace node check >pooler-check.json; then ok=1; break; fi
+            sleep 2
+          done
+          cat pooler-check.json
+          [ -n "$ok" ] || { echo "node check did not exit 0 within 3 minutes of the start"; exit 1; }
+          for r in proxy platform-db; do
+            jq -e --arg r "$r" '.checks[] | select(.name == $r) | .ok' pooler-check.json >/dev/null || { echo "row $r is not clean"; exit 1; }
+          done
+          make reach NODE=sp-lab POOLER=1 SP_OFFSITE=0 REACH_ARGS="-test.run 'TestReach(03|52|54)'" 2>&1 | tee pooler-suite.log
+          make reach-reboot NODE=sp-lab POOLER=1 SP_OFFSITE=0 2>&1 | tee -a pooler-suite.log
+          # After the reboot nothing but the daemon's round starts the wire proxy, the
+          # platform database and the pooler: their three rows clean again, then the
+          # same listeners and the same flood once more.
+          ok=
+          for i in $(seq 90); do
+            docker exec sp-lab /opt/supapace/bin/supapace node check >pooler-check-reboot.json || true
+            if [ "$(jq '[.checks[] | select(.name == "proxy" or .name == "platform-db" or .name == "pooler") | .ok] | length == 3 and all' pooler-check-reboot.json 2>/dev/null)" = true ]; then ok=1; break; fi
+            sleep 2
+          done
+          cat pooler-check-reboot.json
+          [ -n "$ok" ] || { echo "the rows proxy, platform-db and pooler were not clean within 3 minutes of the reboot run"; exit 1; }
+          make reach NODE=sp-lab POOLER=1 SP_OFFSITE=0 REACH_ARGS="-test.run 'TestReach(52|54)'" 2>&1 | tee pooler-reboot.log
+          if grep -- '--- SKIP' pooler-suite.log pooler-reboot.log; then echo "a suite test was skipped"; exit 1; fi
+          for t in TestReach03_ClusterEgress TestReach52_PoolerListeners TestReach54_ClientFlood TestReach05_AfterReboot; do
+            grep -q -- "--- PASS: $t " pooler-suite.log || { echo "$t did not pass"; exit 1; }
+          done
+          for t in TestReach52_PoolerListeners TestReach54_ClientFlood; do
+            grep -q -- "--- PASS: $t " pooler-reboot.log || { echo "$t did not pass after the reboot"; exit 1; }
+          done
       - name: Node logs
         if: failure()
         run: |
@@ -454,6 +496,10 @@ jobs:
             pooler-reach.log
             outbound-reach.log
             tenant-reach.log
+            pooler-check.json
+            pooler-suite.log
+            pooler-check-reboot.json
+            pooler-reboot.log
           if-no-files-found: warn
 
   # A dashboard node: the node of the reach job with a studio domain and 6 GiB, the
