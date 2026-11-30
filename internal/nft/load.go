@@ -33,9 +33,12 @@ var (
 // ourTables are the only tables the ruleset touches, in listing order.
 var ourTables = []string{"inet supapace", "bridge supapace"}
 
-// Load installs the ruleset file in one nft transaction (replacing our two
-// tables and nothing else), records the SHA-256 of the file and of the
-// installed tables' listing in the sum file, and then switches bridge-nf off.
+// Load installs the ruleset file in one nft transaction: the rules of our two
+// tables' chains and the set's elements are replaced inside the chains and
+// the set it finds, no chain is deleted, and nothing else is touched — a
+// packet meets all the old rules of a chain or all the new ones. It records
+// the SHA-256 of the file and of the installed tables' listing in the sum
+// file, and then switches bridge-nf off.
 // A switch that cannot be written is reported after the tables are in place.
 // It holds the exclusive lock; not obtained before ctx ends, it returns the
 // context's error.

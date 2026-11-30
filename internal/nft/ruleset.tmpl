@@ -1,12 +1,23 @@
 # supapace node tables, loaded as one transaction before Docker starts. Only the
-# two tables below are replaced; every other table is left as it is. Both base
+# two tables below are touched; every other table is left as it is. Both base
 # chains hook at priority filter - 10, ahead of Docker's own chains: a drop here
 # is final, an accept only hands the packet on. Every rule carries its label as
 # its comment.
-table inet supapace
-delete table inet supapace
+#
+# A load keeps the chains and replaces the rules in them, and the set's
+# elements, in one transaction: a packet meets all the old rules of a chain or
+# all the new ones. Nothing here is deleted. What this file no longer names
+# stays, without rules; a chain's hook, priority or type and a set's type
+# cannot be changed by a load.
+table inet supapace {
+	set offsite4 {
+		type ipv4_addr . inet_service
+	}
+}
+flush table inet supapace
+flush set inet supapace offsite4
 table bridge supapace
-delete table bridge supapace
+flush table bridge supapace
 
 define GATEWAY_IP = {{.GatewayIP}}
 {{- if .RestAddrs}}

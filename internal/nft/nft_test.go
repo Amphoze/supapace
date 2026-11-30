@@ -23,14 +23,25 @@ import (
 
 // goldenRuleset is the rendered default ruleset, byte for byte.
 const goldenRuleset = `# supapace node tables, loaded as one transaction before Docker starts. Only the
-# two tables below are replaced; every other table is left as it is. Both base
+# two tables below are touched; every other table is left as it is. Both base
 # chains hook at priority filter - 10, ahead of Docker's own chains: a drop here
 # is final, an accept only hands the packet on. Every rule carries its label as
 # its comment.
-table inet supapace
-delete table inet supapace
+#
+# A load keeps the chains and replaces the rules in them, and the set's
+# elements, in one transaction: a packet meets all the old rules of a chain or
+# all the new ones. Nothing here is deleted. What this file no longer names
+# stays, without rules; a chain's hook, priority or type and a set's type
+# cannot be changed by a load.
+table inet supapace {
+	set offsite4 {
+		type ipv4_addr . inet_service
+	}
+}
+flush table inet supapace
+flush set inet supapace offsite4
 table bridge supapace
-delete table bridge supapace
+flush table bridge supapace
 
 define GATEWAY_IP = 10.212.0.2
 define REST_ADDRS = 10.212.0.16-10.212.4.15
@@ -193,30 +204,59 @@ func TestRender_NoProjectIndexNoContainerAddress(t *testing.T) {
 	})
 }
 
-func TestRender_NeverFlushesRuleset(t *testing.T) {
+// A load keeps the tables' chains and replaces what is in them, so that a
+// chain is never without its rules: the file deletes nothing, flushes its own
+// two tables and each set it fills, and nothing else.
+func TestRender_ReplacesRulesInPlaceAndDeletesNothing(t *testing.T) {
 	got := render(t, defaultConfig(t))
-	if strings.Contains(got, "flush") {
-		t.Error("ruleset contains a flush statement")
+	head, body, ok := strings.Cut(got, "\ndefine ")
+	if !ok {
+		t.Fatal("no define in the rendered file")
 	}
-	// Every table statement names one of our two tables.
+	var stmts []string
+	for _, l := range strings.Split(head, "\n") {
+		if l != "" && !strings.HasPrefix(l, "#") {
+			stmts = append(stmts, l)
+		}
+	}
+	// The set is declared (without elements) so that its flush finds it at a
+	// first load; a table's flush takes the rules of all its chains.
+	want := []string{
+		"table inet supapace {", "\tset offsite4 {", "\t\ttype ipv4_addr . inet_service", "\t}", "}",
+		"flush table inet supapace", "flush set inet supapace offsite4",
+		"table bridge supapace", "flush table bridge supapace",
+	}
+	if !slices.Equal(stmts, want) {
+		t.Errorf("the file begins with\n%s\nwant\n%s", strings.Join(stmts, "\n"), strings.Join(want, "\n"))
+	}
 	for i, l := range strings.Split(got, "\n") {
 		f := strings.Fields(l)
 		if len(f) == 0 || f[0] == "#" {
 			continue
 		}
-		if f[0] == "delete" {
-			f = f[1:]
-		}
-		if f[0] != "table" {
-			continue
-		}
-		if len(f) < 3 || f[2] != "supapace" || (f[1] != "inet" && f[1] != "bridge") {
-			t.Errorf("line %d names a foreign table: %q", i+1, l)
+		switch f[0] {
+		case "delete", "destroy":
+			t.Errorf("line %d deletes: %q", i+1, l)
+		case "flush":
+			if !slices.Contains(want, l) {
+				t.Errorf("line %d flushes something else: %q", i+1, l)
+			}
+		case "table":
+			// Every table statement names one of our two tables.
+			if len(f) < 3 || f[2] != "supapace" || (f[1] != "inet" && f[1] != "bridge") {
+				t.Errorf("line %d names a foreign table: %q", i+1, l)
+			}
 		}
 	}
-	for _, want := range []string{"\ndelete table inet supapace\n", "\ndelete table bridge supapace\n"} {
-		if !strings.Contains(got, want) {
-			t.Errorf("ruleset does not replace its own table with %q", strings.TrimSpace(want))
+	// Every set the tables declare is one the head flushes, with the same type:
+	// a set that is filled and not flushed would keep what a load took out.
+	sets := regexp.MustCompile(`(?m)^\tset (\S+) \{\n(\t\ttype [^\n]+)\n`).FindAllStringSubmatch(body, -1)
+	if len(sets) == 0 {
+		t.Fatal("no set found in the tables")
+	}
+	for _, s := range sets {
+		if !strings.Contains(head, "\tset "+s[1]+" {\n"+s[2]+"\n\t}\n") || !strings.Contains(head, "\nflush set inet supapace "+s[1]+"\n") {
+			t.Errorf("set %s (%s) is not declared and flushed at the head", s[1], strings.TrimSpace(s[2]))
 		}
 	}
 }
@@ -901,7 +941,8 @@ func lookPath(t *testing.T, name string) string {
 
 func TestRender_EmptySet(t *testing.T) {
 	got := render(t, defaultConfig(t))
-	if !strings.Contains(got, "\tset offsite4 {\n\t\ttype ipv4_addr . inet_service\n\t}\n") {
+	// Twice: at the head, for the flush, and in the table.
+	if strings.Count(got, "\tset offsite4 {\n\t\ttype ipv4_addr . inet_service\n\t}\n") != 2 {
 		t.Error("without elements the set is not declared empty")
 	}
 }
@@ -920,7 +961,10 @@ func TestRender_Elements_SortedStable(t *testing.T) {
 	if !strings.Contains(string(x), "\t\telements = { 192.0.2.3 . 9443, 192.0.2.20 . 443 }\n") {
 		t.Errorf("elements not sorted and deduplicated:\n%s", x)
 	}
-	if want := strings.Replace(render(t, c), "\t\ttype ipv4_addr . inet_service\n", "\t\ttype ipv4_addr . inet_service\n\t\telements = { 192.0.2.3 . 9443, 192.0.2.20 . 443 }\n", 1); string(x) != want {
+	// The declaration at the head, which the flush needs, never has elements.
+	empty, typ := render(t, c), "\t\ttype ipv4_addr . inet_service\n"
+	i := strings.LastIndex(empty, typ) + len(typ)
+	if want := empty[:i] + "\t\telements = { 192.0.2.3 . 9443, 192.0.2.20 . 443 }\n" + empty[i:]; string(x) != want {
 		t.Error("the elements are not the only difference to the empty rendering")
 	}
 	for _, bad := range []netip.AddrPort{{}, netip.MustParseAddrPort("[2001:db8::1]:443"), netip.MustParseAddrPort("192.0.2.1:0")} {

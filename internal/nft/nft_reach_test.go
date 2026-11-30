@@ -498,7 +498,7 @@ func TestLoad_Twice_Atomic(t *testing.T) {
 		t.Fatalf("a second Load installed different tables:\n%s\n---\n%s", first, second)
 	}
 	// A file whose last rule does not parse: nothing of it applies, not even the
-	// deletion of the tables at its top.
+	// flush of the tables at its top.
 	orig, _ := os.ReadFile(p.NftFile())
 	sum, _ := os.ReadFile(p.NftSum())
 	bad := bytes.Replace(orig, []byte("\tdrop comment \"B9\""), []byte("\tdorp comment \"B9\""), 1)
@@ -703,6 +703,24 @@ func helperMain(a []string) int {
 				return 3
 			}
 			time.Sleep(time.Millisecond)
+		}
+		fmt.Println("sent", sent)
+		return 0
+	case len(a) == 4 && a[0] == "blast" && a[1] == "udp":
+		// Datagrams to ADDR as fast as the socket takes them, for DUR.
+		dur, _ := time.ParseDuration(a[3])
+		c, err := net.Dial("udp4", a[2])
+		if err != nil {
+			fmt.Println("error", err)
+			return 3
+		}
+		sent, msg := 0, []byte("spnft blast")
+		for end := time.Now().Add(dur); time.Now().Before(end); {
+			for i := 0; i < 256; i++ {
+				if _, err := c.Write(msg); err == nil {
+					sent++
+				}
+			}
 		}
 		fmt.Println("sent", sent)
 		return 0
@@ -933,7 +951,7 @@ func receiver(t *testing.T, pid int, addr string) func(wait time.Duration) bool 
 		t.Fatalf("receiver %s did not start", addr)
 	}
 	return func(wait time.Duration) bool {
-		got := false
+		got, first := 0, ""
 		deadline := time.After(wait)
 		for {
 			select {
@@ -942,10 +960,15 @@ func receiver(t *testing.T, pid int, addr string) func(wait time.Duration) bool 
 					t.Fatalf("receiver %s exited", addr)
 				}
 				if strings.HasPrefix(l, "got ") {
-					got = true
+					if got++; got == 1 {
+						first = strings.TrimPrefix(l, "got ")
+					}
 				}
 			case <-deadline:
-				return got
+				if got > 0 { // a failure names what arrived: how many, and the first one's sender
+					t.Logf("receiver %s: %d datagrams, the first from %s", addr, got, first)
+				}
+				return got > 0
 			}
 		}
 	}
@@ -1397,6 +1420,170 @@ func TestLoad_ReloadUnderTrafficInet(t *testing.T) {
 	}
 	if toMember(time.Second) {
 		t.Error("neighbour -> member UDP arrived during reloads")
+	}
+}
+
+// A load replaces the rules inside the chains it finds: while loads follow one
+// another, a packet meets all the old rules of a chain or all the new ones.
+// Another table's long chain at the same hook and priority slows every packet
+// between hooks; the members send as fast as their sockets take it; nothing
+// arrives.
+func TestLoad_NothingPassesAChainWhileItsRulesAreReplaced(t *testing.T) {
+	// A table of somebody else's with a chain at each of our inet chains' hooks
+	// and priority: made after ours, it is ahead of ours and behind a chain a
+	// load would make.
+	var slow strings.Builder
+	slow.WriteString("table inet spnftslow\ndelete table inet spnftslow\ntable inet spnftslow {\n")
+	for _, hook := range []string{"input", "forward"} {
+		fmt.Fprintf(&slow, "\tchain %s {\n\t\ttype filter hook %s priority filter - 10; policy accept;\n", hook, hook)
+		slow.WriteString(strings.Repeat("\t\tip saddr 192.0.2.7 udp dport 9 continue\n", 4000))
+		slow.WriteString("\t}\n")
+	}
+	slow.WriteString("}\n")
+	t.Cleanup(func() { try(t, "nft", "delete", "table", "inet", "spnftslow") })
+	p := node(t)
+	nodeAddr(t, "10.215.251.1/32")
+	routedPlatform(t)
+	m := member(t, "spnft-rest", "spnft-plat", restIP)
+	nb := neighbour(t)
+	toHost := receiver(t, hostNS, "10.215.251.1:7200")
+	toNb := receiver(t, nb, "10.215.250.2:7002")
+	toMember := receiver(t, m, restIP+":4000")
+	flood := func(n int) {
+		tsend(t, m, "10.215.251.1:7200", "-", n)
+		tsend(t, m, "10.215.250.2:7002", "-", n)
+		tsend(t, nb, restIP+":4000", "-", n)
+	}
+	// Control: without our inet table every flood arrives.
+	must(t, "nft", "delete", "table", "inet", "supapace")
+	flood(5)
+	if !toHost(time.Second) || !toNb(time.Second) || !toMember(time.Second) {
+		t.Fatal("control: without the inet table a flood did not arrive")
+	}
+	load(t, p)
+	flood(5)
+	if toHost(time.Second) || toNb(time.Second) || toMember(time.Second) {
+		t.Fatal("a flood arrived with the tables loaded")
+	}
+	const dur = "20s"
+	done := make(chan string, 3)
+	for _, b := range []struct {
+		name string
+		pid  int
+		addr string
+	}{{"member -> host (I2)", m, "10.215.251.1:7200"}, {"member -> neighbour (F2)", m, "10.215.250.2:7002"}, {"neighbour -> member (F4)", nb, restIP + ":4000"}} {
+		go func() {
+			o, e, code, _ := exe(nil, append([]string{"env", helperEnv + "=1"}, asTenant(b.pid, self(t), "blast", "udp", b.addr, dur)...)...)
+			done <- fmt.Sprintf("%s: %s (exit %d)", b.name, strings.TrimSpace(o+" "+e), code)
+		}()
+	}
+	loads := 0
+	for ended := 0; ended < 3; {
+		select {
+		case r := <-done:
+			t.Log(r)
+			if !strings.Contains(r, ": sent ") || !strings.HasSuffix(r, "(exit 0)") {
+				t.Errorf("a sender failed: %s", r)
+			}
+			ended++
+		default:
+			if _, e, code, err := exe([]byte(slow.String()), "nft", "-f", "-"); err != nil || code != 0 {
+				t.Fatalf("the other table: %v %s", err, e)
+			}
+			if err := Load(t.Context(), p); err != nil {
+				t.Fatalf("load %d: %v", loads, err)
+			}
+			loads++
+		}
+	}
+	t.Logf("%d loads during the traffic", loads)
+	if loads < 20 {
+		t.Errorf("%d loads in %s: too few to say anything", loads, dur)
+	}
+	if toHost(time.Second) {
+		t.Error("member -> host UDP arrived during reloads")
+	}
+	if toNb(time.Second) {
+		t.Error("member -> neighbour UDP arrived during reloads")
+	}
+	if toMember(time.Second) {
+		t.Error("neighbour -> member UDP arrived during reloads")
+	}
+}
+
+// A load leaves in the set what its file names and nothing a load before it
+// put there; what a hand put into a chain is gone, a chain it deleted is back.
+func TestLoad_ReplacesTheSetsElementsAndTheChainsRules(t *testing.T) {
+	p := node(t)
+	ctx := t.Context()
+	c := nodecfg.Default("sp.test")
+	a, b := netip.MustParseAddrPort("192.0.2.10:443"), netip.MustParseAddrPort("192.0.2.11:8443")
+	var first []byte
+	for i, set := range [][]netip.AddrPort{{a}, {a}, {b}, {a, b}, nil, {a}} {
+		file, err := RenderWith(c, set)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p.NftFile(), file, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := Load(ctx, p); err != nil {
+			t.Fatalf("load %d: %v", i, err)
+		}
+		out := must(t, "nft", "list", "set", "inet", "supapace", "offsite4")
+		for _, e := range []netip.AddrPort{a, b} {
+			if got, want := strings.Contains(out, fmt.Sprintf("%s . %d", e.Addr(), e.Port())), slices.Contains(set, e); got != want {
+				t.Errorf("load %d (%v): %v in the set: %v, want %v\n%s", i, set, e, got, want, out)
+			}
+		}
+		main, err := listTables(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			first = main
+			// By hand, before the next load of the same file: an accept ahead of I2, a
+			// rule gone, a chain gone, a policy turned.
+			must(t, "nft", "insert", "rule", "inet", "supapace", "input", "accept")
+			must(t, "nft", "flush", "chain", "inet", "supapace", "forward")
+			must(t, "nft", "delete", "chain", "inet", "supapace", "forward")
+			must(t, "nft", "chain", "bridge", "supapace", "forward", "{ policy accept; }")
+		} else if i == 1 && !bytes.Equal(main, first) {
+			t.Errorf("a load over tables changed by hand did not give the tables of the first load:\n%s\n---\n%s", main, first)
+		}
+	}
+}
+
+// A node whose tables an earlier version made — its file deleted both tables
+// and declared them again — takes this file as any other load: afterwards the
+// tables are those of a first load, to the byte, an address the earlier file
+// had in the set is gone, and the check passes.
+func TestLoad_OverTablesMadeByAFileThatDeletedThem(t *testing.T) {
+	p := node(t)
+	ctx := t.Context()
+	fresh, err := listTables(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	with, err := RenderWith(nodecfg.Default("sp.test"), []netip.AddrPort{netip.MustParseAddrPort("192.0.2.10:443")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, tables, ok := bytes.Cut(with, []byte("\ndefine "))
+	if !ok {
+		t.Fatal("no define in the rendered file")
+	}
+	earlier := "table inet supapace\ndelete table inet supapace\ntable bridge supapace\ndelete table bridge supapace\ndefine " + string(tables)
+	deleteOurTables(t)
+	if _, e, code, err := exe([]byte(earlier), "nft", "-f", "-"); err != nil || code != 0 {
+		t.Fatalf("the earlier file: %v %s", err, e)
+	}
+	if made, err := listTables(ctx); err != nil || bytes.Equal(made, fresh) || !bytes.Contains(made, []byte("192.0.2.10 . 443")) {
+		t.Fatalf("control: the earlier file's tables are not there with its address in the set: %v\n%s", err, made)
+	}
+	load(t, p)
+	if after, err := listTables(ctx); err != nil || !bytes.Equal(after, fresh) {
+		t.Errorf("a load over the earlier file's tables: %v\n%s\n--- want the tables of a first load\n%s", err, after, fresh)
 	}
 }
 

@@ -7275,3 +7275,69 @@ Known limits
   bound on their number at once.
 - The runner's older sentence that a stop leaves a running job running is true of the
   row, not of the container.
+
+### 2026-11-30 — nft: a load replaces rules in place
+
+The ruleset file deletes nothing. Its head is
+
+    table inet supapace {
+    	set offsite4 {
+    		type ipv4_addr . inet_service
+    	}
+    }
+    flush table inet supapace
+    flush set inet supapace offsite4
+    table bridge supapace
+    flush table bridge supapace
+
+and the tables' text after it is as before. `nft.Load`, `nft.InstallSet`, `supapaced nft load`,
+the boot unit and the daemon's start and drift reload all load this one file, as before, in one
+transaction.
+
+Guarantee: a load replaces the rules inside the chains it finds and the elements inside the
+set. A packet meets all the old rules of a chain or all the new ones, and no chain is ever
+without its rules. A first load (no tables) makes them; until then the node is not contained,
+as before. A chain a hand deleted is made again by the next load.
+
+What a load does not do:
+- It does not remove a chain or a set that the file does not name. They stay, without rules
+  (a table's flush takes the rules of all its chains; a set keeps its elements), and the load
+  records the listing with them: `Check` reports drift before that load and none after it.
+  No accept elsewhere can undo a drop of ours, so what stays opens nothing; but a rule-less
+  base chain with policy drop that stays blocks its whole hook.
+- It cannot change a chain's hook, priority or type, or the set's type: nft refuses the whole
+  file, nothing is loaded, `Load` returns `ErrUnverified` with nft's line, `Check` stays
+  `ErrDrift`, and every later load is refused the same way. Way out, by hand:
+  `nft delete table inet supapace; nft delete table bridge supapace; supapaced nft load`.
+  Every version of the file so far declares the same three chains and at most this set, so
+  existing nodes take the file as any other load.
+
+Rules for whoever edits `internal/nft/ruleset.tmpl`:
+1. Nothing in the file deletes; every set the tables fill is declared without elements and
+   flushed at the head (`TestRender_ReplacesRulesInPlaceAndDeletesNothing` holds both).
+2. Never ship a file that changes the hook, priority or type of a chain it names, or the type
+   or flags of a set it names.
+3. To change one: the new chain under a new name, with its rules, in one load; the old chain
+   deleted in a later transaction of its own. Never the delete and the add of the same hook
+   in one transaction.
+4. Never just stop naming a chain or a set: keep naming it until a transaction of its own has
+   deleted it. The bridge chain has policy drop; left behind without rules it would block
+   every bridge while `Check` reports the tables good.
+
+Tests (node, `internal/nft`): `TestLoad_NothingPassesAChainWhileItsRulesAreReplaced` — floods
+to the host, out of a bridge and into one through continuous loads, with another table's long
+chain of rules that match nothing at the same hook and priority; nothing arrives. It holds
+the inet hooks; the head's text test holds the bridge table.
+`TestLoad_ReplacesTheSetsElementsAndTheChainsRules` — the set holds exactly the last load's
+addresses; a load over tables changed by hand (a rule inserted, a chain deleted, a policy
+turned) gives the first load's tables. `TestLoad_OverTablesMadeByAFileThatDeletedThem` — a
+load over tables made by a file with the earlier head gives a first load's tables, to the
+byte. The datagram receiver of these tests logs how many datagrams arrived and the first
+one's sender.
+
+Known limits:
+- `TestIngress_MembersIsolated` can read `unreachable EHOSTUNREACH` for its first probe with
+  the chain open on a loaded machine: the member's neighbour lookup, started by the blocked
+  probe before it, is still failing. No load lies between the two probes. A flush of the
+  member's neighbour table before the open probes would end it; not changed here.
+- nft older than 1.1.6 has not been run with this head.
