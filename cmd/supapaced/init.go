@@ -160,15 +160,19 @@ func initNode(o initOpts) error {
 	case o.dev && exists(paths.NodeJSON()) && !exists(devMarker):
 		return errors.New("this node was initialised without --dev; --dev cannot be added later")
 	}
+	// The kernel's modules before anything is computed for this host: a host
+	// that lacks one is refused by the module's name, whatever else it lacks.
+	if off, ok := wantNoFlowLimits(o); ok {
+		if err := checkModules(nodecfg.Config{NoFlowLimits: off}); err != nil {
+			return err
+		}
+	}
 	c, err := nodeConfig(o.domain)
 	if err != nil {
 		return err
 	}
 	if o.flowLimits != "" {
 		c.NoFlowLimits = o.flowLimits == "off"
-	}
-	if err := checkModules(c); err != nil {
-		return err
 	}
 	if err := studioDomain(&c, o.studio); err != nil {
 		return err
@@ -325,6 +329,23 @@ func initNode(o initOpts) error {
 		fmt.Fprintln(stdout, "supapaced init: nothing to change")
 	}
 	return nil
+}
+
+// wantNoFlowLimits is the setting this run of init would leave the node with:
+// the flag's, else the node file's, else on. ok is false for a node file that
+// does not load: nodeConfig refuses that file by its own error.
+func wantNoFlowLimits(o initOpts) (off, ok bool) {
+	if o.flowLimits != "" {
+		return o.flowLimits == "off", true
+	}
+	if _, err := os.Lstat(paths.NodeJSON()); errors.Is(err, fs.ErrNotExist) {
+		return false, true
+	}
+	c, err := nodecfg.Load(paths.NodeJSON())
+	if err != nil {
+		return false, false
+	}
+	return c.NoFlowLimits, true
 }
 
 // checkModules refuses a host whose running kernel lacks a module the node's

@@ -2158,3 +2158,23 @@ func TestInit_FlowLimits(t *testing.T) {
 		t.Error("the main file differs after off and on")
 	}
 }
+
+// A host that lacks a module of the node's tables is refused by the module's
+// name before anything else of the run is judged: here a node file that
+// holds another domain, which init refuses by itself once the module is
+// there (the control).
+func TestInit_AMissingModuleIsNamedBeforeAnythingElseIsJudged(t *testing.T) {
+	n := newNode(t)
+	n.mustInit(devArgs...)
+	other := []string{"init", "--domain", "other.test", "--dev"}
+	if code, _, errs := n.run("", other...); code != 1 || !strings.Contains(errs, "init does not change it") {
+		t.Fatalf("control: init with another domain: exit %d, %q", code, errs)
+	}
+	if err := os.Remove(n.path("sys/module/nft_connlimit")); err != nil {
+		t.Fatal(err)
+	}
+	code, _, errs := n.run("", other...)
+	if code != 1 || !strings.HasPrefix(errs, "supapaced init: kernel module not loaded: nft_connlimit ") || strings.Count(errs, "\n") != 1 {
+		t.Errorf("init without nft_connlimit and with another domain: exit %d, %q; want the one line naming the module", code, errs)
+	}
+}
