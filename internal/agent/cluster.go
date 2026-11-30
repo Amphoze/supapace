@@ -678,33 +678,71 @@ func (a *Agent) imageCommandLine(s Spec) ([]string, error) {
 // pgsodium key 0400 owned by the project's ids — written only when absent,
 // never replaced.
 func (a *Agent) renderCluster(s Spec) error {
+	files, err := a.clusterFiles(s)
+	if err != nil {
+		return err
+	}
+	return a.writeCluster(s, files)
+}
+
+// renderedFile is one file of a render: where it goes, its bytes, its mode
+// and its owner.
+type renderedFile struct {
+	dir, name string
+	data      []byte
+	mode      os.FileMode
+	uid, gid  int
+}
+
+// clusterFiles renders the project's platform files in memory, writing
+// nothing, in the order writeCluster writes them: the include directory's
+// (confDFiles), the five files beside it, the pgsodium key last.
+func (a *Agent) clusterFiles(s Spec) ([]renderedFile, error) {
 	img := map[string][]byte{}
 	for _, n := range []string{"passwd", "group", "supautils.conf"} {
 		b, err := a.imageFile(s, n)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		img[n] = b
 	}
 	passwd, err := pgconf.Passwd(img["passwd"], s.UID, s.GID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	group, err := pgconf.Group(img["group"], s.GID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	supa, err := pgconf.Supautils(img["supautils.conf"], s.Outbound)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	hba, err := pgconf.HBA(a.cfg.Slice(s.SubnetIndex))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if s.Secrets.PgsodiumRootKey == "" {
-		return fmt.Errorf("agent: %s: no pgsodium root key in the spec", s.Ref)
+		return nil, fmt.Errorf("agent: %s: no pgsodium root key in the spec", s.Ref)
 	}
+	r := a.p.RenderDir(s.Ref)
+	files, err := a.confDFiles(filepath.Join(r, "conf.d"), s)
+	if err != nil {
+		return nil, err
+	}
+	for _, f := range []struct {
+		name string
+		data []byte
+	}{{"group", group}, {"passwd", passwd}, {"pg_hba.conf", hba}, {"pg_ident.conf", pgconf.Ident()}, {"supautils.conf", supa}} {
+		files = append(files, renderedFile{r, f.name, f.data, 0o444, os.Geteuid(), os.Getegid()})
+	}
+	return append(files, renderedFile{r, "pgsodium_root.key", []byte(s.Secrets.PgsodiumRootKey), 0o400, s.UID, s.GID}), nil
+}
+
+// writeCluster writes files, as clusterFiles returns them, into the
+// project's render directory. The pgsodium key is written only when absent;
+// a path there that is not a regular file is an error.
+func (a *Agent) writeCluster(s Spec, files []renderedFile) error {
 	r := a.p.RenderDir(s.Ref)
 	if err := a.ensurePlatformDir(); err != nil {
 		return err
@@ -714,12 +752,14 @@ func (a *Agent) renderCluster(s Spec) error {
 			return err
 		}
 	}
-	if err := a.renderConfD(filepath.Join(r, "conf.d"), s); err != nil {
+	confD := filepath.Join(r, "conf.d")
+	n := slices.IndexFunc(files, func(f renderedFile) bool { return f.dir != confD })
+	if err := a.writeConfD(confD, files[:n]); err != nil {
 		return err
 	}
-	for name, data := range map[string][]byte{"passwd": passwd, "group": group, "supautils.conf": supa,
-		"pg_hba.conf": hba, "pg_ident.conf": pgconf.Ident()} {
-		if err := writeFile(a.p, r, name, data, 0o444, os.Geteuid(), os.Getegid()); err != nil {
+	beside, key := files[n:len(files)-1], files[len(files)-1]
+	for _, f := range beside {
+		if err := writeFile(a.p, f.dir, f.name, f.data, f.mode, f.uid, f.gid); err != nil {
 			return err
 		}
 	}
@@ -728,52 +768,69 @@ func (a *Agent) renderCluster(s Spec) error {
 			return err
 		}
 	}
-	key := filepath.Join(r, "pgsodium_root.key")
-	fi, err := os.Lstat(key)
+	path := filepath.Join(key.dir, key.name)
+	fi, err := os.Lstat(path)
 	switch {
 	case err == nil && fi.Mode().IsRegular():
 		return nil
 	case err == nil:
-		return fmt.Errorf("agent: %s is not a regular file", key)
+		return fmt.Errorf("agent: %s is not a regular file", path)
 	case !errors.Is(err, fs.ErrNotExist):
 		return err
 	}
-	return writeFile(a.p, r, "pgsodium_root.key", []byte(s.Secrets.PgsodiumRootKey), 0o400, s.UID, s.GID)
+	return writeFile(a.p, key.dir, key.name, key.data, key.mode, key.uid, key.gid)
 }
 
 // renderConfD makes dir the include directory of s: the image's files plus
 // the platform's override file (which must sort after every one of them),
 // all root 0444, and nothing else.
 func (a *Agent) renderConfD(dir string, s Spec) error {
+	files, err := a.confDFiles(dir, s)
+	if err != nil {
+		return err
+	}
+	return a.writeConfD(dir, files)
+}
+
+// confDFiles renders the include directory dir of s in memory: the image's
+// files in its order, then the platform's override file.
+func (a *Agent) confDFiles(dir string, s Spec) ([]renderedFile, error) {
 	src := filepath.Join(a.p.ImageDir(a.pgImage(s)), "conf.d")
 	ents, err := os.ReadDir(src)
 	if err != nil {
-		return fmt.Errorf("agent: image file conf.d: %w", err)
+		return nil, fmt.Errorf("agent: image file conf.d: %w", err)
 	}
-	want := map[string][]byte{}
+	var files []renderedFile
 	var names []string
 	for _, e := range ents {
 		if !e.Type().IsRegular() {
-			return fmt.Errorf("agent: image conf.d entry %q is not a regular file", e.Name())
+			return nil, fmt.Errorf("agent: image conf.d entry %q is not a regular file", e.Name())
 		}
 		b, err := os.ReadFile(filepath.Join(src, e.Name()))
 		if err != nil {
-			return err
+			return nil, err
 		}
-		want[e.Name()] = b
+		files = append(files, renderedFile{dir, e.Name(), b, 0o444, os.Geteuid(), os.Getegid()})
 		names = append(names, e.Name())
 	}
 	if err := pgconf.SortsLast(names); err != nil {
-		return err
+		return nil, err
 	}
 	// Layout 2 sets the archive and connection settings on the command line.
 	overrides := pgconf.Overrides
 	if s.Layout == 2 {
 		overrides = pgconf.OverridesPinned
 	}
-	if want[pgconf.OverrideFile], err = overrides(s.GUC, s.MemMB); err != nil {
-		return err
+	b, err := overrides(s.GUC, s.MemMB)
+	if err != nil {
+		return nil, err
 	}
+	return append(files, renderedFile{dir, pgconf.OverrideFile, b, 0o444, os.Geteuid(), os.Getegid()}), nil
+}
+
+// writeConfD writes files into dir and removes every entry of dir they do
+// not name.
+func (a *Agent) writeConfD(dir string, files []renderedFile) error {
 	if err := ensureDir(dir, 0o755, -1, -1); err != nil {
 		return err
 	}
@@ -782,14 +839,14 @@ func (a *Agent) renderConfD(dir string, s Spec) error {
 		return err
 	}
 	for _, e := range have {
-		if _, ok := want[e.Name()]; !ok {
+		if !slices.ContainsFunc(files, func(f renderedFile) bool { return f.name == e.Name() }) {
 			if err := os.RemoveAll(filepath.Join(dir, e.Name())); err != nil {
 				return err
 			}
 		}
 	}
-	for name, data := range want {
-		if err := writeFile(a.p, dir, name, data, 0o444, os.Geteuid(), os.Getegid()); err != nil {
+	for _, f := range files {
+		if err := writeFile(a.p, f.dir, f.name, f.data, f.mode, f.uid, f.gid); err != nil {
 			return err
 		}
 	}

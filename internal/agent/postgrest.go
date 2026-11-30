@@ -185,19 +185,10 @@ func (a *Agent) adoptable(c ctrConf, s Spec, label string) bool {
 // checked before the first write: the key set is built only from keys the
 // token package accepts and is parsed back before it is written.
 func (a *Agent) renderPostgREST(s Spec) (string, error) {
-	jwks, err := renderJWKS(s.Keys)
+	files, err := a.postgrestFiles(s)
 	if err != nil {
 		return "", err
 	}
-	conf, err := pgconf.PostgREST(pgconf.PostgRESTConfig{ClusterAddr: a.cfg.ClusterAddr(s.SubnetIndex),
-		AuthenticatorPassword: s.Secrets.AuthenticatorPassword, Schemas: strings.Join(s.API.Schemas, ", "),
-		ExtraSearchPath: strings.Join(s.API.ExtraSearchPath, ", "), MaxRows: s.API.MaxRows})
-	if err != nil {
-		return "", err
-	}
-	// The OpenAPI root advertises the project's public URL (the ref and the
-	// domain are validated names), not the listen address.
-	conf = fmt.Appendf(conf, "openapi-server-proxy-uri = \"https://%s.%s/rest/v1\"\n", s.Ref, a.cfg.Domain)
 	if err := a.ensurePlatformDir(); err != nil {
 		return "", err
 	}
@@ -207,14 +198,33 @@ func (a *Agent) renderPostgREST(s Spec) (string, error) {
 			return "", err
 		}
 	}
-	// The key set first: the configuration names it.
-	if err := writeFile(a.p, dir, postgrestKeys, jwks, 0o444, os.Geteuid(), os.Getegid()); err != nil {
-		return "", err
-	}
-	if err := writeFile(a.p, dir, postgrestConf, conf, 0o400, postgrestUID, postgrestUID); err != nil {
-		return "", err
+	for _, f := range files {
+		if err := writeFile(a.p, f.dir, f.name, f.data, f.mode, f.uid, f.gid); err != nil {
+			return "", err
+		}
 	}
 	return renderedHash(dir, postgrestConf)
+}
+
+// postgrestFiles renders jwks.json and postgrest.conf in memory, writing
+// nothing; the key set first: the configuration names it.
+func (a *Agent) postgrestFiles(s Spec) ([]renderedFile, error) {
+	jwks, err := renderJWKS(s.Keys)
+	if err != nil {
+		return nil, err
+	}
+	conf, err := pgconf.PostgREST(pgconf.PostgRESTConfig{ClusterAddr: a.cfg.ClusterAddr(s.SubnetIndex),
+		AuthenticatorPassword: s.Secrets.AuthenticatorPassword, Schemas: strings.Join(s.API.Schemas, ", "),
+		ExtraSearchPath: strings.Join(s.API.ExtraSearchPath, ", "), MaxRows: s.API.MaxRows})
+	if err != nil {
+		return nil, err
+	}
+	// The OpenAPI root advertises the project's public URL (the ref and the
+	// domain are validated names), not the listen address.
+	conf = fmt.Appendf(conf, "openapi-server-proxy-uri = \"https://%s.%s/rest/v1\"\n", s.Ref, a.cfg.Domain)
+	dir := a.postgrestDir(s.Ref)
+	return []renderedFile{{dir, postgrestKeys, jwks, 0o444, os.Geteuid(), os.Getegid()},
+		{dir, postgrestConf, conf, 0o400, postgrestUID, postgrestUID}}, nil
 }
 
 // renderJWKS serialises keys as a public key set after each has passed

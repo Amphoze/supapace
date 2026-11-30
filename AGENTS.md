@@ -7010,3 +7010,103 @@ Known limits:
   before; it is then still recorded on both networks, and is no member while it is down.
 - `ImageVersion` trusts the label only on a development node; an image directory is keyed
   by 12 hex digits of the digest.
+
+### 2026-11-30 — agent: the node's inventory and the rendered digests
+
+Two read-only calls of `internal/agent` for a caller that compares the node with the store,
+and, for them, the three renderers split into a render and a write. Nothing calls the two
+methods yet.
+
+Provided:
+- `(*Agent).Inventory(ctx) (Inventory, error)` — what is on the node, every name as found:
+  - `Containers []InvContainer{Name, Ref, Role, Running}` — every container, running or
+    not, that carries the label `supapace.ref`, with that label's value and the role
+    label's. That is clusters and REST containers, and also job containers: role `job`,
+    ref the job's subject — a project's ref, `cp` or a probe's name. The gateway, the
+    platform database, the pooler and the wire proxy carry no ref label and are not listed.
+    In Docker's order.
+  - `Networks` — the networks whose name begins `proj-`. The whole listing is read and
+    filtered here: Docker's own name filter matches anywhere in a name.
+  - `ProjectDirs`, `RepoDirs`, `RenderDirs` — the entry names of `projects/`, `repo/` and
+    `platform/projects/` below the node's state directory: one read of each directory,
+    sorted by name, whatever an entry is. No entry is opened, read or followed. `cp`, the
+    control plane's subject, is an entry of the first two on a node that backs up its
+    store: the caller explains it, as it explains the job containers of `cp` and of probes.
+  - `RouteRefs` — the refs of the route file, sorted.
+  - `ProxySlices map[int]ProxySlice{Meta, Pooler}` — by subnet index, the allowances of the
+    classes `meta` and `pooler` in the wire proxy's table. 0 is "no entry of the class" and
+    also an entry of 0. Nil when there is no table file; empty when the table has no slice.
+  An absent directory or file gives an empty member. Errors: either Docker listing; a
+  parent that cannot be read or is not a directory; a route file or a table that does not
+  parse (the table is read without following a link, at most 1 MiB). There is no partial
+  result. It changes nothing and acts on no name it returns: a name is data, of any length
+  and any byte Docker or the filesystem admits.
+- `(*Agent).RenderedDigests(ctx, s) (want, have map[string]string, err error)` — `want`:
+  the lower-case hex SHA-256 of each file `EnsureCluster` and `EnsurePostgREST` would
+  render for `s`, rendered in memory by the functions they write with; `have`: the same of
+  that file on disk. Keys are paths below the project's render directory: `conf.d/<name>`
+  for each file of the image's include directory and for `zz-supapace.conf`, then `group`,
+  `passwd`, `pg_hba.conf`, `pg_ident.conf`, `supautils.conf`, `pgsodium_root.key` and
+  `postgrest/postgrest.conf`.
+  - A file missing on disk has no entry in `have`. An entry of the include directory that
+    no render names — a file added by hand, a write's leftover, a link, anything — is in
+    `have` alone, under `conf.d/<name>`, with the value `not rendered`: it is named, never
+    opened or followed. So `have` can hold a key `want` lacks: compare both ways. The
+    listing is one read of that directory, however many entries it has.
+  - Left out: `postgrest/jwks.json` (it follows the store's keys, not the specification),
+    `tools/supapace-arch` (copied from beside the daemon) and `candidate/`. A stopped
+    project (`s.Stopped`) has no REST file on either side.
+  - The root key is compared with the specification's although a render never replaces
+    it: a key on disk that is not the store's is a difference.
+  - Errors, each for the whole call: a specification `EnsureCluster` would refuse (checked
+    before a path is named); a refusal of the render (an image file absent, a setting not
+    allowed, no root key, keys the token package refuses); anything in a rendered file's
+    place that is not a regular file of at most 1 MiB — a link, also one to nothing, a
+    FIFO (it does not block), a directory; and an include directory that is a file or
+    cannot be listed. A caller that reports differences reports such an error too: it is
+    the strongest difference, not a failed comparison.
+  - Nothing is written, no directory is made, Docker is not called. The specification
+    must carry its secrets and the image's files must be on the node, as for an ensure.
+  - Two digests are of secrets (`pgsodium_root.key`, `postgrest/postgrest.conf`): compare
+    them, do not log them.
+  - A running cluster is adopted without a render and keeps the files it was started
+    with. A cluster started before the reserved names gained `supapace_pooler` therefore
+    differs in `supautils.conf`, and in nothing else, until its next start.
+  - The directories themselves are not compared. An include directory replaced by a link
+    to a copy with the same files shows no difference: only root can make one, a running
+    container does not see it, and the next render refuses it.
+
+The split (`cluster.go`, `postgrest.go`):
+- `clusterFiles(s)`, `confDFiles(dir, s)` and `postgrestFiles(s)` return the file set —
+  `renderedFile{dir, name, data, mode, uid, gid}` — and write nothing; `writeCluster`,
+  `writeConfD` and the loop of `renderPostgREST` write it. `renderCluster`, `renderConfD`
+  and `renderPostgREST` are the render and then the write, with the bytes, modes, owners
+  and callers they had.
+- What stays in the write half: making the directories; removing every entry of the
+  include directory the set does not name; the archive binary at layout 2, after the five
+  files and before the key; the root key written only when absent, a path there that is
+  not a regular file an error; `renderPostgREST` returning the hash read back from disk.
+- The order of writes is now fixed: the include directory's files by name, then
+  `zz-supapace.conf`; `group`, `passwd`, `pg_hba.conf`, `pg_ident.conf`, `supautils.conf`;
+  the archive binary; the key. REST: `jwks.json`, then `postgrest.conf`. Before, the first
+  two groups were written in a map's order.
+- `writeCluster` takes the set by position: the include directory's files first, the key
+  last. A file added to the render goes between them, in `clusterFiles`.
+- One error path moved: a refusal while the include directory is rendered (an image entry
+  that is not a regular file or sorts after the override file, a setting not allowed,
+  memory too small) now comes before any directory is made. The error is the same.
+- `testdata/render_writes.golden` is the write log of the renderers as recorded before the
+  split — path, mode, owner and content digest of every write, in order, for a cluster at
+  layout 1 and 2 and a REST container, with and without the newer fields; the two groups
+  once written in a map's order are compared as sets. A change that is meant to alter a
+  rendered byte re-records it: `go test ./internal/agent -run
+  TestRender_SplitWritesTheSameBytesInTheSameOrder -update-writelog` (run the whole test:
+  a subtest filter fails it). `TestRender_TheWriteIsTheRender` holds that what is written
+  is exactly what the render half returns.
+- New names: the seam `inventoryReadDir` (tests count the directories read) and the
+  constant `proxyPoolerClass = "pooler"`, the class name the table's writer will use.
+
+Node tests (`reach` tag): `TestNode_InventoryMatchesDockerAndTheDirectories` is read-only
+and runs on any node (`make node-proof PKG=internal/agent RUN=…`), holding the inventory
+against `docker ps`, `docker network ls` and `ls`. `TestNode_RenderedDigestsFindAnEditedFile`
+makes its own cluster: a bare node, the node lock, `CL_SUPAPACED` naming the daemon binary.
