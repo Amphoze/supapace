@@ -82,6 +82,22 @@ name_archive() {
 	mv "$tar.tmp" "$tar"
 }
 
+# pull REF: docker pull -q, tried three times, SP_PULL_BACKOFF seconds (default 15)
+# and then twice that apart, so that a registry's rate limit can pass; prints the
+# reference as the image store keeps it.
+pull() {
+	local i out
+	for i in 1 2 3; do
+		if out=$(docker pull -q "$1"); then
+			printf '%s\n' "$out"
+			return 0
+		fi
+		[[ $i == 3 ]] || sleep $((i * ${SP_PULL_BACKOFF:-15}))
+	done
+	echo "cache-images: docker pull $1 failed three times" >&2
+	return 1
+}
+
 if [[ -n $save ]]; then
 	tar=$4
 	docker save -o "$tar.tmp" "$2"
@@ -114,7 +130,7 @@ while read -r key tag digest; do
 	[[ ${tag##*/} == *:* ]] && repo=${tag%:*}
 	ref=$repo@$digest
 	if [[ -n $pull_only ]]; then
-		docker pull -q "$ref" >/dev/null
+		pull "$ref" >/dev/null
 		echo "pulled   $ref"
 		continue
 	fi
@@ -133,7 +149,7 @@ while read -r key tag digest; do
 	fi
 	rm -f "$tar"
 	# pull -q prints the reference fully qualified, as the image store keeps it.
-	name=$(docker pull -q "$ref")
+	name=$(pull "$ref")
 	docker save -o "$tar.tmp" "$ref"
 	name_archive "\"io.containerd.image.name\":\"$name\""
 	echo "saved    $ref"

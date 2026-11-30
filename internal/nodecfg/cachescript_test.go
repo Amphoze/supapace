@@ -31,7 +31,15 @@ const dockerStub = `#!/bin/sh
 echo "$*" >>"$CALLS"
 case $1 in
 info) echo '[[driver-type io.containerd.snapshotter.v1]]' ;;
-pull) case $3 in *"${FAIL_PULL:-@@}"*) exit 1 ;; esac; echo "example.com/$3" ;;
+pull)
+	case $3 in *"${FAIL_PULL:-@@}"*) exit 1 ;; esac
+	if [ -n "${FAIL_PULL_TIMES:-}" ]; then
+		n=$(($(cat "$CALLS.n" 2>/dev/null || echo 0) + 1))
+		echo "$n" >"$CALLS.n"
+		[ "$n" -gt "$FAIL_PULL_TIMES" ] || exit 1
+	fi
+	echo "example.com/$3"
+	;;
 save)
 	d=$(mktemp -d)
 	printf '{"schemaVersion":2,"manifests":[{"mediaType":"application/vnd.oci.image.index.v1+json","digest":"%s","size":1,"annotations":{"io.containerd.image.name":"example.com/%s"}}]}' "${4#*@}" "$4" >"$d/index.json"
@@ -75,7 +83,7 @@ func cacheRunLock(t *testing.T, lock []byte, env []string, args ...string) (int,
 	}
 	calls := filepath.Join(t.TempDir(), "calls")
 	cmd := exec.Command("bash", append([]string{filepath.Join(tree, "scripts/cache-images.sh")}, args...)...)
-	cmd.Env = append(os.Environ(), "PATH="+stub+":"+os.Getenv("PATH"), "CALLS="+calls, "SP_POOLER=", "SP_DASH=", "SP_SVC=")
+	cmd.Env = append(os.Environ(), "PATH="+stub+":"+os.Getenv("PATH"), "CALLS="+calls, "SP_POOLER=", "SP_DASH=", "SP_SVC=", "SP_PULL_BACKOFF=0")
 	cmd.Env = append(cmd.Env, env...)
 	out, err := cmd.CombinedOutput()
 	code := 0
