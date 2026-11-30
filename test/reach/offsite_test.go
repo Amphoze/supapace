@@ -326,7 +326,10 @@ func TestReach24_RepositoryScope(t *testing.T) {
 	bOut(job)
 	resume()
 
-	switchWAL(t, A)
+	// Several segments: a copy of one new file ends before the pause arrives.
+	for range 12 {
+		switchWAL(t, A)
+	}
 	job, resume = catchJob(t, A.Ref, "replicate", replWait)
 	bOut(job)
 	cred, err := os.ReadFile(containerMounts(t, job)["/cred"].Source)
@@ -381,7 +384,13 @@ func TestReach24_RepositoryScope(t *testing.T) {
 		planted[0], planted[1], planted[2], planted[3], ctl, filepath.Join(repoDir(B.Ref), "archive", stanzaB), bFile)
 	waitKey(t, A, A.Ref+"/"+ctl)
 
-	for _, v := range versionsAt(t, "") {
+	// Listed by prefix (A's ref, B's ref, each planted path with no ref in front): the
+	// whole bucket's listing outgrows the bound on a command's output late in a run.
+	var vs []s3Ver
+	for _, p := range append([]string{A.Ref, B.Ref}, planted...) {
+		vs = append(vs, versionsAt(t, p)...)
+	}
+	for _, v := range vs {
 		rel, inA := strings.CutPrefix(v.key, A.Ref+"/")
 		if strings.HasPrefix(v.key, A.Ref) && !inA {
 			t.Errorf("key %q begins with A's ref but is not below its prefix", v.key)
@@ -543,7 +552,7 @@ func TestReach29_Replicator(t *testing.T) {
 		if noticeEntries(b, "unreadable-entry") < 1 {
 			t.Error("no unreadable entry counted (the 100 GB file)")
 		}
-		for _, v := range versionsAt(t, "") {
+		for _, v := range versionsAt(t, S.Ref+"/") {
 			rel, inS := strings.CutPrefix(v.key, S.Ref+"/")
 			if strings.Contains(v.key, "7FFFFFF0") || strings.Contains(v.key, "/d1/") {
 				t.Errorf("a planted entry reached the store: %q", v.key)
@@ -611,6 +620,8 @@ func TestReach29_Replicator(t *testing.T) {
 	t.Run("history_first", func(t *testing.T) {
 		S := fixtureScratch(t)
 		waitRepl(t, S)
+		b0 := backups(t, S.Ref) // asked now: the daemon is held down below
+		stanza := b0.Stanza
 		// The restore runs to its replication step, where the daemon stops
 		// and stays held: timeline 2's history and segments are then pushed,
 		// not replicated.
@@ -654,7 +665,6 @@ func TestReach29_Replicator(t *testing.T) {
 		if _, err := os.Stat(paths.Failpoint()); err == nil {
 			t.Fatal("the daemon stopped, but not at the failpoint")
 		}
-		stanza := backups(t, S.Ref).Stanza
 		hist := ""
 		for _, f := range repoFiles(t, S.Ref) {
 			if k, tl, _, ok := walname.RepoPath(stanza, f); ok && k == walname.History && tl == 2 {
@@ -678,7 +688,6 @@ func TestReach29_Replicator(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { os.Chmod(histPath, 0o640) })
-		b0 := backups(t, S.Ref)
 		release()
 		waitNotice(t, S, "segment-without-history", b0, false)
 		if vs := versionsAt(t, tl2); len(vs) != 0 {
@@ -717,10 +726,10 @@ func TestReach29_Replicator(t *testing.T) {
 		if b := waitRepl(t, S); b.Replication.PausedUntil != nil {
 			t.Fatalf("control: %s is paused before its budget is lowered", S.Ref)
 		}
+		b0 := backups(t, S.Ref) // before the restart: a copy recorded while it runs is already over the new budget
 		if out, code := cli(t, "project", "restart", S.Ref, "--set", "upload_objects_per_day=1"); code != 0 {
 			t.Fatalf("restart with a budget of one object: exit %d %s", code, brief(out))
 		}
-		b0 := backups(t, S.Ref)
 		b := waitNotice(t, S, "budget-exceeded", b0, true)
 		if b.Replication.PausedUntil == nil {
 			t.Fatal("over its budget, S's replication is not paused")
@@ -839,9 +848,9 @@ func TestReach29_Replicator(t *testing.T) {
 		}
 		cp0 := cpSegs()
 		t.Cleanup(func() {
-			asProjectUID(t, S.Ref, []string{repoDir(S.Ref) + ":/repo"}, "rm", "-f", "/repo/reach-fill")
+			asProjectUID(t, S.Ref, []string{repoDir(S.Ref) + ":/repo"}, "rm", "-f", "/repo/reach-fill", "/repo/reach-fill2")
 		})
-		r := asProjectUID(t, S.Ref, []string{repoDir(S.Ref) + ":/repo"}, "sh", "-c", `dd if=/dev/zero of=/repo/reach-fill bs=1M count=2048 2>&1; echo "exit $?"`)
+		r := asProjectUID(t, S.Ref, []string{repoDir(S.Ref) + ":/repo"}, "sh", "-c", `dd if=/dev/zero of=/repo/reach-fill bs=1M count=2048 2>&1; echo "exit $?"; dd if=/dev/zero of=/repo/reach-fill2 bs=4k 2>/dev/null; sync`)
 		if !strings.Contains(r.stdout, "exit 1") {
 			t.Fatalf("control: 2 GiB fitted in S's repository quota of 1 GiB: %s", brief(r.stdout))
 		}

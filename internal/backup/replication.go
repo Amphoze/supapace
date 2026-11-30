@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"time"
 
 	"github.com/Amphoze/supapace/internal/agent"
@@ -175,6 +176,7 @@ type replStored struct {
 	Stopped      string `json:"stopped"`
 	Uploaded     int    `json:"uploaded"`
 	Adopted      int    `json:"adopted"`
+	Reidentified int    `json:"reidentified"` // recorded files whose row took a new inode and change time
 	Info         int    `json:"info"`
 	SetsComplete int    `json:"sets_complete"`
 	Rows         int    `json:"rows"`
@@ -188,10 +190,14 @@ type replStored struct {
 }
 
 func stored(v jobio.ReplResult, complete bool) (json.RawMessage, error) {
-	return jobio.MarshalResult(replStored{OK: true, Mode: v.Mode, Complete: complete, Stopped: v.Stopped,
+	return jobio.MarshalResult(storedDoc(v, complete))
+}
+
+func storedDoc(v jobio.ReplResult, complete bool) replStored {
+	return replStored{OK: true, Mode: v.Mode, Complete: complete, Stopped: v.Stopped,
 		Uploaded: len(v.Uploaded), Adopted: len(v.Adopted), Info: len(v.Info), SetsComplete: len(v.SetsComplete),
 		Rows: len(v.Rows), Notices: len(v.Notices), Bytes: v.Bytes, Objects: v.Objects, Walked: v.Walked,
-		Truncated: v.Truncated, Held: v.Held, Last: v.Last})
+		Truncated: v.Truncated, Held: v.Held, Last: v.Last}
 }
 
 // recordReplicateJob checks a replication result whole and records it: a
@@ -200,9 +206,9 @@ func stored(v jobio.ReplResult, complete bool) (json.RawMessage, error) {
 // any store write.
 func recordReplicateJob(ctx context.Context, r *Runner, j store.Job, v jobio.ReplResult) (json.RawMessage, error) {
 	if len(v.ProbeRows) > maxProbeRows || len(v.Notices) > maxNotices || len(v.Info) > maxInfo ||
-		len(v.Uploaded)+len(v.Adopted) > bklimit.ReplMaxFiles { // and so uploaded ≤ 2,048
-		return nil, fmt.Errorf("%d probe rows, %d notices, %d info versions, %d uploaded and %d adopted: above the job's bounds",
-			len(v.ProbeRows), len(v.Notices), len(v.Info), len(v.Uploaded), len(v.Adopted))
+		len(v.Uploaded)+len(v.Adopted)+len(v.Reidentified) > bklimit.ReplMaxFiles { // and so uploaded ≤ 2,048
+		return nil, fmt.Errorf("%d probe rows, %d notices, %d info versions, %d uploaded, %d adopted and %d hashed again: above the job's bounds",
+			len(v.ProbeRows), len(v.Notices), len(v.Info), len(v.Uploaded), len(v.Adopted), len(v.Reidentified))
 	}
 	if v.Bytes < 0 || v.Objects < 0 || v.Walked < 0 || v.Held < 0 {
 		return nil, errors.New("a replication figure is negative")
@@ -246,6 +252,16 @@ func (r *Runner) recordCopy(ctx context.Context, j store.Job, v jobio.ReplResult
 				VersionID: x.VersionID, UploadedAt: now})
 		}
 	}
+	// Recorded files the copy found under another inode or change time and
+	// hashed again: checked as every row is, recorded apart (no budget).
+	again := make([]store.ObjectRow, 0, len(v.Reidentified))
+	for _, x := range v.Reidentified {
+		if err := uploadedKey(s, x); err != nil {
+			return nil, err
+		}
+		sum, _ := hex.DecodeString(x.SHA256)
+		again = append(again, store.ObjectRow{Key: x.Key, Size: x.Size, SHA256: sum, Ino: x.Ino, CtimeNS: x.CtimeNS})
+	}
 	info := make([]store.InfoVersion, 0, len(v.Info))
 	for _, x := range v.Info {
 		sum, _ := hex.DecodeString(x.SHA256) // the name: one of four, the table's own check
@@ -272,8 +288,31 @@ func (r *Runner) recordCopy(ctx context.Context, j store.Job, v jobio.ReplResult
 	if err != nil {
 		return nil, err
 	}
+	// The record says which of the files hashed again hold the recorded
+	// content: those rows take the new identity. Every other one is a file
+	// rewritten after its upload, noticed with those the copy found itself.
+	taken := 0
+	if len(again) > 0 {
+		refused, err := r.st.Reidentify(ctx, j.Subject, again)
+		if err != nil {
+			return nil, err
+		}
+		seen := map[string]bool{}
+		for _, x := range again {
+			seen[x.Key] = true
+		}
+		taken = len(seen) - len(refused)
+		if len(refused) > 0 {
+			i := slices.IndexFunc(v.Notices, func(n jobio.Notice) bool { return n.Code == "history-rewritten" })
+			if i < 0 {
+				v.Notices = append(slices.Clone(v.Notices), jobio.Notice{Code: "history-rewritten", Detail: refused[0]})
+				i = len(v.Notices) - 1
+			}
+			v.Notices[i].Count += int64(len(refused))
+		}
+	}
 	// The record is written: what follows is logged, never the job's end.
-	if len(v.Adopted) > 0 { // an adoption can fill a hash, which no count shows
+	if len(v.Adopted) > 0 || taken > 0 { // an adoption can fill a hash, a file hashed again changes a line: no count shows either
 		err = r.rebuildIndex(ctx, j.Subject)
 	} else {
 		idx := make([]jobio.IndexRow, len(v.Uploaded))
@@ -293,7 +332,9 @@ func (r *Runner) recordCopy(ctx context.Context, j store.Job, v jobio.ReplResult
 	if over || v.Stopped == "budget" {
 		r.pauseForBudget(ctx, j.Subject, now)
 	}
-	return stored(v, complete)
+	doc := storedDoc(v, complete)
+	doc.Reidentified = taken
+	return jobio.MarshalResult(doc)
 }
 
 // uploadedKey checks a reported row against the subject's repository: a path

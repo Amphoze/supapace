@@ -814,8 +814,9 @@ func TestHostState_FourFacts(t *testing.T) {
 }
 
 // TestHostState_QuotaFullFromUsageNotFromTheContainer: the disk quota is full
-// when its usage is within one 4 KiB block of its hard limit, whether or not
-// the cluster runs.
+// when less than the margin (32 MiB: two WAL segments) is free under its hard
+// limit — a server stops short of the limit by up to what it allocates at a
+// time —, whether or not the cluster runs.
 func TestHostState_QuotaFullFromUsageNotFromTheContainer(t *testing.T) {
 	a, f, s, _, h := l2Setup(t)
 	const hard = 8192 << 10
@@ -824,12 +825,16 @@ func TestHostState_QuotaFullFromUsageNotFromTheContainer(t *testing.T) {
 		running    bool
 		want       bool
 	}{
-		{hard - 4, hard, false, true},
 		{hard, hard, false, true},
-		{hard - 4, hard, true, true},
-		{hard - 5, hard, true, false},
-		{hard - 5, hard, false, false},
-		{1 << 30, 0, false, false}, // no limit
+		{hard - 4, hard, false, true},
+		{hard - 908, hard, false, true},             // where a writer of 1 MiB blocks stopped on a node
+		{hard - QuotaFullKB + 1, hard, false, true}, // the margin's edge: one KiB less than it free
+		{hard - QuotaFullKB + 1, hard, true, true},
+		{hard - QuotaFullKB, hard, false, false}, // exactly the margin free
+		{hard - QuotaFullKB, hard, true, false},
+		{hard / 2, hard, false, false},
+		{hard + 4, hard, false, true}, // over the limit
+		{1 << 30, 0, false, false},    // no limit
 	} {
 		f.mu.Lock()
 		delete(f.ctrs, "pg-"+s.Ref)

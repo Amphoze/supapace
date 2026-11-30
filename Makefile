@@ -228,11 +228,12 @@ node-up node-bare:
 			echo "node: $(NODE) stopped during boot:" >&2; docker logs --tail 20 $(NODE) >&2; exit 1; fi; \
 		sleep 1; done; \
 		echo "node: docker did not come up" >&2; exit 1
-	@# Full mode: also wait until the daemon answers on its admin socket.
+	@# Full mode: also wait until the daemon answers on its admin socket. A fresh node's
+	@# first start initialises the control-plane database and starts it twice.
 	@if [ $(MODE) = full ] && [ -x $(BIN)/supapaced ]; then \
-		for i in $$(seq 60); do \
+		for i in $$(seq 240); do \
 			docker exec $(NODE) $(NODE_BIN)/supapace node check 2>/dev/null | grep -q '"checks"' && exit 0; sleep 1; done; \
-		echo "node: the daemon did not answer node check within 60 s:" >&2; \
+		echo "node: the daemon did not answer node check within 240 s:" >&2; \
 		docker exec $(NODE) tail -n 20 /var/log/supapaced.log >&2; exit 1; fi
 	$(if $(filter 0,$(SP_OFFSITE)),,NODE=$(NODE) NODE_IMAGE=$(NODE_IMAGE) S3_IMAGE=$(S3_IMAGE) $(S3_LAB) test/harness/s3/setup.sh)
 	$(if $(POOLER),@$(out_lab))

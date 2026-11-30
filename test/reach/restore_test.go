@@ -547,7 +547,10 @@ func restoreRefusals(t *testing.T) {
 
 	// The project at its disk quota: the server may stop on a full disk; the
 	// restart with a larger quota brings it back.
-	asUID(t, S, `dd if=/dev/zero of=/var/lib/postgresql/data/reach-fill bs=1M 2>/dev/null; sync`)
+	asUID(t, S, `dd if=/dev/zero of=/var/lib/postgresql/data/reach-fill bs=1M 2>/dev/null; dd if=/dev/zero of=/var/lib/postgresql/data/reach-fill2 bs=4k 2>/dev/null; sync`) // then block by block: a write of 1 MiB stops short of the quota
+	if q := quotaOf(t, S.UID); true {
+		t.Logf("after the fill: %d of %d KiB used, %d KiB below the quota", q.BlocksUsed, q.BlocksHard, q.BlocksHard-q.BlocksUsed)
+	}
 	wantRefused(t, S.Ref, "conflict", "disk quota full; restart the project with a larger quota first", "--to", "latest")
 	restartWait(t, S.Ref, "disk_quota_mb=2048")
 	restoreDone(t, S, "--to", "latest")
@@ -881,11 +884,18 @@ end $f$`,
 		t.Fatalf("restore refused: %s %q", e.Code, hide(e.Message))
 	}
 	// The re-key runs in the recovery start, whose log goes with its container:
-	// it is read while the container lives.
+	// it is read while the container lives — from when it runs: the log of a
+	// container that is created and not started yet is followed to its end at
+	// once, with nothing in it.
 	var c string
 	for deadline := time.Now().Add(20 * time.Minute); c == ""; time.Sleep(200 * time.Millisecond) {
-		if c = phaseR(t, S); c == "" && time.Now().After(deadline) {
-			t.Fatal("no recovery start seen within 20 minutes")
+		if c = phaseR(t, S); c != "" {
+			if r, _ := run(cmdTimeout, nil, "docker", "inspect", "-f", "{{.State.Running}}", c); strings.TrimSpace(r.stdout) != "true" {
+				c = ""
+			}
+		}
+		if c == "" && time.Now().After(deadline) {
+			t.Fatal("no running recovery start seen within 20 minutes")
 		}
 	}
 	follow := inBackground(t, func() result { r, _ := run(restoreWait, nil, "docker", "logs", "-f", c); return r })
@@ -1135,8 +1145,13 @@ func concurrentFetches(t *testing.T) {
 
 // drillPoll restores p with args while polling its API: once the project
 // stops serving it answers the gateway's project_restarting until the restore
-// ends — never a row in between — and after it both keys work.
-func drillPoll(t testing.TB, p Project, args ...string) restoreResultJSON {
+// ends — never a row in between — and after it both keys work. With
+// mayBeDown the API may already fail before the restore takes the project out
+// of service (the platform's login is re-keyed by a restore: the test that
+// says so starts from a project whose API need not answer); such answers are
+// counted and logged, and from the first project_restarting on nothing else
+// is accepted, as without it.
+func drillPoll(t testing.TB, p Project, mayBeDown bool, args ...string) restoreResultJSON {
 	t.Helper()
 	const path = rowsPath
 	stop := pollHost(t, p, path, hdr("apikey", p.AnonKey), 1)
@@ -1151,7 +1166,7 @@ func drillPoll(t testing.TB, p Project, args ...string) restoreResultJSON {
 	r := resultOf(t, op, took)
 	t.Logf("drill: restore %v took %v", args, took.Round(time.Second))
 	// 200 … 200, then 503 project_restarting …, then (after the end) 200 ….
-	phase, restarting := 0, 0
+	phase, restarting, down := 0, 0, 0
 	for i, g := range got {
 		var body struct {
 			Code string `json:"code"`
@@ -1163,6 +1178,8 @@ func drillPoll(t testing.TB, p Project, args ...string) restoreResultJSON {
 			phase = 2
 		case g.status == http.StatusServiceUnavailable && body.Code == "project_restarting" && phase < 2:
 			phase, restarting = 1, restarting+1
+		case mayBeDown && phase == 0: // whatever a project that does not answer says, before the restore's switch
+			down++
 		default:
 			t.Errorf("answer %d of %d during the restore: status %d %q after %d project_restarting answers", i+1, len(got), g.status, redact(brief(g.body)), restarting)
 			return r
@@ -1170,6 +1187,9 @@ func drillPoll(t testing.TB, p Project, args ...string) restoreResultJSON {
 	}
 	if restarting == 0 {
 		t.Error("control: no project_restarting answer was seen during the restore")
+	}
+	if down > 0 {
+		t.Logf("drill: %d answers before the restore took the project out of service were failures of a project that did not answer; %d project_restarting answers followed", down, restarting)
 	}
 	for _, k := range []string{p.AnonKey, p.ServiceKey} {
 		waitREST(t, p, path, hdr("apikey", k))
@@ -1204,6 +1224,10 @@ func TestReach31_RestoreDrill(t *testing.T) {
 	at := between()
 	addRow(t, S, "after")
 	mid := between()
+	// A commit after mid and before the further full: a restore to mid on
+	// this timeline then forks before that full's start, whatever else the
+	// server commits later.
+	addRow(t, S, "later")
 	forceFull(t, S)
 	switchWAL(t, S)
 	waitPush(t, S.Ref)
@@ -1220,27 +1244,27 @@ func TestReach31_RestoreDrill(t *testing.T) {
 		}
 	}
 
-	r1 := drillPoll(t, S, "--to", utc(at))
+	r1 := drillPoll(t, S, true, "--to", utc(at))
 	archiveClean(t, S)
 	checks("restore to the target", "before")
 	if r1.From != "local" || r1.PreviousTimeline != L {
 		t.Errorf("first restore: from %q, previous timeline %d; want local from %d", r1.From, r1.PreviousTimeline, L)
 	}
 
-	r2 := drillPoll(t, S, "--to", "latest")
+	r2 := drillPoll(t, S, false, "--to", "latest")
 	if r2.NewTimeline <= r1.NewTimeline {
 		t.Errorf("second restore: timeline %d, want above %d", r2.NewTimeline, r1.NewTimeline)
 	}
 	archivedOn(t, S, r2.NewTimeline)
 
-	r3 := drillPoll(t, S, "--to", utc(mid), "--timeline", strconv.Itoa(L))
+	r3 := drillPoll(t, S, false, "--to", utc(mid), "--timeline", strconv.Itoa(L))
 	archiveClean(t, S)
 	checks("--timeline L to a time before the further full", "after,before")
 	if r3.Mode != "none" {
 		t.Errorf("return with the set before the fork: mode %q, want none", r3.Mode)
 	}
-	r4 := drillPoll(t, S, "--to", "latest", "--timeline", strconv.Itoa(L))
-	checks("--timeline L to its end", "after,before")
+	r4 := drillPoll(t, S, false, "--to", "latest", "--timeline", strconv.Itoa(L))
+	checks("--timeline L to its end", "after,before,later")
 	if r4.Mode != "standby" {
 		t.Errorf("return with the full taken after the fork: mode %q, want standby", r4.Mode)
 	}
@@ -1250,7 +1274,7 @@ func TestReach31_RestoreDrill(t *testing.T) {
 
 	t.Run("offsite", func(t *testing.T) {
 		needStandin(t)
-		r := drillPoll(t, S, "--to", utc(at), "--timeline", strconv.Itoa(L), "--from", "offsite")
+		r := drillPoll(t, S, false, "--to", utc(at), "--timeline", strconv.Itoa(L), "--from", "offsite")
 		archiveClean(t, S)
 		checks("restore to the target from the off-site store", "before")
 		if r.From != "offsite" {

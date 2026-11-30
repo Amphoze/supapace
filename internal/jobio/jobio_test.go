@@ -415,7 +415,8 @@ func TestParseResult_CountBounds(t *testing.T) {
 func TestParseResult_EveryRowListChecked(t *testing.T) {
 	good := `{"key":"k","size":1,"version_id":"v","at":"2026-11-19T10:15:00Z"}`
 	bad := `{"key":"k\tx","size":1,"version_id":"v","at":"2026-11-19T10:15:00Z"}`
-	for _, doc := range []string{`{"ok":true,"mode":"copy","adopted":[%s]}`, `{"ok":true,"mode":"rebuild","rows":[%s]}`} {
+	for _, doc := range []string{`{"ok":true,"mode":"copy","adopted":[%s]}`, `{"ok":true,"mode":"copy","reidentified":[%s]}`,
+		`{"ok":true,"mode":"rebuild","rows":[%s]}`} {
 		if _, _, err := ParseResult("replicate", []byte(fmt.Sprintf(doc, good))); err != nil {
 			t.Errorf("control %s: %v", doc, err)
 		}

@@ -401,3 +401,49 @@ func TestCreate_ResumeFromEachLayout2Step(t *testing.T) {
 		})
 	}
 }
+
+// 12a names the control plane's segment that holds the create's writes up to
+// 12a, not the one that held the position of step 2: a segment that somebody
+// else switched in between — another create, the archive timeout, a backup of
+// the control plane — and that is off-site already does not end the wait of
+// 12b. A create reported done is known off-site with everything it wrote up
+// to 12a.
+func TestCreate_12bWaitsForTheSegmentOfThePositionAt12a(t *testing.T) {
+	e := newEnv(t)
+	e.declared()
+	e.jobs.onPush = nil
+	e.lanes(nil)
+	_, id := e.create2(layout2)
+	e.failpoint("create:3") // stopped after step 2
+	<-e.run(e.runner())
+	ctx := context.Background()
+	// Somebody else switches the segment that holds step 2's position, and
+	// it is replicated before the create goes on.
+	early, err := e.st.SwitchWAL(ctx, paramOf(e.op(id), "cp_lsn"))
+	must(t, err)
+	must(t, e.st.EnsureBackupState(ctx, "cp"))
+	e.markCP(early)
+
+	e.start(e.runner())
+	op := e.wait(id, "at 12a", func(op store.Operation) bool { return paramOf(op, "cp_segment") != "" })
+	seg := paramOf(op, "cp_segment")
+	if seg <= early {
+		t.Fatalf("12a named %s; the segment of step 2's position, switched and replicated since, is %s", seg, early)
+	}
+	// The create waits for its own segment: several rounds of 12b, not done.
+	seen := map[time.Time]bool{}
+	for deadline := time.Now().Add(30 * time.Second); len(seen) < 3; time.Sleep(time.Millisecond) {
+		op := e.op(id)
+		if op.State == "done" || op.State == "failed" {
+			t.Fatalf("the create ended %s while its segment %s is not replicated", op.State, seg)
+		}
+		if op.Step == "12a" && op.State == "pending" {
+			seen[op.UpdatedAt] = true
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("saw %d rounds of the wait; op %+v", len(seen), op)
+		}
+	}
+	e.markCP(seg)
+	e.waitState(id, "done")
+}

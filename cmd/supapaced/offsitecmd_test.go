@@ -378,3 +378,48 @@ func TestOffsite_RefusesWithoutRoot(t *testing.T) {
 	}
 	absent(t, n.p.OffsiteSealed())
 }
+
+// A declaration written anew is a store that was not checked: the record of
+// the last check goes with it, so the node check cannot show a pass that was
+// made for other buckets or credentials at the same endpoint. A refused set
+// changes nothing and leaves the record; a record that cannot be removed
+// leaves the declaration as it was.
+func TestOffsiteSet_RemovesTheLastChecksRecord(t *testing.T) {
+	n := newOffsiteNode(t)
+	record := func() {
+		t.Helper()
+		if err := os.WriteFile(n.p.OffsiteCheck(), []byte(`{"at":"2026-11-20T10:00:00Z","endpoint":"https://s3.example.test:9443","rows":[]}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	record()
+	if code, _, errs := n.run("", n.setArgs("--endpoint", "http://s3.example.test")...); code != 1 || errs == "" {
+		t.Fatalf("control: a refused set: exit %d", code)
+	}
+	if !exists(n.p.OffsiteCheck()) {
+		t.Fatal("a refused set removed the record")
+	}
+	if code, _, errs := n.run("", n.setArgs()...); code != 0 {
+		t.Fatalf("set: exit %d: %s", code, errs)
+	}
+	absent(t, n.p.OffsiteCheck())
+	// The same declaration again, and one for another bucket: each time.
+	for _, over := range [][]string{nil, {"--projects-bucket", "sp-other"}} {
+		record()
+		if code, _, errs := n.run("", n.setArgs(over...)...); code != 0 {
+			t.Fatalf("set %v: exit %d: %s", over, code, errs)
+		}
+		absent(t, n.p.OffsiteCheck())
+	}
+	// A record that cannot be removed (a directory with an entry in its
+	// place): the set fails and the declaration is the one before.
+	if err := os.MkdirAll(filepath.Join(n.p.OffsiteCheck(), "x"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, errs := n.run("", n.setArgs("--projects-bucket", "sp-third")...); code != 1 || !strings.Contains(errs, "offsite.check") {
+		t.Fatalf("with a record that cannot be removed: exit %d, %q", code, errs)
+	}
+	if d, _ := n.declared(); d.Projects.Name != "sp-other" {
+		t.Fatalf("the declaration changed to %q although the record stayed", d.Projects.Name)
+	}
+}

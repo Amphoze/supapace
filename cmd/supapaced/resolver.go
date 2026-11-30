@@ -43,6 +43,9 @@ type resolver struct {
 	saved   func(nodecfg.Paths) ([]netip.AddrPort, error)
 	install func(context.Context, nodecfg.Paths, nodecfg.Config, []netip.AddrPort) error
 	ticks   <-chan time.Time // nil: a ticker of resolveEvery
+	// kick asks the loop for a round now: the loop closes the channel it is
+	// sent once that round has ended.
+	kick chan chan struct{}
 
 	// the loop's own state
 	checked   bool // the saved set found at start passed the checks, or a set was installed since
@@ -55,7 +58,7 @@ func newResolver(cfg nodecfg.Config, paths nodecfg.Paths, kek secrets.KEK) *reso
 	return &resolver{cfg: cfg, paths: paths, kek: kek,
 		onChange: func([]netip.AddrPort) {},
 		load:     offsite.Load, resolve: offsite.Resolve, check: offsite.CheckAddrs,
-		saved: nft.SavedSet, install: nft.InstallSet}
+		saved: nft.SavedSet, install: nft.InstallSet, kick: make(chan chan struct{})}
 }
 
 // current returns the declaration, its state and the saved set — the set the
@@ -74,7 +77,8 @@ func (r *resolver) current() (offsite.Declaration, offsite.State, []netip.AddrPo
 	return d, st, set, nil
 }
 
-// run runs a round at once and then every resolveEvery until ctx ends.
+// run runs a round at once, then every resolveEvery and whenever one is asked
+// for (kick), until ctx ends.
 func (r *resolver) run(ctx context.Context) {
 	ticks := r.ticks
 	if ticks == nil {
@@ -82,12 +86,18 @@ func (r *resolver) run(ctx context.Context) {
 		defer t.Stop()
 		ticks = t.C
 	}
+	var asked chan struct{}
 	for {
 		r.round(ctx)
+		if asked != nil {
+			close(asked)
+		}
+		asked = nil
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticks:
+		case asked = <-r.kick:
 		}
 	}
 }

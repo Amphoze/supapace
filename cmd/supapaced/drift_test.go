@@ -38,8 +38,10 @@ func failFrom(from int, err error) func(int) error {
 
 func TestDrift_ReloadRestores(t *testing.T) {
 	w := driftWorld(t)
+	// The tick's check and the first check of the ensure fail; the check
+	// after the load passes.
 	w.nftCheckErr = func(n int) error {
-		if n == 1 {
+		if n <= 2 {
 			return nft.ErrDrift
 		}
 		return nil
@@ -289,10 +291,11 @@ func TestDrift_CadenceWhileEnsureStalls(t *testing.T) {
 			}
 			ticks := make(chan time.Time)
 			w.d.ticks = ticks
-			// nft.Check calls: 1 at boot, then one per tick; tick 3 is calls 4
-			// and 5 (the check after the reload).
+			// nft.Check calls: 1 at boot, then one per tick; tick 3 is calls 4,
+			// 5 (the ensure's own first check) and 6 (the check after the
+			// reload).
 			w.nftCheckErr = func(n int) error {
-				if n == 4 || n == 5 {
+				if n >= 4 && n <= 6 {
 					return nft.ErrDrift
 				}
 				return nil

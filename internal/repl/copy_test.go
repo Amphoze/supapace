@@ -150,11 +150,7 @@ func TestCopy_SegmentWithoutItsHistoryHeld(t *testing.T) {
 
 func TestCopy_HistoryInIndexAdmitsItsSegments(t *testing.T) {
 	root := fixture(t)
-	hookOpen(t, func(n string) {
-		if n == "00000002.history" {
-			mk(t, root, pHist2, "history 2, rewritten")
-		}
-	})
+	mk(t, root, pHist2, "history 2, rewritten") // another size than the recorded one
 	ix := indexOf(t, jobio.IndexRow{Key: pHist2, Size: 9, Ino: 1, CtimeNS: 1, SHA256: sum([]byte("history 2"))})
 	r := run(t, root, input(), ix, newFake())
 	if r.Held != 0 || !slices.Contains(keys(r.Uploaded), seg(2, 3)) {
@@ -378,15 +374,122 @@ func TestCopy_ExistingDifferentNoticed(t *testing.T) {
 	}
 }
 
-func TestCopy_IndexedFileRewrittenNoticed(t *testing.T) {
+// An indexed file of another size than recorded is other content: noticed
+// as rewritten, never read, never uploaded.
+func TestCopy_IndexedFileOfAnotherSizeNoticedUnread(t *testing.T) {
+	root := fixture(t)
+	row := indexed(t, root, seg(1, 1), true)
+	row.Size++
+	var opened []string
+	hookOpen(t, func(n string) { opened = append(opened, n) })
+	f := newFake()
+	r := run(t, root, input(), indexOf(t, row), f)
+	if n := noticeOf(r, "history-rewritten"); n == nil || n.Count != 1 || n.Detail != seg(1, 1) || slices.Contains(puts(f), seg(1, 1)) {
+		t.Errorf("notice %+v puts %q", n, puts(f))
+	}
+	if slices.Contains(opened, filepath.Base(seg(1, 1))) || len(r.Reidentified) != 0 {
+		t.Errorf("opened %q, offered %q: a file of another size is not read", opened, keys(r.Reidentified))
+	}
+}
+
+// An indexed file with the recorded size and another inode or change time
+// (a tree written anew) is hashed and offered with what it is now, in a
+// list of its own: no notice here — the record decides —, nothing uploaded,
+// nothing charged to the day's budget.
+func TestCopy_IndexedFileOfAnotherIdentityHashedAndOffered(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		mut  func(*jobio.IndexRow)
+	}{
+		{"inode", func(r *jobio.IndexRow) { r.Ino++ }},
+		{"change time", func(r *jobio.IndexRow) { r.CtimeNS-- }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			root := fixture(t)
+			now := indexed(t, root, seg(1, 1), true)
+			row := now
+			c.mut(&row)
+			same := indexed(t, root, seg(1, 2), true) // control: its identity is the recorded one
+			f := newFake()
+			// The day's budget is spent: an upload would stop the job.
+			r := run(t, root, input(func(i *jobio.ReplInput) { i.BudgetBytes, i.BudgetObjects = 0, 0 }), indexOf(t, row, same), f)
+			want := jobio.Row{Key: seg(1, 1), Size: now.Size, SHA256: sum([]byte("segment 1/1")), Ino: now.Ino, CtimeNS: now.CtimeNS}
+			if len(r.Reidentified) != 1 || r.Reidentified[0] != want {
+				t.Fatalf("offered %+v, want %+v", r.Reidentified, want)
+			}
+			if noticeOf(r, "history-rewritten") != nil || len(puts(f)) != 0 || r.Bytes != 0 || r.Objects != 0 || len(r.Uploaded)+len(r.Adopted) != 0 {
+				t.Errorf("notices %+v puts %q bytes %d objects %d", r.Notices, puts(f), r.Bytes, r.Objects)
+			}
+			// The offered row cost no budget: the job stopped at the first
+			// file it would have had to upload, not before.
+			if r.Stopped != "budget" || r.Complete {
+				t.Errorf("stopped %q complete %v, want the budget stop of the first upload", r.Stopped, r.Complete)
+			}
+		})
+	}
+}
+
+// A file swapped while it is hashed is skipped for the cycle: not offered,
+// not noticed, and the copy is not complete.
+func TestCopy_IndexedFileSwappedDuringTheHashSkipped(t *testing.T) {
 	root := fixture(t)
 	row := indexed(t, root, seg(1, 1), true)
 	row.Ino++
-	f := newFake()
-	r := run(t, root, input(), indexOf(t, row), f)
-	if n := noticeOf(r, "history-rewritten"); n == nil || n.Detail != seg(1, 1) || slices.Contains(puts(f), seg(1, 1)) {
-		t.Errorf("notice %+v puts %q", n, puts(f))
+	hookOpen(t, func(n string) {
+		if n == filepath.Base(seg(1, 1)) {
+			os.Remove(filepath.Join(root, seg(1, 1)))
+			mk(t, root, seg(1, 1), "segment 9/9") // the same size, another file
+		}
+	})
+	r := run(t, root, input(), indexOf(t, row), newFake())
+	if len(r.Reidentified) != 0 || noticeOf(r, "history-rewritten") != nil || r.Complete {
+		t.Errorf("offered %q notices %+v complete %v", keys(r.Reidentified), r.Notices, r.Complete)
 	}
+	if !slices.Contains(keys(r.Uploaded), seg(1, 2)) {
+		t.Errorf("control: the next file did not go up: %q", keys(r.Uploaded))
+	}
+}
+
+// The hash of such a file is charged to the job's caps: its file count and
+// its bytes, with what the job uploads. At a cap the job ends "caps".
+func TestCopy_IdentityHashesCountAgainstTheJobsCaps(t *testing.T) {
+	rows := func(t *testing.T, root string) *bytes.Reader {
+		a, b := indexed(t, root, seg(1, 1), true), indexed(t, root, seg(1, 2), true)
+		a.Ino++
+		b.Ino++
+		return indexOf(t, a, b)
+	}
+	t.Run("files", func(t *testing.T) {
+		root := fixture(t)
+		r := run(t, root, input(func(i *jobio.ReplInput) { i.MaxFiles = 1 }), rows(t, root), newFake())
+		if r.Stopped != "caps" || !slices.Equal(keys(r.Reidentified), []string{seg(1, 1)}) || len(r.Uploaded) != 0 {
+			t.Errorf("stopped %q offered %q uploaded %q", r.Stopped, keys(r.Reidentified), keys(r.Uploaded))
+		}
+	})
+	t.Run("bytes", func(t *testing.T) {
+		root := fixture(t)
+		// Room for one segment's bytes (11), not for two.
+		r := run(t, root, input(func(i *jobio.ReplInput) { i.MaxBytes = 21 }), rows(t, root), newFake())
+		if r.Stopped != "caps" || !slices.Equal(keys(r.Reidentified), []string{seg(1, 1)}) || len(r.Uploaded) != 0 {
+			t.Errorf("stopped %q offered %q uploaded %q", r.Stopped, keys(r.Reidentified), keys(r.Uploaded))
+		}
+	})
+	t.Run("an upload after them", func(t *testing.T) {
+		root := fixture(t)
+		// Two hashes of 11 bytes fill the bytes cap: the history that follows
+		// (9 bytes) is not uploaded in this job.
+		r := run(t, root, input(func(i *jobio.ReplInput) { i.MaxBytes = 22 }), rows(t, root), newFake())
+		if r.Stopped != "caps" || len(r.Reidentified) != 2 || len(r.Uploaded) != 0 {
+			t.Errorf("stopped %q offered %q uploaded %q", r.Stopped, keys(r.Reidentified), keys(r.Uploaded))
+		}
+	})
+	t.Run("control: within the caps", func(t *testing.T) {
+		root := fixture(t)
+		r := run(t, root, input(), rows(t, root), newFake())
+		if r.Stopped != "" || !r.Complete || len(r.Reidentified) != 2 || len(r.Uploaded) != 6 {
+			t.Errorf("stopped %q complete %v offered %q uploaded %q", r.Stopped, r.Complete, keys(r.Reidentified), keys(r.Uploaded))
+		}
+	})
 }
 
 func TestCopy_InfoOnlyWhenChanged(t *testing.T) {
@@ -556,5 +659,75 @@ func TestCopy_RewrittenInPlaceSameSizeSkipped(t *testing.T) {
 	r := run(t, root, input(), nil, newFake())
 	if slices.Contains(keys(r.Uploaded), seg(1, 2)) || r.Complete {
 		t.Errorf("uploaded %q complete %v", keys(r.Uploaded), r.Complete)
+	}
+}
+
+// A file offered under its new identity is not counted as off-site by the
+// job that offers it — whether it holds the recorded content is not this
+// program's to say —, so its set is reported complete by a later job, not
+// this one. Control: with the recorded identity the set is complete at once.
+func TestCopy_ASetWithAFileOfAnotherIdentityIsNotReportedCompleteYet(t *testing.T) {
+	root := fixture(t)
+	man := indexed(t, root, pManifest, true)
+	r := run(t, root, input(), indexOf(t, man), newFake())
+	if !slices.Contains(r.SetsComplete, label) {
+		t.Fatalf("control: sets complete %q", r.SetsComplete)
+	}
+	man.Ino++
+	r = run(t, root, input(), indexOf(t, man), newFake())
+	if slices.Contains(r.SetsComplete, label) || !slices.Equal(keys(r.Reidentified), []string{pManifest}) || !r.Complete {
+		t.Fatalf("sets complete %q, offered %q, complete %v", r.SetsComplete, keys(r.Reidentified), r.Complete)
+	}
+}
+
+// The bytes and the files of recorded files hashed again are no part of the
+// day's budget: under any budget a job stops where it would stop had the two
+// files kept their recorded identity, and uploads the same.
+func TestCopy_IdentityHashesAreNotChargedToTheDaysBudget(t *testing.T) {
+	type outcome struct {
+		stopped         string
+		uploaded, infos int
+		bytes           int64
+	}
+	job := func(t *testing.T, moved bool, mut func(*jobio.ReplInput)) outcome {
+		root := fixture(t)
+		a, b := indexed(t, root, seg(1, 1), true), indexed(t, root, seg(1, 2), true)
+		if moved {
+			a.Ino++
+			b.Ino++
+		}
+		r := run(t, root, input(mut), indexOf(t, a, b), newFake())
+		if want := map[bool]int{true: 2, false: 0}[moved]; len(r.Reidentified) != want {
+			t.Fatalf("control: %d files offered under a new identity, want %d", len(r.Reidentified), want)
+		}
+		return outcome{r.Stopped, len(r.Uploaded), len(r.Info), r.Bytes}
+	}
+	free := job(t, false, func(*jobio.ReplInput) {})
+	if free.stopped != "" || free.uploaded == 0 || free.infos == 0 {
+		t.Fatalf("control: without a budget %+v", free)
+	}
+	stops := 0
+	for _, c := range []struct {
+		name string
+		mut  func(*jobio.ReplInput)
+	}{
+		{"bytes: the data files and no more", func(i *jobio.ReplInput) { i.BudgetBytes = free.bytes / 2 }},
+		{"bytes: all but the last info file", func(i *jobio.ReplInput) { i.BudgetBytes = free.bytes - 1 }},
+		{"bytes: everything", func(i *jobio.ReplInput) { i.BudgetBytes = free.bytes }},
+		{"objects: one data file short", func(i *jobio.ReplInput) { i.BudgetObjects = free.uploaded - 1 }},
+		{"objects: every data file", func(i *jobio.ReplInput) { i.BudgetObjects = free.uploaded }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			still, moved := job(t, false, c.mut), job(t, true, c.mut)
+			if still != moved {
+				t.Errorf("with the recorded identities %+v, with two files under another %+v: the hashes were charged", still, moved)
+			}
+			if still.stopped == "budget" {
+				stops++
+			}
+		})
+	}
+	if stops == 0 || stops == 5 {
+		t.Errorf("control: %d of 5 budgets stopped the job; the table proves nothing", stops)
 	}
 }

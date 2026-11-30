@@ -375,6 +375,48 @@ func (s *Store) RecordUploads(ctx context.Context, subject string, u Uploads) (o
 	return overBudget, err
 }
 
+// Reidentify records where recorded files are on disk now. A copy job offers a
+// recorded file that it found under another inode or change time with the
+// hash it has now: the row takes the offered inode and change time when the
+// offered hash and size are the recorded ones, and nothing else of it
+// changes. Any other offered row — another hash, another size, a row without
+// a hash, a key that is not recorded — changes nothing, and its key is
+// returned, in byte order: that file holds other content than the recorded
+// object. The first of a repeated key counts. Nothing is added to the day's
+// budget: nothing was uploaded.
+func (s *Store) Reidentify(ctx context.Context, subject string, rows []ObjectRow) (refused []string, err error) {
+	if len(rows) > bklimit.ReplMaxFiles {
+		return nil, fmt.Errorf("store: %d rows: above the job's caps", len(rows))
+	}
+	n := len(rows)
+	keys, sizes, hashes, inos, ctimes := make([]string, 0, n), make([]int64, 0, n), make([][]byte, 0, n), make([]int64, 0, n), make([]int64, 0, n)
+	seen := make(map[string]bool, n)
+	for _, r := range rows {
+		if r.Key == "" || !fits(r.Key) || r.Size < 0 || r.Size > bklimit.SetFileMax || len(r.SHA256) != 32 || r.Ino < 0 || r.CtimeNS < 0 {
+			return nil, fmt.Errorf("store: object row %.64q refused", r.Key)
+		}
+		if seen[r.Key] {
+			continue
+		}
+		seen[r.Key] = true
+		keys, sizes, hashes, inos, ctimes = append(keys, r.Key), append(sizes, r.Size), append(hashes, r.SHA256), append(inos, r.Ino), append(ctimes, r.CtimeNS)
+	}
+	err = s.tx(ctx, func(tx pgx.Tx) error {
+		if _, err := stateOf(ctx, tx, subject); err != nil {
+			return err
+		}
+		left, _ := tx.Query(ctx, `with i as (select * from unnest($2::text[], $3::bigint[], $4::bytea[], $5::bigint[], $6::bigint[])
+				as t(key, size, sha256, ino, ctime_ns)),
+			w as (update offsite_object o set ino = i.ino, ctime_ns = i.ctime_ns from i
+				where o.subject = $1 and o.key = i.key and o.sha256 = i.sha256 and o.size = i.size returning o.key)
+			select key from i where key not in (select key from w) order by key collate "C"`,
+			subject, keys, sizes, hashes, inos, ctimes)
+		refused, err = pgx.CollectRows(left, pgx.RowTo[string])
+		return err
+	})
+	return refused, err
+}
+
 // ObjectRows streams the subject's record in byte order of the key.
 func (s *Store) ObjectRows(ctx context.Context, subject string, fn func(ObjectRow) error) error {
 	rows, err := s.pool.Query(ctx, `select key, size, sha256, coalesce(ino, 0), coalesce(ctime_ns, 0), coalesce(version_id, ''), uploaded_at

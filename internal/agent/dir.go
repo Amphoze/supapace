@@ -21,9 +21,13 @@ var (
 	repoStatfs         = syscall.Statfs
 )
 
-// quotaBlockKB is one filesystem block: a quota whose usage is within it of
-// its hard limit is full.
-const quotaBlockKB = 4
+// QuotaFullKB: a quota with less than this free under its hard limit is full.
+// A database server takes its space a 16 MiB WAL segment or a bulk extension
+// of a table at a time, and the filesystem charges what it allocates ahead,
+// so a server that has stopped at its quota still has free space below it:
+// on a node one refused writes with 17 MiB free, and a writer of 1 MiB
+// blocks stopped 908 KiB short. Two segments.
+const QuotaFullKB = 32 << 10
 
 // EnsureDir creates the project's directory on the quota mount (nodefs: the
 // tree is owned by the project's ids, root touches nothing below it once
@@ -139,7 +143,7 @@ func (a *Agent) HostState(ctx context.Context, s Spec) (HostState, error) {
 	if err != nil {
 		return HostState{}, err
 	}
-	h.QuotaFull = u.DiskHardKB > 0 && u.DiskUsedKB+quotaBlockKB >= u.DiskHardKB
+	h.QuotaFull = u.DiskHardKB > 0 && u.DiskUsedKB+QuotaFullKB > u.DiskHardKB
 	return h, nil
 }
 

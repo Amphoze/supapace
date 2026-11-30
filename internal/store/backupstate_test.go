@@ -1326,3 +1326,97 @@ func bsInfos(n int) []InfoVersion {
 	}
 	return vs
 }
+
+// A recorded file offered again with what it is on disk now: the row takes
+// the new inode and change time when the offered hash and size are the
+// recorded ones, and nothing else of the row changes; anything else — another
+// hash, another size, a row without a hash, a key that is not recorded — is
+// left as it is and returned. Nothing is charged to the day's budget.
+func TestReidentify_TakesTheIdentityOnlyForTheRecordedHashAndSize(t *testing.T) {
+	s := newStore(t, testConfig())
+	ctx := context.Background()
+	r, st := bsProject(t, s, 1)
+	other, _ := bsProject(t, s, 2)
+	key := func(n int) string { return bsSegKey(st, "17-1", bsSeg(1, n)) }
+	var rows []ObjectRow
+	for n := 1; n <= 4; n++ {
+		rows = append(rows, bsRow(key(n), byte(n), fmt.Sprintf("v%d", n), bsT0))
+	}
+	bsUpload(t, s, r, Uploads{Launch: 3, Rows: rows, At: bsT0})
+	must(t, s.MergeListing(ctx, r, ListingPage{Launch: 4, Rows: []ObjectRow{{Key: key(5), Size: 10, VersionID: "v5", UploadedAt: bsT0}}}, 2))
+	bsUpload(t, s, other, Uploads{Launch: 1, Rows: []ObjectRow{bsRow(key(1), 1, "o1", bsT0)}, At: bsT0}) // the same key, another subject
+	before, err := s.GetBackupState(ctx, r)
+	must(t, err)
+
+	offer := func(n int, h byte, size int64) ObjectRow {
+		return ObjectRow{Key: key(n), Size: size, SHA256: bsHash(h), Ino: 100 + int64(n), CtimeNS: 200 + int64(n), VersionID: "ignored", UploadedAt: bsT0.Add(time.Hour)}
+	}
+	refused, err := s.Reidentify(ctx, r, []ObjectRow{
+		offer(1, 1, 10),    // the recorded hash and size
+		offer(2, 0xee, 10), // another hash
+		offer(3, 3, 11),    // the recorded hash, another size
+		offer(5, 5, 10),    // recorded without a hash
+		offer(6, 6, 10),    // not recorded
+		offer(1, 0xee, 10), // the same key a second time: the first counts
+		offer(4, 0xee, 10), // another hash …
+		offer(4, 4, 10),    // … and the recorded one after it: the first counts
+	})
+	must(t, err)
+	if want := []string{key(2), key(3), key(4), key(5), key(6)}; !slices.Equal(refused, want) {
+		t.Fatalf("refused %q, want %q", refused, want)
+	}
+	got, _, _ := bsObject(t, s, r, key(1))
+	if got.Ino != 101 || got.CtimeNS != 201 || !bytes.Equal(got.SHA256, bsHash(1)) || got.Size != 10 || got.VersionID != "v1" || !got.UploadedAt.Equal(bsT0) {
+		t.Fatalf("the row of the recorded content = %+v", got)
+	}
+	var launch int64
+	must(t, s.pool.QueryRow(ctx, "select launch from offsite_object where subject = $1 and key = $2", r, key(1)).Scan(&launch))
+	if launch != 3 {
+		t.Fatalf("launch %d, want the row's own 3", launch)
+	}
+	for n := 2; n <= 4; n++ {
+		if got, _, _ := bsObject(t, s, r, key(n)); got.Ino != 11 || got.CtimeNS != 12 || !bytes.Equal(got.SHA256, bsHash(byte(n))) {
+			t.Fatalf("row %d changed: %+v", n, got)
+		}
+	}
+	if got, _, _ := bsObject(t, s, r, key(5)); got.SHA256 != nil || got.Ino != 0 {
+		t.Fatalf("the row without a hash changed: %+v", got)
+	}
+	if _, _, ok := bsObject(t, s, r, key(6)); ok {
+		t.Fatal("a key that was not recorded was inserted")
+	}
+	if got, _, _ := bsObject(t, s, other, key(1)); got.Ino != 11 {
+		t.Fatalf("another subject's row changed: %+v", got)
+	}
+	after, err := s.GetBackupState(ctx, r)
+	must(t, err)
+	if after.BytesToday != before.BytesToday || after.ObjectsToday != before.ObjectsToday || after.LastReplOK != nil || before.LastReplOK != nil {
+		t.Fatalf("the budget or the replication time moved: %+v → %+v", before, after)
+	}
+	if _, ok := bsNotice(t, s, r, "history-rewritten"); ok {
+		t.Fatal("the record raised a notice itself: its caller does")
+	}
+
+	// Rows that do not fit, and more than a job's worth, are refused whole.
+	bad := offer(4, 4, 10)
+	bad.SHA256 = bad.SHA256[:31]
+	if _, err := s.Reidentify(ctx, r, []ObjectRow{offer(4, 4, 10), bad}); err == nil {
+		t.Fatal("a row with a short hash was taken")
+	}
+	if got, _, _ := bsObject(t, s, r, key(4)); got.Ino != 11 {
+		t.Fatalf("a refused call changed a row: %+v", got)
+	}
+	many := make([]ObjectRow, bklimit.ReplMaxFiles+1)
+	for i := range many {
+		many[i] = offer(1, 1, 10)
+	}
+	if _, err := s.Reidentify(ctx, r, many); err == nil || !strings.Contains(err.Error(), "above the job's caps") {
+		t.Fatalf("more rows than a job holds: %v", err)
+	}
+	if _, err := s.Reidentify(ctx, r, many[1:]); err != nil { // control: a job's worth
+		t.Fatalf("a job's worth of rows: %v", err)
+	}
+	if _, err := s.Reidentify(ctx, ref(99), []ObjectRow{offer(1, 1, 10)}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("a subject without a backup state: %v", err)
+	}
+}

@@ -769,3 +769,40 @@ func TestRewind_LimitLeavesOutGivenBackAttempts(t *testing.T) {
 		t.Fatalf("op %+v, jobs %v", op, e.jobSteps(id))
 	}
 }
+
+// A copy that uploaded nothing and whose record took the new identity of at
+// least one recorded file (a repository written anew is worked off so, a
+// job's worth at a time) does not count against the copy bound. One that
+// only offered such files and none was taken counts: it made no progress.
+func TestReplicateStep_JobsThatOnlyReidentifiedAreNotCounted(t *testing.T) {
+	for _, taken := range []int{3, 0} {
+		t.Run(strconv.Itoa(taken), func(t *testing.T) {
+			e := newEnv(t)
+			e.declared()
+			var n atomic.Int32
+			e.lanes(func(j store.Job) jobEnd {
+				if j.Kind != "replicate" {
+					return okEnd
+				}
+				if n.Add(1) <= 8 {
+					return jobEnd{state: "done", result: `{"ok":true,"mode":"copy","complete":false,"stopped":"caps","uploaded":0,"adopted":0,"reidentified":` +
+						strconv.Itoa(taken) + "}"}
+				}
+				return replEnd(1, 0, true)
+			})
+			_, id := e.create2(small)
+			e.start(e.runner())
+			if taken > 0 {
+				e.waitState(id, "done")
+				if n := countKind(e.jobsOf(id), "replicate"); n != 9 {
+					t.Fatalf("%d copies", n)
+				}
+				return
+			}
+			op := e.waitState(id, "failed")
+			if n := countKind(e.jobsOf(id), "replicate"); n != 6 || !strings.HasPrefix(op.LastError, "replication_incomplete: ") {
+				t.Fatalf("%d copies, op %+v", n, op)
+			}
+		})
+	}
+}

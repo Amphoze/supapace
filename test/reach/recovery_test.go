@@ -230,8 +230,8 @@ func wnPause(t testing.TB) (resume func()) {
 	}
 	t.Cleanup(resume)
 	must(t, cmdTimeout, "nft", "add", "table", "inet", wnPauseTable)
-	must(t, cmdTimeout, "nft", "add", "chain", "inet", wnPauseTable, "fwd", "{ type filter hook forward priority -50 ; policy accept ; }")
-	must(t, cmdTimeout, "nft", "add", "rule", "inet", wnPauseTable, "fwd", "ip", "daddr", "{ "+strings.Join(addrs, ", ")+" }", "drop")
+	must(t, cmdTimeout, "nft", "add", "chain", "inet", wnPauseTable, "pause", "{ type filter hook forward priority -50 ; policy accept ; }")
+	must(t, cmdTimeout, "nft", "add", "rule", "inet", wnPauseTable, "pause", "ip", "daddr", "{ "+strings.Join(addrs, ", ")+" }", "drop")
 	return resume
 }
 
@@ -288,24 +288,19 @@ func wnWaitReplicated(t testing.TB, ref string, after time.Time) {
 	}
 }
 
-// wnWaitRebuilt waits until ref's record is rebuilt in epoch (the store's
-// rebuild epoch reached, no page pending) and holds at least least rows. The
-// shown rebuilding flag alone is false before a rebuild starts as well.
-func wnWaitRebuilt(t testing.TB, st *store.Store, ref string, epoch, least int64) {
+// wnRebuilt checks, after ref's restore, that the restore rebuilt ref's record
+// in epoch: the store's rebuild epoch reached, no page left, at least least
+// rows. (The shown rebuilding flag alone is false before a rebuild starts as
+// well.)
+func wnRebuilt(t testing.TB, st *store.Store, ref string, epoch, least int64) {
 	t.Helper()
-	for deadline := time.Now().Add(30 * time.Minute); ; time.Sleep(5 * time.Second) {
-		bs, err := st.GetBackupState(wnCtx(t, 30*time.Second), ref)
-		if err != nil {
-			t.Fatalf("backup state of %s: %v", ref, err)
-		}
-		b := backups(t, ref)
-		if bs.RebuildEpoch >= epoch && bs.RebuildPages == 0 && bs.RebuildKeyMarker == "" && b.Replication.ObjectsRecorded >= least {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("project %s: record not rebuilt in epoch %d within 30 minutes (rebuild epoch %d, %d pages, %d rows, want at least %d)",
-				ref, epoch, bs.RebuildEpoch, bs.RebuildPages, b.Replication.ObjectsRecorded, least)
-		}
+	bs, err := st.GetBackupState(wnCtx(t, 30*time.Second), ref)
+	if err != nil {
+		t.Fatalf("backup state of %s: %v", ref, err)
+	}
+	if b := backups(t, ref); bs.RebuildEpoch < epoch || bs.RebuildPages != 0 || bs.RebuildKeyMarker != "" || b.Replication.ObjectsRecorded < least {
+		t.Errorf("project %s: its restore did not rebuild its record in epoch %d (rebuild epoch %d, %d pages left, %d rows, want at least %d)",
+			ref, epoch, bs.RebuildEpoch, bs.RebuildPages, b.Replication.ObjectsRecorded, least)
 	}
 }
 
@@ -722,9 +717,11 @@ func TestReach27_WipedNode(t *testing.T) {
 	}
 	pauseOff := wnPause(t)
 	releaseC2()
+	// An operation shows its last completed step: a create that waits at 12b
+	// is pending after 12a (it gave its attempt back at least once).
 	for deadline := time.Now().Add(5 * time.Minute); ; time.Sleep(time.Second) {
 		op := wnOp(t, c2Op)
-		if op.Step == "12b" && (op.State == "pending" || op.State == "running") {
+		if op.Step == "12a" && op.State == "pending" {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -812,7 +809,7 @@ func TestReach27_WipedNode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if op := wnOp(t, c2Op); op.Step != "12b" || op.State != "pending" && op.State != "running" {
+	if op := wnOp(t, c2Op); op.Step != "12a" || op.State != "pending" && op.State != "running" {
 		t.Fatalf("create %s is %s at %q before the wipe, not held at 12b", C2.Ref, op.State, op.Step)
 	}
 	for _, o := range wnVersions(t, cpR, "cp/archive/"+stanza+"/") {
@@ -1024,8 +1021,9 @@ func TestReach27_WipedNode(t *testing.T) {
 	if json.Unmarshal([]byte(cr.stdout), &cm) == nil && cm.Ref != "" {
 		t.Cleanup(func() { removeProject(t, cm.Ref) })
 	}
-	if cr.code != 1 || !strings.Contains(cr.stderr, partlyRefuse) {
-		t.Errorf("a create before offsite set: exit %d %s; want the partly-declared refusal", cr.code, brief(cr.stderr))
+	// The refusal is the API's answer: the CLI prints it on its standard output.
+	if cr.code != 1 || !strings.Contains(cr.stdout, partlyRefuse) {
+		t.Errorf("a create before offsite set: exit %d %s; want the partly-declared refusal", cr.code, brief(redact(cr.stdout)))
 	}
 	for deadline := time.Now().Add(130 * time.Second); time.Now().Before(deadline); time.Sleep(2 * time.Second) {
 		if n := wnEntries(t, paths.ProjectsDir()); !slices.Equal(n, []string{"cp"}) {
@@ -1090,12 +1088,16 @@ func TestReach27_WipedNode(t *testing.T) {
 	step = wnStep(t, "the store checked and the purge done", step)
 
 	// ── the projects back from the object store ──
-	wnWaitRebuilt(t, st, A.Ref, epoch+1, recordedA+5000) // more than one page of listed versions holds
-	step = wnStep(t, "A's record rebuilt over two pages", step)
+	// Nothing rebuilds the record of a project that is not on the node before
+	// its restore: the restore's own replication step does, before any fetch
+	// is planned. Until then the project's listing is the recovered record.
+	// The restore follows offsite set at once: a submitted operation is judged
+	// by the declaration that is on disk when it is asked for.
 	rr := wnRestore(t, A.Ref, 45*time.Minute, "--to", target, "--from", "offsite")
 	if rr.From != "offsite" {
 		t.Errorf("A's restore came from %q", rr.From)
 	}
+	wnRebuilt(t, st, A.Ref, epoch+1, recordedA+5000) // more than one page of listed versions holds
 	step = wnStep(t, "A restored from the object store to a time", step)
 	if got := mustSQL(t, A, "postgres", "select count(*) from public.reach_recovery where tag in ('before-"+tag+"')"); got != "1" {
 		t.Errorf("A after the restore: the marker before the target is missing")
@@ -1108,17 +1110,17 @@ func TestReach27_WipedNode(t *testing.T) {
 	}
 	waitServed(t, A)
 
-	wnWaitRebuilt(t, st, C1.Ref, epoch+1, 1)
 	if rr := wnRestore(t, C1.Ref, 45*time.Minute, "--to", "latest", "--from", "offsite"); rr.From != "offsite" {
 		t.Errorf("C1's restore came from %q", rr.From)
 	}
+	wnRebuilt(t, st, C1.Ref, epoch+1, 1)
 	if got := mustSQL(t, C1, "postgres", "select count(*) from public.reach_recovery where tag = 'c1'"); got != "1" {
 		t.Errorf("the project whose create finished lost its row in the restore")
 	}
 	step = wnStep(t, "the finished create restored", step)
 
-	wnWaitRebuilt(t, st, B.Ref, epoch+1, 1)
 	wnRestore(t, B.Ref, 45*time.Minute, "--to", "latest", "--from", "offsite")
+	wnRebuilt(t, st, B.Ref, epoch+1, 1)
 	waitServed(t, B)
 	wnStep(t, "B restored", step)
 	wnStep(t, "the whole drill", start)

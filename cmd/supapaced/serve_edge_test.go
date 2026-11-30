@@ -130,7 +130,7 @@ func TestDrift_RefillFailureIsRetried(t *testing.T) {
 	w.d.st = fs
 	fs.listFail.Store(1)
 	w.nftCheckErr = func(n int) error {
-		if n <= 2 {
+		if n <= 3 { // the first tick's check and the two of its ensure
 			return nft.ErrAbsent
 		}
 		return nil

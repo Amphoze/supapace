@@ -12,7 +12,10 @@
 # networks $NODE-net and $NODE-net2 (no route out, no address of this machine on
 # them, labelled as test objects),
 # the stand-in $NODE-s3 on both at fixed addresses — one endpoint name with two
-# addresses — and the node joined to both. Its data is on a tmpfs.
+# addresses — and the node joined to both. Its data is on a tmpfs of 2 GiB: every
+# project a suite run creates at the second layout uploads a full backup, nothing
+# is ever deleted there (versions, object lock), and a full run fills 512 MiB in
+# about an hour, after which every upload fails.
 # TLS comes from a harness CA made in a throw-away container of the node image;
 # the certificate is for the endpoint name only. Then, with the admin keys, the
 # buckets sp-projects and sp-cp: created with the object-lock header,
@@ -75,7 +78,7 @@ for net in "$NODE-net $S3_NET1" "$NODE-net2 $S3_NET2"; do
 	docker network create $L $N --subnet ${net#* } ${net%% *} >/dev/null ||
 		die "cannot create ${net%% *} on ${net#* }: the lab slot S3_SLOT=$S3_SLOT is in use by another network; pass another S3_SLOT=<n> (0..255) or SP_OFFSITE=0 (make node-down NODE=$NODE first)"
 done
-docker create $L --name "$NODE-s3" --network "$NODE-net" --ip "$S3_ADDR1" --memory 1g --tmpfs /data:size=512m \
+docker create $L --name "$NODE-s3" --network "$NODE-net" --ip "$S3_ADDR1" --memory 3g --tmpfs /data:size=2g \
 	--entrypoint weed "$S3_IMAGE" mini -dir=/data -ip=127.0.0.1 -ip.bind=0.0.0.0 -s3.port.https="$S3_PORT" \
 	-s3.cert.file=/tls/cert.pem -s3.key.file=/tls/key.pem -s3.config=/tls/s3.json >/dev/null
 docker cp "$tmp/tls/." "$NODE-s3:/tls"

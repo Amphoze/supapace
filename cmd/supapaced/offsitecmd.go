@@ -132,6 +132,11 @@ func setDeclaration(d offsite.Declaration, pathStyle bool, caFile string, keyFil
 		return err
 	}
 	defer clear(k[:])
+	// A declaration written anew was not checked: the record of the last
+	// check goes first, so that it never stands for a store it was not made for.
+	if err := os.Remove(paths.OffsiteCheck()); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("the record of the last off-site check: %w", err)
+	}
 	return offsite.Save(paths, k, d)
 }
 

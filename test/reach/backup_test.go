@@ -10,11 +10,14 @@ package reach
 // test says what makes it fail. Each test runs at layout 2 only (needBackups).
 
 import (
+	"bufio"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -60,6 +63,17 @@ func spoolHas(es []spoolEntry, name string) bool {
 	return slices.ContainsFunc(es, func(e spoolEntry) bool { return e.name == name && e.mode.IsRegular() })
 }
 
+// visitSpools leaves one file in each spool of p's cluster and removes both
+// in cleanup. A byte search of a cluster must read at least one file below
+// every mount, or it has not shown that it looked there; both spools are
+// empty most of the time. The name is outside every pattern a job takes.
+func visitSpools(t testing.TB, p Project) {
+	t.Helper()
+	const files = spoolInPG + "/.reach-visit " + rspoolInPG + "/.reach-visit"
+	t.Cleanup(func() { asUID(t, p, "rm -f "+files) })
+	mustUID(t, p, `for f in `+files+`; do echo visit > "$f" || exit 1; done`)
+}
+
 // jobName is the container name of ref's job of kind.
 func jobName(ref, kind string) string { return "job-" + ref + "-" + kind }
 
@@ -84,17 +98,36 @@ func waitJob(t testing.TB, ref, kind string, within time.Duration) string {
 
 // catchJob waits for ref's job of kind and pauses it, so that a short job can
 // be read while it runs; it is resumed in cleanup (or by the returned func).
+// The job's start is taken from Docker's event stream, not from a poll: a job
+// may last well under a second, and the pause must follow its start at once.
+// A job that ended before the pause arrived is passed over; the next is taken.
 func catchJob(t testing.TB, ref, kind string, within time.Duration) (name string, resume func()) {
 	t.Helper()
 	name = jobName(ref, kind)
-	for deadline := time.Now().Add(within); ; {
-		waitJob(t, ref, kind, time.Until(deadline))
+	ctx, cancel := context.WithTimeout(context.Background(), within)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "docker", "events", "--filter", "type=container", "--filter", "event=start",
+		"--filter", "container="+name, "--format", "{{.Actor.ID}}")
+	out, err := cmd.StdoutPipe()
+	if err == nil {
+		err = cmd.Start()
+	}
+	if err != nil {
+		t.Fatalf("docker events: %v", err)
+	}
+	defer func() {
+		cancel()
+		cmd.Wait()
+	}()
+	for sc := bufio.NewScanner(out); sc.Scan(); {
 		if r, err := run(cmdTimeout, nil, "docker", "pause", name); err == nil && r.code == 0 {
 			resume = func() { run(cmdTimeout, nil, "docker", "unpause", name) }
 			t.Cleanup(resume)
 			return name, resume
 		}
 	}
+	t.Fatalf("no %s job of %s started and could be paused within %v", kind, ref, within)
+	return "", nil
 }
 
 // envHolds says where the environment of container c holds one of n's forms:
@@ -128,7 +161,9 @@ func namesIn(t testing.TB, c string, names ...string) []string {
 	pid, _ := containerPid(t, c)
 	root := fmt.Sprintf("/proc/%d/root", pid)
 	var hits []string
-	err := filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+	// The root is a link: with the final slash the walk starts in the
+	// directory it names, not at the link, which it would not follow.
+	err := filepath.WalkDir(root+"/", func(p string, d os.DirEntry, err error) error {
 		rel := strings.TrimPrefix(p, root)
 		if err != nil {
 			if os.IsNotExist(err) {
@@ -282,13 +317,22 @@ func TestReach20_NoBackupSecret(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Every mount must hold a file for the search to visit: the two spools and
+	// the cluster's /tmp are usually empty.
+	visitSpools(t, A)
+	t.Cleanup(func() { asUID(t, A, "rm -f /tmp/.reach-visit") })
+	mustUID(t, A, "echo visit > /tmp/.reach-visit")
 	searchContainer(t, pgName(A), append([]needle{pass}, s3KeyNeedles(t)...), needle{"A's own pgsodium key", keyForms(own)})
 	tool := []string{"pgbackrest", "pgbackrest.conf", "pgbackrest.conf.d"}
 	if hits := namesIn(t, pgName(A), tool...); len(hits) != 0 {
 		t.Errorf("pg-A holds pgBackRest files: %v", hits)
 	}
 
-	switchWAL(t, A)
+	// A push of one segment lasts well under a second, too short to pause: a
+	// dozen segments keep the next push busy for several seconds.
+	for range 12 {
+		switchWAL(t, A)
+	}
 	job, resume := catchJob(t, A.Ref, "push", 3*time.Minute)
 	defer resume()
 	if envHolds(t, job, pass) == "" {
@@ -626,7 +670,11 @@ func TestReach23_WorkerConfinement(t *testing.T) {
 	t.Run("replication_job", func(t *testing.T) {
 		needStandin(t)
 		pass := needle{"A's stanza passphrase", keyForms(platformSecret(t, A, "backup.cipher_pass"))}
-		switchWAL(t, A)
+		// A copy with one new file ends before it can be paused: a dozen
+		// segments give the copy after the next push several seconds of work.
+		for range 12 {
+			switchWAL(t, A)
+		}
 		job, resume := catchJob(t, A.Ref, "replicate", 4*time.Minute)
 		defer resume()
 		for _, n := range append([]needle{pass}, s3KeyNeedles(t)...) {
@@ -749,6 +797,16 @@ func tenantTrees(t *testing.T, bCanary string, bNeedle needle) {
 		if _, err := os.Lstat(filepath.Join(rs, "reach-through")); err == nil {
 			t.Error("something was written through the link at a temporary name in out/")
 		}
+		// Control: the serve job did run in this spool. The restore's recover
+		// job kept its result, and it answered the recovering server with
+		// files from the fresh req/ and out/; nothing was refused there, since
+		// the only crafted request lay behind the link.
+		out, err := cpPsql(fmt.Sprintf(`select coalesce(result->'serve'->>'served', 'none') || ' ' || coalesce(result->'serve'->>'refused', 'none')
+			from backup_job where op_id = %d and kind = 'recover' and state = 'done' order by id desc limit 1`, op.ID))
+		var served, refused int
+		if n, _ := fmt.Sscanf(out, "%d %d", &served, &refused); err != nil || n != 2 || served < 1 || refused != 0 {
+			t.Errorf("the restore's recover job says of its serve job %q (%v), want at least one file served and none refused", out, err)
+		}
 	})
 
 	// Fails if a link to B's tree gets anything of B into a backup made without
@@ -815,6 +873,7 @@ func hostileServer(t *testing.T) {
 	pass := needle{"S's stanza passphrase", keyForms(platformSecret(t, S, "backup.cipher_pass"))}
 	marker := needle{"S's marker", [][]byte{[]byte("reach-marker-" + randHex(8))}}
 	mustUID(t, S, `printf %s "$1" > /var/lib/postgresql/data/reach-marker`, string(marker.b[0]))
+	placeProbe(t, filepath.Join(paths.RenderDir(S.Ref), "tools")) // the fake server is the probe, run from the tools mount
 	mustUID(t, S, `cd /var/run/postgresql && mv .s.PGSQL.5432 .reach-real`)
 	fakeInContainer(t, pgName(S), fmt.Sprintf("%d:%d", S.UID, S.UID), "--socket", sockInPG, "--log", "/tmp/fake-stall.log", "--mode", "stall")
 	since := time.Now()
@@ -877,11 +936,15 @@ func hostileServer(t *testing.T) {
 			t.Errorf("the backup job holds %s in %s", n.name, where)
 		}
 	}
-	ents, _ := os.ReadDir(paths.JobsDir())
-	for _, e := range ents {
-		if strings.HasSuffix(e.Name(), ".env") {
-			t.Errorf("an environment file is on disk while its job runs: %s", e.Name())
-		}
+	// The running job's own environment file is gone. Its name is that of the
+	// job's directory, which is still there; another subject's job that is
+	// being launched at this moment keeps its file until its container runs.
+	base := filepath.Join(paths.JobsDir(), filepath.Base(ms["/job"].Source))
+	if fi, err := os.Lstat(base); err != nil || !fi.IsDir() || filepath.Dir(ms["/job"].Source) != paths.JobsDir() {
+		t.Errorf("control: the job's directory %q is not in the jobs directory (%v)", ms["/job"].Source, err)
+	}
+	if _, err := os.Lstat(base + ".env"); err == nil {
+		t.Errorf("the job's environment file is on disk while the job runs: %s", filepath.Base(base)+".env")
 	}
 	// Host paths, traversed from the root; and the trees S's uid reaches
 	// through its containers' mounts (P itself is root's 0700, so a walk
@@ -979,7 +1042,8 @@ func TestReach26_BackupRole(t *testing.T) {
 	}{{S.UID + 1, "/var/run/postgresql"}, {S.UID, "127.0.0.1"}} {
 		// The refusal must be the server's authentication, not a client fault.
 		if r := login(c.uid, c.host, "select 1"); r.code == 0 || !strings.Contains(r.stderr, "authentication failed") &&
-			!strings.Contains(r.stderr, "no pg_hba.conf entry") && !strings.Contains(r.stderr, "no password supplied") {
+			!strings.Contains(r.stderr, "no pg_hba.conf entry") && !strings.Contains(r.stderr, "pg_hba.conf rejects connection") &&
+			!strings.Contains(r.stderr, "no password supplied") {
 			t.Errorf("the backup role from uid %d over %s: exit %d %s", c.uid, c.host, r.code, brief(r.stderr))
 		}
 	}

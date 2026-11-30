@@ -233,6 +233,7 @@ type ReplResult struct {
 	Stopped           string        `json:"stopped"`
 	Uploaded          []Row         `json:"uploaded"`
 	Adopted           []Row         `json:"adopted"`
+	Reidentified      []Row         `json:"reidentified"` // recorded files found under another inode or change time, hashed again
 	Info              []InfoVersion `json:"info"`
 	SetsComplete      []string      `json:"sets_complete"`
 	Bytes             int64         `json:"bytes"`
@@ -295,7 +296,7 @@ func (r *ReplResult) UnmarshalJSON(b []byte) error {
 		return err
 	}
 	// Every row may become a line of the index file: refuse one that cannot.
-	for _, rows := range [][]Row{r.Uploaded, r.Adopted, r.Rows} {
+	for _, rows := range [][]Row{r.Uploaded, r.Adopted, r.Reidentified, r.Rows} {
 		for _, row := range rows {
 			if !rowFits(row.Key, row.VersionID, row.SHA256, row.Size, row.Ino, row.CtimeNS) {
 				return fmt.Errorf("row %.64q does not fit the index", row.Key)

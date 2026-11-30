@@ -861,6 +861,9 @@ func onlyProjectFiles(t *testing.T, A, B Project) {
 	}
 	docker(t, "exec", "--user", user, pgA, "sh", "-c", "echo visit > /tmp/.reach-visit")
 	t.Cleanup(func() { run(cmdTimeout, nil, "docker", "exec", "--user", user, pgA, "rm", "-f", "/tmp/.reach-visit") })
+	if nodeLayout(t) == 2 { // and the two spools, which a push or a restore leaves empty
+		visitSpools(t, A)
+	}
 
 	fileNeedle := func(name, path string) needle {
 		b, err := os.ReadFile(path)

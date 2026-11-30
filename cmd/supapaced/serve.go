@@ -9,18 +9,23 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/Amphoze/supapace/internal/adminapi"
 	"github.com/Amphoze/supapace/internal/agent"
+	"github.com/Amphoze/supapace/internal/backup"
+	"github.com/Amphoze/supapace/internal/bklimit"
 	"github.com/Amphoze/supapace/internal/dockerx"
 	"github.com/Amphoze/supapace/internal/nft"
 	"github.com/Amphoze/supapace/internal/nodecfg"
+	"github.com/Amphoze/supapace/internal/offsite"
 	"github.com/Amphoze/supapace/internal/pgsock"
 	"github.com/Amphoze/supapace/internal/routes"
 	"github.com/Amphoze/supapace/internal/saga"
@@ -47,6 +52,14 @@ type nodeAgent interface {
 	CheckHost(context.Context, agent.Spec) []nodecfg.CheckResult
 	RouteFor(agent.Spec, string) routes.Project
 	SetRoute(context.Context, string, *routes.Project) (int64, error)
+
+	EnsureBackupNetwork(context.Context) error
+	ArchiveFailing(context.Context, agent.Spec) (bool, error)
+	Timeline(context.Context, agent.Spec) (int, error)
+	Rekey(context.Context, agent.Spec) (timeline int, err error)
+	DiskUsage(context.Context, agent.Spec) (int64, error)
+	QuotaUse(context.Context, int) (agent.QuotaUse, error)
+	RepoSpace(context.Context) (sizeMB, freeMB int64, err error)
 }
 
 // refStore is what boot reads from the control-plane store.
@@ -55,6 +68,17 @@ type refStore interface {
 	GetProject(context.Context, string) (store.Project, error)
 	ListOperations(context.Context, string) ([]store.Operation, error)
 	TryLockRefChecked(context.Context, string) (unlock func(), held func(context.Context) error, ok bool, err error)
+
+	EnsureBackupState(context.Context, string) error
+	GetBackupState(context.Context, string) (store.BackupState, error)
+	ListSets(context.Context, string) ([]store.BackupSet, error)
+	LastJob(ctx context.Context, subject, kind string) (store.Job, bool, error)
+	SubmitJob(context.Context, store.NewJob) (int64, error)
+	LagCounts(ctx context.Context, push, repl time.Duration) (overPush, overRepl int, err error)
+	RepoQuotaTotals(context.Context) (sumMB int64, maxMB int, err error)
+	Notice(ctx context.Context, subject, code, text string) error
+	Timelines(ctx context.Context, subject string) ([]store.Timeline, error)
+	ArchiveFailing(context.Context) (bool, error)
 }
 
 // runner is what serve needs from *saga.Runner.
@@ -64,24 +88,44 @@ type runner interface {
 	SpecFor(context.Context, string) (agent.Spec, error)
 	Submit(ctx context.Context, kind, ref string, params json.RawMessage) (int64, error)
 	Abort(ctx context.Context, ref string) (int64, error)
+	SetJobs(saga.Jobs)
+	SetRecoverer(saga.Recoverer)
 }
 
-// backend is the store and what is built on it.
+// jobRunner is what serve needs from *backup.Runner, which is also the
+// operation worker's saga.Jobs.
+type jobRunner interface {
+	saga.Jobs
+	Start(context.Context) error
+	Run(context.Context)
+	SetOffsite(offsite.Declaration, offsite.State, []netip.AddrPort)
+}
+
+// backend is the store and what is built on it. bk and res are nil only in
+// tests that run no backup job.
 type backend struct {
-	st    refStore
-	rn    runner
-	api   func(adminapi.Ops) http.Handler
-	close func()
+	st  refStore
+	rn  runner
+	bk  jobRunner
+	res *resolver
+	// escrow builds the "rest" part of the escrow set from the node's
+	// current state (nodeEscrow); nil only in tests that build none.
+	escrow func(context.Context) ([]byte, error)
+	api    func(adminapi.Ops) http.Handler
+	close  func()
 }
 
 // daemon is one run of `supapaced serve`. Its function values and timings
 // are the tests' seams.
 type daemon struct {
-	p  nodecfg.Paths
-	ag nodeAgent
+	p   nodecfg.Paths
+	cfg nodecfg.Config
+	ag  nodeAgent
 
-	nftRender   func() ([]byte, error)
-	nftLoad     func(context.Context) error
+	// nftEnsure renders the ruleset from the saved address set, writes the
+	// file when it differs, loads when it wrote or the check fails, and
+	// checks again (nft.EnsureRules with load).
+	nftEnsure   func(context.Context) (changed bool, err error)
 	nftCheck    func(context.Context) error
 	bridgeNF    func() error
 	listTenants func(context.Context) ([]string, error) // names of the running tenant containers
@@ -96,27 +140,40 @@ type daemon struct {
 	checkEvery time.Duration // advisory check: interval while not ready
 	verifyMax  time.Duration // `project check`
 	driftEvery time.Duration
-	grace      time.Duration    // for in-flight admin requests at shutdown
-	holdMax    time.Duration    // a drift hold older than this is ignored
-	ticks      <-chan time.Time // drift ticks; nil: a ticker of driftEvery
+	grace      time.Duration       // for in-flight admin requests at shutdown
+	holdMax    time.Duration       // a drift hold older than this is ignored
+	ticks      <-chan time.Time    // drift ticks; nil: a ticker of driftEvery
+	archEvery  time.Duration       // the backup round: the archive check and the lag ages
+	archCall   time.Duration       // one subject's archive check, from the dial to the answer
+	archTicks  <-chan time.Time    // backup rounds after the first; nil: a ticker of archEvery
+	takeUpMax  time.Duration       // how long a submission waits for the resolver's round on a declaration written since
+	handMu     sync.Mutex          // one hand-over of the declaration at a time
+	handed     offsite.Declaration // the declaration last handed to the job runner (under handMu)
+	handedAny  bool
 
 	be *backend // set by boot
 	st refStore
 	rn runner
 
-	mu        sync.Mutex
-	pending   map[string]bool // active projects not yet adopted since boot or the last containment failure
-	drained   map[string]bool // adopted projects whose route a failed repair drained
-	refillDue bool            // the set must be filled again; until then every project counts as pending
-	gen       uint64          // refills and due marks, so an adoption never undoes a later refill
-	wake      chan struct{}   // one slot: the drift timer cleared the flag
-	strikes   int             // consecutive unverifiable firewall checks (drift goroutine only)
-	bg        sync.WaitGroup  // advisory checks
+	mu          sync.Mutex
+	pending     map[string]bool // active projects not yet adopted since boot or the last containment failure
+	drained     map[string]bool // adopted projects whose route a failed repair drained
+	refillDue   bool            // the set must be filled again; until then every project counts as pending
+	gen         uint64          // refills and due marks, so an adoption never undoes a later refill
+	wake        chan struct{}   // one slot: the drift timer cleared the flag
+	strikes     int             // consecutive unverifiable firewall checks (drift goroutine only)
+	noBackupNet atomic.Bool     // the backup network could not be ensured yet
+	// Since when this daemon has seen each subject never pushed, never
+	// replicated, and with its archive command failing (under mu).
+	neverPush, neverRepl, archFail map[string]time.Time
+	// Adopted layout-2 projects whose cluster's timeline is still to be
+	// compared with the record's (under mu).
+	tlDue map[string]bool
+	bg    sync.WaitGroup // advisory checks
 }
 
 func newDaemon(p nodecfg.Paths, ag nodeAgent) *daemon {
 	return &daemon{p: p, ag: ag,
-		nftLoad:     func(ctx context.Context) error { return nft.Load(ctx, p) },
 		nftCheck:    func(ctx context.Context) error { return nft.Check(ctx, p) },
 		bridgeNF:    nft.EnsureBridgeNF,
 		listTenants: runningTenants,
@@ -125,7 +182,10 @@ func newDaemon(p nodecfg.Paths, ag nodeAgent) *daemon {
 		slots:       4, budget: 180 * time.Second, retryEvery: 60 * time.Second,
 		healthWait: 90 * time.Second, checkEvery: 2 * time.Second, verifyMax: 75 * time.Second,
 		driftEvery: 10 * time.Second, holdMax: agent.DriftHoldMax, grace: 10 * time.Second,
-		pending: map[string]bool{}, drained: map[string]bool{}, wake: make(chan struct{}, 1)}
+		archEvery: bklimit.PushInterval, archCall: 5 * time.Second, takeUpMax: 20 * time.Second,
+		pending: map[string]bool{}, drained: map[string]bool{}, wake: make(chan struct{}, 1),
+		neverPush: map[string]time.Time{}, neverRepl: map[string]time.Time{}, archFail: map[string]time.Time{},
+		tlDue: map[string]bool{}}
 }
 
 // serveCmd runs the daemon until SIGTERM or SIGINT. Exit 0 after a signal,
@@ -153,15 +213,20 @@ func serveCmd(args []string) int {
 	}
 	ag := agent.New(cfg, paths)
 	d := newDaemon(paths, ag)
-	d.nftRender = func() ([]byte, error) { return nft.RenderSaved(cfg, paths) }
+	d.cfg = cfg
+	d.nftEnsure = func(ctx context.Context) (bool, error) { return nft.EnsureRules(ctx, paths, cfg, true) }
 	d.connect = func(ctx context.Context) (*backend, error) {
 		st, err := openStore(ctx, paths, cfg)
 		if err != nil {
 			return nil, err
 		}
-		rn := saga.New(st, ag, kek, cfg, paths)
-		return &backend{st: st, rn: rn, close: st.Close,
-			api: func(o adminapi.Ops) http.Handler { return adminapi.New(st, kek, o, cfg.Domain, paths) }}, nil
+		// The control plane's stanza passphrase: made by init, and here on a
+		// node initialised before it existed. A file that does not open is
+		// kept as it is; the control plane's jobs then fail and say so.
+		if _, err := offsite.EnsureControlPlanePass(paths, kek); err != nil {
+			slog.Error("serve: the control plane's stanza passphrase", "err", clean(err))
+		}
+		return wire(d, st, ag, kek, cfg, paths), nil
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
@@ -171,6 +236,45 @@ func serveCmd(args []string) int {
 	}()
 	return d.serve(ctx)
 }
+
+// fullAgent is the node agent as the daemon, the operation worker and the
+// job runner use it; *agent.Agent satisfies it.
+type fullAgent interface {
+	nodeAgent
+	saga.Agent
+	backup.Agent
+}
+
+// wire builds, on an open store, the operation worker, the job runner whose
+// Projects are the worker's specs and this daemon's pending set, and the
+// endpoint resolver.
+func wire(d *daemon, st *store.Store, ag fullAgent, kek secrets.KEK, cfg nodecfg.Config, p nodecfg.Paths) *backend {
+	rn := saga.New(st, ag, kek, cfg, p)
+	return &backend{st: st, rn: rn, bk: backup.New(st, ag, projects{d, rn}, kek, cfg, p), res: newResolver(cfg, p, kek), close: st.Close,
+		// The set as `escrow show` and `escrow ack` build it, read from the
+		// daemon's own store; only its "rest" part is kept.
+		escrow: func(ctx context.Context) ([]byte, error) {
+			all, key, rest, err := nodeEscrow(ctx, p, cfg, kek, st, time.Now())
+			clear(all)
+			clear(key)
+			return rest, err
+		},
+		api: func(o adminapi.Ops) http.Handler { return adminapi.New(st, kek, o, cfg.Domain, p) }}
+}
+
+// projects is the job runner's view of the projects (backup.Projects).
+type projects struct {
+	d  *daemon
+	rn runner
+}
+
+func (p projects) SpecFor(ctx context.Context, ref string) (agent.Spec, error) {
+	return p.rn.SpecFor(ctx, ref)
+}
+
+// Adopted: not in the pending set. After a recovery every listed project is
+// pending until its restore has put it on this node.
+func (p projects) Adopted(ref string) bool { return !p.d.isPending(ref) }
 
 // openStore opens, migrates and registers the node in the control-plane
 // database, retrying while the server that EnsureControlPlaneDB started
@@ -223,6 +327,22 @@ func (d *daemon) serve(ctx context.Context) int {
 	}
 	defer d.close()
 
+	if d.be.bk != nil {
+		// The saved address set, when it can be read, before any job; then
+		// every job container, recovery cluster and job file of the last run
+		// is removed and its running jobs ended, before the worker resumes an
+		// operation and before a lane picks a job.
+		d.handOffsite()
+		if err := d.be.bk.Start(ctx); err != nil {
+			slog.Error("serve: backup jobs of the last run", "err", clean(err))
+			return 1
+		}
+		d.rn.SetJobs(d.be.bk)
+		d.rn.SetRecoverer(d.ag)
+		if err := d.queueControlPlane(ctx); err != nil {
+			slog.Error("serve: the control plane's stanza; tried again by the backup round", "err", clean(err))
+		}
+	}
 	if err := d.ag.EnsureGateway(ctx); err != nil {
 		slog.Error("gateway", "err", clean(err))
 	}
@@ -251,10 +371,18 @@ func (d *daemon) serve(ctx context.Context) int {
 	run(func() { d.driftLoop(wctx) })
 	run(func() { d.rn.Run(wctx) })
 	run(func() { d.ensureLoop(wctx) })
+	if d.be.bk != nil {
+		if r := d.be.res; r != nil {
+			r.onChange = func([]netip.AddrPort) { d.handOffsite() }
+			run(func() { r.run(wctx) })
+		}
+		run(func() { d.be.bk.Run(wctx) })
+		run(func() { d.backupLoop(wctx) })
+	}
 	slog.Info("serving", "socket", d.p.AdminSock(), "nft_ok", nftOK, "containment_failed", d.ag.ContainmentFailed())
 
 	<-ctx.Done()
-	slog.Info("stopping: tenant containers are left running")
+	slog.Info("stopping: tenant containers are left running; a running backup job is stopped and ended at the next start")
 	sctx, scancel := context.WithTimeout(context.Background(), d.grace)
 	if err := srv.Shutdown(sctx); err != nil {
 		srv.Close() // handlers still running past the grace: cut them

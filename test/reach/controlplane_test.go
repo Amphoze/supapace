@@ -383,18 +383,35 @@ func TestControlPlane_StopsAtItsDiskQuotaAndComesBackAfterARaise(t *testing.T) {
 	var doc struct {
 		OK     bool `json:"ok"`
 		Checks []struct {
-			Name string `json:"name"`
-			OK   bool   `json:"ok"`
+			Name   string `json:"name"`
+			OK     bool   `json:"ok"`
+			Detail string `json:"detail"`
 		} `json:"checks"`
 	}
 	decode(t, "node check", nc, &doc)
+	// The daemon reports it: the control-plane-quota row never fails the check
+	// and marks the lowered data quota. Its figure is the use at this moment:
+	// a minute after the refused writes the spool has been pushed and WAL
+	// recycled, so it reads between the use before the test (two thirds of
+	// this quota: marked "over half") and the quota itself ("FULL").
+	reported := false
 	for _, c := range doc.Checks {
 		if c.Name == "control-plane-quota" {
-			t.Errorf("a control-plane-quota row exists now: assert what it reports here")
+			reported = true
+			var used, quota, pct int
+			n, _ := fmt.Sscanf(c.Detail, "data %d of %d MiB (%d%%)", &used, &quota, &pct)
+			t.Logf("node check while at the quota: control-plane-quota ok=%v: %s", c.OK, c.Detail)
+			data := strings.SplitN(c.Detail, ", repository", 2)[0]
+			if !c.OK || n != 3 || quota != limit || pct < 50 || !strings.Contains(data, "over half") && !strings.Contains(data, "FULL") {
+				t.Errorf("the control-plane-quota row at a quota of %d MiB: ok=%v %q; want it ok, with the data quota marked", limit, c.OK, c.Detail)
+			}
 		}
 		if c.Name == "control-plane-db" {
 			t.Logf("node check while at the quota: ok=%v, control-plane-db ok=%v", doc.OK, c.OK)
 		}
+	}
+	if !reported {
+		t.Error("node check has no control-plane-quota row")
 	}
 
 	// The raise: the original node file again; every committed row is there.

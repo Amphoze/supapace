@@ -138,6 +138,7 @@ func (r *Runner) execute(ctx context.Context, j store.Job) outcome {
 	if err != nil {
 		return failed("internal", err.Error())
 	}
+	s = stanzaAdmits(s, j.Kind)
 	if j.Kind == "recover" {
 		return r.recoverJob(ctx, j, s)
 	}

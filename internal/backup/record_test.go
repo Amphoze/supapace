@@ -179,6 +179,61 @@ func TestRecord_StanzaMarksTimelineOne(t *testing.T) {
 	}
 }
 
+// The cluster archives its first segments before its stanza exists, and the
+// job that makes the stanza pushes them. That job admits the first timeline,
+// whose row is written only when the job is recorded: without it the push
+// sets every one of those segments aside and a fresh project starts with gaps.
+// Control: every other kind admits exactly the rows, none before the stanza.
+func TestRecord_StanzaCreateAdmitsTheFirstTimelineForItsOwnPush(t *testing.T) {
+	e := newEnv(t)
+	ref := e.project("active")
+	fresh := func() {
+		t.Helper()
+		_, err := e.db.Exec(context.Background(), `delete from backup_timeline where subject = $1`, ref)
+		must(t, err)
+		_, err = e.db.Exec(context.Background(), `update backup_state set stanza_created = false where subject = $1`, ref)
+		must(t, err)
+	}
+	fresh()
+	var admitted []uint32
+	e.ag.setScript("stanza-create", func(_ context.Context, s agent.JobSpec) (agent.JobResult, error) {
+		in, err := jobio.ParseInput(s.Input)
+		if err != nil {
+			return agent.JobResult{}, err
+		}
+		admitted = in.Timelines
+		p := okPush()
+		p.Pushed, p.Newest = 2, map[string]string{"00000001": "000000010000000000000002"}
+		return agent.JobResult{Result: line(jobio.CheckJobResult{OK: true, Push: &p})}, nil
+	})
+	_, id := e.parked(ref, "stanza-create", "")
+	e.turn("backup")
+	if len(admitted) != 1 || admitted[0] != 1 {
+		t.Fatalf("the stanza's job admitted %v, want timeline 1", admitted)
+	}
+	tls, err := e.st.Timelines(context.Background(), ref)
+	must(t, err)
+	if j := e.job(id); j.State != "done" || !e.state(ref).StanzaCreated || len(tls) != 1 || tls[0].TLI != 1 || e.state(ref).NewestSegment != "000000010000000000000002" {
+		t.Fatalf("job %+v, timelines %+v, newest %q: the push of the first timeline must be recorded", j, tls, e.state(ref).NewestSegment)
+	}
+	if n := e.count(`select count(*) from backup_notice where subject = $1 and code = 'quarantine'`, ref); n != 0 {
+		t.Fatalf("%d quarantine notices", n)
+	}
+	// Control: with no row, no other kind admits a timeline, and a push
+	// result that names one is refused.
+	fresh()
+	for _, kind := range []string{"push", "backup", "check"} {
+		in, err := jobio.ParseInput(e.spec(ref, kind).Input)
+		must(t, err)
+		if in.Timelines == nil || len(in.Timelines) != 0 {
+			t.Fatalf("%s before the stanza admits %v, want none", kind, in.Timelines)
+		}
+	}
+	if got := e.push(ref, agent.JobResult{Result: okLine("push")}); got.Code != "crashed" {
+		t.Fatalf("a push naming a timeline that is not admitted: %+v", got)
+	}
+}
+
 func TestRecord_StoresTheReEncodedValueNeverTheRawLine(t *testing.T) {
 	e := newEnv(t)
 	ref := e.project("active")
@@ -304,5 +359,16 @@ func TestRecord_ReplicationFailureCodesAreItsProgramsOnly(t *testing.T) {
 				t.Errorf("%s claiming %q was recorded %+v", kind, code, got)
 			}
 		}
+	}
+}
+
+// The control plane admits every timeline — no list at all — and its stanza's
+// job is given none either; only a project without a row is given the first.
+func TestStanzaAdmits_TheControlPlaneKeepsEveryTimeline(t *testing.T) {
+	if s := stanzaAdmits(subject{}, "stanza-create"); s.admitted != nil {
+		t.Fatalf("the control plane's stanza job admits %v, want every timeline (no list)", s.admitted)
+	}
+	if s := stanzaAdmits(subject{admitted: []uint32{}}, "stanza-create"); len(s.admitted) != 1 || s.admitted[0] != 1 {
+		t.Fatalf("a project's stanza job admits %v, want timeline 1", s.admitted)
 	}
 }

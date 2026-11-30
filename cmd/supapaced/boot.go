@@ -1,13 +1,13 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -17,8 +17,8 @@ import (
 	"time"
 
 	"github.com/Amphoze/supapace/internal/agent"
-	"github.com/Amphoze/supapace/internal/nodefs"
 	"github.com/Amphoze/supapace/internal/pgsock"
+	"github.com/Amphoze/supapace/internal/store"
 )
 
 // boot runs the start-up steps that precede the admin socket. A daemon
@@ -85,6 +85,11 @@ func (d *daemon) boot(ctx context.Context) (nftOK, ok bool) {
 	}
 	if err := d.ag.EnsureControlPlaneDB(ctx); err != nil {
 		slog.Error("serve: control-plane database", "err", clean(err))
+		// A recovery that was stopped left its mark, and may have left its
+		// containers: this start removes neither.
+		if _, merr := os.Lstat(d.p.CPRestoring()); merr == nil {
+			slog.Error("serve: a control-plane restore is marked on this node: run supapaced recover again; it removes what a stopped run left, and the daemon starts once it has finished")
+		}
 		return nftOK, false
 	}
 	be, err := d.connect(ctx)
@@ -93,6 +98,14 @@ func (d *daemon) boot(ctx context.Context) (nftOK, ok bool) {
 		return nftOK, false
 	}
 	d.be, d.st, d.rn = be, be.st, be.rn
+	// The store has migrated on the moved database: the tree an older build
+	// left behind at the old place is not needed any more.
+	if err := os.RemoveAll(filepath.Join(d.p.CPDir(), "data.moved")); err != nil {
+		slog.Error("boot: removing the control-plane database's old tree", "err", clean(err))
+	}
+	// The network of the jobs that reach the object store. Without it the
+	// launcher refuses those jobs; the round tries again.
+	d.ensureBackupNetwork(ctx)
 
 	// 4. Every route draining before any tenant container is touched.
 	if _, err := d.ag.DrainAllRoutes(ctx); err != nil {
@@ -114,35 +127,29 @@ func (d *daemon) boot(ctx context.Context) (nftOK, ok bool) {
 	return nftOK, true
 }
 
-// ensureRules renders the ruleset; when the installed file differs (a newer
-// binary) it is rewritten and loaded. Then bridge-nf off and the check; on
-// failure one load and the check again.
+// ensureRules switches bridge-nf off, then has the ruleset rendered from the
+// saved address set under the ruleset lock: a file that differs (a newer
+// binary, a set left ahead by a stopped install) is rewritten and loaded; a
+// failing check loads once and checks again. Its error is the last check's.
 func (d *daemon) ensureRules(ctx context.Context) error {
-	want, err := d.nftRender()
-	if err != nil {
-		return err
-	}
-	if have, err := os.ReadFile(d.p.NftFile()); err != nil || !bytes.Equal(have, want) {
-		slog.Info("boot: rules file differs from this binary's ruleset; writing and loading it")
-		f := d.p.NftFile()
-		if err := nodefs.WriteFile(d.p, filepath.Dir(f), filepath.Base(f), want, 0o600, os.Geteuid(), os.Getegid()); err != nil {
-			return err
-		}
-		if err := d.nftLoad(ctx); err != nil {
-			return err
-		}
-	}
 	if err := d.bridgeNF(); err != nil {
 		slog.Warn("boot: bridge-nf switches", "err", clean(err))
 	}
-	if err := d.nftCheck(ctx); err != nil {
-		slog.Warn("boot: firewall check failed; loading the tables", "err", clean(err))
-		if err := d.nftLoad(ctx); err != nil {
-			return err
-		}
-		return d.nftCheck(ctx)
+	changed, err := d.nftEnsure(ctx)
+	if changed {
+		slog.Info("boot: rules file differed from this binary's ruleset for the saved address set; written and loaded")
 	}
-	return nil
+	return err
+}
+
+// ensureBackupNetwork ensures the backup network and remembers a failure for
+// the next round.
+func (d *daemon) ensureBackupNetwork(ctx context.Context) {
+	err := d.ag.EnsureBackupNetwork(ctx)
+	if err != nil && ctx.Err() == nil {
+		slog.Error("backup network; replication and fetch jobs are refused until it is there", "err", clean(err))
+	}
+	d.noBackupNet.Store(err != nil)
 }
 
 // bootRecord writes boot.json once per boot: only when it is absent (/run is
@@ -292,6 +299,9 @@ func (d *daemon) ensureActive(ctx context.Context) {
 		slog.Warn("repair: listing containers; only pending projects this round", "err", clean(lerr))
 	}
 	d.ensurePlatform(ctx, running)
+	if d.noBackupNet.Load() {
+		d.ensureBackupNetwork(ctx)
+	}
 	d.mu.Lock()
 	due := d.refillDue
 	d.mu.Unlock()
@@ -316,6 +326,15 @@ func (d *daemon) ensureActive(ctx context.Context) {
 		slog.Info(fmt.Sprintf("repair: drift hold present (age %ds); project repairs paused this round", int64(age/time.Second)))
 	} else if lerr == nil {
 		refs = append(refs, d.repairs(ctx, running)...)
+	}
+	// Adopted clusters whose timeline could not be compared yet: again, beside
+	// the round, as the advisory checks run.
+	for _, ref := range d.takeTimelinesDue() {
+		d.bg.Add(1)
+		go func() {
+			defer d.bg.Done()
+			d.timelineAgain(ctx, ref)
+		}()
 	}
 	slots := make(chan struct{}, d.slots)
 	var wg sync.WaitGroup
@@ -420,6 +439,10 @@ func (d *daemon) isDrained(ref string) bool {
 	return d.drained[ref]
 }
 
+// restartResumed are the last completed steps of a restart from which on its
+// project is active again: the resume and the steps of a first backup.
+var restartResumed = map[string]bool{"R5": true, "S2": true, "S3": true, "S4": true, "S5": true, "S6": true}
+
 // adoptOne is the host-side ensure of one project under its ref lock,
 // within its budget: the cluster and PostgREST adopted or started behind
 // the gate, with no cluster session, then its route active. The lock is
@@ -489,7 +512,16 @@ func (d *daemon) adoptOne(ctx context.Context, ref string, repair bool) {
 		return
 	}
 	for _, o := range opsOf {
-		if o.State == "pending" || o.State == "running" || o.State == "aborting" {
+		// A restart past its resume step uses the running cluster and writes
+		// no route, and nothing it has still to do rolls the cluster back:
+		// while it is parked on a job, or queued again after one, the project
+		// is ensured beside it, as it would be had the daemon not restarted.
+		// A step of it that runs holds the ref lock, which was taken above.
+		if o.Kind == "restart" && restartResumed[o.Step] && (o.State == "pending" || o.State == "waiting_job") {
+			continue
+		}
+		// The open states: an operation parked on a job owns its project too.
+		if o.State == "pending" || o.State == "running" || o.State == "waiting_job" || o.State == "aborting" {
 			slog.Info("adoption deferred: an open operation owns the project", "ref", ref, "op", o.ID, "kind", o.Kind)
 			return
 		}
@@ -541,11 +573,92 @@ func (d *daemon) adoptOne(ctx context.Context, ref string, repair bool) {
 	} else if !slices.Contains(down, clusterOf(ref)) {
 		return // the cluster ran on: nothing to check
 	}
+	compare := !repair && p.Config.Layout == 2
 	d.bg.Add(1)
 	go func() {
 		defer d.bg.Done()
 		d.advisory(ctx, s)
+		if compare {
+			d.timelineNotice(ctx, s)
+		}
 	}()
+}
+
+// timelineNotice compares the timeline an adopted layout-2 cluster is on with
+// the newest one its record holds as recorded. A record restored from an
+// older backup of the control plane can be behind the cluster: that is
+// noticed on the project (timeline-mismatch, naming both) and nothing else
+// follows — the project stays adopted and served; a refusal would drain its
+// route here. It is the cluster's word about itself, read in one bounded
+// session beside the round: no slot, no lock. A record or a cluster that
+// cannot be read leaves the project due, and the next round reads again.
+func (d *daemon) timelineNotice(ctx context.Context, s agent.Spec) {
+	settled := func() bool {
+		tls, err := d.st.Timelines(ctx, s.Ref)
+		if err != nil {
+			return false
+		}
+		recorded := 0
+		for _, t := range tls {
+			if t.State == "recorded" {
+				recorded = max(recorded, t.TLI)
+			}
+		}
+		if recorded == 0 {
+			return true // nothing recorded to compare with
+		}
+		on, err := d.ag.Timeline(ctx, s)
+		if err != nil {
+			return false
+		}
+		if on == recorded {
+			return true
+		}
+		slog.Warn("adopted on another timeline than the newest recorded one", "ref", s.Ref, "cluster", on, "recorded", recorded)
+		err = d.st.Notice(ctx, s.Ref, "timeline-mismatch", fmt.Sprintf("the cluster is on timeline %d; the newest recorded timeline is %d", on, recorded))
+		if err != nil {
+			slog.Error("raising the timeline-mismatch notice", "ref", s.Ref, "err", clean(err))
+		}
+		return err == nil
+	}()
+	d.mu.Lock()
+	if settled {
+		delete(d.tlDue, s.Ref)
+	} else {
+		d.tlDue[s.Ref] = true
+	}
+	d.mu.Unlock()
+}
+
+// takeTimelinesDue empties the set of projects whose timeline is still to be
+// compared and returns it; a comparison that fails again puts its project back.
+func (d *daemon) takeTimelinesDue() []string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	refs := slices.Sorted(maps.Keys(d.tlDue))
+	clear(d.tlDue)
+	return refs
+}
+
+// timelineAgain repeats the comparison for a project that is still active
+// and adopted; any other has left the set for good (an operation that
+// replaces its cluster records the timeline itself).
+func (d *daemon) timelineAgain(ctx context.Context, ref string) {
+	p, err := d.st.GetProject(ctx, ref)
+	if errors.Is(err, store.ErrNotFound) || err == nil && (p.State != "active" || d.isPending(ref)) {
+		return
+	}
+	var s agent.Spec
+	if err == nil {
+		s, err = d.rn.SpecFor(ctx, ref)
+	}
+	if err != nil { // the store did not answer: still due
+		d.mu.Lock()
+		d.tlDue[ref] = true
+		d.mu.Unlock()
+		return
+	}
+	d.timelineNotice(ctx, s)
 }
 
 // advisory is the in-cluster check after an adoption or a repair that

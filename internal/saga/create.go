@@ -628,18 +628,21 @@ func (x *job) stanzaCreate(ctx context.Context) error {
 	return err
 }
 
-// 12a: the control plane's WAL switched past the position step 2 recorded,
-// the segment that holds it recorded (cp_segment), and a push of it asked
-// for.
+// 12a: the control plane's WAL switched past its position now — past every
+// write of the create so far, not only those before step 2 —, the segment
+// that holds that position recorded (cp_segment), and a push of it asked for.
+// The position of step 2 would do only while nobody else switched the
+// segment in between: 12b would then be met by a segment that holds the
+// create's first writes alone.
 func (x *job) switchCP(ctx context.Context) error {
 	jobs, err := x.jobRunner()
 	if err != nil {
 		return err
 	}
 	if param(x.op.Params, "cp_segment") == "" {
-		lsn := param(x.op.Params, "cp_lsn")
-		if lsn == "" {
-			return final("internal", errors.New("step 2 recorded no WAL position"))
+		lsn, err := x.r.st.WALPosition(ctx)
+		if err != nil {
+			return err
 		}
 		seg, err := x.r.st.SwitchWAL(ctx, lsn)
 		if err != nil {

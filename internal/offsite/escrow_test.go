@@ -336,7 +336,7 @@ func TestKEKID_StableAndNotTheKey(t *testing.T) {
 	}
 }
 
-func TestEscrowRestHash_IgnoresCreatedAt_ChangesWithEveryOtherMember(t *testing.T) {
+func TestEscrowRestHash_IgnoresCreatedAtAndTheBuildVersion_ChangesWithEveryOtherMember(t *testing.T) {
 	k := testKEK(t)
 	d, cp := fullDecl(t), testCP(t)
 	rest := func(k [32]byte, d Declaration, cp EscrowControlPlane, w EscrowWorkerImage, v string, at time.Time) string {
@@ -360,6 +360,15 @@ func TestEscrowRestHash_IgnoresCreatedAt_ChangesWithEveryOtherMember(t *testing.
 	}
 	if later := rest(k, d, cp, testWorker, "v0.2.0", t0.Add(400*24*time.Hour)); later != base {
 		t.Fatal("prints a year apart hash differently")
+	}
+	// The build that printed the set is shown in it and not hashed: another
+	// build of the same node does not ask for a new acknowledgement.
+	_, _, shown, _ := BuildEscrow(k, d, cp, testWorker, "v0.2.1", t0)
+	if !bytes.Contains(shown, []byte(`"v0.2.1"`)) {
+		t.Fatal("control: the rest part does not show the build's version")
+	}
+	if rest(k, d, cp, testWorker, "v0.2.1", t0) != base {
+		t.Fatal("the same node printed by another build hashes differently")
 	}
 	// A different text of the same document (indentation, member order) hashes alike.
 	_, _, r, _ := BuildEscrow(k, d, cp, testWorker, "v0.2.0", t0)
@@ -398,7 +407,6 @@ func TestEscrowRestHash_IgnoresCreatedAt_ChangesWithEveryOtherMember(t *testing.
 	} {
 		changes[name] = func() string { w := testWorker; f(&w); return rest(k, d, cp, w, "v0.2.0", t0) }
 	}
-	changes["daemon version"] = func() string { return rest(k, d, cp, testWorker, "v0.2.1", t0) }
 	for name, f := range changes {
 		if f() == base {
 			t.Errorf("%s changed and the hash did not", name)

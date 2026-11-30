@@ -468,8 +468,9 @@ var removeDeadline = 15 * time.Minute
 
 // removeProject takes a project to a terminal state and reports success:
 // provisioning → abort; active → delete, then purge; deleted → purge;
-// restarting or deleting → wait for the project's open operation, or retry a
-// failed one once, and look again. Each CLI verb waits for its own operation.
+// restarting, deleting or restoring → wait for the project's open operation, or retry a
+// failed one once (a failed restore is not retried: the project is deleted), and look
+// again. Each CLI verb waits for its own operation.
 func removeProject(t testing.TB, ref string) bool {
 	t.Helper()
 	deadline := time.Now().Add(removeDeadline)
@@ -481,6 +482,7 @@ func removeProject(t testing.TB, ref string) bool {
 		return true
 	}
 	retried := map[int64]bool{}
+	var refused time.Time // the first refused delete of the project while active
 	for time.Now().Before(deadline) {
 		out, code := cliWithin(t, time.Until(deadline), "project", "show", ref)
 		if code != 0 {
@@ -496,10 +498,21 @@ func removeProject(t testing.TB, ref string) bool {
 		case "provisioning":
 			ok = verb("project", "abort", ref)
 		case "active":
-			ok = verb("project", "delete", ref)
+			// A project not yet adopted after a daemon start refuses its delete
+			// until the next adoption round: asked again for two minutes.
+			if _, code := cliWithin(t, time.Until(deadline), "project", "delete", ref); code != 0 {
+				if refused.IsZero() {
+					refused = time.Now()
+				}
+				if time.Since(refused) > 2*time.Minute {
+					t.Errorf("removing project %s: project delete: exit %d, for two minutes", ref, code)
+					return false
+				}
+				time.Sleep(5 * time.Second)
+			}
 		case "deleted":
 			ok = verb("project", "purge", ref)
-		case "restarting", "deleting":
+		case "restarting", "deleting", "restoring":
 			out, code := cliWithin(t, time.Until(deadline), "op", "list", ref)
 			var ops opsJSON
 			if code != 0 || json.Unmarshal([]byte(out), &ops) != nil || len(ops.Operations) == 0 {
@@ -508,11 +521,16 @@ func removeProject(t testing.TB, ref string) bool {
 			}
 			op := ops.Operations[0] // newest first
 			switch op.State {
-			case "pending", "running", "aborting":
+			case "pending", "running", "aborting", "waiting_job":
 				if _, ok = pollOp(t, op.ID, deadline); !ok {
 					t.Errorf("removing project %s: operation %d still %s at the deadline", ref, op.ID, op.State)
 				}
 			case "failed":
+				if pj.State == "restoring" {
+					// A failed restore is not retried: the delete of a restoring project is accepted.
+					ok = verb("project", "delete", ref)
+					break
+				}
 				if retried[op.ID] {
 					t.Errorf("removing project %s: operation %d failed again after a retry: %s", ref, op.ID, op.LastError)
 					return false

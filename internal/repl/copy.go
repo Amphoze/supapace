@@ -57,8 +57,11 @@ var errStopped = errors.New("upload failed")
 // goes up only once that timeline's history is recorded or went up earlier in
 // this job. Data files are written once (a conditional create); a key that
 // exists is compared with the local file by HEAD, adopted when equal, never
-// overwritten. The job stops at the first failed upload, at its caps and at
-// the day's budget.
+// overwritten. A recorded file found with its recorded size under another
+// inode or change time is hashed again and offered in a list of its own,
+// for the record to compare with the hash it holds; one of another size is
+// noticed as rewritten. The job stops at the first failed upload, at its
+// caps and at the day's budget.
 func Copy(ctx context.Context, in jobio.Input, repo string, index io.Reader, st Store) (jobio.ReplResult, error) {
 	if in.Repl == nil || in.Repl.Mode != "copy" || !stanzaRE.MatchString(in.Stanza) || !strings.HasPrefix(in.Stanza, in.Subject+"-") ||
 		!subjectRE.MatchString(in.Subject) || !validPrefix(st.Prefix()) {
@@ -77,7 +80,8 @@ func Copy(ctx context.Context, in jobio.Input, repo string, index io.Reader, st 
 	c := &copier{ctx: ctx, in: in, st: st, ix: ix, root: root, buf: make([]byte, bklimit.PartSize),
 		maxFiles: min(max(in.Repl.MaxFiles, 0), bklimit.ReplMaxFiles), maxBytes: min(max(in.Repl.MaxBytes, 0), bklimit.ReplMaxBytes),
 		hist: map[string]bool{}, setTotal: map[string]int{}, setDone: map[string]int{}, notice: map[string]*jobio.Notice{}}
-	c.r = jobio.ReplResult{OK: true, Mode: "copy", Uploaded: []jobio.Row{}, Adopted: []jobio.Row{}, Info: []jobio.InfoVersion{},
+	c.r = jobio.ReplResult{OK: true, Mode: "copy", Uploaded: []jobio.Row{}, Adopted: []jobio.Row{}, Reidentified: []jobio.Row{},
+		Info:         []jobio.InfoVersion{},
 		SetsComplete: []string{}, Notices: []jobio.Notice{}}
 
 	// The info files first: every set they list was complete on disk when read.
@@ -148,6 +152,7 @@ type copier struct {
 	maxFiles            int
 	maxBytes            int64
 	spentBytes          int64 // uploaded and adopted: what the day's budget is charged
+	hashedBytes         int64 // read to hash recorded files again: charged to the job's caps only
 	resultBytes         int
 	hist                map[string]bool // history files recorded by this job
 	setTotal, setDone   map[string]int
@@ -229,11 +234,14 @@ func (c *copier) one(f file) error {
 		return c.stop("upload-failed", err)
 	}
 	if ok && h.hasHash {
-		if h.size == f.size && h.ino == int64(f.ino) && h.ctimeNS == f.ctimeNS {
+		switch {
+		case h.size != f.size:
+			c.note("history-rewritten", 1, f.rel)
+		case h.ino == int64(f.ino) && h.ctimeNS == f.ctimeNS:
 			c.done(f)
-			return nil
+		default:
+			return c.reidentify(f)
 		}
-		c.note("history-rewritten", 1, f.rel)
 		return nil
 	}
 	if f.size > sizeMax(f.kind) {
@@ -275,13 +283,47 @@ func (c *copier) one(f file) error {
 	return nil
 }
 
+// reidentify hashes a recorded file that has its recorded size and another
+// inode or change time — a tree written anew holds such files — and offers
+// the row as it is now. Whether the content is the recorded one is the
+// record's to say: it holds the hash, this program does not. The read is
+// charged to the job's caps and to nothing else; a file that changes while
+// it is read is skipped for the cycle. The file is not counted as off-site
+// by this job.
+func (c *copier) reidentify(f file) error {
+	if !c.capsRoom(f) {
+		return c.stop("caps", nil)
+	}
+	src, err := c.open(f)
+	if src == nil {
+		return err
+	}
+	defer src.Close()
+	c.hashedBytes += f.size
+	sum, err := c.hash(src, f)
+	if sum == "" {
+		return err
+	}
+	row := jobio.Row{Key: f.rel, Size: f.size, SHA256: sum, Ino: int64(f.ino), CtimeNS: f.ctimeNS}
+	b, _ := json.Marshal(row)
+	c.resultBytes += len(b) + 1
+	c.r.Reidentified = append(c.r.Reidentified, row)
+	return nil
+}
+
+// capsRoom tells whether one more row and its bytes fit the job's caps and
+// the result line.
+func (c *copier) capsRoom(f file) bool {
+	rowBytes := len(f.rel) + 300 + versionMax
+	return len(c.r.Uploaded)+len(c.r.Adopted)+len(c.r.Reidentified) < c.maxFiles && c.r.Bytes+c.hashedBytes+f.size <= c.maxBytes &&
+		c.resultBytes+rowBytes <= bklimit.ResultMax-resultRoom
+}
+
 // room tells whether one more row fits the job's caps, the day's budget and
 // the result line; "" when it does.
 func (c *copier) room(f file) string {
-	rowBytes := len(f.rel) + 300 + versionMax
 	switch {
-	case len(c.r.Uploaded)+len(c.r.Adopted) >= c.maxFiles, c.r.Bytes+f.size > c.maxBytes,
-		c.resultBytes+rowBytes > bklimit.ResultMax-resultRoom:
+	case !c.capsRoom(f):
 		return "caps"
 	case c.in.Repl.BudgetBytes >= 0 && c.spentBytes+f.size > c.in.Repl.BudgetBytes,
 		c.in.Repl.BudgetObjects >= 0 && len(c.r.Uploaded)+len(c.r.Adopted)+1 > c.in.Repl.BudgetObjects:

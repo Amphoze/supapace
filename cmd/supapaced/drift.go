@@ -36,7 +36,8 @@ func (d *daemon) driftLoop(ctx context.Context) {
 	}
 }
 
-// driftTick is one firewall check. A wrong ruleset is reloaded once; if it
+// driftTick is one firewall check. A wrong ruleset is rendered again from the
+// saved address set and reloaded once (nft.EnsureRules); if it
 // is still wrong (or could not be examined three times running) the node is
 // marked not contained, then every route drained, then every tenant
 // stopped, in that order. While the flag is set the tick also runs the node
@@ -70,11 +71,9 @@ func (d *daemon) driftTick(ctx context.Context) {
 		d.strikes = 0
 	}
 	if err != nil {
-		slog.Error("drift: firewall tables wrong; reloading", "err", clean(err))
-		if lerr := d.nftLoad(ctx); lerr != nil {
-			slog.Error("drift: reload", "err", clean(lerr))
-		}
-		if err = d.nftCheck(ctx); err == nil {
+		slog.Error("drift: firewall tables wrong; rendering from the saved address set and reloading", "err", clean(err))
+		// Not the file as it is: a set left ahead by a stopped install would stick.
+		if _, err = d.nftEnsure(ctx); err == nil {
 			d.strikes = 0
 			slog.Info("drift: tables restored by the reload")
 		}

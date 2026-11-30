@@ -7110,3 +7110,168 @@ Node tests (`reach` tag): `TestNode_InventoryMatchesDockerAndTheDirectories` is 
 and runs on any node (`make node-proof PKG=internal/agent RUN=…`), holding the inventory
 against `docker ps`, `docker network ls` and `ls`. `TestNode_RenderedDigestsFindAnEditedFile`
 makes its own cluster: a bare node, the node lock, `CL_SUPAPACED` naming the daemon binary.
+
+### 2026-11-30 — supapaced serve: backups, replication and restores wired in
+
+What the daemon now does (cmd/supapaced: serve.go, boot.go, drift.go, ops.go, resolver.go):
+- Start-up, after the store opens and migrates: removes <control-plane dir>/data.moved;
+  ensures the control plane's stanza passphrase (a failure is logged, the daemon serves);
+  ensures the backup network (a failure is retried by every repair round); hands the
+  job runner the off-site declaration and the saved address set (only when both can be
+  read: an unknown set is never handed on as an empty one); backup.Runner.Start (job
+  containers, recovery clusters and job files of the last run removed, its running
+  jobs ended "interrupted") BEFORE saga.Runner.ResumeAll; SetJobs and SetRecoverer;
+  the control plane's backup-state row and its stanza, first full backup and check.
+- Loops beside the operation worker: the job runner's lanes, the endpoint resolver
+  (onChange set before run), and the backup round (every push interval, 60 s).
+- Stop: a running job's container is stopped (10 s); its row stays "running" and the
+  next start ends it "interrupted". The store closes after every loop has returned.
+- The layout default is still 1: as merged only the control plane is backed up (and
+  replicated where a store is declared).
+
+Adoption and repair
+- An operation in pending, running, waiting_job or aborting owns its project: the
+  project is neither adopted nor repaired until the operation has ended AND the next
+  round has run (rounds: at start, on a drift signal, on a refused request — below —,
+  every 60 s). Exception: an active project whose restart has completed its resume
+  step (R5) or a step of its first backup (S2 to S6) and is pending or waiting_job is
+  adopted and repaired beside it — host-side ensures only, the route written under the
+  ref lock; a step that runs holds that lock and is left alone.
+- A project not yet adopted answers 409 "not yet adopted" to restart and delete; the
+  refusal wakes the round, so the next try a second later passes once the project can
+  be adopted. A restore, and the delete of a project left restoring, are accepted for
+  a project that is not adopted.
+- A restoring project is never adopted or repaired; boot re-drives no failed restore.
+- After each adoption of a layout-2 project (not after a repair) the cluster's timeline
+  is read beside the round and compared with the newest recorded one; a difference
+  raises the notice timeline-mismatch ("the cluster is on timeline N; the newest
+  recorded timeline is M") and changes nothing else. A cluster or record that cannot
+  be read is read again beside every round.
+
+The off-site declaration
+- ops.Submit (restore, restart, delete) first takes up a declaration written since the
+  last hand-over: the resolver's loop is asked for a round (resolver.kick, answered
+  when that round has ended) and waited for at most 20 s, then the declaration is
+  handed to the job runner as by every round. Hand-overs are serialised by a mutex
+  taken before the ruleset's lock, never inside it. An unchanged declaration costs one
+  read of the sealed file. A declaration that cannot be read changes nothing.
+- A submission can so take up to 20 s for the round plus 30 s for the ruleset's lock.
+  While a hand-over cannot be made (the saved address set unreadable) every submission
+  asks for a round again.
+- supapaced offsite set removes the last check's record before it saves the
+  declaration: every new declaration starts unchecked.
+- Known limit: a create is admitted on the declaration on disk, and its replication
+  waits (steps 5d and 12b) ask the job runner. Within a minute of offsite set a create
+  can pass both without a job; the subject's next recorded push queues the copy that
+  makes it up, and nothing is recorded as replicated before it is.
+
+Provided
+- adminapi.Ops on the daemon: Submit (see above), Offsite() string — the declaration's
+  state as it is on disk at the call (no ruleset lock is taken, nothing handed on);
+  while it cannot be read, the state the job runner was last given. DiskUsage(uid):
+  for a layout-2 project the larger of its use of the projects and the repository
+  filesystems.
+- backup.Projects: SpecFor = the operation worker's; Adopted(ref) = not pending.
+- (*agent.Agent).ArchiveFailing(ctx, Spec) (failing bool, err error) and
+  (*agent.Agent).Timeline(ctx, Spec) (timeline int, err error), internal/agent/archiver.go:
+  one platform session to the recorded postmaster of a cluster started normally, 5 s
+  from the dial to the answer; one read each (pg_catalog.pg_stat_archiver; the current
+  timeline); nothing is set or reset. Any error means "not known": false / 0. A state
+  file of another epoch or a later generation is refused without a session
+  (agent.ErrEpochDivergence, agent.ErrStaleGeneration, matched with errors.Is).
+- (*store.Store).ArchiveFailing(ctx) (bool, error): the same read for the control
+  plane on the store's pool, 5 s.
+- Notice archive-failing (severity warn): "the server reports its archive command
+  failing since <RFC 3339>". Raised at every round once a subject has answered
+  "failing" for longer than 300 s; a check that cannot be made leaves the age as it is;
+  the first "not failing" clears it. Subjects: the control plane once its stanza
+  exists, and every active, adopted layout-2 project whose stanza exists; at most four
+  sessions at a time; nobody is asked while containment has failed. The ages are in
+  memory: a daemon restart starts them again.
+- agent.waitTask: a status read that runs out of its own time is repeated until the
+  caller's bound; any other failure still ends the wait.
+- agent.QuotaFullKB (32 MiB): HostState's QuotaFull — read by the restore's submit
+  only, "disk quota full; restart the project with a larger quota first" — and the
+  control-plane-quota row call a quota full with less than that free under it.
+- backup: the job that makes a project's stanza admits timeline 1 for its own push
+  (the row is written when the job is recorded); the control plane admits every one.
+
+Replication after a repository was written anew (a restore from the object store)
+- A copy offers every recorded file it finds with its recorded size under another
+  inode or change time in its result's list "reidentified", hashed through the guarded
+  open and hash of an upload, charged to the job's caps (files and bytes) and not to
+  the day's budget; a recorded file of another size is noticed history-rewritten
+  without a read. Such a file is not counted as off-site by the job that offers it.
+- (*store.Store).Reidentify(ctx, subject, rows) (refused []string, err error): a row
+  whose recorded hash and size are the offered ones takes the offered inode and change
+  time, nothing else; every other key is returned, in byte order, and the runner
+  notices it history-rewritten with the copy's own. Its one caller is the runner's
+  record of a copy, after RecordUploads, in a transaction of its own. The stored
+  result's "reidentified" is the number taken. A copy that uploaded nothing and had at
+  least one row taken does not count against a replicate step's copy bound.
+- Known limits: until a seeded repository is worked off (2,048 files or 1,280 MiB a
+  job) the copy ends "caps" and last_repl_ok does not move. A refused file is hashed
+  again at every copy, before whatever follows it in the walk: a repository with more
+  such files than one job's caps uploads nothing behind them until they are put back
+  or removed (history-rewritten with its count, and the stop "caps", say so each time).
+
+Create
+- Step 12a names the control plane's segment that holds its WAL position at 12a and
+  switches past it; 12b waits for that segment. Step 2 still records cp_lsn; nothing
+  reads it. Known limit: when somebody else switched the segment since this create's
+  last write, 12a names a segment that holds nothing yet and the server does not
+  switch; 12b then waits for that segment's next switch (another create, a backup of
+  the control plane, archive_timeout 300 s), its push and its copy, inside its 900 s.
+
+Node-check rows appended by the daemon — always ok: true, the fact in the detail,
+"not known: …" when a source cannot be read — in this order:
+  offsite              undeclared | partly declared | declared; the last check's summary
+  escrow               acknowledged or not, for which control-plane incarnation
+  real-data-ready      yes | no: <reasons joined by "; ">
+  backup-lag           subjects over the push (300 s) and replication (600 s) thresholds;
+                       never pushed / never replicated (layout 2 only, seen so for longer
+                       than the threshold by this daemon); archive failing; projects at
+                       layout 1
+  control-plane-quota  data and repository use of the control plane's quotas; "over half"
+                       from 50 %, "FULL" with less than 32 MiB free
+  repo-capacity        the quotas that can fill the repository filesystem (projects +
+                       control plane + twice the largest project's, for a fetch) against
+                       its size; "overcommitted by N MiB"
+- real-data-ready is "no" unless: the store is declared and readable; the escrow set as
+  it would be printed now is the acknowledged one (the row runs one image inspect and
+  wipes the part it built); the last off-site check passed — every row true, at least
+  one row, for the endpoint declared now; the repository filesystem is not
+  overcommitted; no active project is at layout 1.
+- The escrow hash (offsite.EscrowRestHash) leaves out the print time and the build's
+  version; the schema version, both images, the control plane's location and its read
+  credential are hashed: an upgrade that changes one of them needs "escrow ack" again.
+
+After a recovery of the control plane
+- Every listed project is pending until its restore has ended; each round logs one
+  ERROR for each ("adoption failed … no state file, and this is not the project's
+  create"), and so does every round a refused request wakes.
+- The control plane's record is rebuilt by its first copy after offsite set. Nothing
+  rebuilds a project's record before its restore: the restore's own replication step
+  does, before any fetch is planned; until then the project's backups listing is the
+  recovered record.
+
+Harness
+- make node-up waits 240 s for a fresh node's daemon (its first start initialises the
+  control-plane database and starts it twice).
+- The object-store stand-in keeps 2 GiB on a tmpfs (memory limit 3 g, beside the
+  node's own): a full suite run at layout 2 uploads more than 512 MiB and nothing is
+  ever deleted there.
+
+Known limits
+- While the control plane's first backup pass keeps failing, its three jobs are queued
+  again every round (job rows are pruned).
+- The restore's submit calls the repository quota full from the last push's report
+  within 4 KiB of the limit, or from a newest push job that ended repository_quota: a
+  repository with less than a segment free that the last push still fitted into is
+  not refused, and the restore's own push then fails with the project restoring.
+- Two off-site checks at once, or a check across a daemon start, leave a record with a
+  row without a result: the rows then read "not passed" until one check runs alone.
+- The timeline comparisons still due are started together, one session each, with no
+  bound on their number at once.
+- The runner's older sentence that a stop leaves a running job running is true of the
+  row, not of the container.

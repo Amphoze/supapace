@@ -101,6 +101,18 @@ func (r *Runner) subjectOf(ctx context.Context, name string) (subject, error) {
 		diskMB: sp.DiskQuotaMB, repoMB: sp.DiskQuotaMB, spec: sp, admitted: admitted}, nil
 }
 
+// stanzaAdmits gives the job that makes a project's stanza the timeline the
+// project's first start runs on. That timeline's row is written when the
+// stanza is recorded, after the job; the job's own push takes what the
+// cluster archived before it, and with nothing admitted it would set every
+// one of those segments aside and report gaps in a fresh archive.
+func stanzaAdmits(s subject, kind string) subject {
+	if kind == "stanza-create" && s.admitted != nil && len(s.admitted) == 0 {
+		s.admitted = []uint32{1}
+	}
+	return s
+}
+
 // passKinds are the kinds that take the stanza passphrase. seed, replicate,
 // fetch and probe never do.
 var passKinds = map[string]bool{"push": true, "stanza-create": true, "backup": true, "check": true, "restore": true, "serve": true}
@@ -112,17 +124,9 @@ var passKinds = map[string]bool{"push": true, "stanza-create": true, "backup": t
 // passphrase beside a credential — and for those two the loaded address set,
 // whole.
 func (r *Runner) jobSpec(ctx context.Context, j store.Job, s subject) (agent.JobSpec, error) {
-	in := jobio.Input{Job: j.ID, Kind: j.Kind, Subject: s.name, Stanza: s.stanza, UID: s.uid}
-	if s.name != nodecfg.ControlPlaneSubject { // the control plane admits every timeline
-		tls, err := r.st.Timelines(ctx, s.name)
-		if err != nil {
-			return agent.JobSpec{}, err
-		}
-		in.Timelines = make([]uint32, 0, len(tls))
-		for _, t := range tls {
-			in.Timelines = append(in.Timelines, uint32(t.TLI))
-		}
-	}
+	// The timelines the job admits are the subject's, as its result is checked
+	// against them: nil for the control plane, which admits every one.
+	in := jobio.Input{Job: j.ID, Kind: j.Kind, Subject: s.name, Stanza: s.stanza, UID: s.uid, Timelines: s.admitted}
 	spec := agent.JobSpec{ID: j.ID, Subject: s.name, Kind: j.Kind, UID: s.uid, GID: s.gid,
 		Deadline: time.Duration(j.DeadlineS) * time.Second}
 	if passKinds[j.Kind] {

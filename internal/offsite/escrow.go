@@ -215,8 +215,11 @@ func ParseEscrow(parts ...[]byte) (Escrow, error) {
 	return e, nil
 }
 
-// EscrowRestHash is the hex SHA-256 of a "rest" part without created_at, its
-// members in the printed order: two prints of the same state hash alike.
+// EscrowRestHash is the hex SHA-256 of a "rest" part without created_at and
+// without the version of the build that printed it, its members in the
+// printed order: two prints of the same state hash alike, whichever build
+// made them. What decides whether the set can be used — the schema version
+// and both images among it — is hashed.
 func EscrowRestHash(rest []byte) (string, error) {
 	w, err := parsePart(rest)
 	if err != nil {
@@ -228,7 +231,7 @@ func EscrowRestHash(rest []byte) (string, error) {
 	if _, err := fromRest(w); err != nil {
 		return "", err
 	}
-	w.CreatedAt = ""
+	w.CreatedAt, w.SupapacedVersion = "", ""
 	b, err := json.Marshal(w)
 	if err != nil {
 		return "", err

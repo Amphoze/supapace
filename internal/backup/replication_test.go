@@ -788,6 +788,8 @@ func TestRecordReplicate_CountsBeyondTheirBoundsAreCrashed(t *testing.T) {
 		"info versions":    {jobio.ReplResult{Info: make([]jobio.InfoVersion, 5)}, jobio.ReplResult{Info: slices.Repeat([]jobio.InfoVersion{{Name: "archive.info", VersionID: "x", SHA256: sum(1)}}, 4)}},
 		"uploaded":         {jobio.ReplResult{Uploaded: rows(2049)}, jobio.ReplResult{Uploaded: rows(2048)}},
 		"uploaded+adopted": {jobio.ReplResult{Uploaded: rows(1024), Adopted: rows(1025)}, jobio.ReplResult{Uploaded: rows(1024), Adopted: rows(1024)}},
+		"with the files hashed again": {jobio.ReplResult{Uploaded: rows(1024), Adopted: rows(512), Reidentified: rows(513)},
+			jobio.ReplResult{Uploaded: rows(1024), Adopted: rows(512), Reidentified: rows(512)}},
 	} {
 		c.over.Mode, c.at.Mode = "copy", "copy"
 		if _, err := recordReplicateJob(ctx, e.r, j, c.over); err == nil || !strings.Contains(err.Error(), "above the job's bounds") {
@@ -1169,5 +1171,120 @@ func TestReplication_EveryAllowedNoticeCodeIsRaised(t *testing.T) {
 		if !copyNotices[c] {
 			t.Fatalf("rebuild code %q is not a copy code: this test misses it", c)
 		}
+	}
+}
+
+// A copy offers recorded files it found under another inode or change time,
+// hashed again. The record takes the new identity of a file whose hash and
+// size are the recorded ones: no notice, the index file written again with
+// it, nothing charged to the day's budget. A file of another content keeps
+// its row and is noticed as rewritten. A key outside the subject's
+// repository fails the job whole.
+func TestReplication_RecordedFilesUnderAnotherIdentity(t *testing.T) {
+	e := newEnv(t)
+	e.declare()
+	ref := e.project("active")
+	e.rebuilt(ref)
+	st := ref + "-1"
+	a, b := row(segKey(st, 1, 3), 100, 1), row(segKey(st, 1, 4), 200, 2)
+	e.replicateWith(copyResult(a, b))
+	if got := e.replicate(ref); got.State != "done" {
+		t.Fatalf("job %+v", got)
+	}
+	budget := func() [2]int {
+		return [2]int{e.count("select bytes_today::int from backup_state where subject = $1", ref),
+			e.count("select objects_today from backup_state where subject = $1", ref)}
+	}
+	before := budget()
+
+	again := func(r jobio.Row, h byte) jobio.Row {
+		return jobio.Row{Key: r.Key, Size: r.Size, SHA256: sum(h), Ino: r.Ino + 7000, CtimeNS: r.CtimeNS + 7000}
+	}
+	v := copyResult()
+	v.Reidentified = []jobio.Row{again(a, 1), again(b, 9)} // a: the recorded content; b: other content
+	e.replicateWith(v)
+	got := e.replicate(ref)
+	if got.State != "done" {
+		t.Fatalf("job %+v", got)
+	}
+	var doc map[string]any
+	must(t, json.Unmarshal(got.Result, &doc))
+	if doc["reidentified"] != 1.0 || doc["uploaded"] != 0.0 || doc["adopted"] != 0.0 || doc["notices"] != 1.0 || doc["complete"] != true {
+		t.Fatalf("stored %s", got.Result)
+	}
+	if n := e.count("select count(*) from offsite_object where subject = $1 and key = $2 and ino = $3 and ctime_ns = $4", ref, a.Key, a.Ino+7000, a.CtimeNS+7000); n != 1 {
+		t.Fatal("the row of the recorded content did not take the new identity")
+	}
+	if n := e.count("select count(*) from offsite_object where subject = $1 and key = $2 and ino = $3 and encode(sha256, 'hex') = $4", ref, b.Key, b.Ino, sum(2)); n != 1 {
+		t.Fatal("the row of the other content changed")
+	}
+	if n := e.notices(ref, "history-rewritten"); n != 1 {
+		t.Fatalf("%d history-rewritten notices, want the one for the other content", n)
+	}
+	if d := e.count("select count(*) from backup_notice where subject = $1 and code = 'history-rewritten' and detail like '%: 1: ' || $2", ref, b.Key); d != 1 {
+		t.Fatal("the notice does not name the file of other content")
+	}
+	if after := budget(); after != before {
+		t.Fatalf("the day's budget moved from %v to %v", before, after)
+	}
+	// The index file is written again: the next copy finds a under its new identity.
+	var lineA string
+	for _, l := range indexLines(t, e.p.IndexFile(ref)) {
+		if strings.HasPrefix(l, a.Key+"\t") {
+			lineA = l
+		}
+	}
+	if ir, err := jobio.ParseIndexRow([]byte(lineA + "\n")); err != nil || ir.Ino != a.Ino+7000 || ir.CtimeNS != a.CtimeNS+7000 || ir.SHA256 != sum(1) {
+		t.Fatalf("index line %q (%v)", lineA, err)
+	}
+
+	// The copy's own notice (a file of another size) and the record's are one notice of the job.
+	v = copyResult()
+	v.Reidentified = []jobio.Row{again(b, 9)}
+	v.Notices = []jobio.Notice{{Code: "history-rewritten", Count: 2, Detail: "another file"}}
+	e.replicateWith(v)
+	if got := e.replicate(ref); got.State != "done" {
+		t.Fatalf("job %+v", got)
+	}
+	if d := e.count("select count(*) from backup_notice where subject = $1 and code = 'history-rewritten' and count = 2 and detail like '%: 3: another file'", ref); d != 1 {
+		t.Fatalf("the two sources were not counted as one notice of the job")
+	}
+
+	// A key that is not of the subject's repository.
+	v = copyResult()
+	v.Reidentified = []jobio.Row{again(row(segKey("other-1", 1, 4), 1, 1), 1)}
+	e.replicateWith(v)
+	if got := e.replicate(ref); got.Code != "crashed" {
+		t.Fatalf("a key of another stanza: job %+v", got)
+	}
+}
+
+// A file offered twice under another identity is one file: refused once,
+// noticed once, and a job whose every offered file was refused took none.
+func TestReplication_AFileOfferedTwiceUnderAnotherIdentityIsCountedOnce(t *testing.T) {
+	e := newEnv(t)
+	e.declare()
+	ref := e.project("active")
+	e.rebuilt(ref)
+	a := row(segKey(ref+"-1", 1, 3), 100, 1)
+	e.replicateWith(copyResult(a))
+	if got := e.replicate(ref); got.State != "done" {
+		t.Fatalf("job %+v", got)
+	}
+	other := jobio.Row{Key: a.Key, Size: a.Size, SHA256: sum(9), Ino: a.Ino + 1, CtimeNS: a.CtimeNS + 1}
+	v := copyResult()
+	v.Reidentified = []jobio.Row{other, other}
+	e.replicateWith(v)
+	got := e.replicate(ref)
+	var doc map[string]any
+	must(t, json.Unmarshal(got.Result, &doc))
+	if got.State != "done" || doc["reidentified"] != 0.0 || doc["notices"] != 1.0 {
+		t.Fatalf("job %+v", got)
+	}
+	if d := e.count("select count(*) from backup_notice where subject = $1 and code = 'history-rewritten' and detail like '%: 1: ' || $2", ref, a.Key); d != 1 {
+		t.Fatal("the file offered twice is not noticed once")
+	}
+	if n := e.count("select count(*) from offsite_object where subject = $1 and key = $2 and ino = $3", ref, a.Key, a.Ino); n != 1 {
+		t.Fatal("the refused row changed")
 	}
 }

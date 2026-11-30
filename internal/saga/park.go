@@ -233,7 +233,8 @@ func (c *count) UnmarshalJSON(b []byte) error {
 }
 
 // replFree counts, for one step's pass, the done jobs that do not count
-// against the copy bound: rebuild pages and copies that only adopted rows.
+// against the copy bound: rebuild pages and copies that uploaded nothing and
+// adopted rows or had the record take recorded files' new identity.
 // last is the newest job counted, so that a repeated read counts it once.
 type replFree struct {
 	Step  string `json:"step"`
@@ -269,6 +270,7 @@ func (x *job) replicate(ctx context.Context) error {
 			Mode, Stopped, Skipped string
 			Complete               bool
 			Uploaded, Adopted      count
+			Reidentified           count
 		}
 		if err := json.Unmarshal(j.Result, &res); err != nil {
 			return fmt.Errorf("replication job %d: its result does not parse: %v", j.ID, err)
@@ -290,7 +292,7 @@ func (x *job) replicate(ctx context.Context) error {
 				return final("replication_incomplete", fmt.Errorf("the record's rebuild took %d pages", bs.RebuildPages))
 			}
 		}
-		if (rebuild || res.Uploaded == 0 && res.Adopted > 0) && j.ID > free.Last {
+		if (rebuild || res.Uploaded == 0 && res.Adopted+res.Reidentified > 0) && j.ID > free.Last {
 			free.Last, free.N = j.ID, free.N+1
 			if err := x.r.patchParams(ctx, &x.op, "repl_free", free); err != nil {
 				return err

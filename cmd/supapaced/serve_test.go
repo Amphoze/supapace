@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -25,8 +26,10 @@ import (
 	"github.com/Amphoze/supapace/internal/bootstrap"
 	"github.com/Amphoze/supapace/internal/dockerx"
 	"github.com/Amphoze/supapace/internal/nodecfg"
+	"github.com/Amphoze/supapace/internal/offsite"
 	"github.com/Amphoze/supapace/internal/pgsock"
 	"github.com/Amphoze/supapace/internal/routes"
+	"github.com/Amphoze/supapace/internal/saga"
 	"github.com/Amphoze/supapace/internal/store"
 )
 
@@ -84,6 +87,14 @@ type fakeAgent struct {
 	platformErr     error
 	drainErr        error
 	checkHost       func(agent.Spec) []nodecfg.CheckResult
+	backupNet       func() error
+	cpDB            func() error
+	archiveFailing  func(context.Context, agent.Spec) (bool, error)
+	timeline        func(context.Context, agent.Spec) (int, error)
+	quota           agent.QuotaUse // of every uid
+	quotaErr        error
+	repoSize        int64 // MiB
+	repoFree        int64
 
 	mu     sync.Mutex
 	routes map[string]string // ref → state
@@ -131,6 +142,11 @@ func (a *fakeAgent) EnsureImageFiles(context.Context) error {
 }
 func (a *fakeAgent) EnsureControlPlaneDB(context.Context) error {
 	a.c.add("EnsureControlPlaneDB")
+	if a.cpDB != nil {
+		if err := a.cpDB(); err != nil {
+			return err
+		}
+	}
 	a.setUp("sp-cp-db", true)
 	return nil
 }
@@ -219,6 +235,41 @@ func (a *fakeAgent) SetRoute(_ context.Context, ref string, r *routes.Project) (
 	return 2, nil
 }
 
+func (a *fakeAgent) EnsureBackupNetwork(context.Context) error {
+	a.c.add("EnsureBackupNetwork")
+	if a.backupNet != nil {
+		return a.backupNet()
+	}
+	return nil
+}
+func (a *fakeAgent) ArchiveFailing(ctx context.Context, s agent.Spec) (bool, error) {
+	a.c.add("ArchiveFailing:" + s.Ref)
+	if a.archiveFailing != nil {
+		return a.archiveFailing(ctx, s)
+	}
+	return false, nil
+}
+func (a *fakeAgent) Timeline(ctx context.Context, s agent.Spec) (int, error) {
+	a.c.add("Timeline:" + s.Ref)
+	if a.timeline != nil {
+		return a.timeline(ctx, s)
+	}
+	return 1, nil
+}
+func (a *fakeAgent) Rekey(context.Context, agent.Spec) (int, error) {
+	return 0, errors.New("no recovery start")
+}
+func (a *fakeAgent) DiskUsage(_ context.Context, s agent.Spec) (int64, error) {
+	a.c.add(fmt.Sprintf("DiskUsage:%s:%d:%d", s.Ref, s.UID, s.Layout))
+	return max(a.quota.DiskUsedKB, a.quota.RepoUsedKB) << 10, a.quotaErr
+}
+func (a *fakeAgent) QuotaUse(context.Context, int) (agent.QuotaUse, error) {
+	return a.quota, a.quotaErr
+}
+func (a *fakeAgent) RepoSpace(context.Context) (int64, int64, error) {
+	return a.repoSize, a.repoFree, a.quotaErr
+}
+
 func (a *fakeAgent) route(ref string) string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -234,10 +285,27 @@ type fakeStore struct {
 	locked   map[string]bool
 	lost     map[string]error // ref → error of its lock's held check
 	lockErr  error            // returned by every TryLockRefChecked
+	getErr   error            // returned by every GetProject
+
+	err         error                        // returned by every backup read below
+	states      map[string]store.BackupState // subject → its backup-state row
+	sets        map[string][]store.BackupSet
+	jobs        []store.Job // as submitted, queued
+	notices     []string    // "subject:code"
+	noticeText  []string    // the same notices, each with its text: "subject:code:text"
+	noticeErr   error       // returned by every Notice, which then records nothing
+	timelines   map[string][]store.Timeline
+	cpFailing   func() (bool, error)
+	lagPush     int
+	lagRepl     int
+	quotaSum    int64
+	quotaMax    int
+	archiveRead atomic.Int32
 }
 
 func newFakeStore(c *calls) *fakeStore {
-	return &fakeStore{c: c, projects: map[string]store.Project{}, ops: map[string][]store.Operation{}, locked: map[string]bool{}, lost: map[string]error{}}
+	return &fakeStore{c: c, projects: map[string]store.Project{}, ops: map[string][]store.Operation{}, locked: map[string]bool{}, lost: map[string]error{},
+		states: map[string]store.BackupState{}, sets: map[string][]store.BackupSet{}}
 }
 
 func (s *fakeStore) add(ref, state string) {
@@ -265,6 +333,9 @@ func (s *fakeStore) ListProjects(context.Context) ([]store.Project, error) {
 func (s *fakeStore) GetProject(_ context.Context, ref string) (store.Project, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.getErr != nil {
+		return store.Project{}, s.getErr
+	}
 	p, ok := s.projects[ref]
 	if !ok {
 		return p, store.ErrNotFound
@@ -295,11 +366,97 @@ func (s *fakeStore) TryLockRefChecked(_ context.Context, ref string) (func(), fu
 	return func() { s.lock(ref, false) }, held, true, nil
 }
 
+func (s *fakeStore) EnsureBackupState(_ context.Context, subject string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.states[subject]; !ok && s.err == nil {
+		s.states[subject] = store.BackupState{Subject: subject, Incarnation: "7437201938442670123"}
+	}
+	return s.err
+}
+func (s *fakeStore) GetBackupState(_ context.Context, subject string) (store.BackupState, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	bs, ok := s.states[subject]
+	if s.err == nil && !ok {
+		return bs, store.ErrNotFound
+	}
+	return bs, s.err
+}
+func (s *fakeStore) setState(subject string, f func(*store.BackupState)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	bs := s.states[subject]
+	bs.Subject = subject
+	f(&bs)
+	s.states[subject] = bs
+}
+func (s *fakeStore) ListSets(_ context.Context, subject string) ([]store.BackupSet, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sets[subject], s.err
+}
+func (s *fakeStore) LastJob(_ context.Context, subject, kind string) (store.Job, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := len(s.jobs) - 1; i >= 0; i-- {
+		if j := s.jobs[i]; j.Subject == subject && j.Kind == kind {
+			return j, true, s.err
+		}
+	}
+	return store.Job{}, false, s.err
+}
+func (s *fakeStore) SubmitJob(_ context.Context, j store.NewJob) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.err != nil {
+		return 0, s.err
+	}
+	s.c.add("SubmitJob:" + j.Subject + ":" + j.Kind)
+	s.jobs = append(s.jobs, store.Job{ID: int64(len(s.jobs) + 1), Subject: j.Subject, Lane: j.Lane, Kind: j.Kind, State: "queued", DeadlineS: j.DeadlineS})
+	return int64(len(s.jobs)), nil
+}
+func (s *fakeStore) LagCounts(context.Context, time.Duration, time.Duration) (int, int, error) {
+	return s.lagPush, s.lagRepl, s.err
+}
+func (s *fakeStore) RepoQuotaTotals(context.Context) (int64, int, error) {
+	return s.quotaSum, s.quotaMax, s.err
+}
+func (s *fakeStore) Timelines(_ context.Context, subject string) ([]store.Timeline, error) {
+	s.c.add("Timelines:" + subject)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.timelines[subject]), s.err
+}
+func (s *fakeStore) Notice(_ context.Context, subject, code, text string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.noticeErr != nil {
+		return s.noticeErr
+	}
+	s.notices = append(s.notices, subject+":"+code)
+	s.noticeText = append(s.noticeText, subject+":"+code+":"+text)
+	return s.err
+}
+func (s *fakeStore) noticed() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.notices)
+}
+func (s *fakeStore) ArchiveFailing(context.Context) (bool, error) {
+	s.archiveRead.Add(1)
+	if s.cpFailing != nil {
+		return s.cpFailing()
+	}
+	return false, nil
+}
+
 // fakeRunner builds specs from a refStore and records its calls.
 type fakeRunner struct {
 	c       *calls
 	st      refStore
 	running atomic.Bool
+	submit  func(kind string) error // nil: every submission is accepted
 }
 
 func (r *fakeRunner) ResumeAll(context.Context) error { r.c.add("ResumeAll"); return nil }
@@ -317,22 +474,77 @@ func (r *fakeRunner) SpecFor(ctx context.Context, ref string) (agent.Spec, error
 }
 func (r *fakeRunner) Submit(_ context.Context, kind, ref string, params json.RawMessage) (int64, error) {
 	r.c.add("Submit:" + kind + ":" + ref + ":" + string(params))
+	if r.submit != nil {
+		if err := r.submit(kind); err != nil {
+			return 0, err
+		}
+	}
 	return 7, nil
 }
 func (r *fakeRunner) Abort(_ context.Context, ref string) (int64, error) {
 	r.c.add("Abort:" + ref)
 	return 8, nil
 }
+func (r *fakeRunner) SetJobs(j saga.Jobs) { r.c.add(fmt.Sprintf("SetJobs:%v", j != nil)) }
+func (r *fakeRunner) SetRecoverer(rc saga.Recoverer) {
+	r.c.add(fmt.Sprintf("SetRecoverer:%v", rc != nil))
+}
+
+// fakeJobs stands for the job runner: it records its calls and what the
+// daemon hands it.
+type fakeJobs struct {
+	c        *calls
+	startErr error
+	mu       sync.Mutex
+	state    offsite.State
+	addrs    []netip.AddrPort
+	hands    int
+}
+
+func (j *fakeJobs) Start(context.Context) error { j.c.add("jobs.Start"); return j.startErr }
+func (j *fakeJobs) Run(ctx context.Context) {
+	j.c.add("jobs.Run")
+	<-ctx.Done()
+	j.c.add("jobs.Run returned")
+}
+func (j *fakeJobs) SetOffsite(_ offsite.Declaration, st offsite.State, addrs []netip.AddrPort) {
+	j.c.add("jobs.SetOffsite:" + string(st))
+	j.mu.Lock()
+	j.state, j.addrs, j.hands = st, slices.Clone(addrs), j.hands+1
+	j.mu.Unlock()
+}
+func (j *fakeJobs) Offsite() string {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.state == "" {
+		return string(offsite.StateUndeclared)
+	}
+	return string(j.state)
+}
+func (j *fakeJobs) handed() (offsite.State, []netip.AddrPort, int) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.state, slices.Clone(j.addrs), j.hands
+}
+func (j *fakeJobs) Cancel(context.Context, int64) error         { return nil }
+func (j *fakeJobs) CancelSubject(context.Context, string) error { return nil }
+func (j *fakeJobs) PushNow(context.Context, string, time.Duration) (string, error) {
+	return "timeout", nil
+}
 
 // world is a daemon wired to fakes under a temporary root.
 type world struct {
-	t     *testing.T
-	c     *calls
-	ag    *fakeAgent
-	st    *fakeStore
-	rn    *fakeRunner
-	d     *daemon
-	rules []byte
+	t         *testing.T
+	c         *calls
+	ag        *fakeAgent
+	st        *fakeStore
+	rn        *fakeRunner
+	jobs      *fakeJobs
+	res       *resolver // nil: a daemon without one
+	escrow    func(context.Context) ([]byte, error)
+	d         *daemon
+	archTicks chan time.Time
+	rules     []byte
 
 	nftCheckErr func(n int) error // n: 1-based call number
 	nftLoadErr  error
@@ -356,12 +568,30 @@ func newWorld(t *testing.T) *world {
 	c := &calls{}
 	w := &world{t: t, c: c, ag: newFakeAgent(c), st: newFakeStore(c), rules: []byte("table inet supapace {}\n")}
 	w.rn = &fakeRunner{c: c, st: w.st}
+	w.jobs = &fakeJobs{c: c}
 	if err := os.WriteFile(p.NftFile(), w.rules, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	d := newDaemon(p, w.ag)
-	d.nftRender = func() ([]byte, error) { return w.rules, nil }
-	d.nftLoad = func(context.Context) error { c.add("nftLoad"); return w.nftLoadErr }
+	// As nft.EnsureRules with load: the file follows the rendering; a file
+	// that was written, or a failing check, loads; then the check decides.
+	d.nftEnsure = func(ctx context.Context) (bool, error) {
+		have, err := os.ReadFile(p.NftFile())
+		changed := err != nil || !bytes.Equal(have, w.rules)
+		if changed {
+			if err := os.WriteFile(p.NftFile(), w.rules, 0o600); err != nil {
+				return false, err
+			}
+		}
+		if !changed && d.nftCheck(ctx) == nil {
+			return false, nil
+		}
+		c.add("nftLoad")
+		if w.nftLoadErr != nil {
+			return changed, w.nftLoadErr
+		}
+		return changed, d.nftCheck(ctx)
+	}
 	d.nftCheck = func(context.Context) error {
 		n := int(w.nftChecks.Add(1))
 		c.add("nftCheck")
@@ -375,16 +605,30 @@ func newWorld(t *testing.T) *world {
 	d.containers = w.ag.containers
 	d.connect = func(context.Context) (*backend, error) {
 		c.add("connect")
-		return &backend{st: w.st, rn: w.rn, api: func(o adminapi.Ops) http.Handler {
-			return http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) {
-				fmt.Fprintf(rw, "containment_ok=%v\n", o.ContainmentOK())
-			})
-		}}, nil
+		return w.backend(), nil
 	}
 	d.budget, d.retryEvery, d.healthWait, d.checkEvery = 5*time.Second, time.Hour, 50*time.Millisecond, 5*time.Millisecond
-	d.ticks = make(chan time.Time) // no drift tick unless a test sends one
+	d.ticks = make(chan time.Time)     // no drift tick unless a test sends one
+	w.archTicks = make(chan time.Time) // one backup round at start, then only when a test sends a tick
+	d.archTicks = w.archTicks
 	w.d = d
+	d.be, d.st, d.rn = w.backend(), w.st, w.rn // as boot leaves them, for the tests that call a part of the daemon directly
 	return w
+}
+
+// backend is the daemon's backend over the fakes, as connect returns it.
+func (w *world) backend() *backend {
+	return &backend{st: w.st, rn: w.rn, bk: w.jobs, res: w.res, escrow: w.escrow, api: func(o adminapi.Ops) http.Handler {
+		return http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) {
+			fmt.Fprintf(rw, "containment_ok=%v\n", o.ContainmentOK())
+		})
+	}}
+}
+
+// rewire gives the daemon the backend again, after a test changed a part of it.
+func (w *world) rewire() {
+	d := w.d
+	d.be = w.backend()
 }
 
 // start runs serve until the test ends; it returns the exit status channel.
@@ -839,6 +1083,7 @@ func TestBoot_ConcurrencyAtMostFour(t *testing.T) {
 func (w *world) fill() {
 	w.t.Helper()
 	w.d.st, w.d.rn = w.st, w.rn
+	w.rewire()
 	if err := w.d.refill(context.Background()); err != nil {
 		w.t.Fatal(err)
 	}
@@ -860,6 +1105,13 @@ func TestBoot_NotAdoptedRefusesOps(t *testing.T) {
 	}
 	if w.c.index("Submit:") >= 0 {
 		t.Fatal("refused submission reached the runner")
+	}
+	// Each refusal asked for a round at once: the caller's next try need not
+	// wait for the timer.
+	select {
+	case <-w.d.wake:
+	default:
+		t.Fatal("a refusal for a project not yet adopted did not wake the round")
 	}
 	// A project created after boot never enters the set.
 	w.st.add(refN(2), "active")
@@ -1103,7 +1355,7 @@ func TestOps_WiresRunnerAndAgent(t *testing.T) {
 	if id, err := o.Abort(ctx, refN(1)); id != 8 || err != nil || w.c.index("Abort:"+refN(1)) < 0 {
 		t.Fatalf("Abort: %d %v", id, err)
 	}
-	if rows := o.NodeCheck(ctx); len(rows) != 1 || w.c.index("NodeCheck") < 0 {
+	if rows := o.NodeCheck(ctx); len(rows) != 7 || rows[0].Name != "nft" || w.c.index("NodeCheck") < 0 {
 		t.Fatalf("NodeCheck: %v", rows)
 	}
 	o.VerifyProject(ctx, refN(1))
@@ -1174,9 +1426,31 @@ func TestAdminSocket_ModeAndStalePath(t *testing.T) {
 	}
 }
 
+// The start does not write the ruleset file itself: after bridge-nf is
+// switched off it makes one call of the ensure, which renders from the saved
+// address set, writes a file that differs, loads and checks under the
+// ruleset lock; the ensure's error is the start's verdict on the firewall.
+// The rest runs against a model of that ensure.
 func TestServe_RulesFileFollowsBinary(t *testing.T) {
-	w := newWorld(t)
 	newRules := []byte("table inet supapace { # newer binary\n}\n")
+	w0 := newWorld(t)
+	w0.rules = newRules
+	refused := errors.New("nft: the saved address set is refused")
+	for _, want := range []error{nil, refused} {
+		w0.c.log = nil
+		w0.d.nftEnsure = func(context.Context) (bool, error) { w0.c.add("nftEnsure"); return want == nil, want }
+		if err := w0.d.ensureRules(context.Background()); err != want {
+			t.Fatalf("ensureRules returned %v, want the ensure's %v", err, want)
+		}
+		if !slices.Equal(w0.c.all(), []string{"bridgeNF", "nftEnsure"}) {
+			t.Fatalf("calls %q, want bridge-nf off and then one ensure", w0.c.all())
+		}
+	}
+	if b, _ := os.ReadFile(w0.d.p.NftFile()); bytes.Equal(b, newRules) {
+		t.Fatal("the daemon wrote the ruleset file itself")
+	}
+
+	w := newWorld(t)
 	w.rules = newRules
 	if err := w.d.ensureRules(context.Background()); err != nil {
 		t.Fatal(err)

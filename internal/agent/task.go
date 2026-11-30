@@ -86,7 +86,9 @@ func (a *Agent) runTaskImage(ctx context.Context, s Spec, image, kind string, fl
 	return code, taskOutput{pgsock.Sanitize(out, taskOutputMax), pgsock.Sanitize(errOut, taskOutputMax)}, kill()
 }
 
-// waitTask polls the container until it has exited and returns its code.
+// waitTask polls the container until it has exited and returns its code. A
+// status read that runs out of its own time is repeated; any other failure of
+// a read ends the wait.
 func waitTask(ctx context.Context, name string) (int, error) {
 	for {
 		out, err := dockerRun(ctx, "inspect", "--type", "container", "--format", "{{.State.Status}} {{.State.ExitCode}}", "--", name)
@@ -94,7 +96,13 @@ func waitTask(ctx context.Context, name string) (int, error) {
 			if ctx.Err() != nil {
 				return 0, ctx.Err()
 			}
-			return 0, err
+			if !errors.Is(err, context.DeadlineExceeded) {
+				return 0, err
+			}
+			// This read ran out of its own time: Docker answered late, and the
+			// container may run on or have ended well. Ask again until the
+			// caller's bound ends the wait.
+			out = "unknown 0"
 		}
 		f := strings.Fields(out)
 		if len(f) != 2 {

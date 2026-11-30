@@ -175,7 +175,7 @@ func TestCodes_SeverityTable(t *testing.T) {
 		// the backup notices, passed through by code
 		"unlisted-entry history-rewritten offsite-differs walk-truncated unreadable-entry segment-without-history " +
 		"budget-exceeded record-not-in-store restore-shortfall timeline-mismatch quarantine backup-failed " +
-		"offsite-undeclared cp-quota-half repo-space-low repo-quota-full fetch-too-large"
+		"offsite-undeclared cp-quota-half repo-space-low repo-quota-full fetch-too-large archive-failing"
 	page += " unlisted-code"
 	want := map[string]string{}
 	for sev, list := range map[string]string{"page": page, "warn": warn} {
