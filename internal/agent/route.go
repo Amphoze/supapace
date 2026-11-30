@@ -304,11 +304,12 @@ func (a *Agent) gatewayClient() (*http.Client, error) {
 	}
 	pinned := blk.Bytes
 	addr := net.JoinHostPort(a.cfg.GatewayIngressIP, "8443")
+	dial := gatewayDial // read once: a transport may dial after the call that made it has returned
 	return &http.Client{
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		Transport: &http.Transport{
 			DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
-				return gatewayDial(ctx, "tcp", addr)
+				return dial(ctx, "tcp", addr)
 			},
 			// The leaf is compared byte for byte with the deployed one, which is
 			// stricter than a chain check.
