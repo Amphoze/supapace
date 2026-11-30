@@ -176,6 +176,11 @@ func (r *Runner) spec(ctx context.Context, p store.Project, epoch, gen int64, cf
 	if err != nil {
 		return s, err
 	}
+	set, err := r.st.GetSettings(ctx, p.Ref)
+	if err != nil {
+		return s, err
+	}
+	applySettings(&s, set)
 	dek, err := r.dek(ctx, p.Ref, false)
 	if err != nil {
 		return s, err
@@ -465,6 +470,9 @@ func (x *job) expose(ctx context.Context, s agent.Spec) error {
 	}
 	if err := x.r.waitGateway(ctx, gen); err != nil {
 		return err
+	}
+	if s.Stopped {
+		return nil // RouteFor wrote it stopped: there is nothing to probe
 	}
 	dek, err := x.r.dek(ctx, x.op.Ref, false)
 	if err != nil {

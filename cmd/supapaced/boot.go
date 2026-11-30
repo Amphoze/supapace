@@ -447,12 +447,16 @@ func (d *daemon) repairs(ctx context.Context, running map[string]bool) []string 
 		slog.Warn("repair: listing projects; retried at the next round", "err", clean(err))
 		return nil
 	}
+	stopped := d.stoppedRefs(ctx, ps, running)
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	var refs []string
 	for _, p := range ps {
+		// A REST container that is not running is wanted back unless the
+		// project sleeps or is stopped: then its absence is the desired state.
+		restDown := !running[postgrestOf(p.Ref)] && !d.asleep(p.Ref) && !stopped[p.Ref]
 		if p.State == "active" && !d.pending[p.Ref] && !d.refillDue &&
-			(!running[clusterOf(p.Ref)] || !running[postgrestOf(p.Ref)] && !d.asleep(p.Ref) || d.drained[p.Ref]) {
+			(!running[clusterOf(p.Ref)] || restDown || d.drained[p.Ref]) {
 			refs = append(refs, p.Ref)
 		}
 	}

@@ -733,6 +733,7 @@ type (
 		URL           string      `json:"url"`
 		CACert        *string     `json:"ca_cert"`
 		DiskUsedBytes *int64      `json:"disk_used_bytes"` // show only
+		Settings      *struct{}   `json:"settings"`        // show only: an empty document here
 	}
 	opShape struct {
 		ID         int64  `json:"id"`

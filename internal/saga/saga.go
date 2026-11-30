@@ -164,11 +164,12 @@ type step struct {
 var errFinished = errors.New("operation finished by its step")
 
 var tables = map[string][]step{
-	"create":  createSteps,
-	"restart": restartSteps,
-	"delete":  deleteSteps,
-	"purge":   purgeSteps,
-	"restore": restoreSteps,
+	"create":   createSteps,
+	"restart":  restartSteps,
+	"delete":   deleteSteps,
+	"purge":    purgeSteps,
+	"restore":  restoreSteps,
+	"settings": settingsSteps,
 }
 
 // job is one attempt at one operation.
@@ -591,6 +592,9 @@ func (r *Runner) patchParams(ctx context.Context, op *store.Operation, key strin
 func (r *Runner) Submit(ctx context.Context, kind, ref string, params json.RawMessage) (int64, error) {
 	if kind == "restore" {
 		return r.submitRestore(ctx, ref, params)
+	}
+	if kind == "settings" {
+		return r.submitSettings(ctx, ref, params)
 	}
 	if kind != "restart" && kind != "delete" {
 		return 0, fmt.Errorf("%w: operation kind %q cannot be submitted", store.ErrConflict, kind)

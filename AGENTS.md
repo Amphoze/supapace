@@ -8486,3 +8486,80 @@ Known limits
 - A socket stays open after its token expires or its key is removed; Realtime's own
   expiry applies.
 - bytes_per_s far below 8 KiB makes a single read wait long, for the whole project.
+
+### 2026-11-30 — Project settings: the document, stop and start, the settings operation
+
+A project's settings are one document in the store: what touches no cluster, plus the
+administrative stop. Members: api {schemas, extra_search_path, max_rows}, pooler {pool_size,
+max_clients, allow_list}, rate {rps, burst}, aud [...], stopped, services. Absent means the
+default; an empty audience list, like an absent one, means no audience check. TLS is not a
+setting: it is always enforced.
+
+Admin API (admin socket only):
+- GET /v1/projects/<ref>/settings: the stored document.
+- PATCH /v1/projects/<ref>/settings: a JSON merge patch onto the stored document. A member
+  named replaces, null removes, an object left empty is removed. Member names are lower-case
+  ASCII at every depth; unknown members, wrong types, duplicate members and trailing data
+  are 400, and so are "stopped" (use stop and start) and "services" (the service operation
+  alone switches them; the stored services are carried through unchanged).
+- Bounds, 409 conflict, nothing submitted: schemas and extra search path 1 to 16 names of
+  [a-z_][a-z0-9_]{0,62}, none starting pg_, none reserved; max_rows up to 1000000; the
+  effective pool size must fit the project's max_connections; max_clients up to 1000; rate
+  rps 1 to 100000 with burst from rps to 10 x rps (the route file's bounds); at most 8
+  audiences of 1 to 255 printable bytes. An allow list is refused: "network restrictions are
+  not offered".
+- POST /v1/projects/<ref>/stop and /start, no body: the stored document with only stopped
+  changed; the rest is not held to its bounds again, so a stop never waits on another member.
+- Each change answers 202 with an operation id. An unchanged document is submitted too and
+  its operation does nothing.
+- GET /v1/projects/<ref> (project show) carries "settings".
+
+CLI: project settings REF [--set KEY=VALUE]... [--no-wait] (no --set prints the document; an
+empty VALUE removes the key; lists are comma-separated; rate.rps and rate.burst go
+together); project stop REF; project start REF.
+
+The operation "settings" (internal/saga/settings.go), parameters {"base","target"}:
+- Submit refuses (store.ErrConflict) unless the project is active, has no open operation and
+  its stored document equals base: a change made meanwhile is "settings changed meanwhile;
+  read them again".
+- G1 stores the target. G2: REST container, only when the API members or the stop changed:
+  route draining, then EnsurePostgREST (renders and replaces, or removes for a stop). G3:
+  pooler tenant, only when pool size, client count or the stop changed, through the agent's
+  RegisterPoolerTenant (it compares the registry row and sends nothing for an equal one; a
+  stop is the removal); nothing on a node without a pooler label and nothing for a project
+  without a pooler manager password. G4: the route, only when G2 ran or rate or audiences
+  changed: stopped, or active after the end-to-end probe.
+- The rule: "changed" is decided by comparing base and target, never by reading the node.
+  An unchanged document (an empty PATCH, a second stop, the same values again) re-creates no
+  container, changes no route state and makes no pooler call.
+- The one exception: when the project's previous settings operation ended failed, the next
+  one applies every part, so the same command again finishes what the failed one left.
+- A final failure leaves the project active with the column at the target. Retry the
+  operation, or send the command again. A retry whose first step finds the column at neither
+  its base nor its target (a later operation changed it) ends "conflict" and writes nothing.
+- A sleeping project stays asleep: the change is stored, its route is rewritten asleep with
+  the new rate and audiences, nothing is started; its next wake renders the stored
+  configuration. A stop of a sleeping project ends stopped; a start ends active.
+
+Stop: the gateway answers 503 project_stopped, the REST container is removed, the pooler
+holds no tenant (a statement already running ends on its own). The cluster keeps running:
+scheduled jobs, outbound calls where opted in, backups; the dashboard still serves the
+project's members. There is no pause that also stops the cluster.
+
+Caller rules:
+- Every specification built from the store carries the settings and the stop (SpecFor and
+  the steps' own). EnsurePostgREST of a stopped specification removes the container;
+  RouteFor writes stopped where it would write active; expose does not probe a stopped
+  project. Restart, restore, adoption and repair therefore keep a stopped project stopped;
+  a wake of one is refused.
+- The repair round leaves an absent REST container alone for a stopped project. It reads
+  the specification of each active project whose REST container is down and whose route is
+  not asleep; a read that fails leaves the project to the ordinary repair, which honours
+  the stop itself.
+- Change the document only through this operation; change services only through the
+  service operation.
+
+Known limits: the pool size and client count are stored and read back but reach a tenant
+only for a project that has one; a settings change on a stopped project drains its route
+for a moment before writing it stopped again; schemas are not checked against the cluster
+(a schema that does not exist is accepted).

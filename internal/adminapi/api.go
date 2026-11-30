@@ -179,6 +179,7 @@ func New(st *store.Store, kek secrets.KEK, ops Ops, domain string, p nodecfg.Pat
 	m.HandleFunc("GET /v1/node/check", read(a.nodeCheck))
 	m.HandleFunc("GET /v1/projects/{ref}/logs", read(a.projectLogs))
 	m.HandleFunc("GET /v1/node/logs", read(a.nodeLogs))
+	a.settingsRoutes(m)
 	// The dashboard's authorization table: writes answer 200 once in force.
 	m.HandleFunc("GET /v1/projects/{ref}/members", read(a.listMembers))
 	m.HandleFunc("POST /v1/projects/{ref}/members", read(a.addMember))
@@ -497,7 +498,8 @@ const showUsageWait = 5 * time.Second
 // read or the project holds no directory: not placed yet, purged, aborted).
 type showJSON struct {
 	projectJSON
-	DiskUsedBytes *int64 `json:"disk_used_bytes"`
+	DiskUsedBytes *int64                `json:"disk_used_bytes"`
+	Settings      store.ProjectSettings `json:"settings"`
 }
 
 type keysJSON struct {
@@ -768,6 +770,9 @@ func (a *api) showProject(r *http.Request) (any, error) {
 		return nil, err
 	}
 	out := showJSON{projectJSON: toProject(p, a.domain, a.caCert())}
+	if out.Settings, err = a.st.GetSettings(r.Context(), ref); err != nil {
+		return nil, err
+	}
 	if p.UID != nil && p.State != "purged" && p.State != "aborted" {
 		// A stalled quota tool must not hang the read: null after showUsageWait.
 		ctx, cancel := context.WithTimeout(r.Context(), showUsageWait)

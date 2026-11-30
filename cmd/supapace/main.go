@@ -169,7 +169,7 @@ Projects:
                            (>/dev/null keeps only that listing). A shared
                            container's lines are under node logs only, even
                            those that name the project
-
+` + settingsUsage + `
 Dashboard members (a node with a studio domain):
   member add REF --subject SUB --role ROLE [--issuer ISS]
       --subject SUB        the principal's sub claim at its issuer: 1 to
@@ -405,6 +405,7 @@ var arity = map[string][2]int{
 	"dashboard issuer set": {0, 0}, "dashboard issuer show": {0, 0}, "dashboard revoke": {2, 2}, "dashboard show": {0, 0},
 	"project rotate-key": {1, 1}, "project audit": {1, 1},
 	"project logs": {1, 1}, "node logs": {0, 0},
+	"project settings": {1, 1}, "project stop": {1, 1}, "project start": {1, 1},
 }
 
 func isHelp(s string) bool { return s == "help" || s == "-h" || s == "-help" || s == "--help" }
@@ -508,6 +509,9 @@ func parse(args []string) (c call, err error) {
 	build := dashCall(verb, fs)
 	if build == nil {
 		build = logsCall(verb, fs)
+	}
+	if build == nil {
+		build = settingsCall(verb, fs)
 	}
 	// Flags may come before, between and after positional arguments; "--"
 	// ends them.
