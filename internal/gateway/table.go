@@ -6,6 +6,7 @@ import (
 	"log"
 	"net/url"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -24,6 +25,13 @@ type project struct {
 	stopped   bool
 	aud       []string     // an issuer token must carry one of these
 	rate      *routes.Rate // nil: no bucket
+	realtime  *rtRoute     // nil: Realtime is off
+}
+
+// rtRoute is a project's Realtime member.
+type rtRoute struct {
+	up                 string // the node's Realtime, host:port
+	sockets, bytesPerS int
 }
 
 // table is an immutable snapshot of the route file.
@@ -43,9 +51,10 @@ type Table struct {
 	path string
 	cur  atomic.Pointer[table]
 
-	mu    sync.Mutex  // serialises Reload
-	prev  os.FileInfo // the file last read, good or bad
-	reads int         // files read, good or bad
+	mu      sync.Mutex    // serialises Reload
+	changed chan struct{} // closed when a new snapshot is in use; under mu
+	prev    os.FileInfo   // the file last read, good or bad
+	reads   int           // files read, good or bad
 }
 
 func NewTable(path string) *Table { return &Table{path: path} }
@@ -86,6 +95,10 @@ func (t *Table) Reload() error {
 		return err
 	}
 	t.cur.Store(tb)
+	if t.changed != nil {
+		close(t.changed)
+		t.changed = nil
+	}
 	log.Printf("gateway: route table generation %d, %d projects", tb.generation, len(tb.projects))
 	return nil
 }
@@ -124,6 +137,9 @@ func build(f routes.File) (*table, error) {
 		}
 		np := &project{draining: p.State == "draining", asleep: p.State == "asleep", upstream: u, userRoles: p.UserRoles,
 			stopped: p.State == "stopped", aud: p.Aud, rate: p.Rate}
+		if r := p.Realtime; r != nil { // Parse has checked the node's upstream is there
+			np.realtime = &rtRoute{up: strings.TrimPrefix(f.Realtime, "http://"), sockets: r.Sockets, bytesPerS: r.BytesPerS}
+		}
 		for _, k := range p.Keys {
 			key, err := jwtx.KeyFromJWK(k.KID, jwtx.Class(k.Class), k.N, k.E)
 			if err != nil {
@@ -134,4 +150,15 @@ func build(f routes.File) (*table, error) {
 		tb.projects[ref] = np
 	}
 	return tb, nil
+}
+
+// Changed returns a channel closed once a snapshot newer than the one in use
+// now is in use. Take it before reading the snapshot, so no change is missed.
+func (t *Table) Changed() <-chan struct{} {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.changed == nil {
+		t.changed = make(chan struct{})
+	}
+	return t.changed
 }

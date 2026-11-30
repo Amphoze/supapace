@@ -11,8 +11,11 @@ import (
 
 // Figures of the members that the specification does not carry.
 const (
-	rtBytesPerS = 1 << 20 // bytes a second per socket, each way
-	fnInFlight  = 64      // a project's function requests in flight
+	// rtBytesPerS: bytes a second over a project's sockets together, each
+	// way: the largest message Realtime accepts (3,000 KiB, the tenant's
+	// payload limit) in one second.
+	rtBytesPerS = 3000 << 10
+	fnInFlight  = 64 // a project's function requests in flight
 )
 
 // routeSvc fills r's service members from s: a nil member of s leaves the

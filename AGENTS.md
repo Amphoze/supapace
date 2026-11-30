@@ -8414,3 +8414,75 @@ under its digest name): `make node-proof PKG=internal/agent RUN='^TestNode_Runti
 `TestNode_RuntimeStartsServesAndHoldsItsGuards`: two projects' runtimes and a hostile function
 (`testdata/edge/probe`); it dials from inside each runtime's network namespace, because no
 other path exists before the bridge's rows.
+
+### 2026-11-30 — Gateway: request classes and the Realtime relay
+
+internal/gateway: class.go, relay.go, realtime.go; server.go ends in serveProject.
+
+Classes (class.go)
+- A project request, after the host and the TLS name, goes through serveProject: state
+  (draining, stopped), the class, the upgrade check, the class's authenticator (nil: the
+  key rule), the rate bucket, the declared body length, the service's member (absent:
+  404 not_found), the wake (awakeFn, nil: the project's), then the upgrade handler, or
+  the in-flight caps and forward. Nothing before the authenticator dials, wakes or counts.
+- classify(method, escapedPath) matches rows in order on the method and the path as sent,
+  exactly or, with prefix, below it. Only clean paths match: absolute, no empty segment,
+  no dot segment or one that decodes to it, no escaped slash or backslash. A request no
+  row matches is REST's and is served as before (serveREST): 401 without a key, then 404.
+- Rows are appended from each service's own file in init, so order across files is the
+  order of file names: rows that must come before others go in one append. Every row sets
+  member. A prefix row's path should end in "/".
+- classReq carries the host name, ref, the awake entry, the raw query without its apikey
+  parameters and the accepted credential.
+- forward(w, r, ref, upstream{transport, addr, host, set}, rawPath, query): REST's strip
+  list always applies; set adds the class's headers after it. Gateway.svcTransport reaches
+  the node's shared services and has no per-host connection cap.
+
+Realtime (realtime.go); a project has it when its route entry has the realtime member
+- GET /realtime/v1/websocket with an upgrade is relayed to /socket/websocket;
+  POST /realtime/v1/api/broadcast is forwarded to /api/broadcast. Every other Realtime
+  path (the single-message broadcast, tenants, metrics, health, long polling) is in no
+  row: 404.
+- Authenticator: the key rule, and the credential that is forwarded must not carry the
+  role supabase_realtime_admin, supapace_realtime or none (401 invalid_token, or
+  invalid_apikey when it is the key).
+- Socket: any query parameter whose decoded name starts with "apikey" in any case is
+  400; the accepted credential is appended as the only apikey parameter, the other
+  parameters pass as sent. Host upstream is <ref>.<domain>, which is how Realtime picks
+  the tenant. Broadcast: Authorization is the accepted credential, x-api-key is removed.
+- Tokens inside frames (join payload, refresh) are not seen by the gateway.
+- An asleep project is woken by a keyed Realtime request; an open socket keeps a project
+  out of the idle report, and its idle period starts when its last socket ends.
+
+Relay (relay.go)
+- relay(w, r, upstream, socketLimits{ref, host, sockets, bytesPerS, origin, keep}):
+  HTTP/1.1 GET, one Upgrade: websocket, Connection: upgrade, version 13, one 16-byte key
+  of 24 characters, no body (else 400); origin, when set, must equal the Origin header
+  (403 origin_not_allowed); an upstream target holding "#" is 400.
+- The upstream request is the gateway's own: target, Host, Upgrade, Connection, key,
+  version. No client header, extension or subprotocol goes up; the answer must be a 101
+  with the right accept value and no extension or subprotocol within 10 s and 32 KiB
+  (else 502 upstream_unavailable, 504 upstream_timeout). The client gets the gateway's
+  101 with the sandbox headers and nothing of the upstream's.
+- Caps: the route's sockets per project and 32 per source (429 too_many_sockets), 1,024
+  on the gateway (503 unavailable). Both fixed caps are half the listeners' connection
+  caps, because a socket holds its connection: keep them below those.
+- Frames are checked, not buffered: mask direction, no extension bit, known opcodes,
+  control frames whole and at most 125 bytes, continuations only inside a message,
+  3 MiB a message. A refused frame ends the socket without a close frame.
+- Bytes: bytesPerS is the project's budget over all its sockets, each way (a second's
+  worth at once); sockets take turns one 8 KiB buffer at a time. The budget outlives the
+  sockets and is dropped only when whole again. A slow reader blocks its direction (30 s
+  a write); nothing is queued.
+- A socket idle for 120 s is closed with 1000. When the project's entry is gone, draining,
+  stopped, asleep or without the member, its sockets get 1012 within the table's poll and
+  2 s; Table.Changed() is the signal. Sockets do not outlive the process: a stop of the
+  gateway ends them without a close frame.
+- Three goroutines and about 56 KiB a socket without TLS, plus an upstream connection
+  with the fixed 32 KiB kernel buffers.
+
+Known limits
+- No limit on new sockets per interval beyond the project's request bucket.
+- A socket stays open after its token expires or its key is removed; Realtime's own
+  expiry applies.
+- bytes_per_s far below 8 KiB makes a single read wait long, for the whole project.

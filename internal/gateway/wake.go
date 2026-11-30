@@ -251,7 +251,7 @@ func (g *Gateway) reportIdle(ctx context.Context) {
 			k.last[ref] = now
 			continue
 		}
-		if tb.idleStop > 0 && g.byProject[ref] == 0 && now.Sub(k.last[ref]) >= time.Duration(tb.idleStop)*time.Second {
+		if tb.idleStop > 0 && g.byProject[ref] == 0 && g.socks.byRef[ref] == 0 && now.Sub(k.last[ref]) >= time.Duration(tb.idleStop)*time.Second {
 			idle = append(idle, ref)
 		}
 	}

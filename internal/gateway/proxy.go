@@ -77,11 +77,19 @@ func stripped(name string) bool {
 	return false
 }
 
-// forward proxies r to p. It uses Rewrite, not Director: the hop-by-hop
+// upstream is where forward sends a request: through transport to addr
+// (host:port), with the Host header host, and the headers set adds after
+// the client's are stripped; peer is the client's address.
+type upstream struct {
+	transport  *http.Transport
+	addr, host string
+	set        func(h http.Header, peer string)
+}
+
+// forward proxies r to up. It uses Rewrite, not Director: the hop-by-hop
 // headers a client names in Connection are removed before Rewrite runs, so
 // they cannot remove what Rewrite sets.
-func (g *Gateway) forward(w http.ResponseWriter, r *http.Request, name, ref string, p *project,
-	rawPath, query, bearer string, graphql bool) {
+func (g *Gateway) forward(w http.ResponseWriter, r *http.Request, ref string, up upstream, rawPath, query string) {
 	upPath, err := url.PathUnescape(rawPath)
 	if err != nil {
 		fail(w, http.StatusNotFound, "not_found")
@@ -101,24 +109,17 @@ func (g *Gateway) forward(w http.ResponseWriter, r *http.Request, name, ref stri
 		peer = r.RemoteAddr
 	}
 	rp := &httputil.ReverseProxy{
-		Transport: g.transport,
+		Transport: up.transport,
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			out := pr.Out
-			out.URL = &url.URL{Scheme: "http", Host: p.upstream.Host, Path: upPath, RawPath: rawPath, RawQuery: query}
-			out.Host = p.upstream.Host
+			out.URL = &url.URL{Scheme: "http", Host: up.addr, Path: upPath, RawPath: rawPath, RawQuery: query}
+			out.Host = up.host
 			for k := range out.Header {
 				if stripped(k) {
 					delete(out.Header, k)
 				}
 			}
-			out.Header["Authorization"] = []string{"Bearer " + bearer}
-			out.Header.Set("X-Forwarded-Host", name)
-			out.Header.Set("X-Forwarded-Proto", "https")
-			out.Header.Set("X-Forwarded-For", peer)
-			out.Header.Set("X-Pg-Application-Name", "supapace-gateway")
-			if graphql {
-				out.Header.Set("Content-Profile", "graphql_public")
-			}
+			up.set(out.Header, peer)
 		},
 		// 1xx responses bypass ModifyResponse; informational filters them.
 		ModifyResponse: func(resp *http.Response) error {

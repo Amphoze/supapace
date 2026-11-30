@@ -42,19 +42,26 @@ const (
 type Gateway struct {
 	table     *Table
 	transport *http.Transport
-	inflight  chan struct{} // semaphore of proxied requests
+	// svcTransport reaches the node's shared services. It has no connection
+	// cap of its own, so no project waits for another's connections: the
+	// in-flight caps and the socket caps bound it.
+	svcTransport *http.Transport
+	inflight     chan struct{} // semaphore of proxied requests
 
 	mu         sync.Mutex
 	projectCap int
 	byProject  map[string]int // proxied requests in flight per ref; no zero entries
 	rates      rates          // request buckets per ref
 	wake       waker          // wakes of asleep projects, idle reports
+	socks      sockets        // relayed sockets
 
 	dash *Dashboard // nil without a studio domain
 }
 
 func New(t *Table) *Gateway {
-	return &Gateway{table: t, transport: newTransport(upstreamIdle), inflight: make(chan struct{}, maxInFlight),
+	svc := newTransport(upstreamIdle)
+	svc.MaxConnsPerHost = 0
+	return &Gateway{table: t, transport: newTransport(upstreamIdle), svcTransport: svc, inflight: make(chan struct{}, maxInFlight),
 		projectCap: maxProjectInFlight, byProject: map[string]int{}}
 }
 
@@ -122,13 +129,13 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case !sniAgrees(r, name):
 		fail(w, http.StatusMisdirectedRequest, "misdirected")
 		return
-	case p.draining:
-		fail(w, http.StatusServiceUnavailable, "project_restarting")
-		return
-	case p.stopped:
-		refuse(w, http.StatusServiceUnavailable, "project_stopped", "the project is stopped")
-		return
-	case len(headerValues(r.Header, "Upgrade")) > 0:
+	}
+	g.serveProject(w, r, name, ref, p)
+}
+
+// serveREST serves a request no class matched: REST and GraphQL, as built.
+func (g *Gateway) serveREST(w http.ResponseWriter, r *http.Request, name, ref string, p *project) {
+	if len(headerValues(r.Header, "Upgrade")) > 0 {
 		fail(w, http.StatusBadRequest, "upgrade_not_supported")
 		return
 	}
@@ -171,7 +178,17 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusServiceUnavailable, "unavailable")
 		return
 	}
-	g.forward(w, r, name, ref, p, path, query, bearer, graphql)
+	g.forward(w, r, ref, upstream{transport: g.transport, addr: p.upstream.Host, host: p.upstream.Host,
+		set: func(h http.Header, peer string) {
+			h["Authorization"] = []string{"Bearer " + bearer}
+			h.Set("X-Forwarded-Host", name)
+			h.Set("X-Forwarded-Proto", "https")
+			h.Set("X-Forwarded-For", peer)
+			h.Set("X-Pg-Application-Name", "supapace-gateway")
+			if graphql {
+				h.Set("Content-Profile", "graphql_public")
+			}
+		}}, path, query)
 }
 
 func fail(w http.ResponseWriter, status int, code string) { refuse(w, status, code, "") }

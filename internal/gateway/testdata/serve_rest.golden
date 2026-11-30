@@ -1,0 +1,164 @@
+== rest anon header
+200 {"ok":true}
+  Content-Length: ["11"]
+  Content-Security-Policy: ["sandbox"]
+  Content-Type: ["application/json"]
+  X-Content-Type-Options: ["nosniff"]
+  upstream GET /todos raw="" query="select=*&order=id" host=10.212.0.16:3000 body=""
+    Accept-Encoding: ["gzip"]
+    Authorization: ["Bearer <anon-A>"]
+    X-Forwarded-For: ["192.0.2.10"]
+    X-Forwarded-Host: ["aaaaaaaaaaaaaaaaaaa1.sp.test"]
+    X-Forwarded-Proto: ["https"]
+    X-Pg-Application-Name: ["supapace-gateway"]
+== rest anon query
+200 {"ok":true}
+  Content-Length: ["11"]
+  Content-Security-Policy: ["sandbox"]
+  Content-Type: ["application/json"]
+  X-Content-Type-Options: ["nosniff"]
+  upstream GET /todos raw="" query="select=id" host=10.212.0.16:3000 body=""
+    Accept-Encoding: ["gzip"]
+    Authorization: ["Bearer <anon-A>"]
+    X-Forwarded-For: ["192.0.2.10"]
+    X-Forwarded-Host: ["aaaaaaaaaaaaaaaaaaa1.sp.test"]
+    X-Forwarded-Proto: ["https"]
+    X-Pg-Application-Name: ["supapace-gateway"]
+== rest service
+200 {"ok":true}
+  Content-Length: ["11"]
+  Content-Security-Policy: ["sandbox"]
+  Content-Type: ["application/json"]
+  X-Content-Type-Options: ["nosniff"]
+  upstream DELETE /todos raw="" query="id=eq.1" host=10.212.0.16:3000 body=""
+    Accept-Encoding: ["gzip"]
+    Authorization: ["Bearer <service-A>"]
+    X-Forwarded-For: ["192.0.2.10"]
+    X-Forwarded-Host: ["aaaaaaaaaaaaaaaaaaa1.sp.test"]
+    X-Forwarded-Proto: ["https"]
+    X-Pg-Application-Name: ["supapace-gateway"]
+== rest user bearer and client headers
+200 {"ok":true}
+  Content-Length: ["11"]
+  Content-Security-Policy: ["sandbox"]
+  Content-Type: ["application/json"]
+  X-Content-Type-Options: ["nosniff"]
+  upstream POST /rpc/f raw="" query="" host=10.212.0.16:3000 body="{\"a\":1}"
+    Accept-Encoding: ["gzip"]
+    Authorization: ["Bearer <user-A>"]
+    Content-Length: ["7"]
+    X-Api-Key: ["<anon-B>"]
+    X-Forwarded-For: ["192.0.2.10"]
+    X-Forwarded-Host: ["aaaaaaaaaaaaaaaaaaa1.sp.test"]
+    X-Forwarded-Proto: ["https"]
+    X-Pg-Application-Name: ["supapace-gateway"]
+== rest escaped path
+200 {"ok":true}
+  Content-Length: ["11"]
+  Content-Security-Policy: ["sandbox"]
+  Content-Type: ["application/json"]
+  X-Content-Type-Options: ["nosniff"]
+  upstream GET /a/b/../c raw="/a%2Fb/%2e%2e/c" query="" host=10.212.0.16:3000 body=""
+    Accept-Encoding: ["gzip"]
+    Authorization: ["Bearer <anon-A>"]
+    X-Forwarded-For: ["192.0.2.10"]
+    X-Forwarded-Host: ["aaaaaaaaaaaaaaaaaaa1.sp.test"]
+    X-Forwarded-Proto: ["https"]
+    X-Pg-Application-Name: ["supapace-gateway"]
+== graphql
+200 {"ok":true}
+  Content-Length: ["11"]
+  Content-Security-Policy: ["sandbox"]
+  Content-Type: ["application/json"]
+  X-Content-Type-Options: ["nosniff"]
+  upstream POST /rpc/graphql raw="" query="" host=10.212.0.16:3000 body="{\"query\":\"{x}\"}"
+    Accept-Encoding: ["gzip"]
+    Authorization: ["Bearer <anon-A>"]
+    Content-Length: ["15"]
+    Content-Profile: ["graphql_public"]
+    X-Forwarded-For: ["192.0.2.10"]
+    X-Forwarded-Host: ["aaaaaaaaaaaaaaaaaaa1.sp.test"]
+    X-Forwarded-Proto: ["https"]
+    X-Pg-Application-Name: ["supapace-gateway"]
+== graphql get
+404 {"code":"not_found"}
+  Content-Security-Policy: ["sandbox"]
+  Content-Type: ["application/json"]
+  X-Content-Type-Options: ["nosniff"]
+== unknown path good key
+404 {"code":"not_found"}
+  Content-Security-Policy: ["sandbox"]
+  Content-Type: ["application/json"]
+  X-Content-Type-Options: ["nosniff"]
+== unknown path bad key
+401 {"code":"invalid_apikey","message":"token is malformed"}
+  Content-Security-Policy: ["sandbox"]
+  Content-Type: ["application/json"]
+  X-Content-Type-Options: ["nosniff"]
+== unknown path no key
+401 {"code":"no_apikey"}
+  Content-Security-Policy: ["sandbox"]
+  Content-Type: ["application/json"]
+  X-Content-Type-Options: ["nosniff"]
+== realtime socket no upgrade
+404 {"code":"not_found"}
+  Content-Security-Policy: ["sandbox"]
+  Content-Type: ["application/json"]
+  X-Content-Type-Options: ["nosniff"]
+== realtime socket upgrade
+404 {"code":"not_found"}
+  Content-Security-Policy: ["sandbox"]
+  Content-Type: ["application/json"]
+  X-Content-Type-Options: ["nosniff"]
+== realtime broadcast
+404 {"code":"not_found"}
+  Content-Security-Policy: ["sandbox"]
+  Content-Type: ["application/json"]
+  X-Content-Type-Options: ["nosniff"]
+== functions
+404 {"code":"not_found"}
+  Content-Security-Policy: ["sandbox"]
+  Content-Type: ["application/json"]
+  X-Content-Type-Options: ["nosniff"]
+== rest upgrade
+400 {"code":"upgrade_not_supported"}
+  Content-Security-Policy: ["sandbox"]
+  Content-Type: ["application/json"]
+  X-Content-Type-Options: ["nosniff"]
+== other project's key
+401 {"code":"invalid_apikey","message":"token kid is not a key of this project"}
+  Content-Security-Policy: ["sandbox"]
+  Content-Type: ["application/json"]
+  X-Content-Type-Options: ["nosniff"]
+== header and query differ
+401 {"code":"invalid_apikey","message":"apikey header and query parameter differ"}
+  Content-Security-Policy: ["sandbox"]
+  Content-Type: ["application/json"]
+  X-Content-Type-Options: ["nosniff"]
+== semicolon query
+400 {"code":"bad_request"}
+  Content-Security-Policy: ["sandbox"]
+  Content-Type: ["application/json"]
+  X-Content-Type-Options: ["nosniff"]
+== unknown host
+404 {"code":"not_found"}
+  Content-Security-Policy: ["sandbox"]
+  Content-Type: ["application/json"]
+  X-Content-Type-Options: ["nosniff"]
+== draining
+503 {"code":"project_restarting"}
+  Content-Security-Policy: ["sandbox"]
+  Content-Type: ["application/json"]
+  Retry-After: ["5"]
+  X-Content-Type-Options: ["nosniff"]
+== draining realtime
+503 {"code":"project_restarting"}
+  Content-Security-Policy: ["sandbox"]
+  Content-Type: ["application/json"]
+  Retry-After: ["5"]
+  X-Content-Type-Options: ["nosniff"]
+== stopped
+503 {"code":"project_stopped","message":"the project is stopped"}
+  Content-Security-Policy: ["sandbox"]
+  Content-Type: ["application/json"]
+  X-Content-Type-Options: ["nosniff"]

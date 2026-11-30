@@ -289,10 +289,10 @@ func TestUpstream_IdleConnectionsCloseAfterTheTimeout(t *testing.T) {
 }
 
 // gatewayAdditions are the files added to the package for rate limits,
-// audiences and wakes. None may hand the upstream transport a hook (a trace,
+// audiences, wakes and the classes of the project API. None may hand the upstream transport a hook (a trace,
 // a body whose Read it calls) or write to a response from a goroutine of its
 // own: such code runs beside the server's writer (see forward).
-var gatewayAdditions = []string{"rate.go", "aud.go", "wake.go"}
+var gatewayAdditions = []string{"rate.go", "aud.go", "wake.go", "class.go", "realtime.go"}
 
 func TestGatewayAdditions_UseNoTransportHook(t *testing.T) {
 	for _, f := range gatewayAdditions {
