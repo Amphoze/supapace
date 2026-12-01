@@ -609,5 +609,5 @@ func TestDashSession_NotPresented_RefererOfTheSessionPage(t *testing.T) {
 
 	// Without the sign-in seam the exception is answered 503, never a redirect.
 	dashAuth = nil
-	e.dexpect(t, "no sign-in seam", nav("GET", session(dhostA, at(now-10))), 503, "unavailable")
+	e.dexpect(t, "no sign-in seam", nav("GET", session(dhostA, at(now-10))), 503, "") // a seam missing is a fault of the build, answered without a page
 }

@@ -223,11 +223,12 @@ const (
 	causeTicket                            // a log-out query or ticket refused
 	causeCrossOrigin                       // the same-origin rule's 403
 	causeNotPresented                      // a session cookie set and not sent back
+	causeTokenAuthTime                     // after a log-out, a token without auth_time or with one before the log-out
 	nSignInCauses
 )
 
 var signInCauseNames = [nSignInCauses]string{"ok", "state", "binding", "token_key", "token_signature", "token_claim",
-	"token_time", "token_form", "issuer_error", "ticket", "cross_origin", "not_presented"}
+	"token_time", "token_form", "issuer_error", "ticket", "cross_origin", "not_presented", "token_auth_time"}
 
 // countSignIn records an answer of the sign-in seam for ref by its cause.
 func (d *Dashboard) countSignIn(ref string, c signInCause) {
@@ -320,11 +321,8 @@ func dashHeaders(h http.Header) {
 	h.Set("Strict-Transport-Security", "max-age=31536000") // each host for itself: never includeSubDomains
 }
 
-// writeDash writes a refusal on a studio host: the gateway's error body with
-// the dashboard's headers and no-store.
-func writeDash(w http.ResponseWriter, status int, code string) {
-	h := w.Header()
-	h.Set("Content-Type", "application/json")
+// refusalHeaders are the headers of a refusal on a studio host.
+func refusalHeaders(h http.Header, status int) {
 	h.Set("Cache-Control", "no-store")
 	dashHeaders(h)
 	switch status {
@@ -333,6 +331,14 @@ func writeDash(w http.ResponseWriter, status int, code string) {
 	case http.StatusTooManyRequests:
 		h.Set("Retry-After", "1")
 	}
+}
+
+// writeDash writes a refusal on a studio host: the gateway's error body with
+// the dashboard's headers and no-store.
+func writeDash(w http.ResponseWriter, status int, code string) {
+	h := w.Header()
+	h.Set("Content-Type", "application/json")
+	refusalHeaders(h, status)
 	w.WriteHeader(status)
 	fmt.Fprintf(w, `{"code":%q}`, code)
 }
@@ -355,21 +361,21 @@ func (g *Gateway) serveDash(w http.ResponseWriter, r *http.Request, name, label 
 	}
 	dt := d.table.cur.Load()
 	if dt == nil {
-		writeDash(w, http.StatusServiceUnavailable, "unavailable")
+		d.refuse(w, r, http.StatusServiceUnavailable, "unavailable", false)
 		return
 	}
 	ref := label
 	if label == dashcfg.SignInLabel {
 		ref = "_"
 	} else if _, ok := dt.file.Projects[label]; !ok {
-		writeDash(w, http.StatusNotFound, "not_found")
+		d.refuse(w, r, http.StatusNotFound, "not_found", false)
 		return
 	}
 	raw, _, _ := strings.Cut(r.RequestURI, "?")
 	path, ok := readPath(r.RequestURI)
 	if !ok {
 		d.count(ref, 0)
-		writeDash(w, http.StatusBadRequest, "bad_request")
+		d.refuse(w, r, http.StatusBadRequest, "bad_request", true)
 		return
 	}
 	dr := &dashRequest{Table: &dt.file, Ref: ref, Path: path, Lower: lower(path), Keys: dt.keys, Dash: d}
@@ -395,7 +401,7 @@ func (g *Gateway) serveDash(w http.ResponseWriter, r *http.Request, name, label 
 func (d *Dashboard) serveStudioDomain(w http.ResponseWriter, r *http.Request) {
 	raw, _, _ := strings.Cut(r.RequestURI, "?")
 	if raw != "/" || r.Method != http.MethodGet && r.Method != http.MethodHead {
-		writeDash(w, http.StatusNotFound, "not_found")
+		d.refuse(w, r, http.StatusNotFound, "not_found", false)
 		return
 	}
 	h := w.Header()
@@ -419,7 +425,7 @@ func (g *Gateway) dashSlots(w http.ResponseWriter, r *http.Request, dr *dashRequ
 	d, ref := g.dash, dr.Ref
 	if !d.acquire(ref) {
 		accessLine(r, dr, http.StatusTooManyRequests, 0)
-		writeDash(w, http.StatusTooManyRequests, "too_many_requests")
+		d.refuse(w, r, http.StatusTooManyRequests, "too_many_requests", true)
 		return nil, false
 	}
 	select {
@@ -427,7 +433,7 @@ func (g *Gateway) dashSlots(w http.ResponseWriter, r *http.Request, dr *dashRequ
 	default:
 		d.release(ref)
 		accessLine(r, dr, http.StatusServiceUnavailable, 0)
-		writeDash(w, http.StatusServiceUnavailable, "unavailable")
+		d.refuse(w, r, http.StatusServiceUnavailable, "unavailable", true)
 		return nil, false
 	}
 	select {
@@ -436,7 +442,7 @@ func (g *Gateway) dashSlots(w http.ResponseWriter, r *http.Request, dr *dashRequ
 		<-d.slots
 		d.release(ref)
 		accessLine(r, dr, http.StatusServiceUnavailable, 0)
-		writeDash(w, http.StatusServiceUnavailable, "unavailable")
+		d.refuse(w, r, http.StatusServiceUnavailable, "unavailable", true)
 		return nil, false
 	}
 	return func() { <-g.inflight; <-d.slots; d.release(ref) }, true

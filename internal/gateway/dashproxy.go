@@ -200,9 +200,9 @@ func forwardDash(w http.ResponseWriter, r *http.Request, dr *dashRequest) {
 			case b.failed.Load() || r.Context().Err() != nil:
 				panic(http.ErrAbortHandler) // the client went away or its body failed
 			case errors.As(err, &ne) && ne.Timeout():
-				writeDash(aw, http.StatusGatewayTimeout, "upstream_timeout")
+				dr.Dash.refuse(aw, r, http.StatusGatewayTimeout, "upstream_timeout", true)
 			default:
-				writeDash(aw, http.StatusBadGateway, "upstream_unavailable")
+				dr.Dash.refuse(aw, r, http.StatusBadGateway, "upstream_unavailable", true)
 			}
 			log.Printf("gateway: dashboard %s: upstream: %v", dr.Ref, err)
 		},

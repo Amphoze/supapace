@@ -519,11 +519,32 @@ func dashSignInEngine(t *testing.T, e *dashEnv, engine string) {
 		if !strings.Contains(dashStr(r.Steps[text]), e.A) || strings.Contains(dashStr(r.Steps[text]), e.B) {
 			t.Errorf("the picker shows %q: want A and not B", dashStr(r.Steps[text]))
 		}
-		if !strings.Contains(dashStr(r.Steps[out]), "Log out from a dashboard ends") {
+		if !strings.Contains(dashStr(r.Steps[text]), e.A+", owner") {
+			t.Errorf("the picker does not show the role: %q", dashStr(r.Steps[text]))
+		}
+		if !strings.Contains(dashStr(r.Steps[out]), "Your session on this sign-in page has ended") {
 			t.Errorf("the signed-out page: %q", dashStr(r.Steps[out]))
 		}
 		dashNoSession(t, dashJarOf(t, r.Steps[jar]))
 		e.noLeftovers(t, dashJarOf(t, r.Steps[jar]))
+	})
+
+	// A project of which the principal is no member, opened in the browser:
+	// after its sign-in, a page in plain words with the projects and Log out;
+	// that Log out ends the session the browser holds there.
+	t.Run("refused_page", func(t *testing.T) {
+		defer e.explain(t, time.Now())
+		e.iss.SetSubject(t, dashOwnerA)
+		var b dashScript
+		b.add(dashGoto(e.page(e.B, "")), dashStep{"op": "wait", "url": e.page(e.B, ""), "text": "You are not a member of this project"}, dashSecure(0))
+		links := b.add(dashStep{"op": "eval", "expr": `[...document.links].map(a => a.textContent + " " + a.href).join("|")`})
+		b.add(dashClick(0, `a[href$="/-/auth/logout"]`), dashWait("https://"+e.signIn+"/-/auth/signed-out"))
+		jar := b.add(dashCookies())
+		r := e.scene(t, engine, true, b.s...)
+		if got, want := dashStr(r.Steps[links]), "Your projects "+e.picker()+"|Log out https://"+e.host(e.B)+"/-/auth/logout"; got != want {
+			t.Errorf("the refusal page's links: %q, want %q", got, want)
+		}
+		dashNoSession(t, dashJarOf(t, r.Steps[jar]))
 	})
 
 	// A typed visit back to a project host after another site: recorded.
@@ -827,15 +848,19 @@ func dashSignInEngine(t *testing.T, e *dashEnv, engine string) {
 		texts := map[string]int{}
 		jars := map[string]int{}
 		for _, q := range []string{"?more=1", "?ended=0&more=1", "?more=2", "?ended=1", "?more=1&more=1", "?x=1"} {
-			if q == "?more=1" || q == "?ended=0&more=1" {
-				b.add(dashGoto(e.picker()), dashWait(e.picker()))
+			if q == "?more=1" {
+				// A session of the sign-in host for the page to end. After the
+				// log-out above the issuer is asked to authenticate again: its
+				// page waits for its button. (A second sign-in here would be
+				// served by this authentication: one per log-out.)
+				b.add(dashGoto(e.picker()), dashWaitHas(e.iss.AuthorizeURL), dashClick(0, "button"), dashWait(e.picker()))
 			}
 			b.add(dashGoto(so+q), dashWait(so+q))
 			texts[q] = b.add(dashText())
 			jars[q] = b.add(dashCookies())
 		}
 		r := e.scene(t, engine, true, b.s...)
-		const signedOut, endedT, moreT = "Log out from a dashboard ends", "No dashboard session was shown", "Sessions on further projects stay valid"
+		const signedOut, endedT, moreT = "Your session on this sign-in page has ended", "No dashboard session was shown", "Sessions on further projects stay valid"
 		if txt := dashStr(r.Steps[ended]); !strings.Contains(txt, endedT) || strings.Contains(txt, signedOut) {
 			t.Errorf("log-out without a session: %q", txt)
 		}
@@ -895,6 +920,7 @@ func dashLogOutThree(t *testing.T, e *dashEnv, engine, C string) {
 	e.iss.SetSubject(t, dashThree)
 	so := "https://" + e.signIn + "/-/auth/signed-out"
 	var b dashScript
+	second := e.page(e.B, "?tab=second")
 	// Each round asks for the page with a query of its own: the public file
 	// is cacheable, and a navigation the engine answers from its cache
 	// reaches no gateway.
@@ -913,6 +939,8 @@ func dashLogOutThree(t *testing.T, e *dashEnv, engine, C string) {
 	// tab's history is A's page, then the log-out.
 	b.add(dashGoto(e.page(e.A, "?round=out")), dashWait(e.page(e.A, "?round=out")),
 		dashStep{"op": "newTab"}, dashGotoTab(1, e.away()), dashStep{"op": "setCookie", "tab": 1, "name": "hold", "cookie": "hold=1; Path=/; Secure"},
+		// A second tab open on B during the log-out.
+		dashStep{"op": "newTab"}, dashGotoTab(2, second), dashWaitTab(2, second),
 		dashNav("/-/auth/logout"), dashWait(so))
 	out1 := b.add(dashCookies())
 	b.add(dashStep{"op": "eval", "expr": "setTimeout(() => history.back(), 0), true"})
@@ -927,6 +955,16 @@ func dashLogOutThree(t *testing.T, e *dashEnv, engine, C string) {
 		back = b.add(dashStep{"op": "eval", "expr": `(() => { const p = document.forms[0].state.value.split(".")[4]; return atob(p.replace(/-/g, "+").replace(/_/g, "/")); })()`})
 	}
 	b.add(dashGoto(e.away()), dashClear("hold"))
+	// The second tab's next request: B's session is gone, and its sign-in asks
+	// the issuer for an authentication no older than the log-out — the
+	// issuer's session is older, so its page waits for its button, and nothing
+	// signs the tab back in meanwhile.
+	b.add(dashStep{"op": "reload", "tab": 2}, dashStep{"op": "wait", "tab": 2, "contains": e.iss.AuthorizeURL}, dashStep{"op": "pause", "ms": 2000})
+	asked := b.add(dashStep{"op": "eval", "tab": 2, "expr": "location.href"})
+	secondJar := b.add(dashCookies())
+	b.add(dashClick(2, "button"), dashWaitTab(2, second))
+	// That one authentication serves every other host the log-out ended: the
+	// sign-in host, A and C sign in again without the issuer's page waiting.
 	in2 := all("2")
 	b.add(dashGoto(e.picker()), dashWait(e.picker()), dashClick(0, `a[href="/-/auth/logout"]`), dashWait(so))
 	out2 := b.add(dashCookies())
@@ -935,6 +973,14 @@ func dashLogOutThree(t *testing.T, e *dashEnv, engine, C string) {
 	for _, i := range []int{in1, in2} {
 		for _, h := range []string{e.signIn, e.host(e.A), e.host(e.B), e.host(C)} {
 			e.checkSession(t, dashJarOf(t, r.Steps[i]), h)
+		}
+	}
+	if u, err := url.Parse(dashStr(r.Steps[asked])); err != nil || u.Query().Has("prompt") || !dashMaxAge(u.Query().Get("max_age"), 1, 300) {
+		t.Errorf("the second tab's sign-in after the log-out did not ask for an authentication since: %s", dashShort(dashStr(r.Steps[asked])))
+	}
+	for _, c := range dashJarOf(t, r.Steps[secondJar]) {
+		if c.Name == dashSessionName && strings.TrimPrefix(c.Domain, ".") == e.host(e.B) {
+			t.Errorf("the second tab was signed in again without the issuer's page")
 		}
 	}
 	if engine == "webkit" {
@@ -1138,6 +1184,45 @@ func dashSignInByClient(t *testing.T, e *dashEnv) {
 			r := post(login, tok, strings.Join(parts, "."))
 			if r.StatusCode != http.StatusOK || !strings.Contains(string(bodyOf(r)), `id="next" href="/"`) {
 				t.Errorf("a state with the path %q: %s, want the session page to /", bad, describe(r))
+			}
+		}
+	})
+
+	// After a log-out (the marker its hops set, sent here by hand) the login
+	// asks the issuer to authenticate again, and the session endpoint takes
+	// only a token that says when that was: none, or one from before the
+	// log-out, is refused; a fresh one signs in and clears the marker.
+	t.Run("after_a_log_out", func(t *testing.T) {
+		logout := time.Now().Unix() - 60
+		mark := &http.Cookie{Name: "__Host-sp-reauth", Value: strconv.FormatInt(logout, 10)}
+		for name, authTime := range map[string]int64{"no auth_time": 0, "before the log-out": logout - 120, "fresh": time.Now().Unix()} {
+			c := dash(t, e.A, mark)
+			r := dashDo(t, c.H1, "GET", c.Origin+"/-/auth/login?return=%2F", "", nav...)
+			loc, err := r.Location()
+			if err != nil || loc.Query().Has("prompt") || !dashMaxAge(loc.Query().Get("max_age"), 61, 71) {
+				t.Fatalf("%s: the login after a log-out: %s", name, describe(r))
+			}
+			var login *http.Cookie
+			for _, k := range r.Cookies() {
+				if strings.HasPrefix(k.Name, dashLoginPrefix) {
+					login = k
+				}
+			}
+			now := time.Now().Unix()
+			claims := map[string]any{"iss": e.iss.Iss, "aud": dashClientID, "sub": dashOwnerA, "nonce": loc.Query().Get("nonce"), "iat": now, "exp": now + 300}
+			if authTime != 0 {
+				claims["auth_time"] = authTime
+			}
+			tok, err := jwtx.Sign(e.iss.Priv, e.iss.KID, claims)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r = dashDo(t, dash(t, e.A, login, mark).H1, "POST", A.Origin+"/-/auth/session",
+				url.Values{"id_token": {tok}, "state": {loc.Query().Get("state")}}.Encode(), cross...)
+			signedIn := slices.ContainsFunc(r.Cookies(), func(k *http.Cookie) bool { return k.Name == dashSessionName && k.Value != "" })
+			cleared := slices.ContainsFunc(r.Cookies(), func(k *http.Cookie) bool { return k.Name == mark.Name && k.MaxAge < 0 })
+			if fresh := name == "fresh"; signedIn != fresh || cleared != fresh || !fresh && r.StatusCode != http.StatusUnauthorized {
+				t.Errorf("%s: %s, signed in %v, marker cleared %v", name, describe(r), signedIn, cleared)
 			}
 		}
 	})
@@ -1485,4 +1570,10 @@ func dashJarNames(jar []dashJar) string {
 		s = append(s, c.Name+"@"+c.Domain)
 	}
 	return strings.Join(s, " ")
+}
+
+// dashMaxAge: s is a max_age of lo to hi seconds.
+func dashMaxAge(s string, lo, hi int64) bool {
+	n, err := strconv.ParseInt(s, 10, 64)
+	return err == nil && n >= lo && n <= hi
 }

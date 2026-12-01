@@ -344,3 +344,28 @@ func TestVerifyID_DatesRequiredNearEpoch(t *testing.T) {
 		}
 	}
 }
+
+// TestVerifyID_AuthTime: auth_time is returned when present, 0 when absent;
+// a value that is not a whole number refuses the token as malformed.
+func TestVerifyID_AuthTime(t *testing.T) {
+	for name, c := range map[string]struct {
+		v    any
+		want int64
+		err  error
+	}{
+		"absent":   {nil, 0, nil},
+		"a time":   {now.Unix() - 5, now.Unix() - 5, nil},
+		"a string": {"1700000000", 0, ErrMalformed},
+		"fraction": {1.5, 0, ErrMalformed},
+	} {
+		tok := idToken(t, func(m map[string]any) {
+			if c.v != nil {
+				m["auth_time"] = c.v
+			}
+		})
+		got, err := VerifyID(tok, dashKeys(t), idWant, now)
+		if !errors.Is(err, c.err) || err == nil && got.AuthTime != c.want {
+			t.Errorf("%s: %+v %v, want auth_time %d, %v", name, got, err, c.want, c.err)
+		}
+	}
+}

@@ -186,7 +186,7 @@ func dashCall(verb string, fs *flag.FlagSet) func(pos []string, project string) 
 			var entries struct{ Keys []json.RawMessage }
 			json.Unmarshal(set, &entries)
 			return call{method: "PUT", path: "/v1/dashboard/issuer", body: body, look: "'supapace dashboard issuer show' and 'supapace dashboard show'",
-				notes: issuerNotes(len(entries.Keys))}, nil
+				before: issuerRequirement, notes: issuerNotes(len(entries.Keys))}, nil
 		}
 	case "dashboard issuer show":
 		return func([]string, string) (call, error) { return call{method: "GET", path: "/v1/dashboard/issuer"}, nil }
@@ -206,6 +206,10 @@ func dashCall(verb string, fs *flag.FlagSet) func(pos []string, project string) 
 	}
 	return nil
 }
+
+// issuerRequirement is what an issuer must do for a sign-in after a log-out.
+const issuerRequirement = "this issuer must honour max_age and return auth_time in the ID token; without it nobody can " +
+	"sign in again on a host after logging out there"
 
 // endingNote says, before the request, what ending a membership does by
 // default.

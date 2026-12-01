@@ -220,7 +220,7 @@ func TestAuthAnswers_HeadersHoldNothingARequestChose(t *testing.T) {
 		}
 		for _, c := range cookies(w) {
 			n, _, _ := strings.Cut(c, "=")
-			if n != sessionCookie && !loginNameRE.MatchString(n) {
+			if n != sessionCookie && n != reauthCookie && !loginNameRE.MatchString(n) {
 				t.Errorf("%s: Set-Cookie names %q", name, n)
 			}
 		}

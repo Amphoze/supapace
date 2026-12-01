@@ -254,6 +254,9 @@ Dashboard (a node with a studio domain):
       --end-session-url URL
                            where signing out sends the browser (https)
       --session-hours N    how long a session lasts: 1 to 8 (default 8)
+      The issuer must honour max_age and return auth_time in the ID
+      token: without it nobody can sign in again on a host after logging
+      out there.
   dashboard issuer show
   dashboard revoke ISSUER SUBJECT
                            end every session of the principal on every

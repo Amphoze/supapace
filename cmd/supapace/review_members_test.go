@@ -90,6 +90,9 @@ func TestReview_CLI_OwedSignalAndSkippedEntries(t *testing.T) {
 		`"updated_at":"2026-11-19T10:00:00Z","dashboard_generation":3}` + "\n"
 	f = newFake(t, reply{200, doc})
 	_, stderr, code := f.run(t, "dashboard", "issuer", "set", "--issuer", "i", "--client-id", "c", "--authorize-url", "https://a", "--jwks", jf)
+	if !strings.Contains(stderr, "this issuer must honour max_age and return auth_time in the ID token; without it nobody can sign in again on a host after logging out there") {
+		t.Errorf("issuer set does not state the requirement: %q", stderr)
+	}
 	if code != 0 || !strings.Contains(stderr, "2 of the 3 entries of the key set are not RS256 signing keys") {
 		t.Fatalf("%d %q", code, stderr)
 	}

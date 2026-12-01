@@ -667,6 +667,10 @@ func TestDashProxy_OwnTransport(t *testing.T) {
 		t.Errorf("project API: %d", w.Code)
 	}
 	e.dexpect(t, "dashboard without its transport", e.owner(t, "GET", "/x"), 502, "upstream_unavailable")
+	nav := e.owner(t, "GET", "/x")
+	nav.Header.Set("Sec-Fetch-Mode", "navigate")
+	nav.Header.Set("Accept", "text/html")
+	e.dexpect(t, "a navigation, dashboard without its transport", nav, 502, "upstream_unavailable")
 }
 
 // TestDashProxy_MethodList_405: a method outside the list is 405

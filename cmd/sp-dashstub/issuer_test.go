@@ -184,3 +184,65 @@ func TestIssuerStub_Usage(t *testing.T) {
 		t.Errorf("a bad signing key: exit %d, %q", code, errs)
 	}
 }
+
+// TestIssuerStub_NewAuthentication: the stand-in's session began when the
+// subject file was written. A request whose max_age the session is older
+// than, or with prompt=login, authenticates: its page waits for its button
+// and its auth_time is now, and the session is renewed — so a later request
+// with the same max_age is answered at once with that time. A held page is
+// never an authentication. Without either parameter auth_time is the
+// session's.
+func TestIssuerStub_NewAuthentication(t *testing.T) {
+	s, keys := tIssuerStub(t)
+	if err := os.Chtimes(s.subjectFile, time.Unix(1000, 0), time.Unix(1000, 0)); err != nil {
+		t.Fatal(err)
+	}
+	clock := int64(5000)
+	s.now = func() time.Time { return time.Unix(clock, 0) }
+	state := "v1._.AAECAwQFBgc.0.Lw"
+	ask := func(extra url.Values, cookie ...string) (int64, bool) {
+		t.Helper()
+		page := tBody(t, tReq(s, "GET", tAuthorize(tRedirect, state)+"&"+extra.Encode(), nil, cookie...))
+		_, f := tForm(t, page)
+		c, err := jwtx.VerifyID(f.Get("id_token"), keys, jwtx.IDCheck{Issuer: tIss, ClientID: tClient, Nonce: "n-1"}, time.Unix(clock, 0))
+		if err != nil {
+			t.Fatalf("%v: %v", extra, err)
+		}
+		waits := !strings.Contains(page, "submit()")
+		if waits && !strings.Contains(page, "<button>") {
+			t.Fatalf("%v: a waiting page without its button", extra)
+		}
+		return c.AuthTime, waits
+	}
+	for i, c := range []struct {
+		q      url.Values
+		cookie []string
+		at     int64
+		waits  bool
+	}{
+		{url.Values{}, nil, 1000, false},                                          // the session's time
+		{url.Values{"max_age": {"9999"}}, nil, 1000, false},                       // young enough
+		{url.Values{"max_age": {"60"}}, []string{"Cookie", "hold=1"}, 1000, true}, // held: not an authentication
+		{url.Values{"max_age": {"60"}}, nil, 5000, true},                          // too old: authenticates
+		{url.Values{"max_age": {"60"}}, nil, 5000, false},                         // renewed: at once
+		{url.Values{"prompt": {"login"}}, nil, 5000, true},                        // asked to
+	} {
+		if at, waits := ask(c.q, c.cookie...); at != c.at || waits != c.waits {
+			t.Errorf("request %d %v: auth_time %d waits %v, want %d %v", i, c.q, at, waits, c.at, c.waits)
+		}
+	}
+	// Writing the subject file begins a new session.
+	clock = 9000
+	write(t, s.subjectFile, "user-2")
+	if at, waits := ask(url.Values{"max_age": {"60"}}); at < 9000-5 || waits {
+		t.Errorf("after the subject file was written: auth_time %d waits %v", at, waits)
+	}
+	// max_age=0 a moment after the session began, within the same second:
+	// the session is older than asked, so it authenticates.
+	s.now = time.Now
+	write(t, s.subjectFile, "user-3")
+	clock = time.Now().Unix()
+	if _, waits := ask(url.Values{"max_age": {"0"}}); !waits {
+		t.Errorf("max_age=0 within the second the session began: answered at once")
+	}
+}

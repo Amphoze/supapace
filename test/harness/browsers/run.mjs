@@ -24,7 +24,8 @@
 //                                                      loaded, and with text, until its body shows text
 //   eval     {tab, expr}              → {value}         an expression in the page
 //   eval     {tab, fetch: {url, init}} → {status, headers}
-//   cookies  {}                       → {cookies: [{name, value, domain, path, expires, httpOnly, secure, sameSite}]}
+//   cookies  {}                       → {cookies: [{name, value, domain, path, expires, httpOnly, secure, sameSite}], expired}
+//                                                      the cookies not expired at the read; expired: how many were left out
 //   setCookie {tab, cookie, name}     → {kept, page}    document.cookie = cookie; kept: a cookie of that name is in the jar
 //                                                      once a mark the page wrote after it is (the mark is removed),
 //                                                      or, when the page holds no mark, after the page's own read;
@@ -167,9 +168,17 @@ async function main() {
               r.value = await tab(s).evaluate(s.expr);
             }
             break;
-          case 'cookies':
-            r.cookies = await ctx.cookies();
+          case 'cookies': {
+            // The jar as a browser sends from it: Firefox can still list a
+            // cookie a Max-Age=0 answer cleared, with an empty value and its
+            // expiry at that instant, until it purges it. An expired cookie is
+            // never sent; it is left out here and counted in r.expired.
+            const now = Date.now() / 1000;
+            const jar = await ctx.cookies();
+            r.cookies = jar.filter((c) => c.expires === -1 || c.expires > now);
+            r.expired = jar.length - r.cookies.length;
             break;
+          }
           case 'setCookie': {
             // A page's write reaches the jar the context reads later than the
             // page sees it (WebKit stores it in its network process). A page

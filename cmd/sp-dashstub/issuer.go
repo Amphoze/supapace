@@ -7,8 +7,15 @@ package main
 // the subject in the subject file (read at each request: the test sets it
 // beforehand), signed RS256 with the key file the test wrote; the state
 // unchanged; and one further field, session_state, which a callback must
-// ignore. The page submits itself unless the request carries the cookie
-// hold=1: then it has no script and waits for its button.
+// ignore. The stand-in keeps one session: it began at the subject file's
+// modification time (a test sets it back to model an older session), a
+// new time begins a new one, and an authentication renews it. A request
+// that asks for a new one — prompt=login, or a max_age its session is
+// older than — authenticates: its page has no script and waits for its
+// button, and its token's auth_time is now. Otherwise the page submits
+// itself and auth_time is the session's. The cookie hold=1 makes any page
+// wait for its button and is never an authentication: a held page's token
+// keeps the session's time.
 
 import (
 	"crypto/rsa"
@@ -23,7 +30,9 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Amphoze/supapace/internal/jwtx"
@@ -75,6 +84,9 @@ type issuerStub struct {
 	priv                     *rsa.PrivateKey
 	kid                      string
 	now                      func() time.Time
+	mu                       sync.Mutex
+	authed                   time.Time // the last authentication, to the nanosecond; the subject file's writing counts as one
+	seen                     time.Time // the subject file's modification time when last read
 }
 
 func newIssuerStub(keyFile, iss, client, subjectFile string) (*issuerStub, error) {
@@ -112,15 +124,31 @@ func (s *issuerStub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "no subject set", http.StatusConflict)
 		return
 	}
-	now := s.now().Unix()
+	clock := s.now()
+	now := clock.Unix()
+	hold := false
+	if c, err := r.Cookie("hold"); err == nil && c.Value == "1" {
+		hold = true
+	}
+	s.mu.Lock()
+	if fi, err := os.Stat(s.subjectFile); err == nil && !fi.ModTime().Equal(s.seen) {
+		s.seen, s.authed = fi.ModTime(), fi.ModTime() // a new session, begun when the file says
+	}
+	maxAge, err := strconv.ParseInt(q.Get("max_age"), 10, 64)
+	again := q.Get("prompt") == "login" || err == nil && clock.Sub(s.authed) > time.Duration(maxAge)*time.Second
+	if again && !hold {
+		s.authed = clock
+	}
+	authTime := s.authed.Unix()
+	s.mu.Unlock()
 	tok, err := jwtx.Sign(s.priv, s.kid, map[string]any{"iss": s.iss, "aud": s.client, "sub": sub,
-		"nonce": q.Get("nonce"), "iat": now, "exp": now + idTokenSecs})
+		"nonce": q.Get("nonce"), "iat": now, "exp": now + idTokenSecs, "auth_time": authTime})
 	if err != nil {
 		http.Error(w, "unavailable", http.StatusServiceUnavailable)
 		return
 	}
 	script := template.JS(relayScript)
-	if c, err := r.Cookie("hold"); err == nil && c.Value == "1" {
+	if hold || again {
 		script = ""
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")

@@ -270,6 +270,18 @@ func (e *authEnv) askAction(t *testing.T, r *http.Request, formAction string) *h
 // code is the gateway's error code of a JSON refusal, "" for anything else.
 func code(w *httptest.ResponseRecorder) string {
 	var b struct{ Code string }
+	if w.Header().Get("Content-Type") == "text/html; charset=utf-8" {
+		// A navigation's refusal page: its code by its words, under the
+		// gateway pages' policy, with the projects and Log out.
+		for c, text := range refusedText {
+			if strings.Contains(w.Body.String(), "<p>"+html.EscapeString(text)+"</p>") &&
+				w.Header().Get("Content-Security-Policy") == pagesPolicy("'none'", "'none'") &&
+				strings.Contains(w.Body.String(), ">Your projects</a>") && strings.Contains(w.Body.String(), ">Log out</a>") {
+				return c
+			}
+		}
+		return ""
+	}
 	if w.Header().Get("Content-Type") != "application/json" || json.Unmarshal(w.Body.Bytes(), &b) != nil {
 		return ""
 	}
@@ -281,7 +293,16 @@ func isPage(w *httptest.ResponseRecorder) bool {
 	return w.Header().Get("Content-Type") == "text/html; charset=utf-8" && strings.HasPrefix(w.Body.String(), "<!doctype html>")
 }
 
-func cookies(w *httptest.ResponseRecorder) []string { return w.Header().Values("Set-Cookie") }
+// cookies are the Set-Cookie lines of an answer but the re-authentication
+// marker's, which TestReauth_* assert on their own (reauthLines).
+func cookies(w *httptest.ResponseRecorder) []string {
+	return slices.DeleteFunc(slices.Clone(w.Header().Values("Set-Cookie")), func(l string) bool { return strings.HasPrefix(l, reauthCookie+"=") })
+}
+
+// reauthLines are the marker's Set-Cookie lines of an answer.
+func reauthLines(w *httptest.ResponseRecorder) []string {
+	return slices.DeleteFunc(slices.Clone(w.Header().Values("Set-Cookie")), func(l string) bool { return !strings.HasPrefix(l, reauthCookie+"=") })
+}
 
 func clearLoginLine(name string) string {
 	return name + "=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=None"
@@ -408,9 +429,11 @@ func nextOf(t *testing.T, w *httptest.ResponseRecorder) string {
 }
 
 // linkOf is the one link of a refusal page, "" when it has none.
+// The Log out link of a page a signed-in member can meet is not its link to
+// go on: TestRefusalPages_LogOut asserts it.
 func linkOf(t *testing.T, w *httptest.ResponseRecorder) string {
 	t.Helper()
-	m := linkRE.FindAllStringSubmatch(w.Body.String(), -1)
+	m := slices.DeleteFunc(linkRE.FindAllStringSubmatch(w.Body.String(), -1), func(m []string) bool { return m[1] == "/-/auth/logout" })
 	switch len(m) {
 	case 0:
 		return ""
@@ -1847,9 +1870,9 @@ func TestSignIn_EndToEnd_RequestCounts(t *testing.T) {
 		t.Fatalf("session cookie not kept: %s %d, %d and %d requests: %v", final, w.Code, d, i, b.seen)
 	}
 
-	// A principal who is no member signs in and is refused by the rules.
+	// A principal who is no member signs in and is refused by the rules, on a page.
 	b = e.browser("stranger")
-	if final, w := b.open(t, pageA); w.Code != 403 || code(w) != "not_a_member" {
+	if final, w := b.open(t, pageA); w.Code != 403 || !strings.Contains(w.Body.String(), html.EscapeString(refusedText["not_a_member"])) {
 		t.Errorf("a stranger: %s %d %s", final, w.Code, w.Body)
 	}
 }
@@ -1923,7 +1946,7 @@ func (e *authEnv) signInLines(t *testing.T) map[string]string {
 func countsOf(n map[string]int) string {
 	var b strings.Builder
 	for _, c := range []string{"ok", "state", "binding", "token_key", "token_signature", "token_claim", "token_time",
-		"token_form", "issuer_error", "ticket", "cross_origin", "not_presented"} {
+		"token_form", "issuer_error", "ticket", "cross_origin", "not_presented", "token_auth_time"} {
 		fmt.Fprintf(&b, " %s %d", c, n[c])
 	}
 	return b.String()
@@ -2047,6 +2070,10 @@ func TestSignInCounts_OneLineAMinutePerRef_ByCause(t *testing.T) {
 		}},
 		{"not_presented", "_", func() {
 			refusal(t, "picker", e.ask(t, get(signInH, "/", append(navTo("same-origin"), "Referer", mark(signInH))...)), 401, textUnpresented)
+		}},
+		{"token_auth_time", refA, func() { // after a log-out, a token that does not say it authenticated again
+			at := e.login(t, dhostA, "?return=%2Fp", "Cookie", reauthCookie+"=1")
+			refusal(t, "no auth_time", e.sessionPost(t, dhostA, goodToken(t, at), at.state, at.cookie+"; "+reauthCookie+"=1"), 401, textNotReauthenticated)
 		}},
 	}
 	for _, c := range cases {

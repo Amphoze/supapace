@@ -40,8 +40,22 @@ import (
 func init() { dashAuth = serveSignIn }
 
 const (
-	loginPrefix     = "__Host-sp-login-"
-	loginSeconds    = 600  // an attempt's cookie lives ten minutes
+	loginPrefix  = "__Host-sp-login-"
+	loginSeconds = 600 // an attempt's cookie lives ten minutes
+	// reauthCookie marks a host where Log out ran: the next sign-in there asks
+	// the issuer to authenticate again. Its value is the log-out's time.
+	//
+	// Issuer requirement (the dashboard's documentation and the owner's
+	// checklist): the issuer honours max_age and returns
+	// auth_time in the ID token when max_age is asked. An issuer that does not
+	// signs no one in on a host after a log-out there; no setting relaxes it.
+	//
+	// It lives 30 days, longer than any dashboard session: what it guards is
+	// the issuer's own session, which can outlive every dashboard session — a
+	// browser left after a log-out must not be signed in again silently by it.
+	reauthCookie    = "__Host-sp-reauth"
+	reauthSeconds   = 30 * 24 * 3600
+	reauthLeeway    = 60   // seconds of clock difference with the issuer
 	maxLoginCookies = 16   // a login that is shown this many clears them first
 	maxState        = 1404 // characters
 	maxReturn       = 1024 // bytes of a return path
@@ -96,7 +110,7 @@ func serveSignIn(w http.ResponseWriter, r *http.Request, dr *dashRequest) {
 	posts := path == "/-/auth/session" || path == "/-/auth/callback" && s.ref == "_"
 	switch {
 	case posts && r.Method != http.MethodPost:
-		s.refusal(http.StatusMethodNotAllowed, textMethod, "")
+		s.refusalOut(http.StatusMethodNotAllowed, textMethod)
 		return
 	case !posts && crossOrigin(r, dr.Lower):
 		s.count(causeCrossOrigin)
@@ -147,6 +161,29 @@ func setCookie(w http.ResponseWriter, name, value string, maxAge int, sameSite h
 // Clearing a cookie is its name and attributes with Max-Age=0.
 func (s *signIn) clearLogin(name string) { setCookie(s.w, name, "", -1, http.SameSiteNoneMode) }
 func (s *signIn) clearSession()          { setCookie(s.w, sessionCookie, "", -1, http.SameSiteStrictMode) }
+
+// markReauth sets this host's re-authentication marker to now. SameSite=None:
+// the session endpoint reads it on the relay's post from the sign-in host.
+func (s *signIn) markReauth() {
+	setCookie(s.w, reauthCookie, strconv.FormatInt(s.now.Unix(), 10), reauthSeconds, http.SameSiteNoneMode)
+}
+
+// reauthSince reports whether the request shows the marker and the latest
+// log-out time it names; a value that is not a plain number counts as now:
+// the strictest reading of a marker that cannot be read.
+func (s *signIn) reauthSince() (since int64, marked bool) {
+	for _, c := range s.r.CookiesNamed(reauthCookie) {
+		marked = true
+		v, err := strconv.ParseInt(c.Value, 10, 64)
+		if err != nil {
+			v = s.now.Unix()
+		}
+		since = max(since, v)
+	}
+	// A time ahead of the clock is not one the gateway wrote: it counts as
+	// now, so that it asks for a new authentication and refuses none for ever.
+	return min(since, s.now.Unix()), marked
+}
 
 // loginCookies are the names of the login cookies r carries, each once, in
 // order. A login cookie is a cookie named __Host-sp-login- and exactly 11
@@ -273,6 +310,14 @@ func (s *signIn) login(query string) {
 	} {
 		v.Set(k, val)
 	}
+	// After a log-out the issuer must have authenticated the user since: its
+	// session from before the log-out does not do, one from after it does —
+	// so one authentication serves every host the log-out ended. The marker
+	// holds whole seconds: one more second keeps an authentication made just
+	// after the log-out inside max_age.
+	if since, marked := s.reauthSince(); marked {
+		v.Set("max_age", strconv.FormatInt(min(max(s.now.Unix()-since, 0)+1, reauthSeconds), 10))
+	}
 	au.RawQuery = v.Encode()
 	s.redirect(au.String())
 }
@@ -356,6 +401,11 @@ func (s *signIn) session() {
 		c, err := jwtx.VerifyID(tok, s.dt.keys, jwtx.IDCheck{Issuer: s.is.Iss, ClientID: s.is.ClientID, Nonce: nonceOf(held[0].Value)}, s.now)
 		switch {
 		case err == nil:
+			if cause, ok := s.reauthenticated(c); !ok {
+				s.count(cause)
+				s.refusalLink(http.StatusUnauthorized, textNotReauthenticated, again, "Try again")
+				return
+			}
 			s.signedIn(c, at.ret)
 			return
 		case !errors.Is(err, jwtx.ErrNonce): // any failure before the nonce, whatever the nonce and whatever n
@@ -373,6 +423,27 @@ func (s *signIn) session() {
 	default:
 		s.refusal(http.StatusUnauthorized, textFailed, again)
 	}
+}
+
+// reauthenticated: on a host marked by a log-out, the login asked the issuer
+// for an authentication no older than the log-out (max_age), so the token
+// must say when it was made — auth_time present — and that it was not before
+// the log-out nor ahead of the clock, with the clock leeway of an ID token.
+// Unmarked, any token passes as before.
+// An issuer that ignores max_age cannot be made to authenticate again. One
+// that also leaves auth_time out (OpenID Connect requires it when
+// max_age is asked) signs no one in on a marked host until the marker
+// expires or the browser drops it. No setting relaxes this.
+func (s *signIn) reauthenticated(c jwtx.IDClaims) (signInCause, bool) {
+	since, marked := s.reauthSince()
+	if !marked {
+		return 0, true
+	}
+	now := s.now.Unix()
+	if c.AuthTime == 0 || c.AuthTime < since-reauthLeeway || c.AuthTime > now+reauthLeeway {
+		return causeTokenAuthTime, false // an operator sees at once an issuer that does not say it authenticated again
+	}
+	return 0, true
 }
 
 // tokenCause is the cause a token error of jwtx.VerifyID but ErrNonce counts
@@ -403,6 +474,9 @@ func (s *signIn) signedIn(c jwtx.IDClaims, ret string) {
 		return
 	}
 	setCookie(s.w, sessionCookie, tok, int(s.is.SessionSeconds), http.SameSiteStrictMode)
+	if _, marked := s.reauthSince(); marked {
+		setCookie(s.w, reauthCookie, "", -1, http.SameSiteNoneMode) // authenticated again: the marker has done its work
+	}
 	s.count(causeOK)
 	s.page(http.StatusOK, "next", ret, nextHash, "'none'")
 }
@@ -463,13 +537,14 @@ func (s *signIn) picker() {
 		s.redirect("/-/auth/login")
 		return
 	}
-	type project struct{ URL, Name, Ref string }
+	type project struct{ URL, Name, Ref, Role string }
 	data := struct {
 		Name     string
 		Projects []project
 	}{Name: sess.Name}
 	for _, ref := range s.projects(principal{sess.Iss, sess.Sub}, "") {
-		data.Projects = append(data.Projects, project{s.origin(ref) + "/", s.dt.file.Projects[ref].Name, ref})
+		data.Projects = append(data.Projects, project{s.origin(ref) + "/", s.dt.file.Projects[ref].Name, ref,
+			strings.ReplaceAll(s.dt.roles[ref][principal{sess.Iss, sess.Sub}], "_", "-")})
 	}
 	s.page(http.StatusOK, "picker", data, "'none'", "'none'")
 }

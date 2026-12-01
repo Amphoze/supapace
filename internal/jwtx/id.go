@@ -27,6 +27,10 @@ type IDCheck struct{ Issuer, ClientID, Nonce string }
 type IDClaims struct {
 	Sub, Name string
 	Iat, Exp  int64
+	// AuthTime is auth_time, when the issuer last authenticated the subject;
+	// 0 when the token has none. VerifyID checks only its form: whether it
+	// must be present and how recent is the caller's rule.
+	AuthTime int64
 }
 
 // VerifyID checks an OpenID Connect ID token for dashboard sign-in. It shares
@@ -135,6 +139,10 @@ func VerifyID(token string, keys []Key, want IDCheck, now time.Time) (IDClaims, 
 	if err != nil {
 		return IDClaims{}, err
 	}
+	authTime, _, err := numericDate(p, "auth_time")
+	if err != nil {
+		return IDClaims{}, err
+	}
 	// The nonce last: ErrNonce means a token that is valid in everything else.
 	nonce, _, err := str("nonce")
 	if err != nil {
@@ -143,7 +151,7 @@ func VerifyID(token string, keys []Key, want IDCheck, now time.Time) (IDClaims, 
 	if subtle.ConstantTimeCompare([]byte(nonce), []byte(want.Nonce)) != 1 {
 		return IDClaims{}, ErrNonce
 	}
-	return IDClaims{Sub: sub, Name: name, Iat: iat, Exp: exp}, nil
+	return IDClaims{Sub: sub, Name: name, Iat: iat, Exp: exp, AuthTime: authTime}, nil
 }
 
 // printableASCII: 1 to max bytes of 0x20 to 0x7e.

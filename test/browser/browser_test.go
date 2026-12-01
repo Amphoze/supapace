@@ -978,3 +978,30 @@ func TestBrowsers_UnmappedNameUnreachable(t *testing.T) {
 		}
 	})
 }
+
+// The jar a scenario reads is what the engine would send: a cookie whose
+// expiry has passed is left out and counted, whatever the engine still lists
+// (Firefox can list a cookie a Max-Age=0 answer cleared, with an empty value,
+// until it purges it). Control: a cookie that has not expired is read.
+func TestBrowsers_ExpiredCookiesLeftOut(t *testing.T) {
+	m := startModel(t, configs[0].domain)
+	for _, engine := range engines {
+		t.Run(engine, func(t *testing.T) {
+			r := runScenario(t, m.scenario(engine, true,
+				step{"op": "goto", "url": "https://" + m.host(refs[0]) + "/-/auth/none"}, secureStep(0),
+				step{"op": "setCookie", "name": "sp_short", "cookie": "sp_short=1; Path=/; Secure; Max-Age=1"},
+				step{"op": "setCookie", "name": "sp_long", "cookie": "sp_long=1; Path=/; Secure; Max-Age=600"},
+				step{"op": "pause", "ms": 2500}, step{"op": "cookies"}))
+			mustPass(t, r)
+			last := r.Steps[len(r.Steps)-1]
+			names := map[string]bool{}
+			for _, c := range cookiesOf(t, last) {
+				names[c.Name] = true
+			}
+			if names["sp_short"] || !names["sp_long"] {
+				t.Errorf("the jar read %v, want sp_long and not sp_short", names)
+			}
+			t.Logf("FACT %s: %v expired cookie(s) left out", engine, last["expired"])
+		})
+	}
+}

@@ -11,6 +11,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"html"
 	"io"
 	"log"
 	"math/big"
@@ -18,6 +19,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"syscall"
@@ -271,18 +273,27 @@ func dashHeadersWrong(h http.Header) string {
 func (e *dashEnv) dexpect(t *testing.T, name string, r *http.Request, status int, code string) *httptest.ResponseRecorder {
 	t.Helper()
 	e.resetSeams()
+	nav := navigation(r) // the server clears the request's header map when it returns
 	w := e.do(r)
 	if w.Code != status {
 		t.Errorf("%s: status %d, want %d (body %s)", name, w.Code, status, w.Body)
 		return w
 	}
-	if code != "" {
+	h := w.Header()
+	if nav {
+		// A browser's navigation is shown the refusal as a page.
+		if code != "" {
+			refusedPage(t, name, w, code)
+		}
+		h = h.Clone()
+		h.Set("Content-Security-Policy", dashCSP)
+	} else if code != "" {
 		var b struct{ Code string }
 		if err := json.Unmarshal(w.Body.Bytes(), &b); err != nil || b.Code != code {
 			t.Errorf("%s: body %s, want code %q", name, w.Body, code)
 		}
 	}
-	if s := dashHeadersWrong(w.Header()); s != "" {
+	if s := dashHeadersWrong(h); s != "" {
 		t.Errorf("%s: dashboard headers wrong: %s", name, s)
 	}
 	if f, a := e.seams(); f+a != 0 {
@@ -1038,5 +1049,26 @@ func TestDashRefusals_SignInHostCountedUnderItsOwnKey(t *testing.T) {
 	}
 	if strings.Contains(got, studioDom) || strings.Contains(got, "sign-in") {
 		t.Errorf("a host name used as a key: %q", got)
+	}
+}
+
+// refusedPage checks the page a navigation is shown for a refusal of code:
+// HTML under the gateway pages' policy, the refusal's words, a link to the
+// sign-in host's projects and one to Log out, and nothing else.
+func refusedPage(t *testing.T, name string, w *httptest.ResponseRecorder, code string) {
+	t.Helper()
+	text, ok := refusedText[code]
+	if !ok {
+		text = "This address is not one the dashboard serves."
+	}
+	body := w.Body.String()
+	if w.Header().Get("Content-Type") != "text/html; charset=utf-8" || w.Header().Get("Content-Security-Policy") != pagesPolicy("'none'", "'none'") ||
+		!strings.Contains(body, "<p>"+html.EscapeString(text)+"</p>") || strings.Contains(body, "<script") || strings.Contains(body, `"code"`) {
+		t.Errorf("%s: not the refusal page of %s: %s %s", name, code, w.Header(), body)
+	}
+	links := regexp.MustCompile(`href="([^"]*)"`).FindAllStringSubmatch(body, -1)
+	if len(links) != 2 || links[0][1] != "https://sign-in."+studioDom+"/" ||
+		links[1][1] != "/-/auth/logout" && links[1][1] != "https://sign-in."+studioDom+"/-/auth/logout" {
+		t.Errorf("%s: links %q, want the projects and Log out", name, links)
 	}
 }

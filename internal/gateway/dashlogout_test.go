@@ -99,6 +99,9 @@ func signedOutPage(t *testing.T, name string, w *httptest.ResponseRecorder) (pla
 		t.Fatalf("%s: not the signed-out page: %d %s", name, w.Code, body)
 	}
 	has := func(s string) bool { return strings.Contains(body, "<p>"+html.EscapeString(s)+"</p>") }
+	if !strings.Contains(body, `<a href="/">Sign in again</a>`) {
+		t.Fatalf("%s: no Sign in again: %s", name, body)
+	}
 	return has(textSignedOut), has(textEnded), has(textMore)
 }
 
@@ -575,7 +578,7 @@ func TestSignedOut_OnlyOnTheSignInHost_ClearsItsCookie(t *testing.T) {
 		if !slices.Equal(cookies(w), []string{clearSessionLine}) {
 			t.Errorf("%s: Set-Cookie %q", name, cookies(w))
 		}
-		if link := linkOf(t, w); link != "" {
+		if link := endSessionOf(t, w); link != "" {
 			t.Errorf("%s: link %q without an end-session address", name, link)
 		}
 	}
@@ -597,13 +600,13 @@ func TestSignedOut_OnlyOnTheSignInHost_ClearsItsCookie(t *testing.T) {
 	const end = "https://issuer.test/logout?client=1&x=<y>"
 	e.setTable(t, func(f *dashfile.File) { f.Issuer.EndSessionURL = end })
 	w := e.ask(t, get(signInH, "/-/auth/signed-out?ended=0&more=1"))
-	if u, err := url.Parse(linkOf(t, w)); err != nil || u.Host != "issuer.test" || u.Path != "/logout" || u.Query().Get("x") != "<y>" {
-		t.Errorf("end-session link %q", linkOf(t, w))
+	if u, err := url.Parse(endSessionOf(t, w)); err != nil || u.Host != "issuer.test" || u.Path != "/logout" || u.Query().Get("x") != "<y>" {
+		t.Errorf("end-session link %q", endSessionOf(t, w))
 	}
 	for _, bad := range []string{"http://issuer.test/logout", "javascript:alert(1)", "//issuer.test/logout", "/logout", "data:text/html,x"} {
 		e.setTable(t, func(f *dashfile.File) { f.Issuer.EndSessionURL = bad })
 		w := e.ask(t, get(signInH, "/-/auth/signed-out"))
-		if link := linkOf(t, w); link != "" || strings.Contains(w.Body.String(), "alert") {
+		if link := endSessionOf(t, w); link != "" || strings.Contains(w.Body.String(), "alert") {
 			t.Errorf("end_session_url %q is rendered: %q", bad, link)
 		}
 	}
@@ -631,16 +634,21 @@ func TestSignedOut_WordingFollowsTheChain(t *testing.T) {
 		t.Errorf("more: %v %v %v", plain, ended, more)
 	}
 
-	// The plain page says what Log out from a dashboard ends. It never says
-	// that this browser holds no session, which it cannot know.
-	low := strings.ToLower(plainBody)
-	if !strings.Contains(low, "log out") || !strings.Contains(low, "dashboard") {
-		t.Errorf("the plain page does not say what Log out ends: %s", plainBody)
-	}
-	for _, claim := range []string{"no session", "not signed in", "you are signed out", "you have been signed out", "all sessions", "every session"} {
-		if strings.Contains(low, claim) {
-			t.Errorf("the plain page claims %q: %s", claim, plainBody)
+	// No page claims anything of the projects unconditionally: anyone can link
+	// a browser here, whether or not a log-out ran. The plain page says what
+	// ended for certain — this page's session — and what a log-out does.
+	_, endedPage := e.chain(t, dhostA, "")
+	_, morePage := e.chain(t, hostOf(refs[0]), e.sessionOf(t, refs[0], subMany))
+	for name, body := range map[string]string{"plain": plainBody, "ended=0": endedPage.Body.String(), "more=1": morePage.Body.String()} {
+		low := strings.ToLower(body)
+		for _, claim := range []string{"no session", "not signed in", "you are signed out", "you have been signed out", "all your projects", "all sessions", "every session"} {
+			if strings.Contains(low, claim) {
+				t.Errorf("the page of %s claims %q: %s", name, claim, body)
+			}
 		}
+	}
+	if !strings.Contains(plainBody, textSignedOut) || !strings.Contains(textSignedOut, "sign-in page has ended") {
+		t.Errorf("the plain page: %s", plainBody)
 	}
 	// The three sentences are three.
 	if textSignedOut == textEnded || textSignedOut == textMore || textEnded == textMore || textSignedOut == "" || textEnded == "" || textMore == "" {
@@ -757,4 +765,23 @@ func TestLogout_EveryHopClearsTheCache(t *testing.T) {
 			t.Errorf("%s: %d with Clear-Site-Data %q", name, w.Code, w.Header().Values("Clear-Site-Data"))
 		}
 	}
+}
+
+// endSessionOf is the signed-out page's link other than Sign in again: the
+// issuer's end-session address, or "".
+func endSessionOf(t *testing.T, w *httptest.ResponseRecorder) string {
+	t.Helper()
+	var out []string
+	for _, m := range linkRE.FindAllStringSubmatch(w.Body.String(), -1) {
+		if m[1] != "/" {
+			out = append(out, html.UnescapeString(m[1]))
+		}
+	}
+	if len(out) > 1 {
+		t.Fatalf("more than one end-session link: %s", w.Body)
+	}
+	if len(out) == 0 {
+		return ""
+	}
+	return out[0]
 }

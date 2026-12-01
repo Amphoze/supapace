@@ -9856,3 +9856,101 @@ Rotation, as merged (master's rotation also writes the function files)
   not again.
 - `TestReach71` waits for the service round to remove the shared containers no project uses
   before its stand-ins start, and leaves the platform database alone on a node with a pooler.
+
+### 2026-12-01 — Gateway: a sign-in after a log-out authenticates again; pages for refusals
+
+internal/gateway (dashauth.go, dashlogout.go, dashpages.go, dash.go, dashproxy.go), internal/jwtx,
+cmd/supapace, cmd/sp-dashstub, test/harness/browsers.
+
+The marker:
+- Cookie __Host-sp-reauth: host-only, Path=/, Secure, HttpOnly, SameSite=None, 30 days. Its
+  value is the time of the log-out, in whole seconds. SameSite=None because the session
+  endpoint reads it on the relay's post, which is cross-site on a listed studio domain.
+- Set by: a log-out on the host it starts on when a session was ended there, every hop of the
+  chain, and the signed-out page (whoever asks). Not set by a log-out that ended nothing, a
+  refused log-out address, a login or the picker.
+- A login on a marked host adds max_age to the request to the issuer: the seconds since the
+  log-out plus one, at most 30 days. Never prompt. The marker holds whole seconds, so the
+  seconds read from it can fall short of the time that passed by up to one; the one more
+  keeps an authentication made just after the log-out inside max_age, so that one
+  authentication after a log-out serves every host the log-out ended.
+- The session endpoint reads the marker itself, whatever the login asked. On a marked host a
+  token signs in only when auth_time is present, not more than 60 s before the log-out and
+  not more than 60 s ahead of the clock. Otherwise: 401, a page with "Try again", cause
+  token_auth_time, the marker kept. A sign-in that passes clears the marker.
+- The value is not signed. A value that is not a number, or a time ahead of the clock, counts
+  as a log-out now - at the login (max_age=1) and again at the session endpoint, where the
+  authentication must then be under 60 s old. No other origin can write the cookie; script of
+  the host can while none exists.
+- An authentication made before the log-out passes only inside the 60 s of leeway. An issuer
+  that honours max_age lets through without asking only one made in the last second or two
+  before the log-out.
+- It is not a defence against whoever holds the browser, who can delete it. What ends the
+  issuer's own session is the issuer's end-session address on the signed-out page.
+- Another site can have the SIGN-IN host marked (a navigation to the signed-out page), and a
+  member with a fresh log-out address a host both are members of. The cost is one more
+  authentication.
+- Issuer requirement: the issuer honours max_age and returns auth_time in the ID token when
+  max_age is asked. One that does not signs no one in on a host after a log-out there until
+  the marker expires or the browser's cookies of that host are removed. No setting relaxes
+  it. "supapace dashboard issuer set" says so before its request, and so does the help.
+
+jwtx:
+- IDClaims.AuthTime: auth_time, 0 when absent. VerifyID checks its form only. An auth_time
+  that is not a whole JSON number is ErrMalformed - on every host, marked or not.
+
+Causes: thirteen now. token_auth_time is the last count of the minute's sign-in line; the
+twelve before it keep their order.
+
+Refusal pages:
+- Dashboard.refuse(w, r, status, code, local): a browser's navigation (Sec-Fetch-Mode
+  navigate, or a GET that accepts text/html) gets a page - fixed words by code (refusedText),
+  a link to the sign-in host's projects and one to Log out; anything else gets the error body
+  it always got, byte for byte. Status and headers are the refusal's; the page carries the
+  policy of the gateway's pages. Nothing of the request is on the page.
+- local: Log out is this host's own (/-/auth/logout) for a host of the table and the sign-in
+  host, else the sign-in host's.
+- Callers: the class switch (no table, an unknown host, a path refused before the rules, the
+  studio domain's 404), the slots, the rules, the forwarder's 502 and 504, and the sign-in
+  handler's own refusals (signIn.refuse).
+- Not through it: the forwarder's 405, 413 and its 503 when it cannot sign for Studio, and
+  421 - the error body in a browser too.
+- The sign-in handler's pages a signed-in member can meet - a log-out address that is not
+  valid, another method on the two posts - offer Log out (signIn.refusalOut). Its pages of a
+  sign-in that failed do not.
+- A new refusal code needs its words in refusedText, or it reads "This address is not one the
+  dashboard serves."
+
+The picker shows the name of the session, isolated against bidirectional characters, each
+project with its ref and the member's role from the table (read_only reads read-only), and
+for a member of no project what to do. The signed-out page claims nothing about projects:
+anyone can link a browser to it. It says that the sign-in page's session ended, and offers
+"Sign in again".
+
+The issuer stand-in (cmd/sp-dashstub): it keeps one session, begun at the subject file's
+modification time; a new time begins a new one. A request with prompt=login, or with a
+max_age its session is older than (measured to the nanosecond), authenticates: the page
+waits for its button and auth_time is now. Otherwise the page submits itself and auth_time
+is the session's. The cookie hold=1 makes a page wait and is never an authentication. The
+node suite's SetSubject sets the file's time an hour back: a session older than any log-out
+of a test.
+
+The browser harness (run.mjs): the cookies step returns the cookies not expired at the read
+and counts the rest in "expired". Firefox and WebKit can list a cookie that a Max-Age=0
+answer cleared until they purge it.
+
+Tests: TestReauth_* (dashpages_more_test.go, dashreauth_test.go), TestRefusalPage_NavigationsOnly,
+TestRefusalPages_LogOut, TestPicker_WhoAndRoles, TestVerifyID_AuthTime,
+TestIssuerStub_NewAuthentication, TestBrowsers_ExpiredCookiesLeftOut; on a node, in
+TestDash14_SignIn_Browser: client/after_a_log_out (tokens made by the test: no engine and no
+stand-in can hide a missing check), refused_page, signed_out_page, and the second tab in
+log_out_three_projects.
+
+Known limits:
+- A token whose auth_time is up to 60 s before a log-out passes.
+- In the engines the stand-in honours max_age, so they cannot show an issuer that does not;
+  client/after_a_log_out does.
+- In a scenario, a sign-in within about two seconds after a second log-out may or may not be
+  asked to authenticate: keep one sign-in per log-out, or let more than two seconds pass.
+- The sign-in model (cmd/sp-dashstub/flow.go) has no marker.
+- An unknown host answers 404 and a project's host 302 or 403: that a ref exists is visible.

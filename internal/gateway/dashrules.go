@@ -24,7 +24,7 @@ func (d *Dashboard) rules(w http.ResponseWriter, r *http.Request, dt *dashTable,
 		} else {
 			accessLine(r, dr, status, 0)
 		}
-		writeDash(w, status, code)
+		d.refuse(w, r, status, code, true)
 		return false
 	}
 	lp := dr.Lower

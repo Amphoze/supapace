@@ -30,7 +30,7 @@ func (s *signIn) logout(query string) {
 	// parameter, and the sign-in host takes none.
 	if err != nil || hop && (len(ts) != 1 || s.ref == "_") {
 		s.count(causeTicket)
-		s.refusal(http.StatusBadRequest, textBadTicket, "")
+		s.refusalOut(http.StatusBadRequest, textBadTicket)
 		return
 	}
 	signedOut := s.origin("_") + "/-/auth/signed-out"
@@ -41,7 +41,7 @@ func (s *signIn) logout(query string) {
 		t, err = dashtok.VerifyTicket(s.d.pub, ts[0], s.now)
 		if err != nil || t.Refs[0] != s.ref || !s.allHosted(t.Refs) {
 			s.count(causeTicket)
-			s.refusal(http.StatusBadRequest, textBadTicket, "")
+			s.refusalOut(http.StatusBadRequest, textBadTicket)
 			return
 		}
 		s.clearSession() // without needing one in the request
@@ -71,6 +71,7 @@ func (s *signIn) logout(query string) {
 			signedOut += "?more=1"
 		}
 		s.clearCache()
+		s.markReauth() // the next sign-in here authenticates again
 		s.redirect(signedOut)
 		return
 	}
@@ -80,6 +81,7 @@ func (s *signIn) logout(query string) {
 		return
 	}
 	s.clearCache()
+	s.markReauth() // the next sign-in here authenticates again
 	s.redirect(s.origin(t.Refs[0]) + "/-/auth/logout?t=" + tok)
 }
 
@@ -106,6 +108,7 @@ func (s *signIn) signedOut(query string) {
 	s.clearSession()
 	s.clearShownLogins()
 	s.clearCache()
+	s.markReauth() // the next sign-in here authenticates again
 	count, written := map[string]int{}, map[string]bool{}
 	for _, kv := range strings.Split(query, "&") {
 		k, _, _ := strings.Cut(kv, "=")

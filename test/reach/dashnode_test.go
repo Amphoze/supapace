@@ -72,6 +72,12 @@ func (i *dashIssuer) SetSubject(t testing.TB, sub string) {
 	if err := os.WriteFile(i.subjectFile, []byte(sub), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// The issuer's session for sub began an hour ago (the stand-in takes the
+	// file's time): older than any log-out of a test, as a real one is.
+	ago := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(i.subjectFile, ago, ago); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // needDash returns the node's studio domain; a node without one fails the

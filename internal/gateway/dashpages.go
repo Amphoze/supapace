@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"html/template"
 	"net/http"
+
+	"github.com/Amphoze/supapace/internal/dashcfg"
 )
 
 // The gateway's own pages are constant templates. A page has at most one
@@ -23,25 +25,28 @@ const (
 
 // The pages' words. None holds anything of a request.
 const (
-	textDidNotComplete = "Sign-in did not complete."
-	textFailed         = "Sign-in could not be completed."
-	textNoCookie       = "This browser did not keep the sign-in cookie. Allow cookies for this site, then start again."
-	textUnpresented    = "Sign-in completed, and this browser did not send back the session cookie it was given. Allow cookies for this site, then start again."
-	textMethod         = "This address takes the sign-in form and nothing else."
-	textBadTicket      = "Log out did not complete: this log-out address is not valid or is no longer valid."
-	textSignedOut      = "Log out from a dashboard ends the session of that dashboard, of up to sixteen other projects of yours, and of this sign-in page."
-	textEnded          = "No dashboard session was shown with this log-out, so none was ended. The session of this sign-in page is ended. A session still open on a dashboard is ended by Log out from a page of that dashboard."
-	textMore           = "Sessions on further projects stay valid until they expire or your access is revoked."
+	textDidNotComplete     = "Sign-in did not complete."
+	textFailed             = "Sign-in could not be completed."
+	textNoCookie           = "This browser did not keep the sign-in cookie. Allow cookies for this site, then start again."
+	textUnpresented        = "Sign-in completed, and this browser did not send back the session cookie it was given. Allow cookies for this site, then start again."
+	textNotReauthenticated = "Sign-in could not be completed: the sign-in service did not confirm a new authentication. Tell the platform's operator."
+	textMethod             = "This address takes the sign-in form and nothing else."
+	textBadTicket          = "Log out did not complete: this log-out address is not valid or is no longer valid."
+	textSignedOut          = "Your session on this sign-in page has ended. Projects you logged out of need a new sign-in, and their other open tabs will ask for one."
+	textNoProject          = "You are signed in, but you are not a member of any project. Ask the platform's operator to add you."
+	textEnded              = "No dashboard session was shown with this log-out, so none was ended. The session of this sign-in page is ended. A session still open on a dashboard is ended by Log out from a page of that dashboard."
+	textMore               = "Sessions on further projects stay valid until they expire or your access is revoked."
 )
 
 var pages = template.Must(template.New("").Parse(`
 {{define "head"}}<!doctype html><html lang="en"><meta name="viewport" content="width=device-width"><title>{{.}}</title><style>` + pageStyle + `</style>{{end}}
 {{define "relay"}}{{template "head" "Signing in"}}<form method="post" action="{{.Action}}"><input type="hidden" name="id_token" value="{{.Token}}"><input type="hidden" name="state" value="{{.State}}"><button>Continue</button></form><script>` + relayScript + `</script>{{end}}
 {{define "next"}}{{template "head" "Signing in"}}<noscript><meta http-equiv="refresh" content="0;url={{.}}"></noscript><p><a id="next" href="{{.}}">Continue</a></p><script>` + nextScript + `</script>{{end}}
-{{define "refusal"}}{{template "head" "Dashboard"}}<p>{{.Text}}</p>{{if .Link}}<p><a href="{{.Link}}">Start again</a></p>{{end}}{{end}}
-{{define "signedout"}}{{template "head" "Log out"}}<h1>Log out</h1>{{if .Ended}}
-<p>` + textEnded + `</p>{{else}}<p>` + textSignedOut + `</p>{{end}}{{if .More}}<p>` + textMore + `</p>{{end}}{{if .EndSession}}<p><a href="{{.EndSession}}">Sign out at the identity provider</a></p>{{end}}{{end}}
-{{define "picker"}}{{template "head" "Projects"}}<h1>Projects</h1>{{if .Name}}<p>Signed in as {{.Name}}.</p>{{end}}<ul>{{range .Projects}}<li><a href="{{.URL}}">{{.Name}}</a> <small>{{.Ref}}</small></li>{{else}}<li>No project.</li>{{end}}</ul><p><a href="/-/auth/logout">Log out</a></p>{{end}}
+{{define "refusal"}}{{template "head" "Dashboard"}}<p>{{.Text}}</p>{{if .Link}}<p><a href="{{.Link}}">{{or .LinkText "Start again"}}</a></p>{{end}}{{if .LogOut}}<p><a href="/-/auth/logout">Log out</a></p>{{end}}{{end}}
+{{define "signedout"}}{{template "head" "Signed out"}}<h1>Signed out</h1>{{if .Ended}}
+<p>` + textEnded + `</p>{{else}}<p>` + textSignedOut + `</p>{{end}}{{if .More}}<p>` + textMore + `</p>{{end}}<p><a href="/">Sign in again</a></p>{{if .EndSession}}<p><a href="{{.EndSession}}">Sign out at the identity provider</a></p>{{end}}{{end}}
+{{define "picker"}}{{template "head" "Your projects"}}<h1>Your projects</h1>{{if .Name}}<p>Signed in as <bdi>{{.Name}}</bdi>.</p>{{end}}{{if .Projects}}<ul>{{range .Projects}}<li><a href="{{.URL}}">{{.Name}}</a> <small>{{.Ref}}, {{.Role}}</small></li>{{end}}</ul>{{else}}<p>` + textNoProject + `</p>{{end}}<p><a href="/-/auth/logout">Log out</a></p>{{end}}
+{{define "refused"}}{{template "head" "Dashboard"}}<p>{{.Text}}</p><p><a href="{{.Projects}}">Your projects</a></p><p><a href="{{.LogOut}}">Log out</a></p>{{end}}
 `))
 
 // cspHash is the policy's source expression for an inline script or style.
@@ -62,12 +67,17 @@ var relayHash, nextHash, styleHash = cspHash(relayScript), cspHash(nextScript), 
 func (s *signIn) headers(script, formAction string) {
 	h := s.w.Header()
 	dashHeaders(h)
-	h.Set("Content-Security-Policy", "default-src 'none'; script-src "+script+"; style-src "+styleHash+
-		"; frame-ancestors 'none'; base-uri 'none'; form-action "+formAction)
+	h.Set("Content-Security-Policy", pagesPolicy(script, formAction))
 	h.Set("Cache-Control", "no-store")
 	if s.ref == "_" {
 		h.Set("Origin-Agent-Cluster", "?1")
 	}
+}
+
+// pagesPolicy is the content policy of the gateway's own pages.
+func pagesPolicy(script, formAction string) string {
+	return "default-src 'none'; script-src " + script + "; style-src " + styleHash +
+		"; frame-ancestors 'none'; base-uri 'none'; form-action " + formAction
 }
 
 // page writes one of the pages.
@@ -85,12 +95,31 @@ func (s *signIn) page(status int, name string, data any, script, formAction stri
 
 // refusal writes a refusal page: fixed words and, when link is set, one link
 // to start again. It leads nowhere of its own accord.
-func (s *signIn) refusal(status int, text, link string) {
-	s.page(status, "refusal", struct{ Text, Link string }{text, link}, "'none'", "'none'")
+func (s *signIn) refusal(status int, text, link string) { s.refusalLink(status, text, link, "") }
+
+// refusalOut is a refusal page a signed-in member can meet: it offers Log out.
+func (s *signIn) refusalOut(status int, text string) {
+	s.page(status, "refusal", struct {
+		Text, Link, LinkText string
+		LogOut               bool
+	}{Text: text, LogOut: true}, "'none'", "'none'")
 }
 
-// refuse writes a refusal that is not a page: the gateway's error body.
+// refusalLink is refusal with the link's own words (empty: Start again).
+func (s *signIn) refusalLink(status int, text, link, words string) {
+	s.page(status, "refusal", struct {
+		Text, Link, LinkText string
+		LogOut               bool
+	}{Text: text, Link: link, LinkText: words}, "'none'", "'none'")
+}
+
+// refuse writes a refusal that is not a page: the gateway's error body; to a
+// browser's navigation, the refusal page with the projects and Log out.
 func (s *signIn) refuse(status int, code string) {
+	if navigation(s.r) {
+		s.d.refuse(s.w, s.r, status, code, s.dt != nil && s.hosted(s.ref))
+		return
+	}
 	h := s.w.Header()
 	h.Set("Content-Type", "application/json")
 	if status == http.StatusServiceUnavailable {
@@ -105,4 +134,50 @@ func (s *signIn) redirect(location string) {
 	s.w.Header().Set("Location", location)
 	s.headers("'none'", "'none'")
 	s.w.WriteHeader(http.StatusFound)
+}
+
+// refusedText is what a refusal shown to a browser's navigation says: what
+// happened, in plain words, and nothing of the request.
+var refusedText = map[string]string{
+	"not_a_member":         "You are not a member of this project. Ask its owner or the platform's operator to add you.",
+	"not_found":            "There is no such page here.",
+	"cross_origin":         "This address cannot be opened from another site. Open it from your projects.",
+	"read_only":            "Your role on this project lets you read, not change.",
+	"unavailable":          "The dashboard is not available at the moment. Try again shortly.",
+	"too_many_requests":    "Too many requests at once. Try again shortly.",
+	"upstream_unavailable": "This project's dashboard is not answering. Try again shortly.",
+	"upstream_timeout":     "This project's dashboard is not answering. Try again shortly.",
+}
+
+// refuse answers a refusal on a dashboard host or the sign-in host. A
+// browser's navigation gets a page: the refusal in plain words, a link to
+// the projects of whoever is signed in and one to Log out — this host's own
+// when local, else the sign-in host's. Anything else gets the gateway's
+// error body, unchanged. The status and the headers of a refusal are the
+// same either way; the page carries the policy of the gateway's pages.
+func (d *Dashboard) refuse(w http.ResponseWriter, r *http.Request, status int, code string, local bool) {
+	if !navigation(r) {
+		writeDash(w, status, code)
+		return
+	}
+	text, ok := refusedText[code]
+	if !ok {
+		text = "This address is not one the dashboard serves."
+	}
+	signIn := "https://" + dashcfg.SignInLabel + "." + d.domain
+	data := struct{ Text, Projects, LogOut string }{text, signIn + "/", signIn + "/-/auth/logout"}
+	if local {
+		data.LogOut = "/-/auth/logout"
+	}
+	var b bytes.Buffer
+	if err := pages.ExecuteTemplate(&b, "refused", data); err != nil {
+		writeDash(w, status, code)
+		return
+	}
+	h := w.Header()
+	h.Set("Content-Type", "text/html; charset=utf-8")
+	refusalHeaders(h, status)
+	h.Set("Content-Security-Policy", pagesPolicy("'none'", "'none'"))
+	w.WriteHeader(status)
+	w.Write(b.Bytes())
 }
