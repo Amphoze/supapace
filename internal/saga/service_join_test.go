@@ -350,7 +350,8 @@ func TestDelete_ServiceUndoErrorFailsTheStep(t *testing.T) {
 					}
 				}
 			})
-			if !slices.Equal(disabled, []string{"DisableStorage", "DisableRealtime", "DisableFunctions"}) || node != stays {
+			// The first three are the delete's; the purge's follow once it runs.
+			if len(disabled) < 3 || !slices.Equal(disabled[:3], []string{"DisableStorage", "DisableRealtime", "DisableFunctions"}) || node != stays {
 				t.Errorf("retry: disabled %v, node side made for %q, want %q", disabled, node, stays)
 			}
 			set, err = e.st.GetSettings(ctx, ref)
