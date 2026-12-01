@@ -377,6 +377,71 @@ func TestFakePG_Modes(t *testing.T) {
 			}
 			readUntilReady(t, c)
 		}},
+		{"auth-failed", func(t *testing.T, c *recConn) {
+			if typ, b := readMsg(t, c); typ != 'E' || !bytes.Contains(b, []byte("SFATAL\x00")) || !bytes.Contains(b, []byte("VFATAL\x00")) ||
+				!bytes.Contains(b, []byte("C28P01\x00")) {
+				t.Fatalf("got %q %q, want an ErrorResponse FATAL 28P01", typ, b)
+			}
+			expectSilence(t, c)
+		}},
+		{"rowdesc-wide", func(t *testing.T, c *recConn) {
+			login(t, c)
+			for _, extended := range []bool{false, true} {
+				query(t, c, extended)
+				if extended {
+					for _, want := range []byte{'1', 't'} {
+						if typ, _ := readMsg(t, c); typ != want {
+							t.Fatalf("got %q, want %q", typ, want)
+						}
+					}
+				}
+				typ, b := readMsg(t, c)
+				if typ != 'T' || len(b) != 2+32767*len(textField) || binary.BigEndian.Uint16(b) != 32767 {
+					t.Fatalf("got %q of %d bytes, want a RowDescription of 32,767 fields", typ, len(b))
+				}
+				for i := 2; i < len(b); i += len(textField) {
+					if !bytes.Equal(b[i:i+len(textField)], textField) {
+						t.Fatalf("field at byte %d is %q", i, b[i:i+len(textField)])
+					}
+				}
+				for _, want := range []byte{'C', 'Z'} {
+					if typ, _ := readMsg(t, c); typ != want {
+						t.Fatalf("got %q, want %q", typ, want)
+					}
+				}
+			}
+		}},
+		{"version", func(t *testing.T, c *recConn) {
+			if typ, b := scram(t, c, testPassword); typ != 'R' || binary.BigEndian.Uint32(b) != 12 {
+				t.Fatalf("after client-final: %q %q", typ, b)
+			}
+			expectAuth(t, c, 0)
+			var versions []string
+			for typ := byte(0); typ != 'Z'; {
+				var b []byte
+				if typ, b = readMsg(t, c); typ == 'S' && bytes.HasPrefix(b, []byte("server_version\x00")) {
+					versions = append(versions, string(b))
+				}
+			}
+			if len(versions) != 1 || versions[0] != "server_version\x0099.0 (fake)\x00" {
+				t.Fatalf("server_version parameters %q, want one announcing 99.0 (fake)", versions)
+			}
+			for range 2 { // every query gets the same answer
+				query(t, c, false)
+				var got []byte
+				for typ := byte(0); typ != 'Z'; {
+					var b []byte
+					typ, b = readMsg(t, c)
+					got = append(got, typ)
+					if typ == 'D' && !bytes.Equal(b, []byte("\x00\x01\x00\x00\x00\x0cfake-version")) {
+						t.Fatalf("row %q", b)
+					}
+				}
+				if string(got) != "TDCZ" {
+					t.Fatalf("answer %q, want TDCZ", got)
+				}
+			}
+		}},
 		{"wrong password", func(t *testing.T, c *recConn) {
 			if typ, b := scram(t, c, "wrong"); typ != 'E' || !bytes.Contains(b, []byte("C28P01")) {
 				t.Fatalf("got %q %q, want an authentication failure", typ, b)

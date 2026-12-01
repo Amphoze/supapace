@@ -99,6 +99,7 @@
 //	              authentication request
 //	stall         nothing
 //	trickle       AuthenticationSASL one byte per second
+//	auth-failed   ErrorResponse severity FATAL, code 28P01, as for a refused password
 //
 // The post-authentication modes need --password-file (its content less one
 // trailing newline is the password) and --salt (hex). They complete a SCRAM-SHA-256
@@ -121,6 +122,11 @@
 //	scram-bad-signature
 //	              escapes, with one change: the server signature of the SCRAM
 //	              final message is wrong (its bytes altered; still well-formed)
+//	rowdesc-wide  a RowDescription of 32,767 text columns, CommandComplete and
+//	              ReadyForQuery
+//	version       announces the server version "99.0 (fake)" in its greeting, and
+//	              answers one row of one text column "fake-version", CommandComplete
+//	              and ReadyForQuery
 //
 // sys prints four lines from /proc/self/status — "seccomp 0|1|2", "nonewprivs
 // 0|1", "capeff HEX16", "capbnd HEX16" — then one line per call, in this order:

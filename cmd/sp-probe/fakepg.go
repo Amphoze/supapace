@@ -33,12 +33,12 @@ var (
 	fakeModes = map[string]bool{"sasl": true, "cleartext": true, "md5": true, "authok": true, "sasl-iter": true,
 		"huge": true, "flood": true, "stall": true, "trickle": true,
 		"row-huge": true, "rows-endless": true, "stall-auth": true, "escapes": true, "scram-bad-signature": true,
-		"scram-low": true, "copy-both": true, "param-flood": true}
+		"scram-low": true, "copy-both": true, "param-flood": true, "rowdesc-wide": true, "version": true, "auth-failed": true}
 	postAuth = map[string]bool{"row-huge": true, "rows-endless": true, "stall-auth": true, "escapes": true,
-		"scram-bad-signature": true, "copy-both": true, "param-flood": true}
+		"scram-bad-signature": true, "copy-both": true, "param-flood": true, "rowdesc-wide": true, "version": true}
 	// saltModes take the salt the server-first message carries.
 	saltModes = map[string]bool{"sasl-iter": true, "row-huge": true, "rows-endless": true, "stall-auth": true, "escapes": true,
-		"scram-bad-signature": true, "scram-low": true, "copy-both": true, "param-flood": true}
+		"scram-bad-signature": true, "scram-low": true, "copy-both": true, "param-flood": true, "rowdesc-wide": true, "version": true}
 )
 
 const (
@@ -52,6 +52,10 @@ const (
 	// param-flood answers each query with paramResponses responses of
 	// paramsPerResponse parameter-status messages each.
 	paramResponses, paramsPerResponse = 1000, 16
+	// rowdesc-wide announces wideFields columns, the most a field count of
+	// two bytes can say; version announces fakeVersion as the server version.
+	wideFields  = 32767
+	fakeVersion = "99.0 (fake)"
 )
 
 type fakeConfig struct {
@@ -187,23 +191,40 @@ func authMsg(code uint32, data ...[]byte) []byte {
 	return msg('R', append([][]byte{u32(code)}, data...)...)
 }
 
-var (
-	saslRequest = authMsg(10, []byte("SCRAM-SHA-256\x00\x00"))
-	// What a server sends after authentication up to ReadyForQuery.
-	greeting = bytes.Join([][]byte{
-		msg('S', []byte("server_version\x0017.0\x00")),
+// greetingOf is what a server announcing version sends after authentication
+// up to ReadyForQuery.
+func greetingOf(version string) []byte {
+	return bytes.Join([][]byte{
+		msg('S', []byte("server_version\x00"+version+"\x00")),
 		msg('S', []byte("client_encoding\x00UTF8\x00")),
 		msg('S', []byte("standard_conforming_strings\x00on\x00")),
 		msg('S', []byte("integer_datetimes\x00on\x00")),
 		msg('K', u32(4242), u32(4242)),
 		msg('Z', []byte("I")),
 	}, nil)
+}
+
+// textField is one field of a RowDescription: column "c", type text.
+var textField = bytes.Join([][]byte{[]byte("c\x00"), u32(0), {0, 0}, u32(25), {0xff, 0xff}, u32(0xffffffff), {0, 0}}, nil)
+
+var (
+	saslRequest = authMsg(10, []byte("SCRAM-SHA-256\x00\x00"))
+	// What a server sends after authentication up to ReadyForQuery.
+	greeting = greetingOf("17.0")
 	// One response of param-flood: paramsPerResponse parameter-status messages,
 	// then CommandComplete and ReadyForQuery.
 	paramResponse = append(bytes.Repeat(msg('S', []byte("fake_parameter\x00fake value\x00")), paramsPerResponse),
 		append(msg('C', []byte("SELECT 0\x00")), msg('Z', []byte("I"))...)...)
-	rowDescription = msg('T', []byte{0, 1}, []byte("c\x00"), u32(0), []byte{0, 0}, u32(25), []byte{0xff, 0xff},
-		u32(0xffffffff), []byte{0, 0})
+	rowDescription = msg('T', []byte{0, 1}, textField)
+	// The answer of version to a query: one row of one text column.
+	versionAnswer = bytes.Join([][]byte{rowDescription, msg('D', []byte{0, 1}, u32(12), []byte("fake-version")),
+		msg('C', []byte("SELECT 1\x00")), msg('Z', []byte("I"))}, nil)
+	// The answer of rowdesc-wide: a row description of wideFields text columns,
+	// no row, CommandComplete and ReadyForQuery.
+	wideAnswer = bytes.Join([][]byte{msg('T', []byte{wideFields >> 8, wideFields & 0xff}, bytes.Repeat(textField, wideFields)),
+		msg('C', []byte("SELECT 0\x00")), msg('Z', []byte("I"))}, nil)
+	// The refusal of auth-failed: what a server sends for a password it refuses.
+	authFailed = msg('E', []byte("SFATAL\x00VFATAL\x00C28P01\x00Mpassword authentication failed\x00\x00"))
 	// Text a terminal or log viewer would interpret: CSI and OSC sequences,
 	// C1 CSI as UTF-8 and as a raw byte, LF, CR, TAB, backspace, DEL, invalid
 	// UTF-8, and (in the error) a NUL that ends the message field early, so the
@@ -236,6 +257,8 @@ func serveFake(c net.Conn, r io.Reader, cfg fakeConfig) {
 		c.Write(authMsg(5, []byte(rand.Text()[:4])))
 	case "authok":
 		c.Write(append(authMsg(0), greeting...))
+	case "auth-failed":
+		c.Write(authFailed)
 	case "stall":
 	case "trickle":
 		streamWhileLogging(r, func() {
@@ -393,7 +416,11 @@ func scramLogin(c net.Conn, r io.Reader, cfg fakeConfig) bool {
 	if cfg.mode == "scram-bad-signature" {
 		sig[0] ^= 0xff // still 32 bytes of valid base64: well-formed, and wrong
 	}
-	_, err = c.Write(bytes.Join([][]byte{authMsg(12, []byte("v="+base64.StdEncoding.EncodeToString(sig))), authMsg(0), greeting}, nil))
+	g := greeting
+	if cfg.mode == "version" {
+		g = greetingOf(fakeVersion)
+	}
+	_, err = c.Write(bytes.Join([][]byte{authMsg(12, []byte("v="+base64.StdEncoding.EncodeToString(sig))), authMsg(0), g}, nil))
 	return err == nil
 }
 
@@ -437,6 +464,10 @@ func afterLogin(c net.Conn, r io.Reader, mode string) {
 			head := append(prefix, msg('W', []byte{0}, []byte{0, 0})...)
 			streamWhileLogging(r, func() { streamN(c, head, bytes.Repeat(msg('d', bytes.Repeat([]byte{'x'}, 1019)), 64), fakeStreamCap) })
 			return
+		case "version", "rowdesc-wide":
+			if _, err := c.Write(append(prefix, map[string][]byte{"version": versionAnswer, "rowdesc-wide": wideAnswer}[mode]...)); err != nil {
+				return
+			}
 		case "param-flood":
 			// Many complete responses, each with a few parameter-status
 			// messages: more than any cap over the connection, few in one response.

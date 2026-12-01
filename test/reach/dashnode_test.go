@@ -375,10 +375,14 @@ func bypassGateway(t testing.TB) *http.Client {
 
 // socket is a client of the dashboard socket (URL host ignored) whose
 // connections are made as uid, with uid as its group too and no supplementary
-// group: the socket's peer check reads them.
+// group: the socket's peer check reads them. The socket is reached as Studio's
+// mount namespace holds it, through Studio's root: the host's path passes a
+// directory only root may enter, so a connect as any other uid would be
+// refused there, before the socket's own check.
 func socket(t testing.TB, uid int) *http.Client {
 	t.Helper()
-	path := filepath.Join(dashcfg.PathsFor(paths).SocketDir(), "dash.sock")
+	pid, _ := containerPid(t, dashcfg.StudioName)
+	path := fmt.Sprintf("/proc/%d/root/run/dash/dash.sock", pid)
 	return &http.Client{Timeout: httpTimeout, Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		type dialed struct {
 			c   net.Conn

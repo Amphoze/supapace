@@ -10250,3 +10250,127 @@ then the old password STAYS VALID."
 
 Open after the merge: a wake takes one of the node's four wake places before its 3 s wait for a
 held project lock; answering busy at once while the project has an open operation would free it.
+
+### 2026-12-01 — Dashboard suite: network, wire proxy contract, wire caps
+
+The network and wire tests of the dashboard suite (tags reach and dash; `make reach-dash` on a
+node started with DASH=1): dash_net_test.go, dash_proxy_test.go, dash_caps_test.go, the list
+of served routes with its unit test, and three modes of the fake Postgres backend. No product
+code.
+
+Tests
+- TestDash01_PgMeta: postgres-meta reaches no database without the connection header; neither
+  instance is on a project network; Studio answers 503 project_unavailable to a connection
+  string that names anything but the proxy (the daemon's socket is held and a stand-in serves
+  the string; control: the same stand-in with the daemon's own string reaches the cluster).
+- TestDash07_PlatformBridge: from Studio, both postgres-meta instances and the proxy a
+  PostgREST's data port times out (control: connected with rule B8 deleted); no resolver of
+  the node answers them. The public resolver's leg runs with SUPAPACE_PUBLIC_RESOLVER set.
+- TestDash10_DirectAccess: only the listed peer reaches Studio, postgres-meta and the proxy;
+  a cluster reaches no port of the proxy and nothing through it; a member that is no peer is
+  closed by the proxy itself (control: the build with the tag nopeer relays it); the port of
+  a slice without a project is refused by the kernel; the forwarding settings read inside the
+  namespaces; with the gateway bypassed every served handler answers 401 to five wrong
+  assertions; the socket's refusals by code (bad_assertion, not_a_member, not_here, peer) and
+  the service key only in an owner's reveal.
+- TestDash21_ProxyContract: the class meta on a proxy of the test's own (auth, routing,
+  constant memory, fault, allowance, pool of refusals, cancel, iterations, rate, both-ways
+  copy, parameter-status cap, the authentication and wall clocks, reload), and routing on the
+  node's own proxy. The node's proxy is never reconfigured. The rate clause serves the class
+  with a burst of 10 at 5 a second, so that thirty logins in a row outrun it on any runner.
+- TestDash11_WireCaps, over HTTP/1.1 and HTTP/2, each clause with the status and the message
+  the client sees:
+  - request bodies over the bound, sent behind Expect: 100-continue: 413 body_too_large;
+  - a result over postgres-meta's size: 400 naming the size; an answer over Studio's byte
+    bound: 400 result_too_large; a statement over the query timeout at a 100 ms round trip:
+    408;
+  - type generation of 3,000 tables: an answer within the wrapper's deadline, 200 within its
+    byte bound or 400 result_too_large, postgres-meta inside its memory and not restarted;
+  - fourteen shapes of a hostile cluster. What the proxy refuses (a password asked in clear
+    or as MD5, an authentication-ok without an exchange, an iteration count out of range, a
+    huge message, a flood before authentication, a huge row, a row description of 32,767
+    columns) arrives as postgres-meta's 400 "Connection terminated unexpectedly". A server
+    that never authenticates is ended by postgres-meta's connection timeout (504), a
+    statement never answered by its query timeout (408 "Query read timeout"), endless rows by
+    its result size (400 "Query result size (...") — each fires before the proxy's own clock
+    or window, which TestDash21 shows on the scratch proxy. A refused password is passed on
+    with FATAL and 28P01. Another announced server version changes nothing;
+  - in every shape: no control characters but line feeds, no password in another form than
+    SCRAM at the cluster, the proxy inside its memory, another project on the same instance
+    served, and the fake backend reached;
+  - no cluster at the address: Studio's 400 "the database service refused the statement",
+    naming no address, no sooner than a second before the proxy's dial bound and inside
+    postgres-meta's connection timeout;
+  - the daemon's socket silent: the kept answer of the class rw is served, and a read-only
+    member whose class has nothing kept gets 503 after the socket call's bound.
+- TestDash12_ProjectLimits: a project holding its slots is answered 429 busy after the slot
+  wait while another is served and audited; a disconnect frees its slot; slow readers and
+  readers that do not read hold at most a project's slots and lose them at the transfer bound.
+- TestDashServedAPI_MatchesTheRoutesFile (unit job, no tag): the list of served routes the
+  suite probes is the served API rows of studio/routes.tsv and the served function.
+
+sp-probe fakepg gains three modes: rowdesc-wide (a row description of 32,767 text columns),
+version (announces "99.0 (fake)", answers one row "fake-version"), auth-failed (FATAL 28P01
+after the startup; needs neither password nor salt). The probe is a test program: no image
+and no product binary holds it.
+
+Helpers for other dashboard tests
+- dashPxStart(t, k, bin, slices...): a proxy on scratch networks, k = 0..2 for proxies that
+  live at once; serve(allowances) writes its table and waits until it is applied; fake(i,
+  mode) puts a fake backend at slice i; pg(peer, i) logs in through it.
+- dashFake, dashListenIn: a fake backend or a listener of the test in a namespace.
+- dashHeldSocket(t, table, mode): the daemon's dashboard socket put aside and a stand-in in
+  its place until the returned function runs. One hold at a time.
+- dashSlow(t, c, session, h2): a client of the gateway with a 16 KiB receive buffer and the
+  smallest HTTP/2 windows, so that a reader that does not read holds the gateway's stream;
+  it waits ten seconds for 100 Continue before it sends a body it announced with Expect.
+- dashIn, dashTCP, dashDialIn, dashPgConnect, dashUntil, dashStudioDo, dashSocketCall. The
+  browser tests own the name dashWait.
+- socket(t, uid) connects through Studio's root: the host's path lets only root in.
+- dashQuiet(s): an answer for a failure text, without tokens and connection-string logins.
+- dashServedAPI (dashroutes_test.go, no tag): the served routes, each with a method.
+
+Rules
+- A refusal is asserted beside a control on the same path, and a "closed" or "not 200" beside
+  proof that the far end was reached (the fake's log holds a connection).
+- Scratch slice bridges are named spp99<k><i>, so the node's rules for project bridges apply
+  to them; the scratch platform bridge spq<k> gets one accept rule of the test (comment
+  reach-spq<k>), deleted by handle in clean-up. No bridge of the product is named spq. Whatever
+  lists project bridges sees the scratch ones while the test runs. Scratch addresses:
+  10.215.208.0 to 10.215.252.255.
+- A free slice of the node comes from lowestFreeSlice, never from a count of the test's own.
+- dashHeldSocket waits 3 s: Studio may keep a connection to the daemon's socket, which the
+  daemon closes after 2 s idle. Nothing else may call Studio in that window.
+- A failure text never carries a connection string or a key: dashQuiet, or redact.
+- Clients of the gateway close their connections (DisableKeepAlives), as dash() does.
+- A body over the bound is sent behind Expect: 100-continue by a client that waits: the
+  gateway answers 413 from the stated length and closes, and a client still writing would
+  read the reset in place of the answer.
+- The kept answer of a silent socket is one file per project and role class (rw, ro), not per
+  member, and its class is sealed into it: a test that needs "nothing kept" for a class
+  removes that class's file first, as the silent-socket clause does for ro. Another test's
+  member of the class may have left one.
+- dashServedAPI is a copy of the routes file's served rows; the unit test fails when they
+  differ.
+
+Not shown by these tests, and where each is held
+- The bounds an honest chain never lets fire first (Studio's hand-over, the gateway's wait for
+  Studio's header, the wrapper's deadline), the second-slot rule, the round-robin of an
+  instance, the parser slot and the snippet bounds: the unit tests of the gateway and of
+  Studio's wrapper and stores.
+- The proxy's dial bound as the thing that ends a connection to an absent cluster: an address
+  nobody holds also fails by itself after about three seconds, and the client reads the same
+  answer. `go test ./internal/pgcap` (TestDial_Deadline) holds the bound.
+- That the gateway asks for no body it will refuse, and cuts a client that sends one over the
+  bound without stating its length: `go test ./internal/gateway`
+  (TestServer_BodyLimitExpectContinue, TestDashProxy_BodyCapReachedWhileForwarding).
+- The proxy's node-wide ceiling: `go test ./internal/pgcap` (the class's terms never pass it).
+- A flood past the gateway's per-address cap, the three classes of later shapes: not tested
+  yet.
+
+Known limits
+- The messages compared are the database client's own, as postgres-meta passes them on: a
+  new postgres-meta that words them otherwise fails these clauses, and they are then read
+  again from its answers.
+- A run that is killed leaves scratch objects and the test's rule for the suite's reset, and a
+  held socket for the hook that puts it back at the next start.
