@@ -5,7 +5,12 @@ package reach
 // Self-tests of the pooler's helpers: no node is needed.
 
 import (
+	"bytes"
+	"crypto/md5"
+	"encoding/binary"
 	"errors"
+	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
@@ -13,6 +18,7 @@ import (
 	"testing"
 
 	"github.com/Amphoze/supapace/internal/nodecfg"
+	"github.com/Amphoze/supapace/internal/poolcfg"
 )
 
 func TestPoolhelp_NeedPoolerSkipsOrFails(t *testing.T) {
@@ -110,4 +116,62 @@ func TestPoolhelp_ControlMustPassOnTheSamePath(t *testing.T) {
 	if failed {
 		t.Error("control and refusal: failed")
 	}
+}
+
+func TestPoolhelp_PoolConfigVerifiesTheServerName(t *testing.T) {
+	c := nodecfg.Default("node.test")
+	c.PoolerLabel = "db"
+	cfg := poolConfigFor(c, nil, "abcdefghij0123456789", "postgres", "pw", 6543)
+	if cfg.TLSConfig == nil || cfg.TLSConfig.ServerName != "abcdefghij0123456789.db.node.test" || cfg.TLSConfig.InsecureSkipVerify {
+		t.Fatalf("TLS %+v", cfg.TLSConfig)
+	}
+	if cfg.Host != poolcfg.Static(c).PoolerIngress.String() || cfg.Port != 6543 || cfg.User != "postgres.abcdefghij0123456789" || len(cfg.Fallbacks) != 0 {
+		t.Fatalf("host %s port %d user %s fallbacks %d", cfg.Host, cfg.Port, cfg.User, len(cfg.Fallbacks))
+	}
+}
+
+// A far end that checks the digest as the runtime does: the right cookie is
+// acknowledged, another is not.
+func TestPoolhelp_DistHandshakeChecksTheCookie(t *testing.T) {
+	serve := func(cookie string) (net.Conn, func()) {
+		a, b := net.Pipe()
+		go func() {
+			defer b.Close()
+			read := func() []byte {
+				var n [2]byte
+				if _, err := io.ReadFull(b, n[:]); err != nil {
+					return nil
+				}
+				m := make([]byte, binary.BigEndian.Uint16(n[:]))
+				io.ReadFull(b, m)
+				return m
+			}
+			write := func(m []byte) { b.Write(append(binary.BigEndian.AppendUint16(nil, uint16(len(m))), m...)) }
+			if m := read(); len(m) < 15 || m[0] != 'N' {
+				return
+			}
+			write([]byte("sok"))
+			ch := binary.BigEndian.AppendUint64([]byte{'N'}, distFlags)
+			ch = binary.BigEndian.AppendUint32(ch, 4242)
+			ch = binary.BigEndian.AppendUint32(ch, 1)
+			ch = binary.BigEndian.AppendUint16(ch, 4)
+			write(append(ch, "node"...))
+			r := read()
+			want := md5.Sum([]byte(cookie + "4242"))
+			if len(r) == 21 && r[0] == 'r' && bytes.Equal(r[5:], want[:]) {
+				write(append([]byte{'a'}, make([]byte, 16)...))
+			}
+		}()
+		return a, func() { a.Close() }
+	}
+	c, done := serve("right")
+	if ok, err := distAccepted(c, "reach@127.0.0.1", "right"); !ok {
+		t.Fatalf("the right cookie: %v", err)
+	}
+	done()
+	c, done = serve("right")
+	if ok, _ := distAccepted(c, "reach@127.0.0.1", "wrong"); ok {
+		t.Fatal("another cookie accepted")
+	}
+	done()
 }

@@ -14,6 +14,7 @@ import (
 	"github.com/Amphoze/supapace/internal/bootstrap"
 	"github.com/Amphoze/supapace/internal/dashcfg"
 	"github.com/Amphoze/supapace/internal/pgsock"
+	"github.com/Amphoze/supapace/internal/poolcfg"
 	"github.com/Amphoze/supapace/internal/store"
 )
 
@@ -28,8 +29,13 @@ import (
 // role's grant and the project's first backup) run after the project is
 // served again, and only while it has no backup set, so a layout-1
 // project's restart to layout 2 (the switch) is completed by any later
-// restart. R6, last and at every layout, gives a project made before the
-// read-only login's secret existed its verifier and secret.
+// restart. R6, at every layout, gives a project made before the read-only
+// login's secret existed its verifier and secret; R7, last, the pooler's
+// manager login and tenant (at once on a node without a pooler label).
+//
+// The wire proxy's pooler allowance follows the cluster in order: R2 renders
+// the lesser of the two configurations' and reserves the larger share of the
+// node's ceiling, R5 renders and records the applied configuration's.
 var restartSteps = []step{
 	{"R0", (*job).checkBase},
 	{"R1", (*job).prevalidate},
@@ -44,6 +50,7 @@ var restartSteps = []step{
 	{"S5", firstBackup(func(x *job, ctx context.Context) error { _, err := x.awaitJob(ctx, "check"); return err })},
 	{"S6", firstBackup((*job).replicate)},
 	{"R6", (*job).readOnlyLogin},
+	{"R7", (*job).poolerTenant},
 }
 
 // restartLayout2 are the restart steps of a pass whose target is at layout 2.
@@ -246,6 +253,11 @@ func (x *job) bumpAndDrain(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// The larger share first, while nothing is touched: a restart the node's
+	// ceiling has no room for ends here, and its project is as it was.
+	if err := x.reserveConns(ctx); err != nil {
+		return err
+	}
 	if err := x.r.st.BeginRestart(ctx, x.op.Ref, gen, cfg); errors.Is(err, store.ErrConflict) {
 		return final("conflict", err) // another restart's bump, or a newer generation
 	} else if err != nil {
@@ -261,6 +273,11 @@ func (x *job) bumpAndDrain(ctx context.Context) error {
 		return err
 	}
 	if err := x.r.waitGateway(ctx, rgen); err != nil {
+		return err
+	}
+	x.terminateTenant(ctx)
+	// The project is restarting: the specification carries the lesser allowance.
+	if err := x.r.ag.AttachProxy(ctx, s); err != nil {
 		return err
 	}
 	return x.r.ag.StopPostgREST(ctx, x.op.Ref)
@@ -453,11 +470,30 @@ func firstBackup(do func(*job, context.Context) error) func(*job, context.Contex
 	}
 }
 
-// R5: PostgREST, the active route and the end-to-end probe, then active at
-// the applied generation.
+// R5: first the proxy's allowance and the stored share of the applied
+// configuration (the project is served from here, so both are that one's,
+// not the lesser), then PostgREST, the active route and the end-to-end probe,
+// then active at the applied generation.
 func (x *job) resume(ctx context.Context) error {
 	s, err := x.current(ctx)
 	if err != nil {
+		return err
+	}
+	p, err := x.r.st.GetProject(ctx, x.op.Ref)
+	if err != nil {
+		return err
+	}
+	if s.PoolerAllowance, err = allowanceOf(p.Config); err != nil {
+		return err
+	}
+	if err := x.r.ag.AttachProxy(ctx, s); err != nil {
+		return err
+	}
+	share, err := store.ProjectShare(p.Config)
+	if err != nil {
+		return err
+	}
+	if err := x.r.st.SetConns(ctx, x.op.Ref, share); err != nil {
 		return err
 	}
 	if err := x.r.ag.EnsurePostgREST(ctx, s); err != nil {
@@ -542,4 +578,86 @@ func (x *job) readOnlyLogin(ctx context.Context) error {
 	}
 	defer clear(dek)
 	return x.r.putSecret(ctx, dek, x.op.Ref, dashcfg.SecretROPassword, plain)
+}
+
+// reserveConns (R2) records the larger of the two configurations' shares of
+// the proxy's ceiling: the node never holds less than what either needs. A
+// share that grows is admitted there and then, with every other project's
+// reserved share counted: the admin API's check before the submit reads a
+// figure that restarts accepted meanwhile have not yet raised.
+func (x *job) reserveConns(ctx context.Context) error {
+	rp, err := x.restartParams()
+	if err != nil {
+		return err
+	}
+	a, err := store.ProjectShare(rp.Prev)
+	if err != nil {
+		return err
+	}
+	b, err := store.ProjectShare(rp.Next)
+	if err != nil {
+		return err
+	}
+	err = x.r.st.ReserveConns(ctx, x.op.Ref, max(a, b))
+	if errors.Is(err, store.ErrNodeFull) {
+		return final("node_full", errors.New(strings.TrimPrefix(err.Error(), store.ErrNodeFull.Error()+": ")))
+	}
+	return err
+}
+
+// terminateTenant (R2, T2) cuts the project's pooled client sessions and
+// ends its idle server connections. A statement already running ends on its
+// own or when the cluster stops, which the same operation does later; so an
+// unreachable pooler is logged and fails nothing, and nothing waits on it.
+func (x *job) terminateTenant(ctx context.Context) {
+	if err := x.r.ag.TerminatePoolerTenant(ctx, x.op.Ref); err != nil {
+		x.r.log.Warn("terminating the pooler tenant", "op", x.op.ID, "ref", x.op.Ref, "step", x.step, "err", x.r.text(err))
+	}
+}
+
+// R7: the pooler's manager login and tenant, with the project active. A
+// project without the manager's secret (placed before the node had a pooler
+// label, or whose earlier R7 stopped before storing it) gets a new password:
+// the tenant removed first (a row left with another password equals the
+// desired one, and registering would make no call), the login set, then the
+// secret stored — nothing goes into the parameters; the secret's existence
+// is the record. One with the secret has its login set back. Then the tenant
+// is registered, which for a stopped project is its removal. A helper with a
+// foreign grant or of another shape is the login's error: the step fails and
+// nothing else is touched.
+func (x *job) poolerTenant(ctx context.Context) error {
+	if !x.r.pooler() {
+		return nil
+	}
+	s, err := x.current(ctx)
+	if err != nil {
+		return err
+	}
+	if s.Secrets.PoolerPassword != "" {
+		if err := x.r.ag.SetPoolerLogin(ctx, s); err != nil {
+			return err
+		}
+		return x.r.ag.RegisterPoolerTenant(ctx, s)
+	}
+	if err := x.r.ag.RemovePoolerTenant(ctx, x.op.Ref); err != nil {
+		return err
+	}
+	plain, err := password()
+	if err != nil {
+		return err
+	}
+	defer clear(plain)
+	s.Secrets.PoolerPassword = string(plain)
+	if err := x.r.ag.SetPoolerLogin(ctx, s); err != nil {
+		return err
+	}
+	dek, err := x.r.dek(ctx, x.op.Ref, false)
+	if err != nil {
+		return err
+	}
+	defer clear(dek)
+	if err := x.r.putSecret(ctx, dek, x.op.Ref, poolcfg.SecretManagerPassword, plain); err != nil {
+		return err
+	}
+	return x.r.ag.RegisterPoolerTenant(ctx, s)
 }

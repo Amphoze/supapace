@@ -12,11 +12,13 @@ import (
 
 // The compensation list of an aborted create, always whole and in this
 // order, whichever step failed: each entry is idempotent and a no-op when
-// its object is absent. Keys die (C4) before the render tree (C5) and the
+// its object is absent. The pooler tenant goes (C1p) before the cluster stops
+// and before C6 takes the slice out of the proxy's table. Keys die (C4) before the render tree (C5) and the
 // directory purge (C6).
 var compensation = []step{
 	{id: "C0", do: (*job).cancelJobs},
 	{id: "C1", do: func(x *job, ctx context.Context) error { _, err := x.r.ag.SetRoute(ctx, x.op.Ref, nil); return err }},
+	{id: "C1p", do: func(x *job, ctx context.Context) error { return x.r.ag.RemovePoolerTenant(ctx, x.op.Ref) }},
 	{id: "C2", do: func(x *job, ctx context.Context) error { return x.r.ag.StopPostgREST(ctx, x.op.Ref) }},
 	{id: "C3", do: func(x *job, ctx context.Context) error { return x.r.ag.StopCluster(ctx, x.op.Ref) }},
 	{id: "C4", do: func(x *job, ctx context.Context) error { return x.r.st.DestroyKeys(ctx, x.op.Ref) }},

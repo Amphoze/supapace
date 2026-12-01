@@ -4,6 +4,7 @@ package reach
 
 import (
 	"encoding/json"
+	"github.com/Amphoze/supapace/internal/poolcfg"
 	"net/http"
 	"strconv"
 	"strings"
@@ -216,6 +217,12 @@ grant select on reach_api.items to anon, authenticated`)
 	})
 
 	t.Run("stop_start", func(t *testing.T) {
+		pooled := nodeConf(t).PoolerLabel != ""
+		if pooled {
+			if err := pooledOK(t, S, poolcfg.TxnPort); err != nil {
+				t.Fatalf("control: a pooled login before the stop: %v", err)
+			}
+		}
 		mustSQL(t, S, "postgres", `create extension if not exists pg_cron; create table public.reach_s50_tick (at timestamptz default now());
 select cron.schedule('reach_s50', '1 seconds', $$insert into public.reach_s50_tick default values$$)`)
 		t.Cleanup(func() {
@@ -232,6 +239,14 @@ select cron.schedule('reach_s50', '1 seconds', $$insert into public.reach_s50_ti
 			t.Fatal("read back: not stopped")
 		}
 		wantGatewayRefusal(t, "a stopped project", get("/rest/v1/reach_s50", anon), 503, "project_stopped")
+		if pooled {
+			// The stop removed the tenant: no pooled login, on either port.
+			for _, port := range []int{poolcfg.SessionPort, poolcfg.TxnPort} {
+				if pooledOK(t, S, port) == nil {
+					t.Errorf("a pooled login on %d while the project is stopped", port)
+				}
+			}
+		}
 		if id := containerID(t, rest); id != "" {
 			t.Fatalf("%s exists while the project is stopped", rest)
 		}
@@ -267,13 +282,40 @@ select cron.schedule('reach_s50', '1 seconds', $$insert into public.reach_s50_ti
 		if c, _ := checkProject(t, S.Ref); !c.OK {
 			t.Fatalf("project check after the start: %+v", c)
 		}
+		if pooled {
+			// The start registered the tenant again.
+			if err := pooledOK(t, S, poolcfg.TxnPort); err != nil {
+				t.Errorf("a pooled login after the start: %v", err)
+			}
+		}
 	})
 
 	t.Run("pool_size", func(t *testing.T) {
 		if nodeConf(t).PoolerLabel == "" {
 			t.Skip("this node has no pooler: the pool size and the tenant are proven on a pooler node")
 		}
+		// An open pooled session: a change of the pooler's part updates the
+		// tenant, which cuts the project's pooled sessions; a change that
+		// leaves that part alone calls nothing and cuts nothing.
+		c, err := poolDial(t, poolConfig(t, S.Ref, "postgres", S.PostgresPassword, poolcfg.SessionPort))
+		if err == nil {
+			_, err = query1(c, "select 1::text")
+		}
+		if err != nil {
+			t.Fatalf("control: a pooled session: %v", err)
+		}
+		setSettings(t, S.Ref, "rate.rps=50", "rate.burst=100")
+		if _, err := query1(c, "select 1::text"); err != nil {
+			t.Errorf("a pooled session across a change that leaves the pooler alone: %v", err)
+		}
+		setSettings(t, S.Ref, "rate.rps=", "rate.burst=")
 		setSettings(t, S.Ref, "pooler.pool_size=3", "pooler.max_clients=50")
+		if _, err := query1(c, "select 1::text"); err == nil {
+			t.Error("a pooled session survived a change of the pool size: the tenant was not updated")
+		}
+		if err := pooledOK(t, S, poolcfg.TxnPort); err != nil {
+			t.Errorf("a pooled login at the new pool size: %v", err)
+		}
 		if d := readSettings(t, S.Ref); d.Pooler == nil || d.Pooler.PoolSize != 3 || d.Pooler.MaxClients != 50 {
 			t.Fatalf("read back %+v", d.Pooler)
 		}

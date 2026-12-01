@@ -32,6 +32,7 @@ import (
 	"github.com/Amphoze/supapace/internal/jwtx"
 	"github.com/Amphoze/supapace/internal/nodecfg"
 	"github.com/Amphoze/supapace/internal/pgsock"
+	"github.com/Amphoze/supapace/internal/poolcfg"
 	"github.com/Amphoze/supapace/internal/routes"
 	"github.com/Amphoze/supapace/internal/secrets"
 	"github.com/Amphoze/supapace/internal/store"
@@ -167,6 +168,8 @@ type call struct {
 	FirstBoot   bool
 	Token       string
 	Op          int64 // Jobs.Cancel
+	Allowance   int   // the specification's pooler allowance
+	Stopped     bool  // the specification says stopped
 }
 
 // fakeAgent models the node objects so that a repeated call can be told
@@ -203,6 +206,13 @@ type fakeAgent struct {
 	proxy     map[string]bool
 	order     []string
 	asked     []agent.Spec // every AttachProxy, whatever the node
+
+	// pooler: the node has a pooler label. tenants holds the registered
+	// specifications; loginErr is SetPoolerLogin's answer when set.
+	pooler             bool
+	tenants            map[string]agent.Spec
+	loginErr           error
+	registered, logins []agent.Spec // every RegisterPoolerTenant and SetPoolerLogin, in order
 
 	gwLag   int   // polls that still report an older route generation
 	gwAhead int64 // added to the generation the gateway reports (it may be past the one written)
@@ -242,7 +252,7 @@ func (f *fakeAgent) enter(ctx context.Context, c call, s *agent.Spec) error {
 
 func sc(method string, s agent.Spec) call {
 	return call{Method: method, Ref: s.Ref, Gen: s.Generation, HealthWait: s.HealthWait, Quota: s.DiskQuotaMB, GUC: s.GUC,
-		FirstBoot: s.FirstBoot}
+		FirstBoot: s.FirstBoot, Allowance: s.PoolerAllowance, Stopped: s.Stopped}
 }
 
 func (f *fakeAgent) EnsureDir(ctx context.Context, s agent.Spec) error {
@@ -599,7 +609,7 @@ func (f *fakeAgent) callsOf(ref, method string) []call {
 
 func (f *fakeAgent) reset() {
 	f.mu.Lock()
-	f.calls, f.specs = nil, nil
+	f.calls, f.specs, f.registered, f.logins = nil, nil, nil, nil
 	f.mu.Unlock()
 }
 
@@ -1069,8 +1079,8 @@ func failOn(method string) func(c call) error {
 }
 
 // createIDs are the steps of a create at layout 0 or 1; createIDs2 at layout 2.
-var createIDs = []string{"2", "3", "4a", "4", "6", "7", "7a", "9", "11", "12"}
-var createIDs2 = []string{"2", "3", "4a", "4", "5a", "5b", "5c", "5d", "6", "7", "7a", "9", "11", "12a", "12b", "12"}
+var createIDs = []string{"2", "3", "4a", "4", "6", "7", "7a", "8", "9", "11", "12"}
+var createIDs2 = []string{"2", "3", "4a", "4", "5a", "5b", "5c", "5d", "6", "7", "7a", "8", "9", "11", "12a", "12b", "12"}
 
 // ───────── tables ─────────
 
@@ -1083,10 +1093,10 @@ func TestStepIDs_Fixed(t *testing.T) {
 		return out
 	}
 	wantSeq(t, ids(tables["create"]), createIDs2)
-	wantSeq(t, ids(tables["restart"]), []string{"R0", "R1", "S1", "R2", "R3", "R4", "R5", "S2", "S3", "S4", "S5", "S6", "R6"})
-	wantSeq(t, ids(tables["delete"]), []string{"D1", "Ds", "D2", "Db", "D3", "Dp", "Dr", "D4", "D5"})
+	wantSeq(t, ids(tables["restart"]), []string{"R0", "R1", "S1", "R2", "R3", "R4", "R5", "S2", "S3", "S4", "S5", "S6", "R6", "R7"})
+	wantSeq(t, ids(tables["delete"]), []string{"D1", "D1p", "Ds", "D2", "Db", "D3", "Dp", "Dr", "D4", "D5"})
 	wantSeq(t, ids(tables["purge"]), []string{"P1", "Ps", "P2", "P3", "P4", "P5"})
-	wantSeq(t, ids(compensation), []string{"C0", "C1", "C2", "C3", "C4", "C5", "C6", "C7"})
+	wantSeq(t, ids(compensation), []string{"C0", "C1", "C1p", "C2", "C3", "C4", "C5", "C6", "C7"})
 	wantSeq(t, ids(tables["restore"]), restoreIDs)
 	wantSeq(t, ids(tables["service"]), []string{"V1", "V2", "V3", "V4", "V5", "W1", "W2", "W3", "W4"})
 	wantSeq(t, ids(tables["settings"]), []string{"G1", "G2", "G3", "G4"})
@@ -1111,7 +1121,7 @@ func TestCreate_StepOrder(t *testing.T) {
 		t.Fatalf("op = %+v", op)
 	}
 	wantSeq(t, e.ag.methods(ref), []string{"EnsureDir", "EnsureNetwork", "EnsureCluster", "EnsureCluster",
-		"EnsurePostgREST", "SetRoute", "ProbeREST"})
+		"RegisterPoolerTenant", "EnsurePostgREST", "SetRoute", "ProbeREST"})
 	p := e.project(ref)
 	if p.State != "active" || p.AppliedGen != 1 || p.UID == nil || p.SubnetIndex == nil {
 		t.Fatalf("project = %+v", p)
@@ -1342,7 +1352,7 @@ func TestCreate_NodeFullAbortsWithoutRetry(t *testing.T) {
 	if n := len(e.logs.records("step failed")); n != 1 || op.Attempts != 0 || !strings.HasPrefix(op.LastError, "node_full: ") {
 		t.Fatalf("op = %+v", op)
 	}
-	wantSeq(t, e.ag.methods(ref), []string{"SetRoute", "StopPostgREST", "StopCluster", "RemoveRender", "RemoveNetwork"})
+	wantSeq(t, e.ag.methods(ref), []string{"SetRoute", "RemovePoolerTenant", "StopPostgREST", "StopCluster", "RemoveRender", "RemoveNetwork"})
 	if p := e.project(ref); p.State != "aborted" || p.UID != nil || p.SubnetIndex != nil {
 		t.Fatalf("project = %+v", p)
 	}
@@ -1643,9 +1653,9 @@ func TestRun_AttemptDeadlineFailsAttempt(t *testing.T) {
 	r.attemptDeadline = 3 * time.Second
 	r.backoff = []time.Duration{time.Hour}
 	e.start(r)
-	// Steps 3 to 7a succeed; step 9 outlives the attempt and is ended by it.
+	// Steps 3 to 8 succeed; step 9 outlives the attempt and is ended by it.
 	op := e.wait(id, "backed off", func(op store.Operation) bool { return op.State == "pending" && op.Attempts == 2 })
-	if !strings.HasPrefix(op.LastError, "timeout: ") || op.Step != "7a" {
+	if !strings.HasPrefix(op.LastError, "timeout: ") || op.Step != "8" {
 		t.Fatalf("op = %+v", op)
 	}
 	// One deadline for the whole attempt, not one per step.
@@ -1734,7 +1744,7 @@ func TestRun_RoundRobinPerProject(t *testing.T) {
 
 // ───────── abort ─────────
 
-var compensationCalls = []string{"SetRoute", "StopPostgREST", "StopCluster", "RemoveRender", "RemoveNetwork", "PurgeDir", "PurgeRepo"}
+var compensationCalls = []string{"SetRoute", "RemovePoolerTenant", "StopPostgREST", "StopCluster", "RemoveRender", "RemoveNetwork", "PurgeDir", "PurgeRepo"}
 
 // The whole compensation list, in order, whichever step failed.
 func TestAbort_RunsWholeListInOrder(t *testing.T) {
@@ -2015,8 +2025,8 @@ func TestRestart_HappyPathOrder(t *testing.T) {
 	id := e.restart(r, ref, withGUC("max_connections", "200"))
 	e.start(r)
 	op := e.waitState(id, "done")
-	wantSeq(t, e.steps(id), []string{"R0", "R1", "R2", "R3", "R4", "R5", "R6"})
-	wantSeq(t, e.ag.methods(ref), []string{"Prevalidate", "SetRoute", "StopPostgREST", "StopCluster", "SetQuota",
+	wantSeq(t, e.steps(id), []string{"R0", "R1", "R2", "R3", "R4", "R5", "R6", "R7"})
+	wantSeq(t, e.ag.methods(ref), []string{"Prevalidate", "SetRoute", "TerminatePoolerTenant", "StopPostgREST", "StopCluster", "SetQuota",
 		"PromoteCandidate", "EnsureCluster", "EnsureCluster", "VerifyCluster", "EnsurePostgREST", "SetRoute", "ProbeREST"})
 	p := e.project(ref)
 	if p.State != "active" || p.Generation != 2 || p.AppliedGen != 2 || p.Config.GUC["max_connections"] != "200" || op.LastError != "" {
@@ -2308,7 +2318,7 @@ func TestDelete_KeepsUIDAndSlice(t *testing.T) {
 	r := e.runner()
 	e.start(r)
 	del, purge := e.deleted(r, ref)
-	wantSeq(t, e.steps(del), []string{"D1", "Ds", "D2", "D3", "D4", "D5"})
+	wantSeq(t, e.steps(del), []string{"D1", "D1p", "Ds", "D2", "D3", "D4", "D5"})
 	p := e.project(ref)
 	if p.State != "deleted" || *p.UID != *before.UID || *p.SubnetIndex != *before.SubnetIndex {
 		t.Fatalf("project %+v", p)
@@ -2333,7 +2343,7 @@ func TestDelete_RouteRemovedFirst(t *testing.T) {
 	r := e.runner()
 	e.start(r)
 	e.deleted(r, ref)
-	wantSeq(t, e.ag.methods(ref), []string{"SetRoute", "DisableStorage", "DisableRealtime", "DisableFunctions", "StopPostgREST", "StopCluster", "RemoveNetwork"})
+	wantSeq(t, e.ag.methods(ref), []string{"SetRoute", "RemovePoolerTenant", "DisableStorage", "DisableRealtime", "DisableFunctions", "StopPostgREST", "StopCluster", "RemoveNetwork"})
 	if c := e.ag.callsOf(ref, "SetRoute"); c[0].State != "" || stateAtRoute.Load() != "deleting" {
 		t.Fatalf("route %+v, state %v", c, stateAtRoute.Load())
 	}
@@ -2498,14 +2508,14 @@ func TestSpecFor_DesiredStateWithSecrets(t *testing.T) {
 	must(t, err)
 	dek, err := secrets.UnwrapDEK(e.kek, ref, n, w)
 	must(t, err)
-	for _, role := range []string{"supabase_admin", "postgres", "authenticator", "supabase_read_only_user"} {
+	for _, role := range []string{"supabase_admin", "postgres", "authenticator", "supabase_read_only_user", "supapace_pooler"} {
 		want, err := pgsock.ScramSalt(dek, ref, role)
 		must(t, err)
 		if !bytes.Equal(s.Secrets.ScramSalts[role], want) {
 			t.Fatalf("salt of %s", role)
 		}
 	}
-	if len(s.Secrets.ScramSalts) != 4 {
+	if len(s.Secrets.ScramSalts) != 5 {
 		t.Fatalf("salts %v", s.Secrets.ScramSalts)
 	}
 	// Every spec the create handed the agent carried the same secrets.
@@ -2514,7 +2524,7 @@ func TestSpecFor_DesiredStateWithSecrets(t *testing.T) {
 			t.Fatal("no specs recorded")
 		}
 		for _, got := range e.ag.specs {
-			if got.Secrets.PostgresPassword != s.Secrets.PostgresPassword || len(got.Secrets.ScramSalts) != 4 ||
+			if got.Secrets.PostgresPassword != s.Secrets.PostgresPassword || len(got.Secrets.ScramSalts) != 5 ||
 				!bytes.Equal(got.Secrets.ScramSalts["authenticator"], s.Secrets.ScramSalts["authenticator"]) {
 				t.Fatalf("spec without secrets or salts: %#v", got)
 			}
@@ -2549,7 +2559,7 @@ func TestLastError_SanitisedAndBounded(t *testing.T) {
 
 // No secret appears in operation parameters, last_error or a log line.
 func TestSecrets_NeverInParamsErrorsOrLogs(t *testing.T) {
-	e := newEnv(t)
+	e := poolerEnv(t)
 	ref := e.active()
 	r := e.runner()
 	failVerifyAt(e, 2, 3)
@@ -2558,7 +2568,7 @@ func TestSecrets_NeverInParamsErrorsOrLogs(t *testing.T) {
 	e.waitState(id, "failed")
 	var plain []string
 	for _, n := range []string{"pg.supabase_admin.password", "pg.postgres.password", "pg.authenticator.password", "pg.supabase_read_only_user.password",
-		"jwt.secret", "pgsodium.root_key", "token.anon", "token.service_role"} {
+		"jwt.secret", "pgsodium.root_key", "token.anon", "token.service_role", poolcfg.SecretManagerPassword} {
 		plain = append(plain, e.secret(ref, n))
 	}
 	ops, err := e.st.ListOperations(context.Background(), ref)
@@ -2710,7 +2720,7 @@ func TestAbort_CompensationDeadlines(t *testing.T) {
 			case <-time.After(250 * time.Millisecond):
 			case <-ctx.Done():
 			}
-		}, func(r *Runner) { r.stepDeadline, r.attemptDeadline = 300*time.Millisecond, 900*time.Millisecond }, "RemoveRender"},
+		}, func(r *Runner) { r.stepDeadline, r.attemptDeadline = 300*time.Millisecond, 900*time.Millisecond }, "StopCluster"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newEnv(t)
@@ -2775,7 +2785,7 @@ func TestFailpoint_AtCompensationEntries(t *testing.T) {
 	e.ag.reset()
 	e.failpoint("create:C3")
 	<-e.run(r)
-	wantSeq(t, e.ag.methods(ref), []string{"SetRoute", "StopPostgREST"})
+	wantSeq(t, e.ag.methods(ref), []string{"SetRoute", "RemovePoolerTenant", "StopPostgREST"})
 	if _, err := os.Stat(e.p.Failpoint()); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("failpoint not consumed")
 	}
@@ -2784,7 +2794,7 @@ func TestFailpoint_AtCompensationEntries(t *testing.T) {
 	}
 	e.start(e.runner())
 	e.waitState(id, "aborted")
-	wantSeq(t, e.ag.methods(ref)[2:], compensationCalls)
+	wantSeq(t, e.ag.methods(ref)[3:], compensationCalls)
 }
 
 // The bootstrap assertion and an epoch divergence end the operation at once.
@@ -3066,7 +3076,7 @@ func TestAbort_LockLostMidCompensation(t *testing.T) {
 	}
 	free()
 	time.Sleep(300 * time.Millisecond)
-	wantSeq(t, e.ag.methods(ref), []string{"SetRoute", "StopPostgREST", "StopCluster"})
+	wantSeq(t, e.ag.methods(ref), []string{"SetRoute", "RemovePoolerTenant", "StopPostgREST", "StopCluster"})
 	if _, _, err := e.st.GetDEK(ctx, ref); err != nil {
 		t.Fatalf("keys destroyed without the lock: %v", err)
 	}
@@ -3080,9 +3090,9 @@ func TestAbort_LockLostMidCompensation(t *testing.T) {
 // A restart resumed past its bump proceeds when the project still carries
 // that bump (first pass and roll-forward), and also at R5 when R5's state
 // write already made it active; a restart superseded by another one is
-// refused at R3, R4 and R5 with no agent call.
+// refused at R3 to R7 with no agent call.
 func TestRestart_ResumePastBump(t *testing.T) {
-	for _, at := range []string{"R3", "R4", "R5"} {
+	for _, at := range []string{"R3", "R4", "R5", "R6", "R7"} {
 		t.Run("legit "+at, func(t *testing.T) {
 			e := newEnv(t)
 			ref := e.active()
@@ -3643,13 +3653,13 @@ func TestLogs_SummaryAfterLastStep(t *testing.T) {
 	id := e.restart(r, ref, withGUC("max_connections", "200"))
 	e.start(r)
 	e.settled(id)
-	if s := e.summaries(id, 1); !slices.Equal(s, []string{"rolled_back@R6"}) {
+	if s := e.summaries(id, 1); !slices.Equal(s, []string{"rolled_back@R7"}) {
 		t.Fatalf("rolled-back restart summaries %v", s)
 	}
 	e.ag.setErr(nil)
 	next := e.restart(r, ref, withGUC("max_connections", "150"))
 	e.waitState(next, "done")
-	if s := e.summaries(next, 1); !slices.Equal(s, []string{"done@R6"}) {
+	if s := e.summaries(next, 1); !slices.Equal(s, []string{"done@R7"}) {
 		t.Fatalf("restart summaries %v", s)
 	}
 }
@@ -3798,11 +3808,11 @@ func TestSpec_CarriesTheReadOnlyPasswordWhenTheSecretExists(t *testing.T) {
 	}
 }
 
-// TestRestart_R6_LastAndAlwaysInTheTable: R6 is the restart's last step and
-// runs at every layout; for a project without the secret it sets the login
+// TestRestart_R6_LastAndAlwaysInTheTable: R6 runs at every layout, last but
+// for R7 (the pooler's, at once without a label); for a project without the secret it sets the login
 // and stores the secret.
 func TestRestart_R6_LastAndAlwaysInTheTable(t *testing.T) {
-	if last := restartSteps[len(restartSteps)-1].id; last != "R6" || restartLayout2["R6"] {
+	if last := restartSteps[len(restartSteps)-2].id; last != "R6" || restartLayout2["R6"] || restartSteps[len(restartSteps)-1].id != "R7" {
 		t.Fatalf("last step %s, layout-2 only %v", last, restartLayout2["R6"])
 	}
 	e := newEnv(t)
@@ -3812,7 +3822,7 @@ func TestRestart_R6_LastAndAlwaysInTheTable(t *testing.T) {
 	id := e.restart(r, ref, withGUC("max_connections", "200"))
 	e.start(r)
 	e.waitState(id, "done")
-	if st := e.steps(id); st[len(st)-1] != "R6" {
+	if st := e.steps(id); st[len(st)-2] != "R6" {
 		t.Fatalf("steps %v", st)
 	}
 	if got := e.ag.readOnlyLogins(); len(got) != 1 || got[0] != e.secret(ref, dashcfg.SecretROPassword) {
@@ -3939,11 +3949,11 @@ func TestCreate_Step7a_AlwaysInTheTable(t *testing.T) {
 	for _, s := range tables["create"] {
 		ids = append(ids, s.id)
 	}
-	if i := slices.Index(ids, "7a"); i < 1 || ids[i-1] != "7" || ids[i+1] != "9" {
-		t.Fatalf("create steps %v: 7a is not between 7 and 9", ids)
+	if i := slices.Index(ids, "7a"); i < 1 || ids[i-1] != "7" || ids[i+1] != "8" || ids[i+2] != "9" {
+		t.Fatalf("create steps %v: 7a is not between 7 and 8, before 9", ids)
 	}
 	sorted := slices.Sorted(slices.Values(ids))
-	if len(slices.Compact(sorted)) != len(ids) || slices.Contains(ids, "8") || slices.Contains(ids, "10") {
+	if len(slices.Compact(sorted)) != len(ids) || slices.Contains(ids, "10") {
 		t.Fatalf("create steps %v: an id is used twice, or a reserved one is used", ids)
 	}
 	if createLayout2["7a"] {
@@ -3973,10 +3983,10 @@ func TestCreate_Step7a_AlwaysInTheTable(t *testing.T) {
 			}
 			// The agent decides, so it is asked on every node — once, with the
 			// project's placement. Only a node with a studio domain records a call:
-			// after the network exists and before PostgREST starts.
+			// after the network exists, before step 8 and before PostgREST starts.
 			m := e.ag.methods(ref)
 			i := slices.Index(m, "AttachProxy")
-			if !studio && i >= 0 || studio && (i < 0 || m[i+1] != "EnsurePostgREST" || slices.Index(m, "EnsureNetwork") > i || len(e.ag.callsOf(ref, "AttachProxy")) != 1) {
+			if !studio && i >= 0 || studio && (i < 0 || m[i+1] != "RegisterPoolerTenant" || m[i+2] != "EnsurePostgREST" || slices.Index(m, "EnsureNetwork") > i || len(e.ag.callsOf(ref, "AttachProxy")) != 1) {
 				t.Fatalf("calls %v", m)
 			}
 			slice := *e.project(ref).SubnetIndex
@@ -4007,7 +4017,7 @@ func TestAbort_After7a_SliceRemovedThenNetworkRemoved(t *testing.T) {
 	e.ag.setErr(failOn("EnsurePostgREST")) // step 9, after 7a
 	r := e.runner()
 	e.start(r)
-	if op := e.waitState(id, "failed"); op.Step != "7a" {
+	if op := e.waitState(id, "failed"); op.Step != "8" {
 		t.Fatalf("failed after step %s: %s", op.Step, op.LastError)
 	}
 	e.ag.locked(func() {
@@ -4042,4 +4052,67 @@ func TestAbort_After7a_SliceRemovedThenNetworkRemoved(t *testing.T) {
 			t.Fatalf("after the abort: proxy %v, network %v, effects %v", e.ag.proxy[ref], e.ag.network[ref], e.ag.effects)
 		}
 	})
+}
+
+// The pooler tenant's methods: every call is recorded; with a pooler label
+// the tenant is modelled, without one they do nothing, as the agent's. Like
+// the agent's, SetPoolerLogin is an error without a label.
+func (f *fakeAgent) RegisterPoolerTenant(ctx context.Context, s agent.Spec) error {
+	f.mu.Lock()
+	f.registered = append(f.registered, s)
+	f.mu.Unlock()
+	if err := f.enter(ctx, sc("RegisterPoolerTenant", s), &s); err != nil || !f.pooler {
+		return err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if s.Stopped {
+		delete(f.tenants, s.Ref)
+		return nil
+	}
+	if f.tenants == nil {
+		f.tenants = map[string]agent.Spec{}
+	}
+	f.tenants[s.Ref] = s
+	return nil
+}
+
+func (f *fakeAgent) TerminatePoolerTenant(ctx context.Context, ref string) error {
+	return f.enter(ctx, call{Method: "TerminatePoolerTenant", Ref: ref}, nil)
+}
+
+func (f *fakeAgent) RemovePoolerTenant(ctx context.Context, ref string) error {
+	if err := f.enter(ctx, call{Method: "RemovePoolerTenant", Ref: ref}, nil); err != nil || !f.pooler {
+		return err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.tenants, ref)
+	return nil
+}
+
+func (f *fakeAgent) SetPoolerLogin(ctx context.Context, s agent.Spec) error {
+	f.mu.Lock()
+	f.logins = append(f.logins, s)
+	f.mu.Unlock()
+	if err := f.enter(ctx, sc("SetPoolerLogin", s), &s); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	switch {
+	case !f.pooler || s.Secrets.PoolerPassword == "":
+		return errors.New("no pooler label or no manager password")
+	case len(s.Secrets.ScramSalts[poolcfg.ManagerRole]) != 16:
+		return errors.New("no salt for the manager")
+	}
+	return f.loginErr
+}
+
+// tenant is ref's registered specification.
+func (f *fakeAgent) tenant(ref string) (agent.Spec, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	s, ok := f.tenants[ref]
+	return s, ok
 }

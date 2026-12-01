@@ -9432,3 +9432,107 @@ test/reach (dashnode_test.go, dash_browser_test.go, dashhelp_test.go). No produc
   path can only lead somewhere by a navigation. Self-test: TestDashHelp_ForbiddenLanding.
 - A host stall (Docker, nft and quota calls timing out for minutes) fails a create's cleanup
   and then every test that finds the scratch project left behind; rerun at normal load.
+
+### 2026-11-30 — A project through the pooler: tenant steps, admission, the connection string
+
+What a project's operations do at the shared pooler, how a restart is admitted against the
+node's connection ceiling, and the route that issues a pooled connection string.
+
+Steps (in every node's tables; without a pooler label each completes at once):
+- create `8`, after `7a` and before `9`: the tenant is registered. Step 2 makes the manager
+  login's password on a node with a pooler label: one random password a project, stored
+  wrapped, never in an operation's parameters, never rotated.
+- abort `C1p` and delete `D1p`, after the route and before anything stops: the tenant is
+  terminated and deleted. A removal that fails holds the abort or the delete: the cluster
+  is not stopped, the slice stays in the proxy's table and its index is not released. On a
+  node whose pooler does not answer, no delete and no abort finishes.
+- restart `R2`: the larger of the two configurations' shares is reserved first, before
+  anything is touched; then the route drains, the tenant is terminated (a pooler that does
+  not answer is logged and fails nothing: the cluster stops next) and the proxy's table
+  takes the lesser allowance. `R5` first writes the applied configuration's allowance and
+  share. `R7`, last: the manager login is set and the tenant registered; a project without
+  the manager's secret gets one here — tenant removed, login set, secret stored, tenant
+  registered, in that order.
+- restore: `T2` terminates as `R2` does; the re-key covers the manager login when the
+  role exists; `T11` sets the login and registers before the route is activated. A project
+  without the manager's secret is skipped there and gets both at its next restart.
+- A stopped project is never registered: its registration is a removal, at `R7` and `T11`.
+
+`saga.Agent` gained `RegisterPoolerTenant`, `TerminatePoolerTenant`, `RemovePoolerTenant`
+and `SetPoolerLogin`.
+
+The specification built from the store (`Runner.SpecFor`) now carries:
+- IO limits always (`store.DefaultIO` when the configuration has none), the image, its
+  version and the outbound option from the configuration;
+- pool size, client count, allow list (stored order), API settings, audiences, rate and
+  `stopped` from the project's settings. A settings document that cannot be read, or a
+  list entry that is no masked IPv4 network, is an error naming the project — never an
+  empty list, which would be sent as the open one;
+- the manager's password when its secret exists;
+- `PoolerAllowance`: `max_connections` less 50; while the project is `restarting`, the
+  lesser of its newest restart's two configurations.
+`Runner.ProxySpec(ctx, ref)` is the placement and that allowance alone, with no secret
+opened: the caller that lists every project for the proxy's table uses it.
+
+Admission of a restart:
+- At the admin API: `max_connections` must hold the pool size's need, 50 + 2 x (2P + 3) —
+  76 at the default pool size 5 — or the answer is `409 conflict` with both figures; a
+  share that grows must fit the node's ceiling or the answer is `409 node_full`. This check
+  reads the shares recorded so far and reserves nothing.
+- In the restart itself: `store.ReserveConns(ctx, ref, conns)` checks and records in one
+  transaction. A share above the recorded one is admitted under the node's placement
+  lock, with every other project's recorded share and the proxy's fixed 128 against
+  `node.conn_alloc`; `store.ErrNodeFull` carries the figures and nothing is written. A
+  share that does not grow is recorded whatever the ceiling. Of two restarts accepted for
+  the last room, the second ends `failed` with code `node_full` and its project as it was.
+- `SetConns` writes without a check: only for a share that has been reserved or shrinks.
+
+The connection string:
+- `GET /v1/projects/{ref}/connection?role=owner|developer|read_only[&mode=session|
+  transaction]`, on the admin socket; `supapace project connection REF --role ROLE
+  [--mode MODE]`. Answer: `host`, `port` (5432 session, 6543 transaction), `database`,
+  `user` (`<login>.<ref>`), `password`, `uri` (no password, `sslmode=verify-full`) and
+  `ca_cert` (the node CA's path when it signed the pooler's certificate, else null).
+- `owner` and `developer` are the login `postgres`; `read_only` is the read-only login.
+- Refusals, in this order, each before anything is recorded: a query key other than
+  `role` and `mode`, a repeated key or a value outside the lists (400); an unknown project
+  (404); then `409 conflict` for a node without a pooler label, a project without the
+  manager's secret ("restart it once"), `read_only` on a node without a studio domain, a
+  project without that login's secret.
+- Every issuance is recorded (`store.RecordIssuance`, asked by `operator`) before the
+  answer.
+
+Node file: on a node with a pooler label `proxy_max_conns` is 200 to 2,190 (zero: the
+default). 2,190 is the most the proxy's memory rule allows at its 464 MiB limit; a change
+of that limit or of the proxy's buffer sizes moves this bound too. The image references
+are checked in the sorted order of their keys.
+
+Known limits:
+- Every cluster gets the default IO limits at its next ensure. No container is made
+  again for it; where the limit cannot be written the ensure fails, and after a daemon
+  start that project's REST route stays draining until it can.
+- Between a restore's start of the cluster and its last step the tenant is registered as
+  before the restore: pooled logins reach the restored cluster before the manager's
+  helper has been set back.
+- A restart that takes over a failed one gives the proxy's table the lesser allowance of
+  its own two configurations from its submit on, whatever the cluster still runs with.
+- The route issues a string for a project in any state that still has its secrets.
+- A restart that reserved its share and then ended at its first write keeps the larger
+  share recorded until the project's next restart.
+- `project show` does not name the pooler's host and ports yet.
+
+Joined with the settings operation, stop and start (2026-12-01)
+- The settings operation's pooler step calls RegisterPoolerTenant, which compares with
+  DesiredPoolerTenant and makes no call when the row is equal. A change of pool size, client
+  count or the stop updates the tenant, and that update cuts the project's open pooled
+  sessions (a running statement ends on its own); a change of rate, audiences or API
+  settings does not run the step.
+- A stop removes the tenant: pooled logins are refused on both ports while stopped. The start
+  registers it again with the stored manager password. A restart or restore of a stopped
+  project removes instead of registering.
+- saga.PoolerAllowance is the one function for a project's allowance in the proxy's pooler
+  class; the daemon's live list calls it, so a restart's lowered figure is not written back.
+- Delete order: D1, D1p (the tenant's removal), Ds (the services' undo), then the rest.
+- Suite: TestReach40, 43, 46, 50, 53, 57, 58 on a pooler node (the lab job's tenant run);
+  TestReach50's pool_size and stop_start parts skip on a node without a pooler label.
+- Owed: the pooler's login helper does not yet exclude a shared service's database login.

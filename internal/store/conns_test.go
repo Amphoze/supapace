@@ -226,3 +226,51 @@ func TestCheckEgress_RefusesWhenTheSubnetIsFull(t *testing.T) {
 	// No room: refused, whatever the count.
 	wantErr(t, s.CheckEgress(ctx, ref(1), 0), ErrConflict)
 }
+
+// Two projects ask for the node's last room at once: one share is recorded
+// and the other refused with nothing written, every round. A share that does
+// not grow is recorded whatever the ceiling.
+func TestReserveConns_TwoAtTheLastRoomAdmitOne(t *testing.T) {
+	s := newStore(t, testConfig())
+	ctx := context.Background()
+	refs := []string{newActive(t, s, 1), newActive(t, s, 2)}
+	ceiling := poolcfg.ProxyFixedConns + 2*defaultShare + 80
+	sum := func() (n int) {
+		t.Helper()
+		must(t, s.pool.QueryRow(ctx, "select sum(conns) from project").Scan(&n))
+		return n
+	}
+	for round := 0; round < 25; round++ {
+		must(t, s.SetNodeAllocs(ctx, ceiling, 1<<40))
+		errs := race(2, func(i int) error { return s.ReserveConns(ctx, refs[i], defaultShare+80) })
+		grown := 0
+		for _, err := range errs {
+			switch {
+			case err == nil:
+				grown++
+			case !errors.Is(err, ErrNodeFull) || !strings.Contains(err.Error(), "connections through the proxy; a project needs 152"):
+				t.Fatalf("round %d: %v", round, err)
+			}
+		}
+		if grown != 1 || sum() != 2*defaultShare+80 {
+			t.Fatalf("round %d: %d shares grew to a sum of %d (%v)", round, grown, sum(), errs)
+		}
+		// The share already held is recorded again, and a smaller one too,
+		// under a ceiling lowered below what the projects hold.
+		must(t, s.SetNodeAllocs(ctx, 1, 1<<40))
+		for _, r := range refs {
+			wantErr(t, s.ReserveConns(ctx, r, defaultShare+81), ErrNodeFull)
+		}
+		for i, err := range errs {
+			if err == nil {
+				must(t, s.ReserveConns(ctx, refs[i], defaultShare+80))
+			}
+			must(t, s.ReserveConns(ctx, refs[i], defaultShare))
+		}
+		if sum() != 2*defaultShare {
+			t.Fatalf("round %d: sum %d after both went back", round, sum())
+		}
+	}
+	wantErr(t, s.ReserveConns(ctx, refs[0], -1), ErrConflict)
+	wantErr(t, s.ReserveConns(ctx, ref(9), 1), ErrNotFound)
+}

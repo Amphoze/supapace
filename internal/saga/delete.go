@@ -11,7 +11,9 @@ import (
 )
 
 // Delete steps: the route goes first, nothing may route to a container that
-// is going away; the slice index stays allocated until the purge. At layout 2
+// is going away; the pooler tenant next (D1p: terminated, then deleted),
+// before the cluster stops and before D4 takes the slice out of the proxy's
+// table — a pooled connection the proxy cuts there is expected, no failure; the slice index stays allocated until the purge. At layout 2
 // the project's jobs are cancelled with the route (D1), and three best-effort
 // job steps take a final backup while the cluster runs (Db), then push the
 // stopped cluster's spool (Dp) and replicate (Dr): each outcome is written
@@ -20,6 +22,7 @@ import (
 // the project's services left (svcLeftovers).
 var deleteSteps = []step{
 	{"D1", (*job).unroute},
+	{"D1p", func(x *job, ctx context.Context) error { return x.r.ag.RemovePoolerTenant(ctx, x.op.Ref) }},
 	{"Ds", (*job).svcLeftovers},
 	{"D2", func(x *job, ctx context.Context) error { return x.r.ag.StopPostgREST(ctx, x.op.Ref) }},
 	{"Db", func(x *job, ctx context.Context) error { return x.finalJob(ctx, "final_backup", x.finalBackup) }},

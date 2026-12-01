@@ -36,14 +36,6 @@ type settingsParams struct {
 	Target store.ProjectSettings `json:"target"`
 }
 
-// poolerTenants is the agent's pooler capability, asserted at use: on a node
-// whose agent has it, RegisterPoolerTenant registers or updates the
-// project's tenant (no call when the registry holds the desired row) and,
-// for a stopped project, removes it.
-type poolerTenants interface {
-	RegisterPoolerTenant(context.Context, agent.Spec) error
-}
-
 // applySettings fills s's operability fields from the settings document. A
 // zero document leaves them zero, which renders as before. The allow list
 // is not carried: it is refused at the API while network restrictions are
@@ -202,8 +194,7 @@ func (x *job) settingsTenant(ctx context.Context) error {
 	}
 	// Without a pooler label the agent's call does nothing: neither it nor the
 	// specification it would take is made.
-	pt, ok := x.r.ag.(poolerTenants)
-	if !ok || x.r.cfg.PoolerLabel == "" {
+	if x.r.cfg.PoolerLabel == "" {
 		x.r.log.Info("settings: no pooler tenant on this node; step G3 does nothing", "op", x.op.ID, "ref", x.op.Ref)
 		return nil
 	}
@@ -216,7 +207,7 @@ func (x *job) settingsTenant(ctx context.Context) error {
 	if !hasTenant(s) {
 		return nil
 	}
-	return pt.RegisterPoolerTenant(ctx, s)
+	return x.r.ag.RegisterPoolerTenant(ctx, s)
 }
 
 // G4: when G2 drained the route or the route's own members changed, the

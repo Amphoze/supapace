@@ -43,7 +43,7 @@ func (e *env) settled(id int64) store.Operation {
 // A crash at every compensation entry resumes the list and ends aborted,
 // with the keys destroyed and the slice freed.
 func TestAbort_CrashAtEveryEntry(t *testing.T) {
-	for _, c := range []string{"C1", "C2", "C3", "C4", "C5", "C6", "C7"} {
+	for _, c := range []string{"C1", "C1p", "C2", "C3", "C4", "C5", "C6", "C7"} {
 		t.Run(c, func(t *testing.T) {
 			e := newEnv(t)
 			ref, id := e.create()
@@ -78,7 +78,7 @@ func TestAbort_CrashAtEveryEntry(t *testing.T) {
 // rollback, resumes to the right generation and never re-applies an older one.
 func TestRestart_CrashAtEveryBoundary(t *testing.T) {
 	for _, rollback := range []bool{false, true} {
-		for _, s := range []string{"R0", "R1", "R2", "R3", "R4", "R5", "R6"} {
+		for _, s := range []string{"R0", "R1", "R2", "R3", "R4", "R5", "R6", "R7"} {
 			if rollback && s == "R0" {
 				continue // the rollback starts at R1
 			}

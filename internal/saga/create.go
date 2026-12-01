@@ -11,6 +11,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
+	"slices"
 	"time"
 
 	"github.com/Amphoze/supapace/internal/agent"
@@ -18,14 +20,16 @@ import (
 	"github.com/Amphoze/supapace/internal/dashcfg"
 	"github.com/Amphoze/supapace/internal/jwtx"
 	"github.com/Amphoze/supapace/internal/pgsock"
+	"github.com/Amphoze/supapace/internal/poolcfg"
 	"github.com/Amphoze/supapace/internal/secrets"
 	"github.com/Amphoze/supapace/internal/store"
 )
 
 // Create steps. Step 1 (the project row and this operation) is the admin
-// API's; steps 8 and 10 do not exist in this phase. 5a-5d, 12a and 12b are
-// steps of a layout-2 project only. 7a is in every create: on a node without
-// a wire proxy the agent does nothing and the step completes at once.
+// API's; step 10 does not exist in this phase. 5a-5d, 12a and 12b are
+// steps of a layout-2 project only. 7a and 8 are in every create: on a node
+// without a wire proxy, or without a pooler label, the agent does nothing
+// and the step completes at once.
 var createSteps = []step{
 	{id: "2", do: (*job).createSecrets},
 	{id: "3", do: (*job).place},
@@ -38,6 +42,7 @@ var createSteps = []step{
 	{id: "6", do: (*job).putKeys},
 	{id: "7", do: (*job).mintTokens},
 	{id: "7a", do: (*job).attachProxy},
+	{id: "8", do: (*job).registerTenant},
 	{id: "9", do: (*job).postgrest},
 	{id: "11", do: (*job).publish},
 	{id: "12a", do: (*job).switchCP},
@@ -69,7 +74,28 @@ var secretMakers = []struct {
 }
 
 // scramRoles are the roles the platform logs in as or sets a password for.
-var scramRoles = []string{"supabase_admin", "postgres", "authenticator", dashcfg.LoginRO}
+// The pooler's manager is among them on every node: its salt is derived,
+// never stored, and only a node with a pooler label gives it a password.
+var scramRoles = []string{"supabase_admin", "postgres", "authenticator", dashcfg.LoginRO, poolcfg.ManagerRole}
+
+// makers are the secrets step 2 writes: on a node with a pooler label also
+// the manager's password — one random password a project, which opens
+// nothing but that project's own cluster.
+func (r *Runner) makers() []struct {
+	name string
+	make func() ([]byte, error)
+} {
+	if !r.pooler() {
+		return secretMakers
+	}
+	return append(slices.Clone(secretMakers), struct {
+		name string
+		make func() ([]byte, error)
+	}{poolcfg.SecretManagerPassword, password})
+}
+
+// pooler reports whether the node has a pooler label.
+func (r *Runner) pooler() bool { return r.cfg.PoolerLabel != "" }
 
 func random(n int) ([]byte, error) {
 	b := make([]byte, n)
@@ -178,7 +204,7 @@ func (r *Runner) spec(ctx context.Context, p store.Project, epoch, gen int64, cf
 	}
 	set, err := r.st.GetSettings(ctx, p.Ref)
 	if err != nil {
-		return s, err
+		return s, fmt.Errorf("project %s: its stored settings cannot be read: %w", p.Ref, err)
 	}
 	applySettings(&s, set)
 	dek, err := r.dek(ctx, p.Ref, false)
@@ -211,12 +237,22 @@ func (r *Runner) spec(ctx context.Context, p store.Project, epoch, gen int64, cf
 	} else if err != nil {
 		return s, err
 	}
+	// The manager's password, when the project has it (one placed before the
+	// node had a pooler label has none until a restart's R7).
+	if sec.PoolerPassword, err = get(poolcfg.SecretManagerPassword); errors.Is(err, store.ErrNotFound) {
+		err = nil
+	} else if err != nil {
+		return s, err
+	}
 	for _, role := range scramRoles {
 		if sec.ScramSalts[role], err = pgsock.ScramSalt(dek, p.Ref, role); err != nil {
 			return s, err
 		}
 	}
 	s.Secrets = sec
+	if err := r.opsSpec(ctx, p, cfg, set, &s); err != nil {
+		return s, err
+	}
 	if cfg.Layout == 2 {
 		if s.Stanza, s.StanzaPass, err = r.stanza(ctx, dek, p.Ref); err != nil {
 			return s, err
@@ -248,6 +284,8 @@ func bareSpec(p store.Project, epoch, gen int64, cfg store.ProjectConfig) (agent
 	s := agent.Spec{Ref: p.Ref, Epoch: epoch, Generation: gen, UID: *p.UID, GID: *p.UID,
 		DiskQuotaMB: cfg.DiskQuotaMB, MemMB: cfg.MemMB, Pids: clusterPids, GUC: cfg.GUC, UserRoles: p.UserRoles,
 		Layout: cfg.Layout, RepoQuotaMB: cfg.DiskQuotaMB}
+	s.IO = ioLimits(cfg)
+	s.Image, s.ImageVersion, s.Outbound = cfg.Image, cfg.ImageVersion, cfg.Outbound
 	if p.SubnetIndex != nil {
 		s.SubnetIndex = *p.SubnetIndex
 	}
@@ -278,15 +316,16 @@ func (x *job) current(ctx context.Context) (agent.Spec, error) {
 	return x.r.spec(ctx, p, x.op.Epoch, p.Generation, p.Config)
 }
 
-// 2: the data key, the passwords (the read-only login's among them), the two
-// platform key pairs, jwt.secret and the pgsodium root key.
+// 2: the data key, the passwords (the read-only login's among them, and the
+// pooler manager's on a node with a pooler label), the two platform key
+// pairs, jwt.secret and the pgsodium root key.
 func (x *job) createSecrets(ctx context.Context) error {
 	dek, err := x.r.dek(ctx, x.op.Ref, true)
 	if err != nil {
 		return err
 	}
 	defer clear(dek)
-	for _, m := range secretMakers {
+	for _, m := range x.r.makers() {
 		_, _, err := x.r.st.GetSecret(ctx, x.op.Ref, m.name)
 		if err == nil {
 			continue
@@ -700,4 +739,91 @@ func param(params json.RawMessage, key string) string {
 	var s string
 	json.Unmarshal(paramRaw(params, key), &s)
 	return s
+}
+
+// opsSpec fills what applySettings leaves out: the stored allow list and the
+// proxy allowance by the restart rule. An allow-list entry that is no network
+// is an error naming the project — never an empty list, which the agent would
+// send as the open one.
+func (r *Runner) opsSpec(ctx context.Context, p store.Project, cfg store.ProjectConfig, set store.ProjectSettings, s *agent.Spec) error {
+	if q := set.Pooler; q != nil {
+		for _, e := range q.AllowList {
+			pf, err := netip.ParsePrefix(e)
+			if err != nil || !pf.Addr().Is4() || pf != pf.Masked() {
+				return fmt.Errorf("project %s: its stored allow list holds %.64q, which is no IPv4 network", p.Ref, e)
+			}
+			s.AllowList = append(s.AllowList, pf)
+		}
+	}
+	var err error
+	s.PoolerAllowance, err = r.allowance(ctx, p, cfg)
+	return err
+}
+
+// allowance is the project's pooler allowance for a specification at cfg.
+func (r *Runner) allowance(ctx context.Context, p store.Project, cfg store.ProjectConfig) (int, error) {
+	if p.State != "restarting" {
+		return allowanceOf(cfg)
+	}
+	return PoolerAllowance(ctx, r.st, p)
+}
+
+// PoolerAllowance is project p's pooler allowance in the wire proxy, from the
+// store alone (no secret is opened): that of its configuration, but while it
+// is restarting the lesser of its newest restart's two configurations — so the
+// table shrinks before the cluster does and grows after it, whoever renders
+// it. A restart's parameters that do not parse are an error.
+func PoolerAllowance(ctx context.Context, st interface {
+	ListOperations(context.Context, string) ([]store.Operation, error)
+}, p store.Project) (int, error) {
+	if p.State != "restarting" {
+		return allowanceOf(p.Config)
+	}
+	ops, err := st.ListOperations(ctx, p.Ref)
+	if err != nil {
+		return 0, err
+	}
+	for _, op := range ops {
+		if op.Kind != "restart" {
+			continue
+		}
+		var rp restartParams
+		if err := json.Unmarshal(op.Params, &rp); err != nil {
+			return 0, fmt.Errorf("project %s: restart %d's parameters do not parse", p.Ref, op.ID)
+		}
+		a, err := allowanceOf(rp.Prev)
+		if err != nil {
+			return 0, err
+		}
+		b, err := allowanceOf(rp.Next)
+		return min(a, b), err
+	}
+	return allowanceOf(p.Config)
+}
+
+// allowanceOf is a configuration's pooler allowance: its share of the proxy
+// less the cancels.
+func allowanceOf(cfg store.ProjectConfig) (int, error) {
+	share, err := store.ProjectShare(cfg)
+	return share - poolcfg.CancelsPerProject, err
+}
+
+// 8: the pooler tenant registered — after 7a gave the slice its pooler
+// allowance, before PostgREST. On a node without a pooler label the agent
+// does nothing.
+func (x *job) registerTenant(ctx context.Context) error {
+	s, err := x.current(ctx)
+	if err != nil {
+		return err
+	}
+	return x.r.ag.RegisterPoolerTenant(ctx, s)
+}
+
+// ioLimits is a configuration's device limits: the default when it has none.
+func ioLimits(s store.ProjectConfig) agent.IOLimits {
+	l := store.DefaultIO
+	if s.IO != nil {
+		l = *s.IO
+	}
+	return agent.IOLimits{ReadBPS: l.ReadBPS, WriteBPS: l.WriteBPS, ReadIOPS: l.ReadIOPS, WriteIOPS: l.WriteIOPS}
 }

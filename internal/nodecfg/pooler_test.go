@@ -50,7 +50,7 @@ func TestConfig_WithoutNewMembersMarshalsAsBefore(t *testing.T) {
 	}
 	c := valid()
 	c.PoolerLabel, c.PublicAddrs, c.EgressSubnet = "db", []string{"192.0.2.10"}, "10.212.11.0/24"
-	c.ProxyMaxConns, c.RestIdleStopS, c.OffsiteWindowS, c.RekeySettleS = 1, 2, 3, 4
+	c.ProxyMaxConns, c.RestIdleStopS, c.OffsiteWindowS, c.RekeySettleS = 200, 2, 3, 4
 	got := keys(c)
 	for _, k := range []string{"pooler_label", "public_addrs", "egress_subnet", "proxy_max_conns", "rest_idle_stop_s", "offsite_window_s", "rekey_settle_s"} {
 		if !slices.Contains(got, k) {
@@ -347,5 +347,38 @@ func TestValidate_EgressSubnetEndsInAPrivateBlock(t *testing.T) {
 	c.EgressSubnet = block
 	if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "egress_subnet: "+block+" is not private-use") {
 		t.Errorf("a block that only ends in private-use space: %v", err)
+	}
+}
+
+// Two bad image references: the joined error names them in the sorted order
+// of their keys on every run.
+func TestValidate_ImageReferencesAreCheckedInOneOrder(t *testing.T) {
+	c := valid()
+	c.Images.Postgres, c.Images.ControlPlane = "postgres:17", "postgres:16"
+	want := c.Validate().Error()
+	if i, j := strings.Index(want, "images.control_plane"), strings.Index(want, "images.postgres"); !(0 <= i && i < j) {
+		t.Fatalf("order: %q", want)
+	}
+	for range 50 {
+		if got := c.Validate().Error(); got != want {
+			t.Fatalf("%q, then %q", want, got)
+		}
+	}
+}
+
+// On a node with a pooler label the proxy's ceiling is bounded; without one
+// the member is only refused when negative.
+func TestValidate_ProxyMaxConnsBoundedOnAPoolerNode(t *testing.T) {
+	c := valid()
+	c.PoolerLabel = "db"
+	for v, ok := range map[int]bool{0: true, 199: false, 200: true, 2190: true, 2191: false} {
+		c.ProxyMaxConns = v
+		if err := c.Validate(); (err == nil) != ok || err != nil && !strings.HasPrefix(err.Error(), "proxy_max_conns: ") {
+			t.Errorf("%d: %v", v, err)
+		}
+	}
+	c.PoolerLabel, c.ProxyMaxConns = "", 4000
+	if err := c.Validate(); err != nil {
+		t.Fatalf("without a label: %v", err)
 	}
 }

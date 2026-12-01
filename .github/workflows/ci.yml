@@ -330,7 +330,7 @@ jobs:
     needs: [public, unit]
     if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
     runs-on: ubuntu-24.04
-    timeout-minutes: 100
+    timeout-minutes: 160
     steps:
       - uses: actions/checkout@v4
         with:
@@ -468,6 +468,9 @@ jobs:
             jq -e --arg r "$r" '.checks[] | select(.name == $r) | .ok' pooler-check.json >/dev/null || { echo "row $r is not clean"; exit 1; }
           done
           make reach NODE=sp-lab POOLER=1 SP_OFFSITE=0 REACH_ARGS="-test.run 'TestReach(03|52|54)'" 2>&1 | tee pooler-suite.log
+          # A project through the pooler: its tenant, admission, the auth helper, TLS,
+          # the proxy's pooler class and the admin namespace.
+          make reach NODE=sp-lab POOLER=1 SP_OFFSITE=0 REACH_ARGS="-test.run 'TestReach(40|43|46|50|53|57|58)'" 2>&1 | tee pooler-tenant.log
           make reach-reboot NODE=sp-lab POOLER=1 SP_OFFSITE=0 2>&1 | tee -a pooler-suite.log
           # After the reboot nothing but the daemon's round starts the wire proxy, the
           # platform database and the pooler: their three rows clean again, then the
@@ -481,9 +484,12 @@ jobs:
           cat pooler-check-reboot.json
           [ -n "$ok" ] || { echo "the rows proxy, platform-db and pooler were not clean within 3 minutes of the reboot run"; exit 1; }
           make reach NODE=sp-lab POOLER=1 SP_OFFSITE=0 REACH_ARGS="-test.run 'TestReach(52|54)'" 2>&1 | tee pooler-reboot.log
-          if grep -- '--- SKIP' pooler-suite.log pooler-reboot.log; then echo "a suite test was skipped"; exit 1; fi
+          if grep -- '--- SKIP' pooler-suite.log pooler-tenant.log pooler-reboot.log; then echo "a suite test was skipped"; exit 1; fi
           for t in TestReach03_ClusterEgress TestReach52_PoolerListeners TestReach54_ClientFlood TestReach05_AfterReboot; do
             grep -q -- "--- PASS: $t " pooler-suite.log || { echo "$t did not pass"; exit 1; }
+          done
+          for t in TestReach40_ConnectionsAndAdmission TestReach43_AuthQueryHelper TestReach46_PoolerTLS TestReach50_SettingsAndRestrictions TestReach53_PoolerTenant TestReach57_ProxyPoolerClass TestReach58_AdminNamespace; do
+            grep -q -- "--- PASS: $t " pooler-tenant.log || { echo "$t did not pass"; exit 1; }
           done
           for t in TestReach52_PoolerListeners TestReach54_ClientFlood; do
             grep -q -- "--- PASS: $t " pooler-reboot.log || { echo "$t did not pass after the reboot"; exit 1; }
@@ -508,6 +514,7 @@ jobs:
             tenant-reach.log
             pooler-check.json
             pooler-suite.log
+            pooler-tenant.log
             pooler-check-reboot.json
             pooler-reboot.log
           if-no-files-found: warn

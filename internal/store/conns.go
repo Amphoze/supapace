@@ -110,6 +110,34 @@ func (s *Store) SetConns(ctx context.Context, ref string, conns int) error {
 	return s.update(ctx, "update project set conns = $2 where ref = $1", ref, conns)
 }
 
+// ReserveConns records conns as the project's share of the proxy's
+// connections. A share above the one recorded is admitted as a placement is,
+// under the node's placement lock: of two projects that ask for the last room
+// one is refused with ErrNodeFull and its figures, and nothing is written for
+// it. A share that does not grow is recorded as it is, whatever the ceiling.
+func (s *Store) ReserveConns(ctx context.Context, ref string, conns int) error {
+	if err := validShare(conns); err != nil {
+		return err
+	}
+	return s.tx(ctx, func(tx pgx.Tx) error {
+		var node string
+		var have int
+		if err := tx.QueryRow(ctx, "select node_id, conns from project where ref = $1 for update", ref).Scan(&node, &have); err != nil {
+			return err
+		}
+		if conns > have {
+			if _, err := tx.Exec(ctx, "select pg_advisory_xact_lock($1, hashtext($2))", lockClassNode, node); err != nil {
+				return err
+			}
+			if err := connTerm(ctx, tx, node, ref, false, int64(conns), 0); err != nil {
+				return err
+			}
+		}
+		_, err := tx.Exec(ctx, "update project set conns = $2 where ref = $1", ref, conns)
+		return err
+	})
+}
+
 // SetNodeAllocs records the node's connection and descriptor ceilings.
 func (s *Store) SetNodeAllocs(ctx context.Context, connAlloc int, descAlloc int64) error {
 	if connAlloc <= 0 || connAlloc > math.MaxInt32 || descAlloc <= 0 {

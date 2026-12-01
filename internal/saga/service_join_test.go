@@ -218,7 +218,7 @@ func TestDelete_ServiceStubsAreNothingToUndo(t *testing.T) {
 	r := e.runner()
 	e.start(r)
 	del := e.deleteOf(r, ref)
-	if got := e.steps(del); !slices.Equal(got, []string{"D1", "Ds", "D2", "D3", "D4", "D5"}) {
+	if got := e.steps(del); !slices.Equal(got, []string{"D1", "D1p", "Ds", "D2", "D3", "D4", "D5"}) {
 		t.Errorf("steps %v", got)
 	}
 }
@@ -385,7 +385,7 @@ func TestDelete_ServiceUndoErrorFailsTheStep(t *testing.T) {
 			})
 			id, err := r.Submit(ctx, "delete", ref, nil)
 			must(t, err)
-			if op := e.waitState(id, "failed"); op.Step != "D1" {
+			if op := e.waitState(id, "failed"); op.Step != "D1p" {
 				t.Errorf("op %+v", op)
 			}
 			set, err := e.st.GetSettings(ctx, ref)

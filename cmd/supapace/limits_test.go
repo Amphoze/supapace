@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"strings"
 	"syscall"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Amphoze/supapace/internal/pgconf"
+	"github.com/Amphoze/supapace/internal/poolcfg"
 )
 
 // TestCLI_UsageQuotesTheLimits: the usage text names every allow-listed
@@ -25,6 +27,9 @@ func TestCLI_UsageQuotesTheLimits(t *testing.T) {
 		if !strings.Contains(strings.Join(strings.Fields(u), " "), s) {
 			t.Errorf("usage lacks %q", s)
 		}
+	}
+	if want := fmt.Sprintf("%d at the default pool size %d", poolcfg.MinMaxConnections(poolcfg.DefaultPoolSize), poolcfg.DefaultPoolSize); !strings.Contains(strings.Join(strings.Fields(u), " "), want) {
+		t.Errorf("usage lacks the pool-size bound %q", want)
 	}
 	for _, line := range strings.Split(u, "\n") {
 		if len(line) > 80 {
@@ -53,5 +58,16 @@ func TestCLI_TerminateWhilePolling(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("no exit after SIGTERM")
+	}
+}
+
+// project connection builds its query from the flags; --role is required.
+func TestCLI_ConnectionCall(t *testing.T) {
+	c, err := parse([]string{"project", "connection", "abcdefghij0123456789", "--role", "owner", "--mode", "transaction"})
+	if err != nil || c.method != "GET" || c.path != "/v1/projects/abcdefghij0123456789/connection?mode=transaction&role=owner" {
+		t.Fatalf("%+v %v", c, err)
+	}
+	if _, err := parse([]string{"project", "connection", "abcdefghij0123456789"}); err == nil {
+		t.Fatal("accepted without --role")
 	}
 }

@@ -233,7 +233,7 @@ func (d *daemon) live(ctx context.Context) ([]agent.Spec, error) {
 			if p.UID != nil {
 				s.UID, s.GID = *p.UID, *p.UID
 			}
-			if err := d.withPoolerAllowance(p, &s); err != nil {
+			if err := d.withPoolerAllowance(ctx, p, &s); err != nil {
 				return nil, err // the whole list, never a shorter one
 			}
 			set, err := d.st.GetSettings(ctx, p.Ref)

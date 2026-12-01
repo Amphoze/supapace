@@ -23,6 +23,7 @@ import (
 	"github.com/Amphoze/supapace/internal/alert"
 	"github.com/Amphoze/supapace/internal/dashcfg"
 	"github.com/Amphoze/supapace/internal/poolcfg"
+	"github.com/Amphoze/supapace/internal/saga"
 	"github.com/Amphoze/supapace/internal/store"
 )
 
@@ -143,19 +144,20 @@ func (d *daemon) ensurePlatformDB(ctx context.Context) error {
 	return err
 }
 
-// withPoolerAllowance gives s, on a node with a pooler label, the pooler
-// allowance of p's stored configuration (its max_connections less the
-// other consumers'), by the store's own arithmetic of a project's share. A
-// configuration that holds no connection count is the error.
-func (d *daemon) withPoolerAllowance(p store.Project, s *agent.Spec) error {
+// withPoolerAllowance gives s, on a node with a pooler label, p's pooler
+// allowance by the saga's one rule (saga.PoolerAllowance: the stored
+// configuration's, the lesser of the two while a restart runs), read from
+// the store alone. A configuration that holds no connection count, or a
+// restart's parameters that do not parse, is the error.
+func (d *daemon) withPoolerAllowance(ctx context.Context, p store.Project, s *agent.Spec) error {
 	if d.cfg.PoolerLabel == "" {
 		return nil
 	}
-	share, err := store.ProjectShare(p.Config)
+	a, err := saga.PoolerAllowance(ctx, d.st, p)
 	if err != nil {
 		return fmt.Errorf("%s: %w", p.Ref, err)
 	}
-	s.PoolerAllowance = share - poolcfg.CancelsPerProject
+	s.PoolerAllowance = a
 	return nil
 }
 

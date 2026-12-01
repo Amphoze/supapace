@@ -5,9 +5,17 @@ package reach
 // and the refusal that needs its control first.
 
 import (
+	"bytes"
 	"context"
+	"crypto/md5"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -15,6 +23,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 
 	"github.com/Amphoze/supapace/internal/nodecfg"
 	"github.com/Amphoze/supapace/internal/poolcfg"
@@ -123,9 +133,12 @@ func pool(t testing.TB, ref, login, password string, port int, sql string) (stri
 }
 
 // poolerMem is sp-pooler's memory use now, in bytes (its cgroup).
-func poolerMem(t testing.TB) int64 {
+func poolerMem(t testing.TB) int64 { return memOf(t, poolcfg.PoolerName) }
+
+// memOf is a container's memory use now, in bytes (its cgroup).
+func memOf(t testing.TB, name string) int64 {
 	t.Helper()
-	id := strings.TrimSpace(docker(t, "inspect", "-f", "{{.Id}}", poolcfg.PoolerName))
+	id := strings.TrimSpace(docker(t, "inspect", "-f", "{{.Id}}", name))
 	matches, _ := filepath.Glob("/sys/fs/cgroup/*/docker-" + id + ".scope/memory.current")
 	more, _ := filepath.Glob("/sys/fs/cgroup/docker/" + id + "/memory.current")
 	for _, f := range append(matches, more...) {
@@ -136,7 +149,7 @@ func poolerMem(t testing.TB) int64 {
 			}
 		}
 	}
-	t.Fatalf("no memory reading of %s", poolcfg.PoolerName)
+	t.Fatalf("no memory reading of %s", name)
 	return 0
 }
 
@@ -165,4 +178,199 @@ func waitUntil(d time.Duration, cond func() bool) bool {
 			return false
 		}
 	}
+}
+
+// poolConfigFor is a pooled login of ref as login through port: the pooler's
+// ingress address, TLS verified against roots under the project's pooler
+// name, no fallback without TLS, the simple protocol (a transaction-mode
+// session keeps no prepared statement of its own).
+func poolConfigFor(c nodecfg.Config, roots *x509.CertPool, ref, login, password string, port int) *pgx.ConnConfig {
+	cfg, err := pgx.ParseConfig("")
+	if err != nil {
+		panic("reach: an empty pgx configuration does not parse: " + err.Error())
+	}
+	cfg.Host, cfg.Port, cfg.Database = poolcfg.Static(c).PoolerIngress.String(), uint16(port), "postgres"
+	cfg.User, cfg.Password = login+"."+ref, password
+	cfg.TLSConfig = &tls.Config{ServerName: poolcfg.Host(c.Domain, c.PoolerLabel, ref), RootCAs: roots, MinVersion: tls.VersionTLS12}
+	cfg.Fallbacks, cfg.ConnectTimeout = nil, 15*time.Second
+	cfg.DefaultQueryExecMode = pgx.QueryExecModeSimpleProtocol
+	return cfg
+}
+
+// poolConfig is poolConfigFor on this node, verified against its CA.
+func poolConfig(t testing.TB, ref, login, password string, port int) *pgx.ConnConfig {
+	t.Helper()
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM([]byte(nodeCA(t))) {
+		t.Fatal("the node's CA certificate does not parse")
+	}
+	return poolConfigFor(nodeConf(t), roots, ref, login, password, port)
+}
+
+// poolDial opens a pooled session; the test's cleanup closes it.
+func poolDial(t testing.TB, cfg *pgx.ConnConfig) (*pgx.Conn, error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	c, err := pgx.ConnectConfig(ctx, cfg)
+	if err == nil {
+		t.Cleanup(func() { c.Close(context.Background()) })
+	}
+	return c, err
+}
+
+// query1 runs sql on c in one simple query and returns the first column of
+// its first row as text (the session parameters are not consulted: a pooled
+// session does not always report standard_conforming_strings).
+func query1(c *pgx.Conn, sql string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	rs, err := c.PgConn().Exec(ctx, sql).ReadAll()
+	if err != nil {
+		return "", err
+	}
+	for _, r := range rs {
+		if len(r.Rows) > 0 && len(r.Rows[0]) > 0 {
+			return string(r.Rows[0][0]), nil
+		}
+	}
+	return "", nil
+}
+
+// connJSON is the admin API's pooled connection string.
+type connJSON struct {
+	Host     string  `json:"host"`
+	Port     int     `json:"port"`
+	Database string  `json:"database"`
+	User     string  `json:"user"`
+	Password string  `json:"password"`
+	URI      string  `json:"uri"`
+	CACert   *string `json:"ca_cert"`
+}
+
+// connection is `project connection REF --role ROLE --mode MODE`.
+func connection(t testing.TB, ref, role, mode string) connJSON {
+	t.Helper()
+	out, code := cli(t, "project", "connection", ref, "--role", role, "--mode", mode)
+	if code != 0 {
+		t.Fatalf("project connection %s --role %s: exit %d: %s", ref, role, code, brief(out))
+	}
+	var c connJSON
+	if err := json.Unmarshal([]byte(out), &c); err != nil || c.Password == "" {
+		t.Fatalf("project connection %s: not a connection string", ref)
+	}
+	return c
+}
+
+// cpExec runs one statement in the control-plane database the way the daemon
+// reaches it — a test's direct write of a project's stored settings.
+func cpExec(t testing.TB, sql string, args ...any) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cfg, err := pgx.ParseConfig("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Host, cfg.Port, cfg.Database, cfg.User = filepath.Join(paths.CPDir(), "sock"), 5432, "supapaced", "supapaced"
+	cfg.TLSConfig, cfg.Fallbacks = nil, nil
+	c, err := pgx.ConnectConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close(context.Background())
+	if _, err := c.Exec(ctx, sql, args...); err != nil {
+		t.Fatalf("control plane: %v", err)
+	}
+}
+
+// nodeCA is the node CA's certificate, in PEM.
+func nodeCA(t testing.TB) string {
+	t.Helper()
+	b, err := os.ReadFile(paths.CADir() + "/ca.pem")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+// distFlags are the distribution capabilities a current runtime requires of a
+// peer (the handshake of version 6).
+const distFlags = 0x4 | 0x10 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800 | 0x10000 | 0x20000 | 0x40000 | 0x1000000 | 0x2000000 | 1<<34 | 1<<36
+
+// distAccepted runs the client half of the runtime's distribution handshake
+// on c as name with cookie, and reports whether the far end accepted the
+// cookie (its acknowledgement arrived). A far end that closes or refuses is
+// false, with the reason.
+func distAccepted(c net.Conn, name, cookie string) (bool, error) {
+	c.SetDeadline(time.Now().Add(15 * time.Second))
+	send := func(b []byte) error {
+		_, err := c.Write(binary.BigEndian.AppendUint16(nil, uint16(len(b))))
+		if err == nil {
+			_, err = c.Write(b)
+		}
+		return err
+	}
+	recv := func() ([]byte, error) {
+		var n [2]byte
+		if _, err := io.ReadFull(c, n[:]); err != nil {
+			return nil, err
+		}
+		b := make([]byte, binary.BigEndian.Uint16(n[:]))
+		_, err := io.ReadFull(c, b)
+		return b, err
+	}
+	msg := []byte{'N'}
+	msg = binary.BigEndian.AppendUint64(msg, distFlags)
+	msg = binary.BigEndian.AppendUint32(msg, 1)
+	msg = binary.BigEndian.AppendUint16(msg, uint16(len(name)))
+	if err := send(append(msg, name...)); err != nil {
+		return false, err
+	}
+	st, err := recv()
+	if err != nil {
+		return false, fmt.Errorf("no status: %w", err)
+	}
+	if len(st) < 3 || st[0] != 's' || !bytes.HasPrefix(st[1:], []byte("ok")) {
+		return false, fmt.Errorf("status %q", st)
+	}
+	ch, err := recv()
+	if err != nil || len(ch) < 13 || ch[0] != 'N' {
+		return false, fmt.Errorf("no challenge: %v", err)
+	}
+	challenge := binary.BigEndian.Uint32(ch[9:13])
+	digest := md5.Sum([]byte(cookie + strconv.FormatUint(uint64(challenge), 10)))
+	reply := binary.BigEndian.AppendUint32([]byte{'r'}, 0x5eac)
+	if err := send(append(reply, digest[:]...)); err != nil {
+		return false, err
+	}
+	ack, err := recv()
+	if err != nil {
+		return false, fmt.Errorf("no acknowledgement: %w", err)
+	}
+	return len(ack) == 17 && ack[0] == 'a', nil
+}
+
+// epmdPort asks the port mapper at addr for the first node's distribution
+// port.
+func epmdPort(addr string) (int, error) {
+	c, err := net.DialTimeout("tcp", addr, 10*time.Second)
+	if err != nil {
+		return 0, err
+	}
+	defer c.Close()
+	c.SetDeadline(time.Now().Add(10 * time.Second))
+	if _, err := c.Write([]byte{0, 1, 'n'}); err != nil {
+		return 0, err
+	}
+	b, err := io.ReadAll(io.LimitReader(c, 4096))
+	if err != nil || len(b) < 4 {
+		return 0, fmt.Errorf("port mapper: %v", err)
+	}
+	for _, line := range strings.Split(string(b[4:]), "\n") {
+		if _, p, ok := strings.Cut(line, " at port "); ok {
+			return strconv.Atoi(strings.TrimSpace(p))
+		}
+	}
+	return 0, errors.New("port mapper names no node")
 }

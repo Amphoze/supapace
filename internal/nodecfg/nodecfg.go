@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -399,7 +400,9 @@ func (c Config) Validate() error {
 			bad("uplinks: empty interface name")
 		}
 	}
-	for name, ref := range map[string]string{"postgres": c.Images.Postgres, "postgrest": c.Images.PostgREST, "control_plane": c.Images.ControlPlane} {
+	pinned := map[string]string{"postgres": c.Images.Postgres, "postgrest": c.Images.PostgREST, "control_plane": c.Images.ControlPlane}
+	for _, name := range slices.Sorted(maps.Keys(pinned)) {
+		ref := pinned[name]
 		if i := strings.Index(ref, "@"); i <= 0 || !digestRE.MatchString(ref[i+1:]) {
 			bad("images.%s: %q is not pinned by digest", name, ref)
 		}
@@ -598,9 +601,18 @@ func (c Config) validatePooler(nets []netip.Prefix, bad func(string, ...any)) {
 	}{{"proxy_max_conns", c.ProxyMaxConns}, {"offsite_window_s", c.OffsiteWindowS}, {"rekey_settle_s", c.RekeySettleS}, {"storage_quota_mb", c.StorageQuotaMB}} {
 		if f.v < 0 {
 			bad("%s: %d must not be negative", f.name, f.v)
+		} else if f.name == "proxy_max_conns" && f.v != 0 && c.PoolerLabel != "" && (f.v < proxyConnsMin || f.v > proxyConnsMax) {
+			bad("proxy_max_conns: %d is not %d to %d on a node with a pooler label", f.v, proxyConnsMin, proxyConnsMax)
 		}
 	}
 }
+
+// The wire proxy's ceiling a node with a pooler label may set: from the
+// fixed terms (128) and one default project's share (72), to the largest
+// whose table fits the proxy's memory rule — 80 % of its 464 MiB limit at
+// 160 KiB a pooler connection beside the dashboard class's terms. Above it
+// the store would place a project whose table the proxy refuses.
+const proxyConnsMin, proxyConnsMax = 200, 2190
 
 // NotPublic4 are the IPv4 blocks that hold no public address: this network,
 // the private and the shared address space, loopback, link-local, multicast

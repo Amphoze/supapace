@@ -54,6 +54,7 @@ import (
 	"github.com/Amphoze/supapace/internal/nodecfg"
 	"github.com/Amphoze/supapace/internal/pgconf"
 	"github.com/Amphoze/supapace/internal/pgsock"
+	"github.com/Amphoze/supapace/internal/poolcfg"
 	"github.com/Amphoze/supapace/internal/secrets"
 	"github.com/Amphoze/supapace/internal/store"
 )
@@ -166,6 +167,7 @@ func New(st *store.Store, kek secrets.KEK, ops Ops, domain string, p nodecfg.Pat
 	m.HandleFunc("GET /v1/projects", read(a.listProjects))
 	m.HandleFunc("GET /v1/projects/{ref}", read(a.showProject))
 	m.HandleFunc("GET /v1/projects/{ref}/keys", read(a.keys))
+	m.HandleFunc("GET /v1/projects/{ref}/connection", read(a.connection))
 	m.HandleFunc("POST /v1/projects/{ref}/check", read(a.check))
 	m.HandleFunc("POST /v1/projects/{ref}/restart", a.mutation(a.restart))
 	m.HandleFunc("GET /v1/projects/{ref}/backups", read(a.backups))
@@ -908,6 +910,9 @@ func (a *api) restart(r *http.Request) (any, error) {
 	if _, err := pgconf.Overrides(next.GUC, next.MemMB); err != nil {
 		return nil, badRequest("%s", settingError(err, next.GUC))
 	}
+	if err := a.admitConns(r.Context(), ref, p.Config, next); err != nil {
+		return nil, err
+	}
 	// A changed quota must leave room above the usage for the cluster to
 	// start; the restart's own R1 checks again under the ref lock. A project
 	// in a state that takes no restart is left to Submit's state conflict.
@@ -1086,4 +1091,43 @@ func (a *api) nodeCheck(r *http.Request) (any, error) {
 	}
 	out.OK = out.OK && !out.ContainmentFailed && len(out.Checks) > 0
 	return out, nil
+}
+
+// admitConns is a restart's connection admission: the next configuration's
+// pooler allowance must hold the platform's two roles in both modes at the
+// project's pool size, and a share that grows must fit the node's ceiling
+// through the proxy — the larger of the two shares, which the restart holds
+// while it runs. A share that does not change needs no headroom.
+func (a *api) admitConns(ctx context.Context, ref string, prev, next store.ProjectConfig) error {
+	set, err := a.st.GetSettings(ctx, ref)
+	if err != nil {
+		return err
+	}
+	size := poolcfg.DefaultPoolSize
+	if set.Pooler != nil && set.Pooler.PoolSize > 0 {
+		size = set.Pooler.PoolSize
+	}
+	mc := 120
+	if v, ok := next.GUC["max_connections"]; ok {
+		if mc, err = strconv.Atoi(v); err != nil {
+			return badRequest("max_connections %.16q is not a connection count", v)
+		}
+	}
+	if err := poolcfg.Fits(mc, size); err != nil {
+		return conflict("%s", strings.TrimPrefix(err.Error(), poolcfg.ErrBudget.Error()+": "))
+	}
+	was, err := store.ProjectShare(prev)
+	if err != nil {
+		return err
+	}
+	will, err := store.ProjectShare(next)
+	if err != nil || will <= was {
+		return err
+	}
+	if err := a.st.CheckConns(ctx, ref, will); errors.Is(err, store.ErrNodeFull) {
+		return &apiError{http.StatusConflict, "node_full", strings.TrimPrefix(err.Error(), store.ErrNodeFull.Error()+": ")}
+	} else if err != nil {
+		return err
+	}
+	return nil
 }

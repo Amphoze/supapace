@@ -57,7 +57,7 @@ func TestCreate_Layout1_AsBuilt(t *testing.T) {
 	e.summaries(id, 1) // the last step's line is written after the state
 	wantSeq(t, e.steps(id), createIDs)
 	wantSeq(t, e.ag.methods(ref), []string{"EnsureDir", "EnsureNetwork", "EnsureCluster", "EnsureCluster",
-		"EnsurePostgREST", "SetRoute", "ProbeREST"})
+		"RegisterPoolerTenant", "EnsurePostgREST", "SetRoute", "ProbeREST"})
 	if slices.ContainsFunc(e.ag.methods(""), func(m string) bool { return strings.HasPrefix(m, "Jobs.") }) {
 		t.Fatalf("job runner called: %v", e.ag.methods(""))
 	}

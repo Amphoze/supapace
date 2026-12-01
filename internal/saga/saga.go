@@ -72,7 +72,14 @@ type Agent interface {
 
 	SetReadOnlyLogin(context.Context, agent.Spec) error // restart R6
 
-	AttachProxy(context.Context, agent.Spec) error // create 7a; undone inside RemoveNetwork
+	AttachProxy(context.Context, agent.Spec) error // create 7a, restart R2, R5; undone inside RemoveNetwork
+
+	// The pooler tenant: each returns nil at once on a node without a pooler
+	// label, but SetPoolerLogin, which the steps call only with one.
+	RegisterPoolerTenant(context.Context, agent.Spec) error // create 8, restart R7, restore T11
+	TerminatePoolerTenant(context.Context, string) error    // restart R2, restore T2
+	RemovePoolerTenant(context.Context, string) error       // delete D1p, abort C1p, restart R7
+	SetPoolerLogin(context.Context, agent.Spec) error       // restart R7, restore T11
 
 	// The services (service V2-V4, W1-W3; delete and purge run every Disable).
 	EnsureServices(ctx context.Context, live func(context.Context) ([]agent.Spec, error)) error

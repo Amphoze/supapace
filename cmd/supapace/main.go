@@ -108,6 +108,10 @@ Projects:
       clean cluster start needs) is refused (quota_below_usage; project
       show has disk_used_bytes). A cluster that stopped at its quota needs
       its usage plus 1280 MiB (crash recovery replays up to 1 GiB of WAL).
+      max_connections must hold the platform's two pooler roles in both
+      modes at the project's pool size P: at least 50 + 2 x (2P + 3), 76
+      at the default pool size 5 (refused naming the figure); a larger
+      share must fit the node's connection ceiling (node_full).
       A restart whose stop/start step or health check fails is
       rolled back to the previous configuration (aborted, rolled_back).
       upload_per_day=SIZE and upload_objects_per_day=N set the daily
@@ -158,6 +162,15 @@ Projects:
                            the SQL the dashboard ran for the project: when,
                            who (issuer and subject), with which role and
                            login, the kind and the SHA-256 of the text
+  project connection REF --role ROLE [--mode MODE]
+                           the pooled connection string of a platform login
+                           with its password, on a node with a pooler: ROLE
+                           is owner or developer (postgres) or read_only (a
+                           node with a dashboard only); MODE is session
+                           (port 5432, the default) or transaction (6543).
+                           TLS with verify-full against the project's pooler
+                           name; ca_cert is the CA that signed its
+                           certificate, or null. Each issuance is recorded
   project logs REF [--container C] [--tail N]
                            the newest N lines (1 to 1000, default 100) of
                            the project's own containers, oldest first; C is
@@ -407,7 +420,7 @@ var arity = map[string][2]int{
 	"project rotate-key": {1, 1}, "project audit": {1, 1},
 	"project logs": {1, 1}, "node logs": {0, 0},
 	"service show": {1, 1}, "service enable": {2, 2}, "service disable": {2, 2},
-	"project settings": {1, 1}, "project stop": {1, 1}, "project start": {1, 1},
+	"project settings": {1, 1}, "project stop": {1, 1}, "project start": {1, 1}, "project connection": {1, 1},
 	"functions deploy": {2, 2}, "functions list": {1, 1}, "functions delete": {2, 2},
 	"functions env set": {2, 257}, "functions env unset": {2, 257}, "functions env list": {1, 1},
 }
@@ -513,6 +526,9 @@ func parse(args []string) (c call, err error) {
 	build := dashCall(verb, fs)
 	if build == nil {
 		build = logsCall(verb, fs)
+	}
+	if build == nil {
+		build = connectionCall(verb, fs)
 	}
 	if build == nil {
 		build = svcCall(verb, fs)

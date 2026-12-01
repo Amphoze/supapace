@@ -236,7 +236,8 @@ func (x *job) restoreTarget(ctx context.Context, p restoreParams) (pgconf.Recove
 }
 
 // T2: the project restoring, its route draining with the gateway at that
-// route file, PostgREST stopped.
+// route file, its pooler tenant terminated as R2 terminates it (nothing
+// waits on it: the restore stops the cluster), PostgREST stopped.
 func (x *job) restoreDrain(ctx context.Context) error {
 	if err := x.r.st.SetProjectRestoring(ctx, x.op.Ref, x.op.ID); errors.Is(err, store.ErrConflict) {
 		return final("conflict", err)
@@ -255,6 +256,7 @@ func (x *job) restoreDrain(ctx context.Context) error {
 	if err := x.r.waitGateway(ctx, gen); err != nil {
 		return err
 	}
+	x.terminateTenant(ctx)
 	return x.r.ag.StopPostgREST(ctx, x.op.Ref)
 }
 
@@ -951,14 +953,25 @@ func (x *job) restoreStart(ctx context.Context) error {
 	return x.r.ag.VerifyCluster(ctx, s)
 }
 
-// T11: PostgREST, the active route and the end-to-end probe, fetch/
-// removed, and the restore done (the slot freed in the same transaction) with its result, the
+// T11: on a node with a pooler label, the manager's login set as of now,
+// whatever the restored database held, and the tenant registered (removed for
+// a stopped project) — before the route is activated; a project without the
+// manager's secret is left to its next restart's R7. Then PostgREST, the
+// active route and the end-to-end probe, fetch/ removed, and the restore done (the slot freed in the same transaction) with its result, the
 // project active — one transaction. A restore an earlier T11 finished is
 // finished.
 func (x *job) restoreFinish(ctx context.Context) error {
 	s, err := x.current(ctx)
 	if err != nil {
 		return err
+	}
+	if x.r.pooler() && s.Secrets.PoolerPassword != "" {
+		if err := x.r.ag.SetPoolerLogin(ctx, s); err != nil {
+			return err
+		}
+		if err := x.r.ag.RegisterPoolerTenant(ctx, s); err != nil {
+			return err
+		}
 	}
 	if err := x.r.ag.EnsurePostgREST(ctx, s); err != nil {
 		return err

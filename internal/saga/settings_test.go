@@ -329,7 +329,7 @@ func TestSettings_StartRegistersAgain(t *testing.T) {
 	if regs, puts, rms := pa.counts(); regs != 1 || puts != 0 || rms != 0 || len(pa.registry) != 0 {
 		t.Fatalf("tenant calls %d puts %d removals %d %v", regs, puts, rms, pa.registry)
 	}
-	// The pooler step on a node whose agent has no pooler: nothing, said once.
+	// The pooler step on a node without a pooler label: nothing, said once.
 	stopR()
 	plain := e.runner()
 	e.start(plain)
@@ -522,7 +522,6 @@ func TestSettings_NoPoolerLabelNoCall(t *testing.T) {
 	if err := agent.New(labelled, e.p).RegisterPoolerTenant(ctx, s); err == nil {
 		t.Fatal("control: a labelled node's registration reached nothing and still answered nil")
 	}
-	var _ poolerTenants = (*agent.Agent)(nil) // the real agent has the capability
 }
 
 // A failed operation whose first step never ran is retried after a later
