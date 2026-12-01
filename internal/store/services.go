@@ -129,23 +129,19 @@ func (s *Store) SubmitService(ctx context.Context, ref, service string, base, ta
 }
 
 // StoreServices writes target as the project's services, for the open
-// service operation opID, and releases the admission of every service that
-// target has off. A document without services keeps no member for them.
+// service operation opID, and releases the admission of that operation's
+// service when target has it off — of no other: another service's failed
+// enable keeps its admission until it is retried or disabled. A document
+// without services keeps no member for them.
 func (s *Store) StoreServices(ctx context.Context, opID int64, target ServiceSettings) error {
 	doc, err := json.Marshal(target)
 	if err != nil {
 		return err
 	}
-	var off []string
-	for _, svc := range Services {
-		if !target.member(svc) {
-			off = append(off, svc)
-		}
-	}
-	tag, err := s.pool.Exec(ctx, `update project set
-			settings = case when $2::jsonb = '{}' then settings - 'services' else jsonb_set(settings, '{services}', $2::jsonb) end,
-			svc_admit = svc_admit - $3::text[]
-		where ref = (select ref from operation where id = $1 and kind = 'service' and state in `+openStates+`)`, opID, doc, off)
+	tag, err := s.pool.Exec(ctx, `update project p set
+			settings = case when $2::jsonb = '{}' then p.settings - 'services' else jsonb_set(p.settings, '{services}', $2::jsonb) end,
+			svc_admit = case when $2::jsonb ? (o.params->>'service') then p.svc_admit else p.svc_admit - (o.params->>'service') end
+		from operation o where o.id = $1 and o.kind = 'service' and o.state in `+openStates+` and p.ref = o.ref`, opID, doc)
 	if err == nil && tag.RowsAffected() == 0 {
 		return fmt.Errorf("%w: operation %d is no open service operation", ErrConflict, opID)
 	}

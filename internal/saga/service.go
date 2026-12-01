@@ -63,7 +63,19 @@ func svcStep(enable bool, f func(*job, context.Context, store.ServiceParams) err
 		if p.Enable != enable {
 			return nil
 		}
-		err := f(x, ctx, p)
+		// As the settings operation's first step: a stored document that is
+		// neither the base nor the target was written by an operation accepted
+		// after this one failed. A retry then changes nothing — its target would
+		// undo that operation's service in the settings, the route and the
+		// admission.
+		cur, err := x.r.st.GetSettings(ctx, x.op.Ref)
+		if err != nil {
+			return err
+		}
+		if !sameSettings(cur, p.Base) && !sameSettings(cur, p.Target) {
+			return final("conflict", errors.New("the project's settings changed after this operation was accepted; submit the change again"))
+		}
+		err = f(x, ctx, p)
 		if errors.Is(err, agent.ErrNotBuilt) {
 			if enable {
 				// Nothing of an unbuilt service is on the node: its admission is
@@ -330,7 +342,8 @@ func (r *Runner) LiveServices(ctx context.Context) ([]agent.Spec, error) {
 
 // liveSpecs is the services' list of live projects — each placed project
 // that is provisioning, active, restarting or restoring, with its placement
-// and the services its stored settings enable, no secret read — with own
+// the services its stored settings enable and whether they stop it (a round
+// keeps no runtime of a stopped project), no secret read — with own
 // (the operation's target, secrets included) in place of its project's: a
 // step that rewrites the node side passes the services as they will be
 // stored, not as they are. A shared service a project holds an admission
@@ -355,8 +368,13 @@ func (r *Runner) liveSpecs(ctx context.Context, own agent.Spec) ([]agent.Spec, e
 		case p.State != "provisioning" && p.State != "active" && p.State != "restarting" && p.State != "restoring":
 			continue
 		}
+		set, err := r.st.GetSettings(ctx, p.Ref)
+		if err != nil {
+			return nil, err
+		}
 		s := agent.Spec{Ref: p.Ref, UID: *p.UID, GID: *p.UID, SubnetIndex: *p.SubnetIndex}
-		if s.SvcSpec, err = r.storedSvcSpec(ctx, nil, p.Ref); err != nil {
+		s.Stopped = set.Stopped
+		if s.SvcSpec, err = r.svcSpec(ctx, nil, p.Ref, set.Services); err != nil {
 			return nil, err
 		}
 		adm, err := r.st.AdmittedServices(ctx, p.Ref)

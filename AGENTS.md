@@ -9089,3 +9089,114 @@ Known limits
 - CI: the reach job runs make dist and uploads dist/*.tar as artefact release-<arch> (7 days).
 - Known limits: no signing (SHA256SUMS detects damage, not substitution); services' images
   not pulled by a release install; no systemd install from a release is exercised in CI.
+
+### 2026-12-01 — Services: the per-project switch
+
+One operation kind, `service`, enables or disables one service (storage, realtime, functions) of
+one active project. A project's services are stored in one place, the `services` member of its
+settings document, and only this operation writes it. No service can be enabled yet: Storage
+and Realtime answer `not_built` at their first node step, and Edge Functions are refused at
+admission until the node side of their network is complete (`svcOpen` in
+internal/saga/service.go; whoever completes a service's node side opens it there).
+
+Operation (internal/saga/service.go), under the project's lock, one open operation a project:
+- enable  V1 admission -> V2 node side (EnsureServices) -> V3 the service's per-project secrets,
+  then Enable<X> -> V4 route member, gateway generation awaited, ProbeService -> V5 route once
+  more, then the settings stored.
+- disable W1 route member out, generation awaited -> W2 Disable<X> -> W3 node side -> W4 route
+  once more, then the settings stored and the admission released.
+- Every step is idempotent; the steps of the other direction are recorded and do nothing.
+- A failed enable leaves no route member (V4 and V5 take it out on any failure after the
+  write), the settings off and its admission held: `op retry` continues it, `service disable`
+  undoes it. A disable runs every step whatever the settings show; Disable<X> is given the
+  service's member even then.
+- Final at once, one attempt: `not_built` (a service closed in svcOpen, before anything is
+  made; agent.ErrNotBuilt from any step - at an enable the admission is given back),
+  `conflict` (the node cannot host services, runs no wire proxy, lacks the image - nothing is
+  pulled; the project is stopped; the settings changed since the operation was accepted),
+  `node_full`.
+- A retry of a failed operation runs only while the stored settings are still its base or its
+  target. After a later operation changed them it ends `conflict` and changes nothing: submit
+  the change again.
+- Route state: one helper, (*Runner).routeState, decides the state a step or a route writer
+  writes. An entry that is asleep or stopped keeps that state through an enable, a disable,
+  the undo of a failed step and RewriteRoute; anything else is written active. Only an active
+  entry is probed. A new route state kept only in the route file goes into that helper.
+- A stopped project: an enable is refused at submit (409) and again at admission; a disable
+  runs, and its Disable<X> must work with the cluster stopped.
+- The node-side steps pass the live projects with this operation's target in place of its own
+  project. Each entry carries the project's stop. A shared service a project is admitted for
+  counts as used although its settings still show it off. (*Runner).LiveServices is the same
+  list for the daemon's round: use it, build no second list. A round must accept an admitted
+  project that is not registered yet (default settings, no secret).
+- V3 makes, once, sealed under the project's key: pg.supabase_storage_admin.password,
+  storage.jwt_secret, pg.supapace_realtime.password (32 random bytes, base64url - may begin
+  with a dash: pass by env file or connection string, never as an argument).
+- ProbeService: storage GET /storage/v1/bucket with the apikey header -> 200; realtime the
+  socket upgrade with apikey in the query -> 101; functions nothing. Errors never carry the
+  address asked.
+
+Delete and purge: delete step Ds (after the route is removed, before the REST container and
+the cluster stop) and purge step Ps (after the leftover containers stop, before the keys are
+destroyed) undo what the project's services left, whatever its settings show: DisableStorage,
+DisableRealtime, DisableFunctions with all three members present, then EnsureServices with
+the live list (a deleting or deleted project is not in it), then store.ClearServices.
+agent.ErrNotBuilt is nothing to undo; any other error fails the step, nothing is cleared, and
+the retry runs every part again. Each Disable<X> must therefore be idempotent and work with
+the cluster stopped or gone.
+
+Route writers outside an operation: record the fact (store.SetStorageReadOnly,
+SetStorageSignKID, SetFunctionsAsleep), then call (*Runner).RewriteRoute(ctx, ref). It writes
+only under the project's lock (tried, not awaited), for an active project with no open
+operation whose newest service operation is not a failed disable, and only over an entry that
+is present, not draining and in the state it already has. false means nothing was written:
+call again later. Nothing else outside an operation writes a route.
+
+Store (internal/store/services.go, migration 5):
+- SubmitService(ctx, ref, service, base, target): target is base with one service's member set
+  or removed, nothing else; ErrConflict for an unknown service, bounds, a project not active,
+  an enable of a stopped project, an open operation, settings changed meanwhile.
+- SubmitSettings refuses a target whose services differ from its base; the settings route
+  refuses a `services` member (400). A settings change carries the services through unchanged.
+- AdmitService(ctx, ref, service, memMB, pids): under the node lock. Functions hold their
+  memory (default 512 MiB, mem_mb 128 to 4096) and 256 processes a project; storage and
+  realtime hold nothing a project and their shared container's memory (1024, 2048 MiB) once a
+  node while any project holds the service. Also refused, ErrNodeFull, when the projects with
+  Realtime and Storage would pass the wire proxy's ceiling (17 and 12 units a project against
+  28 x 29). Admitted again with the same share it does nothing. The term is part of every
+  placement's admission.
+- StoreServices(ctx, opID, target): only for an open service operation; releases the admission
+  of that operation's own service when target has it off, of no other.
+- AdmittedServices(ctx, ref): the services ref is admitted for. ClearServices(ctx, ref): its
+  admissions, recorded facts and the services of its settings removed, whatever its state.
+- GetServiceState and the three writers above; SpecFor fills ReadOnly, SignKID, Asleep from them.
+- Migration 5: operation kind `service`; project columns svc_admit, storage_read_only,
+  storage_sign_kid, functions_asleep; table function (ref, slug, version, verify_jwt, sha256,
+  bytes, created_at), key (ref, slug, version).
+- Bounds: quota_mb up to 16 TiB, file_size_limit_mb up to 5120, max_sockets up to 2048; 0 is
+  the default (1024, 50, 200).
+
+Admin API (the admin socket only):
+- GET /v1/projects/{ref}/services -> {"ref","storage","realtime","functions","notice"}; null is
+  off; settings in force; notice while Storage is on.
+- PUT /v1/projects/{ref}/services/{name} {"enabled":bool, the service's own settings} -> 202
+  {"ref","operation_id"}. 404 unknown service; 400 no enabled, another service's setting, a
+  setting with enabled false; 409 as SubmitService. Admission's refusals are the operation's.
+- GET /v1/projects/{ref} gains "services": the names enabled.
+
+CLI: supapace service show REF | enable REF SERVICE [--quota-mb --file-size-limit-mb
+--service-role --max-sockets --mem-mb] [--no-wait] | disable REF SERVICE [--no-wait]. Enabling
+storage and showing a project with it print, on stderr, that its objects are on this node's
+disk and in no backup.
+
+Also: (*Agent).ServiceImage (the pinned image is in the node's store); CheckServices is part
+of the daemon's agent interface and gives the rows svc-storage, svc-realtime, svc-functions of
+`project check`; bootstrap.AssertSvc rows in the cluster's drift check; scripts/cache-images.sh
+tries a pull three times (SP_PULL_BACKOFF seconds, default 15, then twice that); CI job `svc`
+(a node with DASH=1 SVC=1, suite tests 70 to 89).
+
+Known limits:
+- Between a failed disable and its retry, a restart or a wake writes the route from the stored
+  settings and the member is back until the retry's last step takes it out again.
+- An enable of a sleeping project is not probed (its entry is not active).
+- Shared containers are admitted by memory only.

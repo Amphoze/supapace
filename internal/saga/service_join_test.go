@@ -2,10 +2,13 @@ package saga
 
 import (
 	"context"
+	"errors"
 	"maps"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/Amphoze/supapace/internal/agent"
 	"github.com/Amphoze/supapace/internal/store"
@@ -180,6 +183,11 @@ func TestService_StoppedProject(t *testing.T) {
 	e.start(r)
 	e.waitState(e.svcSubmit(ref, "storage", true), "done")
 	e.stop(ref)
+	live, err := r.LiveServices(ctx)
+	must(t, err)
+	if len(live) != 1 || !live[0].Stopped || live[0].Storage == nil {
+		t.Fatalf("the round's list does not say the project is stopped: %+v", live)
+	}
 	base, err := e.st.GetSettings(ctx, ref)
 	must(t, err)
 	target := base
@@ -211,5 +219,145 @@ func TestService_StoppedProject(t *testing.T) {
 	// Ds disables the three, and Ps again when the purge has run.
 	if disabled < 3 || st != (store.ServiceState{}) || sqlInt(t, "select count(*) from project where svc_admit <> '{}'") != 0 {
 		t.Errorf("delete of a stopped project: %d disables, facts %+v", disabled, st)
+	}
+}
+
+// An enable of a sleeping project that fails after its route write takes
+// the member out and leaves the entry asleep: the undo writes no active
+// entry over a stopped REST either.
+func TestService_FailedEnableOfASleepingProjectStaysAsleep(t *testing.T) {
+	e := newSvcEnv(t)
+	ref := e.active()
+	e.setRouteState(ref, "asleep")
+	var wrote, member atomic.Bool
+	e.ag.setErr(func(c call) error {
+		if c.Method == "SetRoute" && c.Ref == ref {
+			wrote.Store(true)
+		}
+		if c.Method == "GatewayGeneration" && wrote.Load() {
+			if _, m := e.routeOf(ref); m {
+				member.Store(true)
+			}
+			return errors.New("gateway: no answer")
+		}
+		return nil
+	})
+	r := e.runner()
+	r.stepDeadline = 100 * time.Millisecond
+	e.start(r)
+	e.waitState(e.svcSubmit(ref, "storage", true), "failed")
+	e.ag.setErr(nil)
+	if !member.Load() {
+		t.Error("control: the member was never written")
+	}
+	if st, m := e.routeOf(ref); st != "asleep" || m {
+		t.Errorf("after the failed enable: %s, member %v", st, m)
+	}
+}
+
+// A failed service operation retried after a later one changed the
+// project's services changes nothing: it ends refused, and the later
+// operation's service keeps its settings, its admission and its route
+// member. Control: the retry of a failed operation whose document is still
+// its own (TestService_RetriedDisableLeavesNoMember).
+func TestService_RetryAfterALaterChangeIsRefused(t *testing.T) {
+	e := newSvcEnv(t)
+	ctx := context.Background()
+	ref := e.active()
+	e.ag.setErr(func(c call) error {
+		if c.Method == "ProbeService" {
+			return errors.New("probe: status 404")
+		}
+		return nil
+	})
+	e.start(e.runner())
+	first := e.svcSubmit(ref, "storage", true)
+	e.waitState(first, "failed")
+	e.ag.setErr(nil)
+	base, err := e.st.GetSettings(ctx, ref)
+	must(t, err)
+	target := base
+	target.Services.Realtime = &store.RealtimeSettings{}
+	later, err := e.st.SubmitService(ctx, ref, "realtime", base, target)
+	must(t, err)
+	e.waitState(later, "done")
+	// The failed enable keeps its admission through the other service's
+	// operation: its shared container still counts as used.
+	if adm, err := e.st.AdmittedServices(ctx, ref); err != nil || !slices.Equal(adm, []string{"realtime", "storage"}) {
+		t.Fatalf("after the later operation: admitted %v, %v", adm, err)
+	}
+	must(t, e.st.RetryOperation(ctx, first))
+	op := e.wait(first, "ended", func(op store.Operation) bool { return op.State == "done" || op.State == "failed" })
+	if op.State != "failed" || !strings.HasPrefix(op.LastError, "conflict: ") {
+		t.Errorf("retry %+v", op)
+	}
+	set, err := e.st.GetSettings(ctx, ref)
+	must(t, err)
+	adm, err := e.st.AdmittedServices(ctx, ref)
+	must(t, err)
+	var routed bool
+	e.ag.locked(func() { routed = e.ag.route[ref].Realtime != nil })
+	if set.Services.Realtime == nil || set.Services.Storage != nil || !slices.Contains(adm, "realtime") || !routed {
+		t.Errorf("after the refused retry: services %+v, admitted %v, realtime routed %v", set.Services, adm, routed)
+	}
+}
+
+// A delete whose undo of the services meets a real error fails at that
+// step and clears nothing from the store; its retry runs every part again
+// and ends done, the node side made from the projects that stay. Control:
+// a service not built is nothing to undo
+// (TestDelete_ServiceStubsAreNothingToUndo).
+func TestDelete_ServiceUndoErrorFailsTheStep(t *testing.T) {
+	for _, method := range []string{"DisableRealtime", "EnsureServices"} {
+		t.Run(method, func(t *testing.T) {
+			e := newSvcEnv(t)
+			ctx := context.Background()
+			ref, stays := e.active(), e.active()
+			r := e.runner()
+			e.start(r)
+			for _, p := range []string{ref, stays} {
+				e.waitState(e.svcSubmit(p, "storage", true), "done")
+			}
+			e.ag.setErr(func(c call) error {
+				if c.Method == method {
+					return final("internal", errors.New("undo failed"))
+				}
+				return nil
+			})
+			id, err := r.Submit(ctx, "delete", ref, nil)
+			must(t, err)
+			if op := e.waitState(id, "failed"); op.Step != "D1" {
+				t.Errorf("op %+v", op)
+			}
+			set, err := e.st.GetSettings(ctx, ref)
+			must(t, err)
+			if adm, err := e.st.AdmittedServices(ctx, ref); err != nil || !slices.Equal(adm, []string{"storage"}) || set.Services.Storage == nil {
+				t.Errorf("cleared although the undo failed: admitted %v (%v), services %+v", adm, err, set.Services)
+			}
+			e.ag.setErr(nil)
+			e.ag.reset()
+			must(t, e.st.RetryOperation(ctx, id))
+			e.waitState(id, "done")
+			var disabled []string
+			var node string
+			e.ag.locked(func() {
+				for _, c := range e.ag.calls {
+					if strings.HasPrefix(c.Method, "Disable") {
+						disabled = append(disabled, c.Method)
+					}
+					if c.Method == "EnsureServices" {
+						node = c.Token
+					}
+				}
+			})
+			if !slices.Equal(disabled, []string{"DisableStorage", "DisableRealtime", "DisableFunctions"}) || node != stays {
+				t.Errorf("retry: disabled %v, node side made for %q, want %q", disabled, node, stays)
+			}
+			set, err = e.st.GetSettings(ctx, ref)
+			must(t, err)
+			if adm, err := e.st.AdmittedServices(ctx, ref); err != nil || len(adm) != 0 || set.Services != (store.ServiceSettings{}) {
+				t.Errorf("after the retry: admitted %v (%v), services %+v", adm, err, set.Services)
+			}
+		})
 	}
 }
