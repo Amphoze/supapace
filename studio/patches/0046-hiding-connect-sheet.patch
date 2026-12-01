@@ -1,0 +1,83 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Amphoze <184834775+Amphoze@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 00:00:00 +0000
+Subject: [PATCH 46/50] hiding: the connect sheet shows only what is true here
+
+Only the framework tab is offered: the project's API URL and its anon key. The server, direct,
+ORM and MCP tabs (a pooler, a database port, an auth server's key set and a hosted MCP server
+that this platform does not have) and the command to open the MCP tab are gone; the sheet says
+that database connections are issued by the platform's operator.
+---
+ .../interfaces/ConnectButton/Connect.Commands.tsx      | 10 ----------
+ .../interfaces/ConnectSheet/ConnectSheet.tsx           |  7 ++++++-
+ .../ConnectSheet/useAvailableConnectModes.ts           |  4 ++++
+ 3 files changed, 10 insertions(+), 11 deletions(-)
+
+diff --git a/apps/studio/components/interfaces/ConnectButton/Connect.Commands.tsx b/apps/studio/components/interfaces/ConnectButton/Connect.Commands.tsx
+index 2989e7e8..48917a58 100644
+--- a/apps/studio/components/interfaces/ConnectButton/Connect.Commands.tsx
++++ b/apps/studio/components/interfaces/ConnectButton/Connect.Commands.tsx
+@@ -32,16 +32,6 @@ export function useConnectCommands() {
+         icon: () => <PlugIcon className="rotate-90" />,
+         badge: () => <ShortcutBadge shortcutId={SHORTCUT_IDS.CONNECT_OPEN_SHEET} />,
+       },
+-      {
+-        id: 'connect-mcp',
+-        name: 'Connect via MCP',
+-        action: () => {
+-          setShowConnect(true)
+-          setConnectTab('mcp')
+-          setIsOpen(false)
+-        },
+-        icon: () => <PlugIcon className="rotate-90" />,
+-      },
+     ] as ICommand[],
+     {
+       enabled,
+diff --git a/apps/studio/components/interfaces/ConnectSheet/ConnectSheet.tsx b/apps/studio/components/interfaces/ConnectSheet/ConnectSheet.tsx
+index 9e37ae5b..1b1890c3 100644
+--- a/apps/studio/components/interfaces/ConnectSheet/ConnectSheet.tsx
++++ b/apps/studio/components/interfaces/ConnectSheet/ConnectSheet.tsx
+@@ -29,6 +29,7 @@ import { WarehouseTab } from './WarehouseTab'
+ import { ApiKeysAccessNote } from '@/components/ui/ApiKeysAccessNote'
+ import { apiKeysQueryOptions, getKeys } from '@/data/api-keys/api-keys-query'
+ import { useProjectApiUrl } from '@/data/config/project-endpoint-query'
++import { IS_PLATFORM } from '@/lib/constants'
+ import { useGrant } from '@/lib/grants'
+ import { useTrack } from '@/lib/telemetry/track'
+ import { useAppStateSnapshot } from '@/state/app-state'
+@@ -176,7 +177,11 @@ export const ConnectSheet = () => {
+       >
+         <SheetHeader className={cn('text-left border-b shrink-0 py-6 px-8')}>
+           <SheetTitle>Connect to your project</SheetTitle>
+-          <SheetDescription>Choose how you want to use Supabase</SheetDescription>
++          <SheetDescription>
++            {IS_PLATFORM
++              ? 'Choose how you want to use Supabase'
++              : "Database connections are issued by the platform's operator"}
++          </SheetDescription>
+         </SheetHeader>
+ 
+         <ScrollRoot className="flex min-h-0 min-w-0 flex-1 flex-col">
+diff --git a/apps/studio/components/interfaces/ConnectSheet/useAvailableConnectModes.ts b/apps/studio/components/interfaces/ConnectSheet/useAvailableConnectModes.ts
+index 904b9537..136c535e 100644
+--- a/apps/studio/components/interfaces/ConnectSheet/useAvailableConnectModes.ts
++++ b/apps/studio/components/interfaces/ConnectSheet/useAvailableConnectModes.ts
+@@ -3,6 +3,7 @@ import { useMemo } from 'react'
+ import type { ConnectMode } from './Connect.types'
+ import { useIsFeatureEnabled } from '@/hooks/misc/useIsFeatureEnabled'
+ import { useIsWarehouseEnabled } from '@/hooks/misc/useIsWarehouseEnabled'
++import { IS_PLATFORM } from '@/lib/constants'
+ 
+ export function useAvailableConnectModes(): ConnectMode[] {
+   const {
+@@ -25,6 +26,9 @@ export function useAvailableConnectModes(): ConnectMode[] {
+       { id: 'mcp', enabled: true },
+       { id: 'warehouse', enabled: isWarehouseEnabled },
+     ]
++    // supapace: self-hosted here, only what is true on this platform: the project's API URL and its
++    // anon key. No database port, pooler, auth server or MCP server is offered to a member.
++    if (!IS_PLATFORM) return ['framework'] as ConnectMode[]
+     return allModes.filter((m) => m.enabled).map((m) => m.id)
+   }, [showAppFrameworks, showMobileFrameworks, showOrms, isWarehouseEnabled])
+ }

@@ -1,0 +1,293 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Amphoze <184834775+Amphoze@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 00:00:00 +0000
+Subject: [PATCH 44/50] shell: a refused background request shows the
+ signed-out state
+
+A 401 login_required on a request of an open page no longer sends the browser to sign in: the
+page shows a blocking "You are signed out" state whose one link is the gateway's sign-in on
+this origin, returning to the page. After a log-out an open tab therefore never signs the
+member back in through the issuer's own session; only the member's click, or a navigation of
+their own, starts a sign-in.
+---
+ apps/studio/data/fetchers.ts           |  6 +-
+ apps/studio/data/sign-in-again.test.ts | 86 +++++++++++++++++++-------
+ apps/studio/lib/project-host.test.ts   | 13 +---
+ apps/studio/lib/project-host.ts        | 66 ++++++++++++++++++--
+ apps/studio/routes/__root.tsx          |  4 +-
+ 5 files changed, 133 insertions(+), 42 deletions(-)
+
+diff --git a/apps/studio/data/fetchers.ts b/apps/studio/data/fetchers.ts
+index b61afa27..bdf47831 100644
+--- a/apps/studio/data/fetchers.ts
++++ b/apps/studio/data/fetchers.ts
+@@ -14,7 +14,7 @@ import {
+ } from './error-classification'
+ import { guardMethod, type GuardedClientMethod } from './guarded-fetch'
+ import { API_URL } from '@/lib/constants'
+-import { signInAgainOn } from '@/lib/project-host'
++import { showSignedOutOn } from '@/lib/project-host'
+ import {
+   deferStudioErrorReport,
+   reportStudioError,
+@@ -34,8 +34,8 @@ const requestEndpoints = new WeakMap<Request, string>()
+ export const fetchHandler: typeof fetch = async (input, init) => {
+   try {
+     const response = await fetch(input, init)
+-    // The gateway's 401 login_required: the session is gone; sign in again on this origin
+-    await signInAgainOn(response)
++    // The gateway's 401 login_required: the session is gone; the page shows that it is signed out
++    await showSignedOutOn(response)
+     return response
+   } catch (err) {
+     const request = typeof Request !== 'undefined' && input instanceof Request ? input : undefined
+diff --git a/apps/studio/data/sign-in-again.test.ts b/apps/studio/data/sign-in-again.test.ts
+index 39a57a9d..9c7b8061 100644
+--- a/apps/studio/data/sign-in-again.test.ts
++++ b/apps/studio/data/sign-in-again.test.ts
+@@ -1,46 +1,63 @@
++// @vitest-environment jsdom
+ // SPDX-License-Identifier: Apache-2.0
+-// Every request of the client's fetch that the gateway answers 401 login_required sends the
+-// browser to sign in again on its own origin; no other answer does.
++// Every request of the client's fetch that the gateway answers 401 login_required puts the
++// blocking signed-out state over the page; nothing navigates by itself (after a log-out an open
++// tab must not sign the member back in through the issuer's own session). Its one link is the
++// gateway's sign-in on this origin, returning to the page. No other answer shows it.
+ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+ 
+ import { fetchGet, fetchHandler, fetchPost } from './fetchers'
++import { SIGNED_OUT_ID } from '@/lib/project-host'
+ 
+ const json = (status: number, body: unknown) =>
+   new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } })
+ 
+ describe('the client fetch and the gateway login_required', () => {
+-  const assign = vi.fn()
+   let answer: () => Response
++  const shown = () => document.getElementById(SIGNED_OUT_ID)
+ 
+   beforeEach(() => {
+-    assign.mockReset()
+-    vi.stubGlobal('window', {
+-      location: { host: 'abcdefghijklmnopqrst.studio.test', pathname: '/project/x/editor', search: '?a=1', assign },
+-    })
++    window.history.replaceState(null, '', '/project/x/editor?a=1')
+     vi.stubGlobal('fetch', vi.fn(async () => answer()))
+   })
+-  afterEach(() => vi.unstubAllGlobals())
+-
+-  const SIGN_IN = '/-/auth/login?return=%2Fproject%2Fx%2Feditor%3Fa%3D1'
++  afterEach(() => {
++    shown()?.remove()
++    vi.unstubAllGlobals()
++  })
+ 
+-  it('signs in again from fetchHandler, fetchGet and fetchPost', async () => {
++  it('shows the signed-out state from fetchHandler, fetchGet and fetchPost, and stays on the page', async () => {
++    const before = window.location.href
+     answer = () => json(401, { code: 'login_required', message: 'x' })
+-    await fetchHandler('/api/platform/profile')
+-    expect(assign).toHaveBeenCalledWith(SIGN_IN)
+-    assign.mockReset()
+-    await fetchGet('/api/get-utc-time')
+-    expect(assign).toHaveBeenCalledWith(SIGN_IN)
+-    assign.mockReset()
+-    await fetchPost('/api/parse-query', { sql: 'select 1' })
+-    expect(assign).toHaveBeenCalledWith(SIGN_IN)
++    for (const call of [
++      () => fetchHandler('/api/platform/profile'),
++      () => fetchGet('/api/get-utc-time'),
++      () => fetchPost('/api/parse-query', { sql: 'select 1' }),
++    ]) {
++      await call()
++      const box = shown()
++      expect(box?.getAttribute('role')).toBe('alertdialog')
++      expect(box?.textContent).toContain('You are signed out')
++      expect(box?.querySelector('a')?.getAttribute('href')).toBe(
++        '/-/auth/login?return=%2Fproject%2Fx%2Feditor%3Fa%3D1'
++      )
++      box?.remove()
++    }
++    expect(window.location.href).toBe(before)
+   })
+ 
+-  it('goes nowhere on any other answer, whatever its body says', async () => {
++  it('is shown once, however many requests are refused', async () => {
++    answer = () => json(401, { code: 'login_required' })
++    await fetchHandler('/a')
++    await fetchHandler('/b')
++    expect(document.querySelectorAll(`#${SIGNED_OUT_ID}`)).toHaveLength(1)
++  })
++
++  it('is not shown on any other answer, whatever its body says', async () => {
+     for (const r of [
+       () => json(401, { code: 'bad_assertion' }),
+       () => json(403, { code: 'login_required' }),
+       () => json(200, { code: 'login_required' }),
+-      // a statement's error text is the database's: it cannot send the browser anywhere
++      // a statement's error text is the database's: it cannot sign the page out
+       () => json(400, { message: 'login_required', formattedError: '{"code":"login_required"}' }),
+       () => json(401, { message: 'x', formattedError: 'x', error: { code: 'login_required' } }),
+     ]) {
+@@ -49,6 +66,31 @@ describe('the client fetch and the gateway login_required', () => {
+       await fetchGet('/api/get-utc-time')
+       await fetchPost('/api/parse-query', {})
+     }
+-    expect(assign).not.toHaveBeenCalled()
++    expect(shown()).toBeNull()
++  })
++})
++
++describe('a part of the page that failed to load', () => {
++  afterEach(() => {
++    document.getElementById(SIGNED_OUT_ID)?.remove()
++    vi.unstubAllGlobals()
++  })
++
++  it('shows the signed-out state instead of reloading when the session has ended', async () => {
++    const { reloadUnlessSignedOut } = await import('@/lib/project-host')
++    const reload = vi.fn()
++    vi.stubGlobal('fetch', vi.fn(async () => json(401, { code: 'login_required' })))
++    await reloadUnlessSignedOut(reload)
++    expect(document.getElementById(SIGNED_OUT_ID)).not.toBeNull()
++    expect(reload).not.toHaveBeenCalled()
++  })
++
++  it('reloads while the session holds (control)', async () => {
++    const { reloadUnlessSignedOut } = await import('@/lib/project-host')
++    const reload = vi.fn()
++    vi.stubGlobal('fetch', vi.fn(async () => json(200, {})))
++    await reloadUnlessSignedOut(reload)
++    expect(document.getElementById(SIGNED_OUT_ID)).toBeNull()
++    expect(reload).toHaveBeenCalledOnce()
+   })
+ })
+diff --git a/apps/studio/lib/project-host.test.ts b/apps/studio/lib/project-host.test.ts
+index 3499cd0b..b62f5084 100644
+--- a/apps/studio/lib/project-host.test.ts
++++ b/apps/studio/lib/project-host.test.ts
+@@ -8,7 +8,6 @@ import {
+   isLoginRequired,
+   loginPath,
+   projectHome,
+-  signInAgainOn,
+   signInHome,
+ } from './project-host'
+ 
+@@ -57,17 +56,7 @@ describe('login_required', () => {
+     expect(await isLoginRequired(new Response('not json', { status: 401 }))).toBe(false)
+   })
+ 
+-  it('sends the browser to the sign-in of its own origin, returning to the page', async () => {
+-    const assign = vi.fn()
+-    vi.stubGlobal('window', {
+-      location: { host: `${REF}.studio.test`, pathname: `/project/${REF}/sql/new`, search: '?a=1', assign },
+-    })
+-    await signInAgainOn(json(401, { code: 'bad_assertion' }))
+-    expect(assign).not.toHaveBeenCalled()
+-    const r = json(401, { code: 'login_required' })
+-    await signInAgainOn(r)
+-    expect(assign).toHaveBeenCalledWith(loginPath(`/project/${REF}/sql/new?a=1`))
++  it('names the sign-in of its own origin, returning to the page', () => {
+     expect(loginPath('/p?a=1')).toBe('/-/auth/login?return=%2Fp%3Fa%3D1')
+-    expect(await r.json()).toEqual({ code: 'login_required' })
+   })
+ })
+diff --git a/apps/studio/lib/project-host.ts b/apps/studio/lib/project-host.ts
+index 25f1a19a..df47a204 100644
+--- a/apps/studio/lib/project-host.ts
++++ b/apps/studio/lib/project-host.ts
+@@ -45,8 +45,66 @@ export function loginPath(pathAndQuery: string): string {
+   return `/-/auth/login?return=${encodeURIComponent(pathAndQuery)}`
+ }
+ 
+-/** Sends the browser to sign in again when `response` is `401 login_required`. */
+-export async function signInAgainOn(response: Response): Promise<void> {
+-  if (typeof window === 'undefined' || !(await isLoginRequired(response))) return
+-  window.location.assign(loginPath(window.location.pathname + window.location.search))
++/** The id of the signed-out state the page shows over itself. */
++export const SIGNED_OUT_ID = 'supapace-signed-out'
++
++/**
++ * Shows the blocking signed-out state when `response` is `401 login_required`. A background
++ * request never starts a sign-in by itself: after a log-out, an open tab must not sign the
++ * member back in through the issuer's own session. Only the member's click on "Sign in again"
++ * (the gateway's sign-in on this origin, returning to the page), or a navigation of their own,
++ * does.
++ */
++export async function showSignedOutOn(response: Response): Promise<void> {
++  if (typeof document === 'undefined' || !(await isLoginRequired(response))) return
++  showSignedOut(document)
++}
++
++/** Puts the signed-out state over the page, once. */
++export function showSignedOut(doc: Document): void {
++  if (doc.getElementById(SIGNED_OUT_ID)) return
++  const { pathname, search } = doc.defaultView?.location ?? { pathname: '/', search: '' }
++  const box = doc.createElement('div')
++  box.id = SIGNED_OUT_ID
++  box.setAttribute('role', 'alertdialog')
++  box.setAttribute('aria-modal', 'true')
++  box.setAttribute('aria-labelledby', `${SIGNED_OUT_ID}-title`)
++  box.style.cssText =
++    'position:fixed;inset:0;z-index:2147483647;display:flex;flex-direction:column;' +
++    'align-items:center;justify-content:center;gap:12px;background:hsl(var(--background-default));' +
++    'color:hsl(var(--foreground-default));font-size:14px'
++  const title = doc.createElement('h2')
++  title.id = `${SIGNED_OUT_ID}-title`
++  title.textContent = 'You are signed out'
++  title.style.cssText = 'font-size:18px;margin:0'
++  const text = doc.createElement('p')
++  text.textContent = 'Your session has ended. Sign in again to continue.'
++  const link = doc.createElement('a')
++  link.href = loginPath(pathname + search)
++  link.textContent = 'Sign in again'
++  link.style.cssText = 'text-decoration:underline'
++  box.append(title, text, link)
++  doc.body.append(box)
++  link.focus()
++}
++
++/**
++ * Reloads the page for a part of it that failed to load, unless the failure is the end of the
++ * session: the gateway refuses every request then, a script among them, and a reload would be
++ * a navigation that signs in again by itself. A request of the page's own tells the two apart.
++ */
++export async function reloadUnlessSignedOut(
++  reload: () => void = () => window.location.reload()
++): Promise<void> {
++  let response: Response | undefined
++  try {
++    response = await fetch('/api/platform/profile', { credentials: 'include' })
++  } catch {
++    response = undefined
++  }
++  if (response && (await isLoginRequired(response))) {
++    showSignedOut(document)
++    return
++  }
++  reload()
+ }
+diff --git a/apps/studio/routes/__root.tsx b/apps/studio/routes/__root.tsx
+index 208f7458..0118ad7f 100644
+--- a/apps/studio/routes/__root.tsx
++++ b/apps/studio/routes/__root.tsx
+@@ -95,6 +95,7 @@ import { NuqsAdapter } from '@/lib/nuqs-tanstack-adapter'
+ import { isPrerenderedRoute } from '@/lib/prerendered-routes'
+ import { ProfileProvider } from '@/lib/profile'
+ import { Telemetry } from '@/lib/telemetry'
++import { reloadUnlessSignedOut } from '@/lib/project-host'
+ import { ToastErrorTracker } from '@/lib/toast-errors'
+ import { Toaster } from '@/lib/toaster'
+ import { matchRedirect } from '@/redirects.shared'
+@@ -271,7 +272,8 @@ const errorBoundaryHandler = (error: Error, _info: ErrorInfo) => {
+   // A chunk failure a reload recovers from isn't worth reporting; one that
+   // recurs inside the reload guard window is reported below
+   if (getChunkLoadReloadDecision(error)) {
+-    window.location.reload()
++    // supapace: not when the session has ended (the gateway refused the chunk): no sign-in by itself
++    void reloadUnlessSignedOut()
+     return
+   }
+ 

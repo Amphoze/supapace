@@ -17,6 +17,8 @@ import.meta.env.TSS_INLINE_CSS_ENABLED	"false"
 import.meta.env.TSS_ROUTER_BASEPATH	""
 import.meta.env.TSS_SERVER_FN_BASE	"/_serverFn/"
 process.env.MAINTENANCE_MODE	""
+process.env.NEXT_PUBLIC_DISABLED_FEATURES	"project_auth:all,project_storage:all,project_edge_function:all,realtime:all"
+process.env.NEXT_PUBLIC_IS_PLATFORM	"false"
 process.env.NEXT_PUBLIC_SENTRY_DSN	undefined
 process.env.NEXT_PUBLIC_SENTRY_ENVIRONMENT	undefined
 process.env.NEXT_PUBLIC_SENTRY_SAMPLE_RATE_OTHER	undefined

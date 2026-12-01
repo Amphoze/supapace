@@ -1,0 +1,93 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Amphoze <184834775+Amphoze@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 00:00:00 +0000
+Subject: [PATCH 40/50] hiding: a status that is not one is a server error
+
+A route handler that sets a status which is not a whole number from 200 to 599 (an error's
+missing code passed on) answers 500; the response used to be sent as 200.
+---
+ apps/studio/compat/next/api.test.ts | 38 +++++++++++++++++++++++++++++
+ apps/studio/compat/next/api.ts      | 10 ++++++--
+ 2 files changed, 46 insertions(+), 2 deletions(-)
+
+diff --git a/apps/studio/compat/next/api.test.ts b/apps/studio/compat/next/api.test.ts
+index 28f64efd..97afba07 100644
+--- a/apps/studio/compat/next/api.test.ts
++++ b/apps/studio/compat/next/api.test.ts
+@@ -211,3 +211,41 @@ describe('toWebHandler request parsing', () => {
+     expect(onAborted).toHaveBeenCalledOnce()
+   })
+ })
++
++describe('toWebHandler status', () => {
++  const run = (set: (res: NextApiResponse) => void) =>
++    toWebHandler((_req: NextApiRequest, res: NextApiResponse) => {
++      set(res)
++      res.json({ error: { message: 'x' } })
++    })({ request: createRequest('{}') })
++
++  it.each<[string, unknown]>([
++    ['undefined', undefined],
++    ['NaN', Number.NaN],
++    ['a fraction', 404.5],
++    ['below 200', 101],
++    ['above 599', 600],
++    ['a string', '404'],
++  ])('answers 500 for a status that is %s', async (_name, code) => {
++    expect((await run((res) => res.status(code as number))).status).toBe(500)
++    expect(
++      (
++        await run((res) => {
++          res.statusCode = code as number
++        })
++      ).status
++    ).toBe(500)
++  })
++
++  it('keeps a valid status (control)', async () => {
++    expect((await run((res) => res.status(404))).status).toBe(404)
++    expect((await run((res) => res.status(200))).status).toBe(200)
++  })
++  it('answers 500 for a status that is not one on a streamed response too', async () => {
++    const response = await toWebHandler((_req: NextApiRequest, res: NextApiResponse) => {
++      res.writeHead(undefined as unknown as number, { 'content-type': 'text/event-stream' })
++      res.end('x')
++    })({ request: createRequest('{}') })
++    expect(response.status).toBe(500)
++  })
++})
+diff --git a/apps/studio/compat/next/api.ts b/apps/studio/compat/next/api.ts
+index 5126da3f..710b6573 100644
+--- a/apps/studio/compat/next/api.ts
++++ b/apps/studio/compat/next/api.ts
+@@ -22,6 +22,12 @@ interface RouteCtx {
+ 
+ class InvalidJsonError extends Error {}
+ 
++// A status a handler sets that is not a whole number from 200 to 599 (an error's missing code,
++// passed on) is a server error: a Response given an undefined status answers 200.
++function httpStatus(code: unknown): number {
++  return typeof code === 'number' && Number.isInteger(code) && code >= 200 && code <= 599 ? code : 500
++}
++
+ export function toWebHandler(handler: NextHandler) {
+   return async ({ request, params = {} }: RouteCtx): Promise<Response> => {
+     let req: NextApiRequest
+@@ -374,7 +380,7 @@ function buildResponse() {
+       // The handler entered streaming mode (writeHead/flushHeaders) and
+       // may still be pushing chunks asynchronously after this return —
+       // the stream stays open until res.end() runs.
+-      return new Response(stream, { status: res.statusCode, headers: responseHeaders })
++      return new Response(stream, { status: httpStatus(res.statusCode), headers: responseHeaders })
+     }
+     const totalLen = chunks.reduce((n, c) => n + c.length, 0)
+     const payload = new Uint8Array(totalLen)
+@@ -384,7 +390,7 @@ function buildResponse() {
+       offset += c.length
+     }
+     return new Response(payload.length === 0 ? null : payload, {
+-      status: res.statusCode,
++      status: httpStatus(res.statusCode),
+       headers: responseHeaders,
+     })
+   }

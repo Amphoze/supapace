@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Amphoze <184834775+Amphoze@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 00:00:00 +0000
+Subject: [PATCH 36/50] hiding: the build's platform switch and its
+ runtime-only features off
+
+A define, in every environment, freezes NEXT_PUBLIC_IS_PLATFORM to false and
+NEXT_PUBLIC_DISABLED_FEATURES to the four runtime-only features this dashboard does not serve
+(authentication, storage, edge functions, realtime), whatever the build host's environment.
+---
+ apps/studio/vite.config.ts | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/apps/studio/vite.config.ts b/apps/studio/vite.config.ts
+index 0bcd6acf..5ada773e 100644
+--- a/apps/studio/vite.config.ts
++++ b/apps/studio/vite.config.ts
+@@ -567,6 +567,13 @@ export default defineConfig(({ command, mode }) => {
+     publicEnvDefines[`process.env.${key}`] ??= 'undefined'
+   }
+ 
++  // The dashboard's build, whatever the build host's environment: never the hosted platform, and
++  // the runtime-only features it does not serve switched off (a define reaches every environment).
++  publicEnvDefines['process.env.NEXT_PUBLIC_IS_PLATFORM'] = JSON.stringify('false')
++  publicEnvDefines['process.env.NEXT_PUBLIC_DISABLED_FEATURES'] = JSON.stringify(
++    'project_auth:all,project_storage:all,project_edge_function:all,realtime:all'
++  )
++
+   // Vite's public base keeps asset requests under www's `/dashboard` proxy.
+   // Nitro's baseURL stays `/`: its immutable manifest must use the reserved
+   // root path. vercel-spa-routes rewrites the browser's prefixed asset URLs

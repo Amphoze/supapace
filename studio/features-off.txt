@@ -1,0 +1,16 @@
+# Run-time features of the dashboard image switched off: one upstream feature key per line,
+# written into the image's label supapace.studio.env as ENABLED_FEATURES_<KEY>=false (the key
+# upper-cased, other characters _). Upstream ignores a key it does not know, so each line must
+# be a key of its feature list. env.tsv has a set row for each.
+billing:all
+database:replication
+database:restore_to_new_project
+infrastructure:read_replicas
+logs:all
+project_connection:show_warehouse
+project_settings:custom_domains
+project_settings:database_upgrades
+project_settings:legacy_jwt_keys
+project_settings:log_drains
+project_settings:restart_project
+reports:all

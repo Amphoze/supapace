@@ -296,6 +296,9 @@ cmd_image() {
   if [ -f "$HERE/features-off.txt" ]; then
     while IFS= read -r features; do
       case $features in '' | '#'*) continue ;; esac
+      # upstream ignores a key it does not know, so a misspelt line would switch nothing off
+      grep -qF "  \"$features\": " "$W/src/packages/common/enabled-features/enabled-features.json" ||
+        die "features-off.txt: \"$features\" is not a key of upstream's feature list"
       features=$(echo "$features" | tr 'a-z' 'A-Z' | tr -c 'A-Z0-9\n' '_')
       studio_env+=",\"ENABLED_FEATURES_$features\":\"false\""
     done <"$HERE/features-off.txt"
@@ -541,7 +544,17 @@ cmd_test() {
   prepare_tree
   local tests
   # each path single-quoted for the build container's shell: a directory may be named $ref
-  tests=$(awk -F'\t' '$1 != "D" && $2 ~ /^apps\/studio\/.*\.test\.tsx?$/ { sub(/^apps\/studio\//, "", $2); print "\047" $2 "\047" }' "$G/name-status.txt" | tr '\n' ' ')
+  # the test files the series adds or changes, and upstream's test files of every source file a
+  # patch modifies (beside it, X.test.ts[x] or X.<anything>.test.ts[x], or under __tests__/X*):
+  # a patch that changes what such a test asserts must change the test too
+  tests=$( {
+    awk -F'\t' '$1 != "D" && $2 ~ /^apps\/studio\/.*\.test\.tsx?$/ { print $2 }' "$G/name-status.txt"
+    awk -F'\t' '$1 == "M" && $2 ~ /^apps\/studio\/.*\.tsx?$/ && $2 !~ /\.test\.tsx?$/ { print $2 }' "$G/name-status.txt" |
+      while IFS= read -r f; do
+        d=${f%/*} b=${f##*/} b=${b%.*}
+        (cd "$W/src" && ls -d -- "$d/$b".test.ts "$d/$b".test.tsx "$d/$b".*.test.ts "$d/$b".*.test.tsx "$d/__tests__/$b"*.test.ts "$d/__tests__/$b"*.test.tsx 2>/dev/null) || true
+      done
+  } | sort -u | sed 's/^apps\/studio\///; s/.*/\x27&\x27/' | tr '\n' ' ')
   if [ -z "$tests" ]; then
     say "test: the series adds no unit tests"
     return

@@ -1,0 +1,208 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Amphoze <184834775+Amphoze@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 00:00:00 +0000
+Subject: [PATCH] shell: the member's role, and what a read-only member is
+ offered
+
+The profile names the member's role on the project, from the request's assertion; the page
+reads it to leave out what the role may not do, and the gateway and the database still refuse
+it. A read-only member's SQL editor says "Read-only: queries are not saved" instead of
+"Autosave enabled", and a refused save says so once; the table editor offers no Insert, no
+New table and no row edit, shows "Read-only access" in place of the role picker, and the SQL
+editor skips the advice to enable row-level security on a table it cannot create.
+---
+ .../RoleImpersonationPopover.tsx              |  6 +++++
+ .../SQLEditor/UtilityPanel/AutosaveStatus.tsx |  6 +++++
+ .../SQLEditor/useSqlEditorExecution.ts        |  5 ++++
+ .../TableGridEditor/TableGridEditor.tsx       |  5 +++-
+ .../TableEditorLayout/TableEditorMenu.tsx     |  5 +++-
+ apps/studio/lib/member-role.test.ts           | 18 +++++++++++++
+ apps/studio/lib/member-role.ts                | 27 +++++++++++++++++++
+ .../routes/api/platform/profile/index.ts      |  5 +++-
+ .../sql-editor-save-coordinator.tsx           | 14 +++++++++-
+ 9 files changed, 87 insertions(+), 4 deletions(-)
+ create mode 100644 apps/studio/lib/member-role.test.ts
+ create mode 100644 apps/studio/lib/member-role.ts
+
+diff --git a/apps/studio/components/interfaces/RoleImpersonationSelector/RoleImpersonationPopover.tsx b/apps/studio/components/interfaces/RoleImpersonationSelector/RoleImpersonationPopover.tsx
+index 96ae2be9..ed2f8e52 100644
+--- a/apps/studio/components/interfaces/RoleImpersonationSelector/RoleImpersonationPopover.tsx
++++ b/apps/studio/components/interfaces/RoleImpersonationSelector/RoleImpersonationPopover.tsx
+@@ -8,2 +8,3 @@ import type { User } from '@/data/auth/users-infinite-query'
+ import { useRoleImpersonationStateSnapshot } from '@/state/role-impersonation-state'
++import { useIsReadOnlyMember } from '@/lib/member-role'
+ 
+@@ -29,2 +30,7 @@ export const RoleImpersonationPopover = ({
+   const currentRole = state.role?.role ?? serviceRoleLabel ?? 'postgres'
++  // supapace: a read_only member runs as the project's read-only login, whatever is chosen here
++  const isReadOnlyMember = useIsReadOnlyMember()
++  if (isReadOnlyMember) {
++    return <span className="text-xs text-foreground-light px-2">Read-only access</span>
++  }
+ 
+diff --git a/apps/studio/components/interfaces/SQLEditor/UtilityPanel/AutosaveStatus.tsx b/apps/studio/components/interfaces/SQLEditor/UtilityPanel/AutosaveStatus.tsx
+index 5d754489..d970d9dc 100644
+--- a/apps/studio/components/interfaces/SQLEditor/UtilityPanel/AutosaveStatus.tsx
++++ b/apps/studio/components/interfaces/SQLEditor/UtilityPanel/AutosaveStatus.tsx
+@@ -9,2 +9,3 @@ import {
+ import { IS_PLATFORM } from '@/lib/constants'
++import { useIsReadOnlyMember } from '@/lib/member-role'
+ import { useTrack } from '@/lib/telemetry/track'
+@@ -22,2 +23,7 @@ export const AutosaveStatus = ({ id }: AutosaveStatusProps) => {
+   const canEnableManualSave = IS_PLATFORM
++  // supapace: a read_only member's snippets are refused by the store; nothing is saved
++  const isReadOnlyMember = useIsReadOnlyMember()
++  if (isReadOnlyMember) {
++    return <span className="text-xs text-foreground-lighter">Read-only: queries are not saved</span>
++  }
+ 
+diff --git a/apps/studio/components/interfaces/SQLEditor/useSqlEditorExecution.ts b/apps/studio/components/interfaces/SQLEditor/useSqlEditorExecution.ts
+index 0d62cd33..c568596b 100644
+--- a/apps/studio/components/interfaces/SQLEditor/useSqlEditorExecution.ts
++++ b/apps/studio/components/interfaces/SQLEditor/useSqlEditorExecution.ts
+@@ -23,2 +23,3 @@ import { useSelectedProjectQuery } from '@/hooks/misc/useSelectedProject'
+ import { useGrant } from '@/lib/grants'
++import { useIsReadOnlyMember } from '@/lib/member-role'
+ import { useTrack } from '@/lib/telemetry/track'
+@@ -63,2 +64,3 @@ export function useSqlEditorExecution({
+   )
++  const isReadOnlyMember = useIsReadOnlyMember()
+   const { data: eventTriggers } = useQuery(
+@@ -109,2 +111,4 @@ export function useSqlEditorExecution({
+       const issues = analyzeQueryIssues(sql, eventTriggers)
++      // supapace: a read_only member cannot create a table: no RLS advice whose answers both fail
++      if (isReadOnlyMember) issues.createTablesMissingRLS = []
+ 
+@@ -170,2 +174,3 @@ export function useSqlEditorExecution({
+       eventTriggers,
++      isReadOnlyMember,
+       limit,
+diff --git a/apps/studio/components/interfaces/TableGridEditor/TableGridEditor.tsx b/apps/studio/components/interfaces/TableGridEditor/TableGridEditor.tsx
+index 0b1025e1..bb4498d0 100644
+--- a/apps/studio/components/interfaces/TableGridEditor/TableGridEditor.tsx
++++ b/apps/studio/components/interfaces/TableGridEditor/TableGridEditor.tsx
+@@ -26,2 +26,3 @@ import { useQuerySchemaState } from '@/hooks/misc/useSchemaQueryState'
+ import { useIsProtectedSchema } from '@/hooks/useProtectedSchemas'
++import { useIsReadOnlyMember } from '@/lib/member-role'
+ import { TableEditorTableStateContextProvider } from '@/state/table-editor-table'
+@@ -54,3 +55,5 @@ export const TableGridEditor = ({
+   const { can: canEditColumns } = useAsyncCheckPermissionsV2(FGA_PERMISSIONS.PROJECT.DATABASE_WRITE)
+-  const isReadOnly = !canEditTables && !canEditColumns
++  // supapace: nothing is editable for a read_only member: no Insert, no row edit
++  const isReadOnlyMember = useIsReadOnlyMember()
++  const isReadOnly = (!canEditTables && !canEditColumns) || isReadOnlyMember
+   const tabId = !!id ? tabs.openTabs.find((x) => x.endsWith(id)) : undefined
+diff --git a/apps/studio/components/layouts/TableEditorLayout/TableEditorMenu.tsx b/apps/studio/components/layouts/TableEditorLayout/TableEditorMenu.tsx
+index db5d3648..0ee14b4c 100644
+--- a/apps/studio/components/layouts/TableEditorLayout/TableEditorMenu.tsx
++++ b/apps/studio/components/layouts/TableEditorLayout/TableEditorMenu.tsx
+@@ -45,2 +45,3 @@ import { useSelectedProjectQuery } from '@/hooks/misc/useSelectedProject'
+ import { useIsProtectedSchema } from '@/hooks/useProtectedSchemas'
++import { useIsReadOnlyMember } from '@/lib/member-role'
+ import { SHORTCUT_IDS } from '@/state/shortcuts/registry'
+@@ -107,2 +108,3 @@ export const TableEditorMenu = () => {
+ 
++  const isReadOnlyMember = useIsReadOnlyMember()
+   const { can: canCreateTables } = useAsyncCheckPermissionsV2(
+@@ -256,3 +258,4 @@ export const TableEditorMenu = () => {
+           <div className="grid gap-3 mx-4">
+-            {!isSchemaLocked ? (
++            {/* supapace: no New table for a read_only member */}
++            {isReadOnlyMember ? null : !isSchemaLocked ? (
+               <ButtonTooltip
+diff --git a/apps/studio/lib/member-role.test.ts b/apps/studio/lib/member-role.test.ts
+new file mode 100644
+index 00000000..95478895
+--- /dev/null
++++ b/apps/studio/lib/member-role.test.ts
+@@ -0,0 +1,18 @@
++// SPDX-License-Identifier: Apache-2.0
++import { describe, expect, it } from 'vitest'
++
++import { memberRole } from './member-role'
++
++describe('memberRole', () => {
++  it('reads the three roles of a profile answer', () => {
++    expect(memberRole({ role: 'owner' })).toBe('owner')
++    expect(memberRole({ role: 'developer' })).toBe('developer')
++    expect(memberRole({ role: 'read_only' })).toBe('read_only')
++  })
++
++  it('names none for anything else', () => {
++    for (const p of [undefined, null, {}, { role: 'admin' }, { role: 'OWNER' }, { role: 1 }]) {
++      expect(memberRole(p)).toBeUndefined()
++    }
++  })
++})
+diff --git a/apps/studio/lib/member-role.ts b/apps/studio/lib/member-role.ts
+new file mode 100644
+index 00000000..3079662b
+--- /dev/null
++++ b/apps/studio/lib/member-role.ts
+@@ -0,0 +1,27 @@
++// SPDX-License-Identifier: Apache-2.0
++// The member's role on the page's project, as the profile answer names it (from the request's
++// assertion). The page uses it only to leave out what the role may not do: the gateway and the
++// database refuse it whatever the page shows.
++import { useProfile } from './profile'
++
++export type MemberRole = 'owner' | 'developer' | 'read_only'
++
++/** The role a profile answer names; undefined while it is loading or names none. */
++export function memberRole(profile: unknown): MemberRole | undefined {
++  const role = (profile as { role?: unknown } | undefined)?.role
++  return role === 'owner' || role === 'developer' || role === 'read_only' ? role : undefined
++}
++
++export function useMemberRole(): MemberRole | undefined {
++  return memberRole(useProfile().profile)
++}
++
++/** A read_only member: no write of any kind is offered. */
++export function useIsReadOnlyMember(): boolean {
++  return useMemberRole() === 'read_only'
++}
++
++/** Only an owner may reveal a project's secret key. */
++export function useCanRevealKeys(): boolean {
++  return useMemberRole() === 'owner'
++}
+diff --git a/apps/studio/routes/api/platform/profile/index.ts b/apps/studio/routes/api/platform/profile/index.ts
+index b44ae2d8..3e891d88 100644
+--- a/apps/studio/routes/api/platform/profile/index.ts
++++ b/apps/studio/routes/api/platform/profile/index.ts
+@@ -28,3 +28,3 @@ const handleGetAll = async (_req: NextApiRequest, res: NextApiResponse) => {
+   // as the snippet store answers its author (owner_id 1: the member's own).
+-  const { principal } = getProjectContext()
++  const { principal, role } = getProjectContext()
+   const response = {
+@@ -33,2 +33,5 @@ const handleGetAll = async (_req: NextApiRequest, res: NextApiResponse) => {
+     username: principal.name || principal.sub,
++    // supapace: the member's role on this project (owner, developer, read_only), from the request's
++    // assertion: the page hides what the role may not do; the gateway and the database refuse it
++    role,
+     first_name: '',
+diff --git a/apps/studio/state/sql-editor/sql-editor-save-coordinator.tsx b/apps/studio/state/sql-editor/sql-editor-save-coordinator.tsx
+index 279142c1..067b9b65 100644
+--- a/apps/studio/state/sql-editor/sql-editor-save-coordinator.tsx
++++ b/apps/studio/state/sql-editor/sql-editor-save-coordinator.tsx
+@@ -43,2 +43,4 @@ const SqlEditorSaveCoordinatorContext = createContext<SaveCoordinator | null>(nu
+  */
++const READ_ONLY_SAVE = 'Read-only: queries are not saved'
++
+ export function SqlEditorSaveCoordinatorProvider({ children }: PropsWithChildren) {
+@@ -65,3 +67,13 @@ export function SqlEditorSaveCoordinatorProvider({ children }: PropsWithChildren
+       state: sqlEditorState,
+-      upsertContent,
++      // supapace: the store refuses every save of a read_only member (403): say so, once
++      upsertContent: async (vars) => {
++        try {
++          return await upsertContent(vars)
++        } catch (error) {
++          if ((error as { code?: unknown })?.code === 403) {
++            toast.error(READ_ONLY_SAVE, { id: READ_ONLY_SAVE })
++          }
++          throw error
++        }
++      },
+       createSQLSnippetFolder,

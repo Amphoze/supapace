@@ -1,0 +1,154 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Amphoze <184834775+Amphoze@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 00:00:00 +0000
+Subject: [PATCH 33/50] shell: the page's project and the sign-in host, from
+ the page's host
+
+One project per origin: the project's ref is the first label of the page's host, and the
+sign-in host is that host with its first label replaced by sign-in. Nothing is read from the
+address's path or query. The gateway's 401 login_required sends the browser to the gateway's
+sign-in on its own origin, returning to the page.
+---
+ apps/studio/lib/project-host.test.ts | 73 ++++++++++++++++++++++++++++
+ apps/studio/lib/project-host.ts      | 52 ++++++++++++++++++++
+ 2 files changed, 125 insertions(+)
+ create mode 100644 apps/studio/lib/project-host.test.ts
+ create mode 100644 apps/studio/lib/project-host.ts
+
+diff --git a/apps/studio/lib/project-host.test.ts b/apps/studio/lib/project-host.test.ts
+new file mode 100644
+index 00000000..3499cd0b
+--- /dev/null
++++ b/apps/studio/lib/project-host.test.ts
+@@ -0,0 +1,73 @@
++// SPDX-License-Identifier: Apache-2.0
++// The page's project and the sign-in host, from the page's host alone; the gateway's
++// login_required answer and nothing else sends the browser to sign in again.
++import { afterEach, describe, expect, it, vi } from 'vitest'
++
++import {
++  hostRef,
++  isLoginRequired,
++  loginPath,
++  projectHome,
++  signInAgainOn,
++  signInHome,
++} from './project-host'
++
++const REF = 'abcdefghijklmnopqrst'
++
++describe('the page host', () => {
++  it('names the project and the sign-in host for a studio domain of two labels', () => {
++    expect(hostRef(`${REF}.studio.test`)).toBe(REF)
++    expect(projectHome(`${REF}.studio.test`)).toBe(`/project/${REF}`)
++    expect(signInHome(`${REF}.studio.test`)).toBe('https://sign-in.studio.test/')
++  })
++
++  it('names the project and the sign-in host for a studio domain of three labels', () => {
++    expect(projectHome(`${REF}.dash.studio.test`)).toBe(`/project/${REF}`)
++    expect(signInHome(`${REF}.dash.studio.test`)).toBe('https://sign-in.dash.studio.test/')
++  })
++
++  it('reads the host only, never the address path or query', () => {
++    vi.stubGlobal('window', {
++      location: {
++        host: `${REF}.studio.test`,
++        pathname: '/project/other/x.evil.test',
++        search: '?host=sign-in.evil.test',
++      },
++    })
++    expect(projectHome()).toBe(`/project/${REF}`)
++    expect(signInHome()).toBe('https://sign-in.studio.test/')
++    vi.unstubAllGlobals()
++  })
++
++  it('has no project without a host', () => {
++    expect(projectHome('')).toBe('/project/_')
++    expect(signInHome('localhost')).toBe('/')
++  })
++})
++
++describe('login_required', () => {
++  afterEach(() => vi.unstubAllGlobals())
++  const json = (status: number, body: unknown) =>
++    new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } })
++
++  it('is the 401 whose code is login_required', async () => {
++    expect(await isLoginRequired(json(401, { code: 'login_required', message: 'x' }))).toBe(true)
++    expect(await isLoginRequired(json(401, { code: 'bad_assertion', message: 'x' }))).toBe(false)
++    expect(await isLoginRequired(json(403, { code: 'login_required' }))).toBe(false)
++    expect(await isLoginRequired(new Response('not json', { status: 401 }))).toBe(false)
++  })
++
++  it('sends the browser to the sign-in of its own origin, returning to the page', async () => {
++    const assign = vi.fn()
++    vi.stubGlobal('window', {
++      location: { host: `${REF}.studio.test`, pathname: `/project/${REF}/sql/new`, search: '?a=1', assign },
++    })
++    await signInAgainOn(json(401, { code: 'bad_assertion' }))
++    expect(assign).not.toHaveBeenCalled()
++    const r = json(401, { code: 'login_required' })
++    await signInAgainOn(r)
++    expect(assign).toHaveBeenCalledWith(loginPath(`/project/${REF}/sql/new?a=1`))
++    expect(loginPath('/p?a=1')).toBe('/-/auth/login?return=%2Fp%3Fa%3D1')
++    expect(await r.json()).toEqual({ code: 'login_required' })
++  })
++})
+diff --git a/apps/studio/lib/project-host.ts b/apps/studio/lib/project-host.ts
+new file mode 100644
+index 00000000..25f1a19a
+--- /dev/null
++++ b/apps/studio/lib/project-host.ts
+@@ -0,0 +1,52 @@
++// SPDX-License-Identifier: Apache-2.0
++// One project per origin: a page of the dashboard is served on `<ref>.<studio domain>`, and the
++// sign-in host is `sign-in.<studio domain>`. The client knows no studio domain; it reads both
++// from the page's own host. Nothing here is read from the address's path or query.
++
++/** The page's host, or '' outside a browser. */
++function pageHost(): string {
++  return typeof window === 'undefined' ? '' : window.location.host
++}
++
++/** The ref of the page's project: the first label of its host. */
++export function hostRef(host: string = pageHost()): string {
++  const dot = host.indexOf('.')
++  return dot > 0 ? host.slice(0, dot) : ''
++}
++
++/** The project's home page, where every entry point of the dashboard leads. */
++export function projectHome(host: string = pageHost()): string {
++  const ref = hostRef(host)
++  return ref ? `/project/${ref}` : '/project/_'
++}
++
++/** The sign-in host's page: the page's host with its first label replaced by `sign-in`. */
++export function signInHome(host: string = pageHost()): string {
++  const dot = host.indexOf('.')
++  return dot > 0 ? `https://sign-in${host.slice(dot)}/` : '/'
++}
++
++/** The gateway's log-out, on the page's own origin: reached by a navigation from the page. */
++export const LOGOUT_PATH = '/-/auth/logout'
++
++/** Whether an answer is the gateway's `401 login_required`: the session is gone or expired. */
++export async function isLoginRequired(response: Response): Promise<boolean> {
++  if (response.status !== 401) return false
++  try {
++    const body = await response.clone().json()
++    return body?.code === 'login_required'
++  } catch {
++    return false
++  }
++}
++
++/** The gateway's sign-in on the page's own origin, returning to `pathAndQuery`. */
++export function loginPath(pathAndQuery: string): string {
++  return `/-/auth/login?return=${encodeURIComponent(pathAndQuery)}`
++}
++
++/** Sends the browser to sign in again when `response` is `401 login_required`. */
++export async function signInAgainOn(response: Response): Promise<void> {
++  if (typeof window === 'undefined' || !(await isLoginRequired(response))) return
++  window.location.assign(loginPath(window.location.pathname + window.location.search))
++}

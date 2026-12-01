@@ -1,0 +1,140 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Amphoze <184834775+Amphoze@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 00:00:00 +0000
+Subject: [PATCH 41/50] query: postgres-meta's own limit answers passed on with
+ their status
+
+An answer of postgres-meta that is not a database error carries no formatted error; it was
+parsed as a database error and answered 500 with the parse's error list. Its status is now
+passed on: with its message, at most 300 characters of it, when it carries no code (a statement
+past its time, a refused request) or the result bound's; with a fixed text when it carries any
+other code, so that a connection the database client could not make never shows its address.
+A database error is parsed strictly, as before.
+---
+ .../api/self-hosted/pg-meta-further.test.ts   | 66 +++++++++++++++++++
+ apps/studio/lib/api/self-hosted/query.ts      | 31 +++++++++
+ 2 files changed, 97 insertions(+)
+
+diff --git a/apps/studio/lib/api/self-hosted/pg-meta-further.test.ts b/apps/studio/lib/api/self-hosted/pg-meta-further.test.ts
+index cace2415..918396b6 100644
+--- a/apps/studio/lib/api/self-hosted/pg-meta-further.test.ts
++++ b/apps/studio/lib/api/self-hosted/pg-meta-further.test.ts
+@@ -348,3 +348,69 @@ describe('an error a statement raises under the code or the text of a refused lo
+     })
+   }
+ })
++
++describe("postgres-meta's own limit answers", () => {
++  // A statement past its time, a result or a row description over its bound: postgres-meta's
++  // answer carries no code and no formatted error. Its status and its message are passed on;
++  // a database error is parsed as before (the control).
++  const answers: [string, number, object, string][] = [
++    ['a statement past its time', 408, { error: 'Query read timeout' }, 'Query read timeout'],
++    ['an oversized result', 400, { message: 'response too large' }, 'response too large'],
++    ['a long message', 504, { message: 'x'.repeat(5000) }, 'x'.repeat(300)],
++    ['a body that is not JSON', 502, 'not json', 'the database service refused the statement'],
++    // the database client's own report of a connection it could not make names the address asked
++    [
++      'a refused connection',
++      400,
++      { error: 'connect ECONNREFUSED 192.0.2.1:5432', code: 'ECONNREFUSED', message: 'connect ECONNREFUSED 192.0.2.1:5432' },
++      'the database service refused the statement',
++    ],
++    [
++      'a name not found',
++      400,
++      { error: 'getaddrinfo EAI_AGAIN db.studio.test', code: 'EAI_AGAIN', message: 'getaddrinfo EAI_AGAIN db.studio.test' },
++      'the database service refused the statement',
++    ],
++    [
++      'a result over its bound',
++      400,
++      { error: 'Query result size (9 bytes) exceeded the configured limit (8 bytes)', code: 'RESULT_SIZE_EXCEEDED', message: 'Query result size (9 bytes) exceeded the configured limit (8 bytes)' },
++      'Query result size (9 bytes) exceeded the configured limit (8 bytes)',
++    ],
++  ]
++  for (const [name, status, body, message] of answers) {
++    it(`${name}: ${status} and its message`, async () => {
++      await start()
++      const { executeQuery } = await import('./query')
++      const { PgMetaDatabaseError } = await import('./types')
++      kit.control.answers.set(ref(1), kit.answer(ref(1), port(1), 'owner'))
++      for (const meta of kit.metas) {
++        meta.onRequest = (a) => {
++          a.res.statusCode = status
++          a.res.end(typeof body === 'string' ? body : JSON.stringify(body))
++        }
++      }
++      const result = await kit.request(kit.context(1), () => executeQuery({ query: 'select 1' }))
++      expect(result.error).toBeInstanceOf(PgMetaDatabaseError)
++      expect((result.error as InstanceType<typeof PgMetaDatabaseError>).statusCode).toBe(status)
++      expect(result.error?.message).toBe(message)
++    })
++  }
++
++  it('a database error is parsed as before (control)', async () => {
++    await start()
++    const { executeQuery } = await import('./query')
++    const { PgMetaDatabaseError } = await import('./types')
++    kit.control.answers.set(ref(1), kit.answer(ref(1), port(1), 'owner'))
++    const error = { message: 'relation "t" does not exist', code: '42P01', formattedError: 'ERROR:  42P01' }
++    for (const meta of kit.metas) {
++      meta.onRequest = (a) => {
++        a.res.statusCode = 400
++        a.res.end(JSON.stringify(error))
++      }
++    }
++    const result = await kit.request(kit.context(1), () => executeQuery({ query: 'select * from t' }))
++    const e = result.error as InstanceType<typeof PgMetaDatabaseError>
++    expect([e.statusCode, e.message, e.code, e.formattedError]).toEqual([400, error.message, '42P01', 'ERROR:  42P01'])
++  })
++})
+diff --git a/apps/studio/lib/api/self-hosted/query.ts b/apps/studio/lib/api/self-hosted/query.ts
+index 065cd19e..d37af36d 100644
+--- a/apps/studio/lib/api/self-hosted/query.ts
++++ b/apps/studio/lib/api/self-hosted/query.ts
+@@ -11,6 +11,28 @@ export type QueryOptions = {
+   headers?: HeadersInit
+ }
+ 
++// supapace: an answer of postgres-meta that is not a database error (its own limits: a statement
++// past its time, a result or a row description over its bound, a request it refuses) has its
++// message, at most 300 characters of it, passed on with its status; a database error is parsed
++// strictly. null for a database error.
++const REFUSED = 'the database service refused the statement'
++export function limitAnswer(text: string): string | null {
++  let body: unknown
++  try {
++    body = JSON.parse(text)
++  } catch {
++    return REFUSED
++  }
++  if (databaseErrorSchema.safeParse(body).success) return null
++  const b = (body ?? {}) as { message?: unknown; error?: unknown; code?: unknown }
++  // an answer with a code that is no database error is the database client's or the system's own
++  // (a connection refused or a name not found: its message names the address asked); only the
++  // result bound's message is passed on
++  if (typeof b.code === 'string' && b.code !== 'RESULT_SIZE_EXCEEDED') return REFUSED
++  const said = typeof b.message === 'string' ? b.message : typeof b.error === 'string' ? b.error : ''
++  return said ? said.slice(0, 300) : REFUSED
++}
++
+ /**
+  * Executes a SQL query against the self-hosted Postgres instance via pg-meta service.
+  *
+@@ -28,6 +50,15 @@ export async function executeQuery<T = unknown>({
+     // itself and passes nothing of a caller's headers on; its refusals are thrown.
+     const { status, text } = await callPgMeta({ kind: 'query', sql: query, parameters, readOnly })
+ 
++    if (status < 200 || status > 299) {
++      const answer = limitAnswer(text)
++      if (answer) {
++        span.setAttribute('db.error', 1)
++        span.setAttribute('db.status_code', status)
++        return { data: undefined, error: new PgMetaDatabaseError(answer, '', status, answer) }
++      }
++    }
++
+     try {
+       const result = JSON.parse(text)
+ 

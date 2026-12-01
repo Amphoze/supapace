@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Amphoze <184834775+Amphoze@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 00:00:00 +0000
+Subject: [PATCH 42/50] hiding: a refused reveal says that only an owner may
+ reveal a key
+
+The keys page, a key's pill and the connection sheet said only that the reveal failed; the
+gateway refuses it to every role but owner, which the message now says. The refusal itself is
+unchanged.
+---
+ apps/studio/components/interfaces/APIKeys/ApiKeyPill.tsx        | 2 +-
+ .../interfaces/ConnectSheet/content/server/common/SecretRow.tsx | 2 +-
+ .../studio/components/ui/ProjectSettings/DisplayApiSettings.tsx | 2 +-
+ 3 files changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/apps/studio/components/interfaces/APIKeys/ApiKeyPill.tsx b/apps/studio/components/interfaces/APIKeys/ApiKeyPill.tsx
+index f2c3175e..53b941e7 100644
+--- a/apps/studio/components/interfaces/APIKeys/ApiKeyPill.tsx
++++ b/apps/studio/components/interfaces/APIKeys/ApiKeyPill.tsx
+@@ -57,7 +57,7 @@ export function ApiKeyPill({
+       try {
+         await reveal()
+       } catch {
+-        toast.error('Failed to reveal secret API key')
++        toast.error('Could not reveal the key. Only an owner of this project may reveal a key.')
+         setShow(false)
+       }
+     }
+diff --git a/apps/studio/components/interfaces/ConnectSheet/content/server/common/SecretRow.tsx b/apps/studio/components/interfaces/ConnectSheet/content/server/common/SecretRow.tsx
+index b30af64c..f258a39b 100644
+--- a/apps/studio/components/interfaces/ConnectSheet/content/server/common/SecretRow.tsx
++++ b/apps/studio/components/interfaces/ConnectSheet/content/server/common/SecretRow.tsx
+@@ -14,7 +14,7 @@ export function SecretEnvRow({ secret }: SecretEnvRowProps) {
+   const isDisabled = !secret.exists || !secret.canReveal
+ 
+   const onToggle = () => {
+-    secret.toggle().catch(() => toast.error('Failed to reveal secret API key'))
++    secret.toggle().catch(() => toast.error('Could not reveal the key. Only an owner of this project may reveal a key.'))
+   }
+ 
+   const onCopy = async () => {
+diff --git a/apps/studio/components/ui/ProjectSettings/DisplayApiSettings.tsx b/apps/studio/components/ui/ProjectSettings/DisplayApiSettings.tsx
+index d2dcb8b7..965fe2e4 100644
+--- a/apps/studio/components/ui/ProjectSettings/DisplayApiSettings.tsx
++++ b/apps/studio/components/ui/ProjectSettings/DisplayApiSettings.tsx
+@@ -63,7 +63,7 @@ export const DisplayApiSettings = ({
+   const { data: serviceKey, reveal } = useRevealedSecret({ projectRef, id: 'service_role' })
+   const keyOf = (tags: string) => (tags === 'anon' ? anonKey : serviceKey)
+   const handleReveal = () =>
+-    reveal().catch(() => toast.error('Failed to reveal the service_role key'))
++    reveal().catch(() => toast.error('Could not reveal the key. Only an owner of this project may reveal a key.'))
+ 
+   const now = useRef(new Date()).current
+   const showApiKeysLastUsed = useFlag('showApiKeysLastUsed')

@@ -1,0 +1,529 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Amphoze <184834775+Amphoze@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 00:00:00 +0000
+Subject: [PATCH 47/50] hiding: no assistant, no branch creation and no support
+ form
+
+The assistant is never registered, so none of its entry points can open it; its shortcuts
+(Ctrl+I and the others of its surface), the help panel's entry, the "Debug with Assistant"
+and "Create with Supabase Assistant" buttons of the SQL editor and the database pages, the
+table filter by AI and the editor's query generation (Ctrl+Shift+K, named in its placeholder)
+are gone, and no prompt is offered to another site. The command menu has no branch creation
+(a billed feature of the hosted platform) and no support commands; a support link of an error
+box is plain text. The help panel keeps only the documentation: no status badge,
+troubleshooting, community block or support of the hosted platform.
+---
+ .../header/filter/FilterPopoverNew.tsx        |  6 ++++--
+ .../App/CommandMenu/CommandMenu.tsx           |  5 +----
+ .../Functions/FunctionsList/FunctionList.tsx  |  5 ++++-
+ .../Functions/FunctionsList/FunctionsList.tsx |  4 ++++
+ .../Policies/PolicyTableRow/PolicyRow.tsx     |  4 ++++
+ .../PolicyTableRow/PolicyTableRowHeader.tsx   |  5 ++++-
+ .../TriggersList/CreateTriggerButtons.tsx     |  4 +++-
+ .../Triggers/TriggersList/TriggerList.tsx     |  5 ++++-
+ .../interfaces/Explorer/QueryEditor/index.tsx |  6 ++++--
+ .../interfaces/SQLEditor/MonacoEditor.tsx     |  5 +++--
+ .../SQLEditor/SQLEditorEditorPanel.tsx        |  5 ++++-
+ .../interfaces/Support/SupportLink.tsx        |  4 ++++
+ .../LayoutSidebarProvider.test.tsx            |  5 ++++-
+ .../LayoutSidebar/LayoutSidebarProvider.tsx   |  5 +++--
+ .../components/ui/AiAssistantDropdown.tsx     |  4 ++++
+ .../ui/AlertError.selfhosted.test.tsx         | 19 +++++++++++++++++++
+ apps/studio/components/ui/AlertError.test.tsx |  3 +++
+ apps/studio/components/ui/AlertError.tsx      |  7 +++++--
+ .../ui/HelpPanel/HelpOptionsList.tsx          |  3 +++
+ .../components/ui/HelpPanel/HelpPanel.tsx     |  6 +++++-
+ .../state/shortcuts/useIsShortcutEnabled.ts   | 11 +++++++++++
+ 21 files changed, 100 insertions(+), 21 deletions(-)
+ create mode 100644 apps/studio/components/ui/AlertError.selfhosted.test.tsx
+
+diff --git a/apps/studio/components/grid/components/header/filter/FilterPopoverNew.tsx b/apps/studio/components/grid/components/header/filter/FilterPopoverNew.tsx
+index 1cb61e3f..5c703596 100644
+--- a/apps/studio/components/grid/components/header/filter/FilterPopoverNew.tsx
++++ b/apps/studio/components/grid/components/header/filter/FilterPopoverNew.tsx
+@@ -1,4 +1,5 @@
+ import { format } from 'date-fns'
++import { IS_PLATFORM } from 'common'
+ import { Loader2Icon } from 'lucide-react'
+ import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from 'react'
+ import { AiIconAnimation, Button, Calendar } from 'ui'
+@@ -197,8 +198,9 @@ export const FilterPopoverNew = ({
+     [setFilters]
+   )
+ 
++  // supapace: no AI filter self-hosted (there is no assistant)
+   const actions = useMemo(
+-    () => [
++    () => (!IS_PLATFORM ? [] : [
+       {
+         value: 'ai-filter',
+         label: 'Filter by AI',
+@@ -220,7 +222,7 @@ export const FilterPopoverNew = ({
+           setFreeformText('')
+         },
+       },
+-    ],
++    ]),
+     [generateFilters, serializableFilterProperties, handleFilterChange, setFreeformText]
+   )
+ 
+diff --git a/apps/studio/components/interfaces/App/CommandMenu/CommandMenu.tsx b/apps/studio/components/interfaces/App/CommandMenu/CommandMenu.tsx
+index 20988fe9..912b2c31 100644
+--- a/apps/studio/components/interfaces/App/CommandMenu/CommandMenu.tsx
++++ b/apps/studio/components/interfaces/App/CommandMenu/CommandMenu.tsx
+@@ -15,8 +15,6 @@ import { useCreateCommands } from './CreateCommands'
+ import { useDatabaseEntitySearchCommands } from './DatabaseEntitySearchCommands'
+ import { useFeaturePreviewCommands } from './FeaturePreviews'
+ import { useConfigureOrganizationCommand, useProjectSwitchCommand } from './OrgProjectSwitcher'
+-import { useSupportCommands } from './Support'
+-import { useBranchCommands } from '@/components/interfaces/BranchManagement/Branch.Commands'
+ import { useConnectCommands } from '@/components/interfaces/ConnectButton/Connect.Commands'
+ import {
+   useQueryTableCommands,
+@@ -45,12 +43,11 @@ export function StudioCommandMenu() {
+   useProjectSwitchCommand()
+   useConfigureOrganizationCommand()
+   useQueryTableCommands()
+-  useBranchCommands()
++  // supapace: no branches (a billed feature of the hosted platform) and no support form
+   useSnippetCommands()
+   useLayoutNavCommands()
+   // supapace: no documentation search or docs assistant: what a member types would leave for
+   // another origin, and the assistant's route is refused
+-  useSupportCommands()
+   useChangelogCommand({ enabled: IS_PLATFORM })
+   useThemeSwitcherCommands()
+   useContextSearchCommands()
+diff --git a/apps/studio/components/interfaces/Database/Functions/FunctionsList/FunctionList.tsx b/apps/studio/components/interfaces/Database/Functions/FunctionsList/FunctionList.tsx
+index e28973da..dc4475e5 100644
+--- a/apps/studio/components/interfaces/Database/Functions/FunctionsList/FunctionList.tsx
++++ b/apps/studio/components/interfaces/Database/Functions/FunctionsList/FunctionList.tsx
+@@ -1,5 +1,5 @@
+ import { useQuery } from '@tanstack/react-query'
+-import { useParams } from 'common'
++import { IS_PLATFORM, useParams } from 'common'
+ import { noop } from 'lodash'
+ import {
+   CopyIcon,
+@@ -205,6 +205,8 @@ export const FunctionList = ({
+                           <Edit2Icon size={14} />
+                           <p>Edit function</p>
+                         </DropdownMenuItem>
++                        {/* supapace: no assistant self-hosted */}
++                        {IS_PLATFORM && (
+                         <DropdownMenuItem
+                           className="space-x-2"
+                           onClick={() => {
+@@ -238,6 +240,7 @@ export const FunctionList = ({
+                           <EditIcon size={14} />
+                           <p>Edit function with Assistant</p>
+                         </DropdownMenuItem>
++                        )}
+                         <DropdownMenuItem
+                           className="space-x-2"
+                           onClick={() => duplicateFunction(x)}
+diff --git a/apps/studio/components/interfaces/Database/Functions/FunctionsList/FunctionsList.tsx b/apps/studio/components/interfaces/Database/Functions/FunctionsList/FunctionsList.tsx
+index 79f30ebc..196a4589 100644
+--- a/apps/studio/components/interfaces/Database/Functions/FunctionsList/FunctionsList.tsx
++++ b/apps/studio/components/interfaces/Database/Functions/FunctionsList/FunctionsList.tsx
+@@ -1,3 +1,4 @@
++import { IS_PLATFORM } from 'common'
+ import { safeSql } from '@supabase/pg-meta'
+ import { useQuery } from '@tanstack/react-query'
+ import { DatabaseIcon, PlusIcon, SearchIcon } from 'lucide-react'
+@@ -329,6 +330,8 @@ export const FunctionsList = () => {
+             {!isSchemaLocked && (
+               <>
+                 <CreateFunctionButton createFunction={createFunction} />
++                {/* supapace: no assistant self-hosted */}
++                {IS_PLATFORM && (
+                 <ButtonTooltip
+                   disabled={!canCreateFunctions}
+                   className="px-1 pointer-events-auto"
+@@ -349,6 +352,7 @@ export const FunctionsList = () => {
+                     },
+                   }}
+                 />
++                )}
+               </>
+             )}
+           </div>
+diff --git a/apps/studio/components/interfaces/Database/Policies/PolicyTableRow/PolicyRow.tsx b/apps/studio/components/interfaces/Database/Policies/PolicyTableRow/PolicyRow.tsx
+index f7a78ac6..e6eda961 100644
+--- a/apps/studio/components/interfaces/Database/Policies/PolicyTableRow/PolicyRow.tsx
++++ b/apps/studio/components/interfaces/Database/Policies/PolicyTableRow/PolicyRow.tsx
+@@ -1,3 +1,4 @@
++import { IS_PLATFORM } from 'common'
+ import { noop } from 'lodash'
+ import { EditIcon, MoreVerticalIcon, TrashIcon } from 'lucide-react'
+ import {
+@@ -137,6 +138,8 @@ export const PolicyRow = ({
+                 <EditIcon size={14} />
+                 <p>Edit policy</p>
+               </DropdownMenuItem>
++              {/* supapace: no assistant self-hosted */}
++              {IS_PLATFORM && (
+               <DropdownMenuItem
+                 className="space-x-2"
+                 onClick={() => {
+@@ -169,6 +172,7 @@ export const PolicyRow = ({
+                 <EditIcon size={14} />
+                 <p>Edit policy with Assistant</p>
+               </DropdownMenuItem>
++              )}
+               <DropdownMenuSeparator />
+               <DropdownMenuItemTooltip
+                 className="gap-x-2"
+diff --git a/apps/studio/components/interfaces/Database/Policies/PolicyTableRow/PolicyTableRowHeader.tsx b/apps/studio/components/interfaces/Database/Policies/PolicyTableRow/PolicyTableRowHeader.tsx
+index 809990f4..e04b1e28 100644
+--- a/apps/studio/components/interfaces/Database/Policies/PolicyTableRow/PolicyTableRowHeader.tsx
++++ b/apps/studio/components/interfaces/Database/Policies/PolicyTableRow/PolicyTableRowHeader.tsx
+@@ -1,4 +1,4 @@
+-import { useParams } from 'common'
++import { IS_PLATFORM, useParams } from 'common'
+ import { noop } from 'lodash'
+ import { LockIcon, TableIcon } from 'lucide-react'
+ import { AiIconAnimation, Badge, CardTitle } from 'ui'
+@@ -110,6 +110,8 @@ export const PolicyTableRowHeader = ({
+               Create policy
+             </ButtonTooltip>
+ 
++            {/* supapace: no assistant self-hosted */}
++            {IS_PLATFORM && (
+             <ButtonTooltip
+               className="px-1"
+               onClick={() => {
+@@ -136,6 +138,7 @@ export const PolicyTableRowHeader = ({
+             >
+               <AiIconAnimation size={16} />
+             </ButtonTooltip>
++            )}
+           </div>
+         </div>
+       )}
+diff --git a/apps/studio/components/interfaces/Database/Triggers/TriggersList/CreateTriggerButtons.tsx b/apps/studio/components/interfaces/Database/Triggers/TriggersList/CreateTriggerButtons.tsx
+index 83db815e..a352b424 100644
+--- a/apps/studio/components/interfaces/Database/Triggers/TriggersList/CreateTriggerButtons.tsx
++++ b/apps/studio/components/interfaces/Database/Triggers/TriggersList/CreateTriggerButtons.tsx
+@@ -1,3 +1,4 @@
++import { IS_PLATFORM } from 'common'
+ import { PlusIcon } from 'lucide-react'
+ import { AiIconAnimation } from 'ui'
+ 
+@@ -48,7 +49,8 @@ export const CreateTriggerButtons = ({
+         New trigger
+       </ButtonTooltip>
+ 
+-      {hasTables && (
++      {/* supapace: no assistant self-hosted */}
++      {hasTables && IS_PLATFORM && (
+         <ButtonTooltip
+           disabled={!hasTables || !canCreateTriggers}
+           className="px-1 pointer-events-auto"
+diff --git a/apps/studio/components/interfaces/Database/Triggers/TriggersList/TriggerList.tsx b/apps/studio/components/interfaces/Database/Triggers/TriggersList/TriggerList.tsx
+index db3e56ca..858a8f36 100644
+--- a/apps/studio/components/interfaces/Database/Triggers/TriggersList/TriggerList.tsx
++++ b/apps/studio/components/interfaces/Database/Triggers/TriggersList/TriggerList.tsx
+@@ -1,5 +1,5 @@
+ import { useQuery } from '@tanstack/react-query'
+-import { useParams } from 'common'
++import { IS_PLATFORM, useParams } from 'common'
+ import { includes, sortBy } from 'lodash'
+ import {
+   CheckIcon,
+@@ -209,6 +209,8 @@ export const TriggerList = ({ editTrigger, duplicateTrigger, deleteTrigger }: Tr
+                         <Edit2Icon size={14} />
+                         <p>Edit trigger</p>
+                       </DropdownMenuItem>
++                      {/* supapace: no assistant self-hosted */}
++                      {IS_PLATFORM && (
+                       <DropdownMenuItem
+                         className="space-x-2"
+                         onClick={() => {
+@@ -243,6 +245,7 @@ export const TriggerList = ({ editTrigger, duplicateTrigger, deleteTrigger }: Tr
+                         <EditIcon size={14} />
+                         <p>Edit with Assistant</p>
+                       </DropdownMenuItem>
++                      )}
+                       <DropdownMenuItem className="space-x-2" onClick={() => duplicateTrigger(x)}>
+                         <CopyIcon size={14} />
+                         <p>Duplicate trigger</p>
+diff --git a/apps/studio/components/interfaces/Explorer/QueryEditor/index.tsx b/apps/studio/components/interfaces/Explorer/QueryEditor/index.tsx
+index 1b8cfb2d..f6c4a7c8 100644
+--- a/apps/studio/components/interfaces/Explorer/QueryEditor/index.tsx
++++ b/apps/studio/components/interfaces/Explorer/QueryEditor/index.tsx
+@@ -1,7 +1,7 @@
+ import { useMonaco } from '@monaco-editor/react'
+ import { acceptUntrustedSql, untrustedSql, type UntrustedSqlFragment } from '@supabase/pg-meta'
+ import { useQuery } from '@tanstack/react-query'
+-import { useFlag } from 'common'
++import { IS_PLATFORM, useFlag } from 'common'
+ import type { ExplorerQueryLocation } from 'common/telemetry-constants'
+ import { CodeSquareIcon, EyeIcon, EyeOffIcon } from 'lucide-react'
+ import type { editor as monacoEditor, Selection } from 'monaco-editor'
+@@ -83,7 +83,9 @@ import {
+ } from '@/state/role-impersonation-state'
+ 
+ const generatePlaceholder = (os: string | undefined) =>
+-  `Hit ${os === 'macos' ? 'CMD+SHIFT+K' : 'CTRL+SHIFT+K'} to generate query or just start typing`
++  IS_PLATFORM
++    ? `Hit ${os === 'macos' ? 'CMD+SHIFT+K' : 'CTRL+SHIFT+K'} to generate query or just start typing`
++    : 'Start typing your query'
+ 
+ type PendingProposal = {
+   original: string
+diff --git a/apps/studio/components/interfaces/SQLEditor/MonacoEditor.tsx b/apps/studio/components/interfaces/SQLEditor/MonacoEditor.tsx
+index 6a64b235..d469d414 100644
+--- a/apps/studio/components/interfaces/SQLEditor/MonacoEditor.tsx
++++ b/apps/studio/components/interfaces/SQLEditor/MonacoEditor.tsx
+@@ -1,5 +1,5 @@
+ import { Monaco, OnMount } from '@monaco-editor/react'
+-import { LOCAL_STORAGE_KEYS } from 'common'
++import { IS_PLATFORM, LOCAL_STORAGE_KEYS } from 'common'
+ import { noop } from 'lodash'
+ import { RefObject, useRef } from 'react'
+ import { Admonition } from 'ui-patterns/Admonition'
+@@ -162,7 +162,8 @@ export const MonacoEditor = ({
+       },
+     })
+ 
+-    if (onPrompt) {
++    // supapace: no query generation self-hosted (there is no assistant)
++    if (onPrompt && IS_PLATFORM) {
+       editor.addAction({
+         id: 'generate-sql',
+         label: 'Generate SQL',
+diff --git a/apps/studio/components/interfaces/SQLEditor/SQLEditorEditorPanel.tsx b/apps/studio/components/interfaces/SQLEditor/SQLEditorEditorPanel.tsx
+index cf128ac1..ef86503a 100644
+--- a/apps/studio/components/interfaces/SQLEditor/SQLEditorEditorPanel.tsx
++++ b/apps/studio/components/interfaces/SQLEditor/SQLEditorEditorPanel.tsx
+@@ -1,4 +1,5 @@
+ import { acceptUntrustedSql } from '@supabase/pg-meta'
++import { IS_PLATFORM } from 'common'
+ import { Loader2Icon } from 'lucide-react'
+ import dynamic from 'next/dynamic'
+ import { useCallback } from 'react'
+@@ -27,7 +28,9 @@ const DiffEditor = dynamic(
+ )
+ 
+ const generatePlaceholder = (os: string | undefined) =>
+-  `Hit ${os === 'macos' ? 'CMD+SHIFT+K' : 'CTRL+SHIFT+K'} to generate query or just start typing`
++  IS_PLATFORM
++    ? `Hit ${os === 'macos' ? 'CMD+SHIFT+K' : 'CTRL+SHIFT+K'} to generate query or just start typing`
++    : 'Start typing your query'
+ 
+ /**
+  * The ask-AI widget anchored to the diff editor's modified pane. Reads the diff
+diff --git a/apps/studio/components/interfaces/Support/SupportLink.tsx b/apps/studio/components/interfaces/Support/SupportLink.tsx
+index ff864105..efcc0f60 100644
+--- a/apps/studio/components/interfaces/Support/SupportLink.tsx
++++ b/apps/studio/components/interfaces/Support/SupportLink.tsx
+@@ -1,3 +1,4 @@
++import { IS_PLATFORM } from 'common'
+ import Link from 'next/link'
+ import type { ComponentProps, PropsWithChildren } from 'react'
+ 
+@@ -11,6 +12,9 @@ export const SupportLink = ({
+ }: PropsWithChildren<
+   { queryParams?: Partial<SupportFormUrlKeys> } & Omit<ComponentProps<typeof Link>, 'href'>
+ >) => {
++  // supapace: no support form of the hosted platform self-hosted: the words, without a link
++  if (!IS_PLATFORM) return <span className={props.className}>{children}</span>
++
+   const href = createSupportFormUrl(queryParams ?? {})
+ 
+   return (
+diff --git a/apps/studio/components/layouts/ProjectLayout/LayoutSidebar/LayoutSidebarProvider.test.tsx b/apps/studio/components/layouts/ProjectLayout/LayoutSidebar/LayoutSidebarProvider.test.tsx
+index 1c2ca09e..a3265df4 100644
+--- a/apps/studio/components/layouts/ProjectLayout/LayoutSidebar/LayoutSidebarProvider.test.tsx
++++ b/apps/studio/components/layouts/ProjectLayout/LayoutSidebar/LayoutSidebarProvider.test.tsx
+@@ -4,7 +4,10 @@ import { platformComponents as components } from 'api-types'
+ import { HttpResponse } from 'msw'
+ import { parseAsString, useQueryState } from 'nuqs'
+ import type { UrlUpdateEvent } from 'nuqs/adapters/testing'
+-import { afterEach, beforeEach, describe, expect, test } from 'vitest'
++import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
++
++// supapace: the hosted platform's behaviour; self-hosted, the dashboard has neither (its own tests)
++vi.mock('common', async (orig) => ({ ...(await orig<typeof import('common')>()), IS_PLATFORM: true }))
+ 
+ import { LayoutSidebarProvider, SIDEBAR_KEYS } from './LayoutSidebarProvider'
+ import { projectKeys } from '@/data/projects/keys'
+diff --git a/apps/studio/components/layouts/ProjectLayout/LayoutSidebar/LayoutSidebarProvider.tsx b/apps/studio/components/layouts/ProjectLayout/LayoutSidebar/LayoutSidebarProvider.tsx
+index 8e0f7e4f..9505393b 100644
+--- a/apps/studio/components/layouts/ProjectLayout/LayoutSidebar/LayoutSidebarProvider.tsx
++++ b/apps/studio/components/layouts/ProjectLayout/LayoutSidebar/LayoutSidebarProvider.tsx
+@@ -1,4 +1,4 @@
+-import { LOCAL_STORAGE_KEYS } from 'common'
++import { IS_PLATFORM, LOCAL_STORAGE_KEYS } from 'common'
+ import dynamic from 'next/dynamic'
+ import { useRouter } from 'next/router'
+ import { parseAsString, useQueryState } from 'nuqs'
+@@ -59,7 +59,8 @@ export const LayoutSidebarProvider = ({ children }: PropsWithChildren) => {
+ 
+   const sidebarLocalStorageRef = useLatest(sidebarLocalStorage)
+ 
+-  useRegisterSidebar(SIDEBAR_KEYS.AI_ASSISTANT, () => <AIAssistant />, {}, !!project)
++  // supapace: no assistant self-hosted: never registered, so no entry point can open it
++  useRegisterSidebar(SIDEBAR_KEYS.AI_ASSISTANT, () => <AIAssistant />, {}, !!project && IS_PLATFORM)
+   useRegisterSidebar(SIDEBAR_KEYS.EDITOR_PANEL, () => <EditorPanel />, {}, !!project)
+   useRegisterSidebar(SIDEBAR_KEYS.ADVISOR_PANEL, () => <AdvisorPanel />, {}, true)
+   useRegisterSidebar(
+diff --git a/apps/studio/components/ui/AiAssistantDropdown.tsx b/apps/studio/components/ui/AiAssistantDropdown.tsx
+index 40383a78..af94d32d 100644
+--- a/apps/studio/components/ui/AiAssistantDropdown.tsx
++++ b/apps/studio/components/ui/AiAssistantDropdown.tsx
+@@ -2,6 +2,7 @@ import { AiAssistantSource } from 'common/telemetry-constants'
+ import { Chatgpt, Claude } from 'icons'
+ import { CheckIcon, ChevronDownIcon, CopyIcon } from 'lucide-react'
+ import Link from 'next/link'
++import { IS_PLATFORM } from 'common'
+ import { ComponentProps, ReactNode, useEffect, useState } from 'react'
+ import {
+   AiIconAnimation,
+@@ -125,6 +126,9 @@ export function AiAssistantDropdown({
+     }
+   }
+ 
++  // supapace: no assistant and no prompt sent to another site, self-hosted
++  if (!IS_PLATFORM) return null
++
+   const buttonContent = (
+     <SplitButtonGroup className={cn('items-center', iconOnly ? 'gap-0' : 'gap-0')}>
+       {/* Main button */}
+diff --git a/apps/studio/components/ui/AlertError.selfhosted.test.tsx b/apps/studio/components/ui/AlertError.selfhosted.test.tsx
+new file mode 100644
+index 00000000..ea1c5236
+--- /dev/null
++++ b/apps/studio/components/ui/AlertError.selfhosted.test.tsx
+@@ -0,0 +1,19 @@
++// SPDX-License-Identifier: Apache-2.0
++// Self-hosted, an error box offers no link to the hosted platform's support form.
++import { screen } from '@testing-library/react'
++import { expect, test, vi } from 'vitest'
++
++import { AlertError } from './AlertError'
++import { customRender } from '@/tests/lib/custom-render'
++
++vi.mock('@/lib/telemetry/track', () => ({ useTrack: () => vi.fn() }))
++vi.mock('@/lib/breadcrumbs', () => ({ takeBreadcrumbSnapshot: vi.fn() }))
++
++test('no support link, self-hosted', () => {
++  customRender(
++    <AlertError projectRef="default" subject="Failed to load" error={{ message: 'Test error' }} />
++  )
++  expect(screen.getByText(/Test error/)).toBeInTheDocument()
++  expect(screen.queryByRole('link', { name: /contact support/i })).toBeNull()
++  expect(document.body.innerHTML).not.toContain('/support/new')
++})
+diff --git a/apps/studio/components/ui/AlertError.test.tsx b/apps/studio/components/ui/AlertError.test.tsx
+index e12d89ce..fa8f80bf 100644
+--- a/apps/studio/components/ui/AlertError.test.tsx
++++ b/apps/studio/components/ui/AlertError.test.tsx
+@@ -4,6 +4,9 @@ import userEvent from '@testing-library/user-event'
+ import { Button } from 'ui'
+ import { expect, test, vi } from 'vitest'
+ 
++// supapace: the hosted platform's behaviour; self-hosted, the dashboard has neither (its own tests)
++vi.mock('common', async (orig) => ({ ...(await orig<typeof import('common')>()), IS_PLATFORM: true }))
++
+ import { AlertError } from './AlertError'
+ import { OFFLINE_MESSAGE, USER_FAULT_DESCRIPTION } from './AlertError.utils'
+ import { createSupportFormUrl } from '@/components/interfaces/Support/SupportForm.utils'
+diff --git a/apps/studio/components/ui/AlertError.tsx b/apps/studio/components/ui/AlertError.tsx
+index a5de3eaa..07163044 100644
+--- a/apps/studio/components/ui/AlertError.tsx
++++ b/apps/studio/components/ui/AlertError.tsx
+@@ -1,4 +1,5 @@
+ import { SupportCategories } from '@supabase/shared-types/out/constants'
++import { IS_PLATFORM } from 'common'
+ import { PropsWithChildren, useEffect, useRef } from 'react'
+ import { Admonition } from 'ui-patterns/Admonition'
+ 
+@@ -100,9 +101,11 @@ export const AlertError = ({
+       additionalActions
+     )
+ 
++  // supapace: no support of the hosted platform self-hosted: no link to its form
++  const isSupportOffered = !hideContactSupport && IS_PLATFORM
+   const hasInlineSupportLink =
+-    showInstructions && !hideContactSupport && SUPPORT_PHRASE_REGEX.test(description)
+-  const canShowSupportFallback = !hideContactSupport && !hasInlineSupportLink
++    showInstructions && isSupportOffered && SUPPORT_PHRASE_REGEX.test(description)
++  const canShowSupportFallback = isSupportOffered && !hasInlineSupportLink
+   // Without instructions there's no sentence to link, so the fallback continues the message
+   const isSupportFallbackInline = canShowSupportFallback && !showInstructions && !!message
+ 
+diff --git a/apps/studio/components/ui/HelpPanel/HelpOptionsList.tsx b/apps/studio/components/ui/HelpPanel/HelpOptionsList.tsx
+index 1e8f11c5..42f61a2f 100644
+--- a/apps/studio/components/ui/HelpPanel/HelpOptionsList.tsx
++++ b/apps/studio/components/ui/HelpPanel/HelpOptionsList.tsx
+@@ -47,6 +47,9 @@ export const HelpOptionsList = ({
+   const ids = HELP_OPTION_IDS.filter((id) => !excludeIds.includes(id))
+ 
+   const include = (id: HelpOptionId): boolean => {
++    // supapace: self-hosted here, only the documentation: no assistant, troubleshooting,
++    // community, status or support of the hosted platform
++    if (!isPlatform) return id === 'docs'
+     if (id === 'assistant') return !!projectRef
+     if (id === 'status' || id === 'support') return isPlatform
+     return true
+diff --git a/apps/studio/components/ui/HelpPanel/HelpPanel.tsx b/apps/studio/components/ui/HelpPanel/HelpPanel.tsx
+index c3fec6de..6f2a0a1c 100644
+--- a/apps/studio/components/ui/HelpPanel/HelpPanel.tsx
++++ b/apps/studio/components/ui/HelpPanel/HelpPanel.tsx
+@@ -65,7 +65,8 @@ export const HelpPanel = ({
+           <span className="truncate">{isSupportView ? 'Contact support' : 'Help & Support'}</span>
+         </div>
+         <div className="flex items-center gap-2">
+-          <SupportFormStatusButton />
++          {/* supapace: no upstream status badge self-hosted */}
++          {IS_PLATFORM && <SupportFormStatusButton />}
+           <ButtonTooltip
+             variant="text"
+             className="w-7 h-7"
+@@ -91,6 +92,8 @@ export const HelpPanel = ({
+                 return false
+               }}
+             />
++            {/* supapace: no upstream community block self-hosted */}
++            {IS_PLATFORM && (
+             <div className="flex flex-col gap-4 border-t pt-5">
+               <div className="px-5 flex flex-col gap-0.5">
+                 <h5 className="text-foreground">Community support</h5>
+@@ -131,6 +134,7 @@ export const HelpPanel = ({
+                 </div>
+               </div>
+             </div>
++            )}
+           </div>
+         )}
+       </div>
+diff --git a/apps/studio/state/shortcuts/useIsShortcutEnabled.ts b/apps/studio/state/shortcuts/useIsShortcutEnabled.ts
+index 7518418d..26f77198 100644
+--- a/apps/studio/state/shortcuts/useIsShortcutEnabled.ts
++++ b/apps/studio/state/shortcuts/useIsShortcutEnabled.ts
+@@ -1,6 +1,16 @@
++import { IS_PLATFORM } from '@/lib/constants'
++
+ import type { ShortcutId } from './registry'
+ import { useShortcutPreferences } from './state'
+ 
++/**
++ * Whether a shortcut belongs to the assistant (the `ai-assistant.*` surface): self-hosted here
++ * there is no assistant, so none of them is ever enabled (supapace).
++ */
++export function isAssistantShortcut(id: ShortcutId): boolean {
++  return id.startsWith('ai-assistant.')
++}
++
+ /**
+  * Reactive check for whether a shortcut is currently enabled for the user.
+  *
+@@ -16,5 +26,6 @@ import { useShortcutPreferences } from './state'
+  */
+ export function useIsShortcutEnabled(id: ShortcutId): boolean {
+   const { disabled } = useShortcutPreferences()
++  if (!IS_PLATFORM && isAssistantShortcut(id)) return false
+   return !disabled[id]
+ }

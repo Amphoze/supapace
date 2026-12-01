@@ -1,0 +1,65 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Amphoze <184834775+Amphoze@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 00:00:00 +0000
+Subject: [PATCH 39/50] hiding: no automatic fetch of revealed keys
+
+A list of keys with their secret values is never fetched: the component that shows one fetched
+it as it rendered, so opening the command menu, a cron job's form or a database webhook revealed
+every key. One key is still revealed on a click of its own.
+---
+ apps/studio/data/api-keys/api-keys-query.ts   |  5 ++++-
+ .../data/api-keys/revealed-keys.test.ts       | 22 +++++++++++++++++++
+ 2 files changed, 26 insertions(+), 1 deletion(-)
+ create mode 100644 apps/studio/data/api-keys/revealed-keys.test.ts
+
+diff --git a/apps/studio/data/api-keys/api-keys-query.ts b/apps/studio/data/api-keys/api-keys-query.ts
+index 76b4a19c..cad6eeb9 100644
+--- a/apps/studio/data/api-keys/api-keys-query.ts
++++ b/apps/studio/data/api-keys/api-keys-query.ts
+@@ -1,6 +1,7 @@
+ import { apiKeysKeys } from './keys'
+ import { get, handleError } from '@/data/fetchers'
+ import { grantedQueryOptions, type GrantedQueryCallerOptions } from '@/data/granted-query-options'
++import { IS_PLATFORM } from '@/lib/constants'
+ import type { StudioError } from '@/lib/errors/studio-errors'
+ import type { GrantFor } from '@/lib/grants'
+ 
+@@ -111,7 +112,9 @@ export const revealedApiKeysQueryOptions = <TData = APIKeysData>(
+     {
+       queryKey: apiKeysKeys.list(projectRef, true),
+       queryFn:
+-        projectRef && grant ? ({ signal }) => getAPIKeys({ projectRef, grant }, signal) : undefined,
++        // Self-hosted: never fetched. A list of revealed keys would be fetched by the component that
++        // shows it as it renders, so a page's load would reveal; one key is revealed on a click.
++        IS_PLATFORM && projectRef && grant ? ({ signal }) => getAPIKeys({ projectRef, grant }, signal) : undefined,
+     },
+     options
+   )
+diff --git a/apps/studio/data/api-keys/revealed-keys.test.ts b/apps/studio/data/api-keys/revealed-keys.test.ts
+new file mode 100644
+index 00000000..b1c57bf4
+--- /dev/null
++++ b/apps/studio/data/api-keys/revealed-keys.test.ts
+@@ -0,0 +1,22 @@
++// SPDX-License-Identifier: Apache-2.0
++// No list of revealed keys is ever fetched: a component that shows one would reveal every key
++// as a page loads. The list without secrets is still fetched (the control).
++import { describe, expect, it } from 'vitest'
++
++import { apiKeysQueryOptions, revealedApiKeysQueryOptions } from './api-keys-query'
++
++const grant = {} as never
++
++describe('revealed key lists', () => {
++  it('are never fetched, with a grant', () => {
++    const o = revealedApiKeysQueryOptions({ projectRef: 'abcdefghijklmnopqrst', grant })
++    expect(o.queryFn).toBeUndefined()
++    expect(o.enabled).toBe(false)
++  })
++
++  it('leave the list without secrets (control)', () => {
++    const o = apiKeysQueryOptions({ projectRef: 'abcdefghijklmnopqrst', grant })
++    expect(o.queryFn).toBeTypeOf('function')
++    expect(o.enabled).toBe(true)
++  })
++})

@@ -1,0 +1,430 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Amphoze <184834775+Amphoze@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 00:00:00 +0000
+Subject: [PATCH 38/50] hiding: no entry point to what is not served
+
+The Advisors entry of the navigation, and the advisor, assistant and inline editor buttons of
+the header, are not shown; the Integrations page offers no integration whose pages are guarded.
+The command menu has no documentation search and no docs assistant: what a member types there
+was sent to another origin. The GitHub authorization, the release check and the deployment
+check, whose routes are not in the build, are never asked: every page asked the first two on
+its load and the third every five seconds. The API keys page shows the project's anon and
+service_role keys instead of a note on two environment variables and an empty list, and the
+general settings say that the operator of the platform manages them.
+---
+ .../CommandMenu.selfhosted.test.ts            | 21 +++++
+ .../App/CommandMenu/CommandMenu.tsx           | 11 +--
+ .../Landing/useAvailableIntegrations.tsx      |  6 ++
+ .../Settings/General/General.test.tsx         |  3 +-
+ .../interfaces/Settings/General/General.tsx   |  5 +-
+ .../Navigation/LayoutHeader/LayoutHeader.tsx  | 10 +--
+ .../NavigationBar.utils.test.tsx              | 83 +++++--------------
+ .../NavigationBar/NavigationBar.utils.tsx     | 21 +++--
+ .../github-authorization-query.ts             |  4 +-
+ .../data/misc/cli-release-version-query.ts    |  3 +-
+ .../data/utils/deployment-commit-query.ts     |  4 +-
+ .../project/$ref/settings/api-keys/index.tsx  | 21 +----
+ 12 files changed, 79 insertions(+), 113 deletions(-)
+ create mode 100644 apps/studio/components/interfaces/App/CommandMenu/CommandMenu.selfhosted.test.ts
+
+diff --git a/apps/studio/components/interfaces/App/CommandMenu/CommandMenu.selfhosted.test.ts b/apps/studio/components/interfaces/App/CommandMenu/CommandMenu.selfhosted.test.ts
+new file mode 100644
+index 00000000..83bfe252
+--- /dev/null
++++ b/apps/studio/components/interfaces/App/CommandMenu/CommandMenu.selfhosted.test.ts
+@@ -0,0 +1,21 @@
++// SPDX-License-Identifier: Apache-2.0
++// The command menu registers no documentation search and no docs assistant: what a member types
++// there would be sent to another origin. Read from the source, as the bundle carries what it
++// imports.
++import { readFileSync } from 'node:fs'
++import { join } from 'node:path'
++import { describe, expect, it } from 'vitest'
++
++const source = readFileSync(join(import.meta.dirname, 'CommandMenu.tsx'), 'utf8')
++
++describe('the command menu', () => {
++  it('registers no documentation search and no docs assistant', () => {
++    expect(source).not.toMatch(/prepackaged\/DocsSearch|prepackaged\/DocsAi/)
++    expect(source).not.toMatch(/useDocsSearchCommands|useDocsAiCommands/)
++  })
++
++  it('still registers its other commands (control)', () => {
++    expect(source).toMatch(/useThemeSwitcherCommands\(\)/)
++    expect(source).toMatch(/useDatabaseEntitySearchCommands\(\)/)
++  })
++})
+diff --git a/apps/studio/components/interfaces/App/CommandMenu/CommandMenu.tsx b/apps/studio/components/interfaces/App/CommandMenu/CommandMenu.tsx
+index 5370e757..20988fe9 100644
+--- a/apps/studio/components/interfaces/App/CommandMenu/CommandMenu.tsx
++++ b/apps/studio/components/interfaces/App/CommandMenu/CommandMenu.tsx
+@@ -6,8 +6,6 @@ import {
+   CommandMenuList,
+ } from 'ui-patterns/CommandMenu'
+ import { useChangelogCommand } from 'ui-patterns/CommandMenu/prepackaged/Changelog'
+-import { useDocsAiCommands } from 'ui-patterns/CommandMenu/prepackaged/DocsAi'
+-import { useDocsSearchCommands } from 'ui-patterns/CommandMenu/prepackaged/DocsSearch'
+ import { useThemeSwitcherCommands } from 'ui-patterns/CommandMenu/prepackaged/ThemeSwitcher'
+ 
+ import { useApiKeysCommands } from './ApiKeys'
+@@ -16,7 +14,6 @@ import { useContextSearchCommands } from './ContextSearchCommands'
+ import { useCreateCommands } from './CreateCommands'
+ import { useDatabaseEntitySearchCommands } from './DatabaseEntitySearchCommands'
+ import { useFeaturePreviewCommands } from './FeaturePreviews'
+-import { orderCommandSectionsByPriority } from './ordering'
+ import { useConfigureOrganizationCommand, useProjectSwitchCommand } from './OrgProjectSwitcher'
+ import { useSupportCommands } from './Support'
+ import { useBranchCommands } from '@/components/interfaces/BranchManagement/Branch.Commands'
+@@ -51,12 +48,8 @@ export function StudioCommandMenu() {
+   useBranchCommands()
+   useSnippetCommands()
+   useLayoutNavCommands()
+-  useDocsSearchCommands({
+-    options: { orderSection: orderCommandSectionsByPriority, sectionMeta: { priority: 3 } },
+-  })
+-  useDocsAiCommands({
+-    options: { orderSection: orderCommandSectionsByPriority, sectionMeta: { priority: 3 } },
+-  })
++  // supapace: no documentation search or docs assistant: what a member types would leave for
++  // another origin, and the assistant's route is refused
+   useSupportCommands()
+   useChangelogCommand({ enabled: IS_PLATFORM })
+   useThemeSwitcherCommands()
+diff --git a/apps/studio/components/interfaces/Integrations/Landing/useAvailableIntegrations.tsx b/apps/studio/components/interfaces/Integrations/Landing/useAvailableIntegrations.tsx
+index c2b67835..353078bb 100644
+--- a/apps/studio/components/interfaces/Integrations/Landing/useAvailableIntegrations.tsx
++++ b/apps/studio/components/interfaces/Integrations/Landing/useAvailableIntegrations.tsx
+@@ -20,6 +20,7 @@ import {
+ import { useCLIReleaseVersionQuery } from '@/data/misc/cli-release-version-query'
+ import { useIsFeatureEnabled } from '@/hooks/misc/useIsFeatureEnabled'
+ import { useIsWarehouseEnabled } from '@/hooks/misc/useIsWarehouseEnabled'
++import { isGuardedPage } from '@/lib/guarded-pages'
+ 
+ const renderMarketplaceLogo = (listingLogo?: string | null) => {
+   const MarketplaceLogo = ({ className, ...props }: { className?: string } = {}) => (
+@@ -205,6 +206,11 @@ export const useAvailableIntegrations = () => {
+   // extensions are not available on this DB image), the UI will provide a tooltip explaining why.
+   const allIntegrations = useMemo(() => {
+     return INTEGRATIONS.filter((integration) => {
++      // Self-hosted: an integration whose pages are not served here is not offered
++      if (!IS_PLATFORM && isGuardedPage(`/project/_/integrations/${integration.id}`)) {
++        return false
++      }
++
+       if (!integrationsWrappers && integration.type === 'wrapper') {
+         return false
+       }
+diff --git a/apps/studio/components/interfaces/Settings/General/General.test.tsx b/apps/studio/components/interfaces/Settings/General/General.test.tsx
+index d8bc1dae..2019eb9a 100644
+--- a/apps/studio/components/interfaces/Settings/General/General.test.tsx
++++ b/apps/studio/components/interfaces/Settings/General/General.test.tsx
+@@ -133,7 +133,8 @@ describe('General', () => {
+       expect(screen.getByText('Project name')).toBeInTheDocument()
+       expect(screen.getByDisplayValue('My Project')).toHaveAttribute('readonly')
+ 
+-      expect(screen.getByText(/Self-hosted Supabase/i)).toBeInTheDocument()
++      expect(screen.getByText(/managed by the operator of this platform/i)).toBeInTheDocument()
++      expect(screen.queryByText(/environment variables/i)).not.toBeInTheDocument()
+       expect(screen.queryByText(/Local development with the Supabase CLI/i)).not.toBeInTheDocument()
+     })
+ 
+diff --git a/apps/studio/components/interfaces/Settings/General/General.tsx b/apps/studio/components/interfaces/Settings/General/General.tsx
+index e57fe105..5ec5502d 100644
+--- a/apps/studio/components/interfaces/Settings/General/General.tsx
++++ b/apps/studio/components/interfaces/Settings/General/General.tsx
+@@ -137,9 +137,8 @@ export const General = () => {
+           {isSelfHosted && (
+             <Admonition
+               type="default"
+-              title="Self-hosted Supabase"
+-              description={<p>Project settings are configured via environment variables.</p>}
+-              actions={<DocsButton href={`${DOCS_URL}/guides/self-hosting`} />}
++              title="Read-only"
++              description={<p>These settings are managed by the operator of this platform.</p>}
+             />
+           )}
+         </PageSectionContent>
+diff --git a/apps/studio/components/layouts/Navigation/LayoutHeader/LayoutHeader.tsx b/apps/studio/components/layouts/Navigation/LayoutHeader/LayoutHeader.tsx
+index 519f3303..803c8d51 100644
+--- a/apps/studio/components/layouts/Navigation/LayoutHeader/LayoutHeader.tsx
++++ b/apps/studio/components/layouts/Navigation/LayoutHeader/LayoutHeader.tsx
+@@ -254,15 +254,7 @@ export const LayoutHeader = ({
+                     )}
+                   />
+                   <HelpButton />
+-                  <AdvisorButton projectRef={projectRef} />
+-                  <AnimatePresence initial={false}>
+-                    {!!projectRef && (
+-                      <>
+-                        <InlineEditorButton />
+-                        <AssistantButton />
+-                      </>
+-                    )}
+-                  </AnimatePresence>
++                  {/* Self-hosted: no advisors, no assistant or inline editor (not served here) */}
+                 </div>
+                 <LocalDropdown triggerClassName="hidden md:flex" />
+               </>
+diff --git a/apps/studio/components/layouts/Navigation/NavigationBar/NavigationBar.utils.test.tsx b/apps/studio/components/layouts/Navigation/NavigationBar/NavigationBar.utils.test.tsx
+index 39e5ea3c..9ec73fce 100644
+--- a/apps/studio/components/layouts/Navigation/NavigationBar/NavigationBar.utils.test.tsx
++++ b/apps/studio/components/layouts/Navigation/NavigationBar/NavigationBar.utils.test.tsx
+@@ -1,8 +1,6 @@
+ import { QueryClient } from '@tanstack/react-query'
+ import { renderHook } from '@testing-library/react'
+ import { FeatureFlagContext } from 'common'
+-import { Inbox, Issues } from 'icons'
+-import { isValidElement } from 'react'
+ import { beforeEach, describe, expect, it, vi } from 'vitest'
+ 
+ import {
+@@ -12,7 +10,6 @@ import {
+   useGenerateOtherRoutes,
+   useGenerateToolRoutes,
+ } from './NavigationBar.utils'
+-import type { Route } from '@/components/ui/ui.types'
+ import { lintKeys } from '@/data/lint/keys'
+ import { miscKeys } from '@/data/misc/keys'
+ import type { Project } from '@/data/projects/project-detail-query'
+@@ -26,8 +23,6 @@ const inactiveProject = { status: 'INACTIVE' } as Project
+ 
+ const keys = (routes: { key: string }[]) => routes.map((r) => r.key)
+ 
+-const iconOf = (route?: Route) => (isValidElement(route?.icon) ? route.icon.type : undefined)
+-
+ const mockUseParams = vi.fn()
+ const mockUseSelectedProjectQuery = vi.fn()
+ const mockUseIsExplorerEnabled = vi.fn()
+@@ -138,50 +133,23 @@ describe('generateOtherRoutes', () => {
+     expect(keys(routes)).toContain('integrations')
+   })
+ 
+-  it.each([false, undefined])('restores Advisors when Issues is %s', (issuesInbox) => {
+-    const route = generateOtherRoutes(REF, activeProject, { issuesInbox }).find(
+-      (route) => route.key === 'advisors'
+-    )
+-    expect(route?.label).toBe('Advisors')
+-    expect(route?.link).toBe(`/project/${REF}/advisors/security`)
+-
+-    expect(keys(generateOtherRoutes(REF, activeProject, { issuesInbox: false }))).not.toContain(
+-      'issues'
+-    )
+-  })
+-
+-  it('opens the Health Advisor when health checks are enabled and Issues is off', () => {
+-    const route = generateOtherRoutes(REF, activeProject, {
+-      issuesInbox: false,
+-      isHealthAdvisorEnabled: true,
+-    }).find((route) => route.key === 'advisors')
+-    expect(route?.link).toBe(`/project/${REF}/advisors/health`)
+-  })
+-
+-  it('uses the empty inbox icon when the project has no issues', () => {
+-    const route = generateOtherRoutes(REF, activeProject, { issuesInbox: true }).find(
+-      (route) => route.key === 'issues'
+-    )
+-    expect(iconOf(route)).toBe(Inbox)
+-  })
+-
+-  it('swaps in the issues icon when the project has issues', () => {
+-    const route = generateOtherRoutes(REF, activeProject, {
+-      issuesInbox: true,
+-      hasIssues: true,
+-    }).find((route) => route.key === 'issues')
+-    expect(iconOf(route)).toBe(Issues)
+-  })
+-
+-  it('keeps the issues icon off the legacy Advisors route', () => {
+-    const route = generateOtherRoutes(REF, activeProject, { hasIssues: true }).find(
+-      (route) => route.key === 'advisors'
+-    )
+-    expect(iconOf(route)).not.toBe(Issues)
+-    expect(iconOf(route)).not.toBe(Inbox)
+-  })
+-
+-  it.each([false, true])('wires the Issues flag into generated navigation: %s', (issuesInbox) => {
++  // NEXT_PUBLIC_IS_PLATFORM is false in .env.test, as in this dashboard's build: the advisors and
++  // issues pages are not served, so the navigation has no entry for them, whatever the flags.
++  it.each([
++    {},
++    { issuesInbox: false },
++    { issuesInbox: true },
++    { issuesInbox: true, hasIssues: true },
++    { isHealthAdvisorEnabled: true },
++  ])('has no Advisors and no Issues entry when self-hosted: %o', (features) => {
++    for (const project of [activeProject, buildingProject, inactiveProject]) {
++      const routes = keys(generateOtherRoutes(REF, project, features))
++      expect(routes).not.toContain('advisors')
++      expect(routes).not.toContain('issues')
++    }
++  })
++
++  it.each([false, true])('has neither with the Issues flag %s in the hook', (issuesInbox) => {
+     mockUseParams.mockReturnValue({ ref: REF })
+     mockUseSelectedProjectQuery.mockReturnValue({ data: activeProject })
+     const queryClient = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity } } })
+@@ -194,8 +162,9 @@ describe('generateOtherRoutes', () => {
+         </FeatureFlagContext.Provider>
+       ),
+     })
+-    expect(keys(result.current).includes('issues')).toBe(issuesInbox)
+-    expect(keys(result.current).includes('advisors')).toBe(!issuesInbox)
++    expect(keys(result.current)).not.toContain('issues')
++    expect(keys(result.current)).not.toContain('advisors')
++    expect(keys(result.current)).toContain('integrations')
+   })
+ 
+   it('includes observability when reports are enabled', () => {
+@@ -237,18 +206,6 @@ describe('generateOtherRoutes', () => {
+     const observabilityRoute = routes.find((r) => r.key === 'observability')
+     expect(observabilityRoute?.link).toBe(`/project/${REF}`)
+   })
+-
+-  it('marks routes as disabled when project is not active', () => {
+-    const routes = generateOtherRoutes(REF, inactiveProject, { issuesInbox: true })
+-    const issuesRoute = routes.find((r) => r.key === 'issues')
+-    expect(issuesRoute?.disabled).toBe(true)
+-  })
+-
+-  it('links enabled Issues to the project issues page', () => {
+-    const routes = generateOtherRoutes(REF, activeProject, { issuesInbox: true })
+-    const issuesRoute = routes.find((r) => r.key === 'issues')
+-    expect(issuesRoute?.link).toBe(`/project/${REF}/issues`)
+-  })
+ })
+ 
+ describe('generateSettingsRoutes', () => {
+diff --git a/apps/studio/components/layouts/Navigation/NavigationBar/NavigationBar.utils.tsx b/apps/studio/components/layouts/Navigation/NavigationBar/NavigationBar.utils.tsx
+index 6e51d649..a51821d6 100644
+--- a/apps/studio/components/layouts/Navigation/NavigationBar/NavigationBar.utils.tsx
++++ b/apps/studio/components/layouts/Navigation/NavigationBar/NavigationBar.utils.tsx
+@@ -235,14 +235,19 @@ export const generateOtherRoutes = (
+   const logsEnabled = features?.showLogs ?? true
+ 
+   return [
+-    {
+-      key: isIssuesInboxEnabled ? 'issues' : 'advisors',
+-      label: isIssuesInboxEnabled ? 'Issues' : 'Advisors',
+-      disabled: !isProjectActive,
+-      icon: getIssuesIcon({ isIssuesInboxEnabled, hasIssues }),
+-      link: ref && (isProjectBuilding ? buildingUrl : advisorDestination),
+-      shortcutId: SHORTCUT_IDS.NAV_ADVISORS,
+-    },
++    // Self-hosted: the advisors and issues pages are not served
++    ...(IS_PLATFORM
++      ? [
++          {
++            key: isIssuesInboxEnabled ? 'issues' : 'advisors',
++            label: isIssuesInboxEnabled ? 'Issues' : 'Advisors',
++            disabled: !isProjectActive,
++            icon: getIssuesIcon({ isIssuesInboxEnabled, hasIssues }),
++            link: ref && (isProjectBuilding ? buildingUrl : advisorDestination),
++            shortcutId: SHORTCUT_IDS.NAV_ADVISORS,
++          },
++        ]
++      : []),
+     ...(reportsEnabled
+       ? [
+           {
+diff --git a/apps/studio/data/integrations/github-authorization-query.ts b/apps/studio/data/integrations/github-authorization-query.ts
+index cf32a8dc..787c46b9 100644
+--- a/apps/studio/data/integrations/github-authorization-query.ts
++++ b/apps/studio/data/integrations/github-authorization-query.ts
+@@ -2,6 +2,7 @@ import { useQuery } from '@tanstack/react-query'
+ 
+ import { integrationKeys } from './keys'
+ import { get } from '@/data/fetchers'
++import { IS_PLATFORM } from '@/lib/constants'
+ import type { StudioError } from '@/lib/errors/studio-errors'
+ import type { UseCustomQueryOptions } from '@/types'
+ 
+@@ -26,8 +27,9 @@ export const useGitHubAuthorizationQuery = <TData = GitHubAuthorizationData>({
+   return useQuery<GitHubAuthorizationData, GitHubAuthorizationError, TData>({
+     queryKey: integrationKeys.githubAuthorization(),
+     queryFn: ({ signal }) => getGitHubAuthorization(signal),
+-    enabled,
+     staleTime: 0,
+     ...options,
++    // Self-hosted: the route is not in the build, so it is never asked
++    enabled: enabled && IS_PLATFORM,
+   })
+ }
+diff --git a/apps/studio/data/misc/cli-release-version-query.ts b/apps/studio/data/misc/cli-release-version-query.ts
+index 94bff8b6..5bc856c6 100644
+--- a/apps/studio/data/misc/cli-release-version-query.ts
++++ b/apps/studio/data/misc/cli-release-version-query.ts
+@@ -27,6 +27,7 @@ export const useCLIReleaseVersionQuery = <TData = CLIReleaseVersionData>({
+   useQuery<CLIReleaseVersionData, CLIReleaseVersionError, TData>({
+     queryKey: miscKeys.cliReleaseVersion(),
+     queryFn: () => getCLIReleaseVersion(),
+-    enabled: enabled && !IS_PLATFORM,
+     ...options,
++    // Self-hosted here: the release check's route is not in the build, so it is never asked
++    enabled: enabled && IS_PLATFORM,
+   })
+diff --git a/apps/studio/data/utils/deployment-commit-query.ts b/apps/studio/data/utils/deployment-commit-query.ts
+index 73a88d9b..43697a35 100644
+--- a/apps/studio/data/utils/deployment-commit-query.ts
++++ b/apps/studio/data/utils/deployment-commit-query.ts
+@@ -1,7 +1,7 @@
+ import { useQuery } from '@tanstack/react-query'
+ 
+ import { fetchHandler } from '@/data/fetchers'
+-import { BASE_PATH } from '@/lib/constants'
++import { BASE_PATH, IS_PLATFORM } from '@/lib/constants'
+ import type { StudioError } from '@/lib/errors/studio-errors'
+ import type { UseCustomQueryOptions } from '@/types'
+ 
+@@ -24,4 +24,6 @@ export const useDeploymentCommitQuery = <TData = DeploymentCommitData>({
+     queryKey: ['deployment-commit'],
+     queryFn: () => getDeploymentCommit(),
+     ...options,
++    // Self-hosted: the route is not in the build, so it is never asked
++    enabled: enabled && IS_PLATFORM,
+   })
+diff --git a/apps/studio/routes/project/$ref/settings/api-keys/index.tsx b/apps/studio/routes/project/$ref/settings/api-keys/index.tsx
+index 60c2709f..4abe4b26 100644
+--- a/apps/studio/routes/project/$ref/settings/api-keys/index.tsx
++++ b/apps/studio/routes/project/$ref/settings/api-keys/index.tsx
+@@ -11,6 +11,7 @@ import { PublishableAPIKeys } from '@/components/interfaces/APIKeys/PublishableA
+ import { SecretAPIKeys } from '@/components/interfaces/APIKeys/SecretAPIKeys'
+ import { DisableInteraction } from '@/components/ui/DisableInteraction'
+ import { DocsButton } from '@/components/ui/DocsButton'
++import { DisplayApiSettings } from '@/components/ui/ProjectSettings/DisplayApiSettings'
+ import { apiKeysQueryOptions } from '@/data/api-keys/api-keys-query'
+ import { useDeploymentMode } from '@/hooks/misc/useDeploymentMode'
+ import { DOCS_URL } from '@/lib/constants'
+@@ -23,7 +24,7 @@ export const Route = createFileRoute('/project/$ref/settings/api-keys/')({
+ 
+ function ApiKeysNewPage() {
+   const { ref: projectRef } = useParams()
+-  const { isCli, isSelfHosted } = useDeploymentMode()
++  const { isCli } = useDeploymentMode()
+   const apiKeysGrant = useGrant('GET /v1/projects/{ref}/api-keys', { projectRef })
+   const { data: apiKeysData = [], isSuccess: isSuccessAPIKeys } = useQuery(
+     apiKeysQueryOptions({ projectRef, grant: apiKeysGrant.grant })
+@@ -52,22 +53,8 @@ function ApiKeysNewPage() {
+             actions={<DocsButton href={`${DOCS_URL}/guides/local-development`} />}
+           />
+         )}
+-        {isSelfHosted && (
+-          <Admonition
+-            type="default"
+-            title="Self-hosted Supabase"
+-            description={
+-              <p>
+-                <code>SUPABASE_PUBLISHABLE_KEY</code> and <code>SUPABASE_SECRET_KEY</code> are set
+-                via environment variables.
+-              </p>
+-            }
+-            actions={<DocsButton href={`${DOCS_URL}/guides/self-hosting/self-hosted-auth-keys`} />}
+-          />
+-        )}
+-        <PublishableAPIKeys />
+-        <Separator />
+-        <SecretAPIKeys />
++        {/* Self-hosted here: the project's anon and service_role keys, from the control plane */}
++        <DisplayApiSettings showTitle={false} showNotice={false} />
+       </div>
+     )
+   }

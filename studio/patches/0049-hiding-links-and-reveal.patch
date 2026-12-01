@@ -1,0 +1,399 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Amphoze <184834775+Amphoze@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 00:00:00 +0000
+Subject: [PATCH 49/50] hiding: no link to a page that is not served; the
+ secret key's reveal for its owner
+
+Self-hosted, a link whose page is guarded is shown as its text, a tab to one is left out, and
+the command menu registers no command that leads to one; the SQL editor's running-queries
+button, a function's client API docs and the Data API's docs tab (which ask a route that is not
+in the build) are gone, and the key pages no longer link to newer keys this platform does not
+have. The secret key's Reveal is offered to an owner only (the gateway still refuses everyone
+else), and its description asks the platform's operator to rotate a leaked key instead of
+generating a JWT secret. The account menu's button is named Account.
+---
+ apps/studio/compat/next/link.tsx              |  7 ++++
+ .../App/CommandMenu/CommandMenu.tsx           |  5 +++
+ .../Functions/FunctionsList/FunctionList.tsx  |  2 +-
+ .../Landing/Integrations.constants.tsx        |  7 ++--
+ .../components/interfaces/LocalDropdown.tsx   |  4 +-
+ .../layouts/PageLayout/PageLayout.tsx         |  6 ++-
+ .../layouts/SQLEditorLayout/SQLEditorMenu.tsx | 15 ++++---
+ .../DisplayApiSettings.test.tsx               | 39 ++++++++++++++++++-
+ .../ui/ProjectSettings/DisplayApiSettings.tsx | 11 +++++-
+ apps/studio/lib/guarded-pages.test.ts         | 16 +++++++-
+ apps/studio/lib/guarded-pages.ts              |  5 +++
+ .../project/$ref/settings/api-keys/index.tsx  |  2 +-
+ .../project/$ref/settings/api-keys/legacy.tsx |  2 +-
+ .../CommandMenu/api/hooks/commandsHooks.ts    | 14 +++++--
+ 14 files changed, 111 insertions(+), 24 deletions(-)
+
+diff --git a/apps/studio/compat/next/link.tsx b/apps/studio/compat/next/link.tsx
+index cbb68e89..2b2cbc67 100644
+--- a/apps/studio/compat/next/link.tsx
++++ b/apps/studio/compat/next/link.tsx
+@@ -11,6 +11,8 @@ import {
+   type Ref,
+ } from 'react'
+ 
++import { IS_PLATFORM } from '@/lib/constants'
++import { isOfferedLink } from '@/lib/guarded-pages'
+ import { splitInternalUrl } from '@/lib/internal-url'
+ 
+ // Next's Link accepts either a string `href` or a `UrlObject`
+@@ -105,6 +107,11 @@ const Link = forwardRef(function Link(
+   const { to, search, hash } = splitInternalUrl(resolved)
+   const preload = mapPrefetch(prefetch)
+ 
++  // supapace: self-hosted, a link to a page that is not served is shown as its text, not a link
++  if (!IS_PLATFORM && !isOfferedLink(resolved)) {
++    return <span className={rest.className}>{children}</span>
++  }
++
+   // Next's `legacyBehavior` (and `passHref` with a custom anchor child)
+   // expects the consumer's child element to *be* the anchor — the parent
+   // <Link> shouldn't render its own. We approximate by cloning the
+diff --git a/apps/studio/components/interfaces/App/CommandMenu/CommandMenu.tsx b/apps/studio/components/interfaces/App/CommandMenu/CommandMenu.tsx
+index 912b2c31..6c1fc1a5 100644
+--- a/apps/studio/components/interfaces/App/CommandMenu/CommandMenu.tsx
++++ b/apps/studio/components/interfaces/App/CommandMenu/CommandMenu.tsx
+@@ -4,6 +4,7 @@ import {
+   CommandMenu,
+   CommandMenuInput,
+   CommandMenuList,
++  setCommandRouteFilter,
+ } from 'ui-patterns/CommandMenu'
+ import { useChangelogCommand } from 'ui-patterns/CommandMenu/prepackaged/Changelog'
+ import { useThemeSwitcherCommands } from 'ui-patterns/CommandMenu/prepackaged/ThemeSwitcher'
+@@ -22,6 +23,10 @@ import {
+ } from '@/components/layouts/SQLEditorLayout/SqlEditor.Commands'
+ import { useProjectLevelTableEditorCommands } from '@/components/layouts/TableEditorLayout/TableEditor.Commands'
+ import { useLayoutNavCommands } from '@/components/layouts/useLayoutNavCommands'
++import { isOfferedLink } from '@/lib/guarded-pages'
++
++// supapace: self-hosted, no command leads to a page that is not served
++if (!IS_PLATFORM) setCommandRouteFilter(isOfferedLink)
+ 
+ export function CommandMenuInnerContent() {
+   return (
+diff --git a/apps/studio/components/interfaces/Database/Functions/FunctionsList/FunctionList.tsx b/apps/studio/components/interfaces/Database/Functions/FunctionsList/FunctionList.tsx
+index dc4475e5..9f592ce7 100644
+--- a/apps/studio/components/interfaces/Database/Functions/FunctionsList/FunctionList.tsx
++++ b/apps/studio/components/interfaces/Database/Functions/FunctionsList/FunctionList.tsx
+@@ -185,7 +185,7 @@ export const FunctionList = ({
+                         <TooltipContent side="bottom">More options</TooltipContent>
+                       </Tooltip>
+                       <DropdownMenuContent side="left" className="w-52">
+-                        {isApiDocumentAvailable && (
++                        {isApiDocumentAvailable && IS_PLATFORM && (
+                           <>
+                             <DropdownMenuItem
+                               className="space-x-2"
+diff --git a/apps/studio/components/interfaces/Integrations/Landing/Integrations.constants.tsx b/apps/studio/components/interfaces/Integrations/Landing/Integrations.constants.tsx
+index 811688dd..708d8a04 100644
+--- a/apps/studio/components/interfaces/Integrations/Landing/Integrations.constants.tsx
++++ b/apps/studio/components/interfaces/Integrations/Landing/Integrations.constants.tsx
+@@ -1,4 +1,5 @@
+ import { getEnableWebhooksSQL } from '@supabase/pg-meta'
++import { IS_PLATFORM } from 'common'
+ import type { Tables } from 'common/marketplace.types'
+ import {
+   Clock5Icon,
+@@ -380,10 +381,8 @@ const SUPABASE_INTEGRATIONS: Array<IntegrationDefinition> = [
+         label: 'Settings',
+         layout: 'constrained',
+       },
+-      {
+-        route: 'docs',
+-        label: 'Docs',
+-      },
++      // supapace: the API docs ask a route that is not served self-hosted
++      ...(IS_PLATFORM ? [{ route: 'docs', label: 'Docs' }] : []),
+     ],
+     navigate: ({ pageId = 'overview' }) => {
+       switch (pageId) {
+diff --git a/apps/studio/components/interfaces/LocalDropdown.tsx b/apps/studio/components/interfaces/LocalDropdown.tsx
+index 2c7b9aba..f0f2924c 100644
+--- a/apps/studio/components/interfaces/LocalDropdown.tsx
++++ b/apps/studio/components/interfaces/LocalDropdown.tsx
+@@ -48,10 +48,10 @@ export const LocalDropdown = ({
+       <DropdownMenuTrigger className={cn('border shrink-0 px-3', triggerClassName)} asChild>
+         <ButtonTooltip
+           className="[&>span]:flex px-0 py-0 rounded-full overflow-hidden h-8 w-8"
+-          tooltip={{ content: { text: 'Settings' } }}
++          tooltip={{ content: { text: 'Account' } }}
+         >
+           <ProfileImage className="w-8 h-8 rounded-md" />
+-          <span className="sr-only">Settings</span>
++          <span className="sr-only">Account</span>
+         </ButtonTooltip>
+       </DropdownMenuTrigger>
+       <DropdownMenuContent side="bottom" align="end" className={cn('w-44', contentClassName)}>
+diff --git a/apps/studio/components/layouts/PageLayout/PageLayout.tsx b/apps/studio/components/layouts/PageLayout/PageLayout.tsx
+index 272a0dec..2f7365d8 100644
+--- a/apps/studio/components/layouts/PageLayout/PageLayout.tsx
++++ b/apps/studio/components/layouts/PageLayout/PageLayout.tsx
+@@ -1,4 +1,4 @@
+-import { useParams } from 'common'
++import { IS_PLATFORM, useParams } from 'common'
+ import Link from 'next/link'
+ import { useRouter } from 'next/router'
+ import { ReactNode } from 'react'
+@@ -6,6 +6,7 @@ import { Badge, Button, cn, NavMenu, NavMenuItem } from 'ui'
+ 
+ import { ScaffoldContainer } from '../Scaffold'
+ import { PageHeader } from './PageHeader'
++import { isOfferedLink } from '@/lib/guarded-pages'
+ 
+ export interface NavigationItem {
+   id?: string
+@@ -105,7 +106,8 @@ export const PageLayout = ({
+         {/* Navigation section */}
+         {navigationItems.length > 0 && (
+           <NavMenu className={cn(isCompact ? 'mt-2' : 'mt-4', size === 'full' && 'border-none')}>
+-            {navigationItems.map((item) => {
++            {/* supapace: no tab to a page that is not served, self-hosted */}
++            {navigationItems.filter((item) => IS_PLATFORM || !item.href || isOfferedLink(item.href.replace('[ref]', ref ?? '_'))).map((item) => {
+               const isActive =
+                 item.active !== undefined ? item.active : router.asPath.split('?')[0] === item.href
+               return (
+diff --git a/apps/studio/components/layouts/SQLEditorLayout/SQLEditorMenu.tsx b/apps/studio/components/layouts/SQLEditorLayout/SQLEditorMenu.tsx
+index 26af78d5..f897f52e 100644
+--- a/apps/studio/components/layouts/SQLEditorLayout/SQLEditorMenu.tsx
++++ b/apps/studio/components/layouts/SQLEditorLayout/SQLEditorMenu.tsx
+@@ -1,5 +1,5 @@
+ import { useDebounce } from '@uidotdev/usehooks'
+-import { LOCAL_STORAGE_KEYS, useFlag, useParams } from 'common'
++import { IS_PLATFORM, LOCAL_STORAGE_KEYS, useFlag, useParams } from 'common'
+ import { FilePlusIcon, FolderPlusIcon, PlusIcon, ScrollTextIcon, XIcon } from 'lucide-react'
+ import Link from 'next/link'
+ import { useRouter } from 'next/router'
+@@ -177,11 +177,14 @@ export const SQLEditorMenu = () => {
+         {showSearch ? <SearchList search={debouncedSearch} /> : <SQLEditorNav sort={sort} />}
+       </div>
+ 
+-      <div className="p-4 border-t sticky bottom-0 bg-studio">
+-        <Button asChild block>
+-          <Link href={`/project/${ref}/observability/connections`}>View running queries</Link>
+-        </Button>
+-      </div>
++      {/* supapace: the running queries page is not served self-hosted */}
++      {IS_PLATFORM && (
++        <div className="p-4 border-t sticky bottom-0 bg-studio">
++          <Button asChild block>
++            <Link href={`/project/${ref}/observability/connections`}>View running queries</Link>
++          </Button>
++        </div>
++      )}
+     </div>
+   )
+ }
+diff --git a/apps/studio/components/ui/ProjectSettings/DisplayApiSettings.test.tsx b/apps/studio/components/ui/ProjectSettings/DisplayApiSettings.test.tsx
+index 6d632294..b0b50e20 100644
+--- a/apps/studio/components/ui/ProjectSettings/DisplayApiSettings.test.tsx
++++ b/apps/studio/components/ui/ProjectSettings/DisplayApiSettings.test.tsx
+@@ -4,7 +4,11 @@
+ import { screen, waitFor } from '@testing-library/react'
+ import userEvent from '@testing-library/user-event'
+ import { HttpResponse } from 'msw'
+-import { beforeEach, describe, expect, it } from 'vitest'
++import { beforeEach, describe, expect, it, vi } from 'vitest'
++
++// the member's role, as the profile names it: only an owner is offered the reveal
++const member = vi.hoisted(() => ({ isOwner: true }))
++vi.mock('@/lib/member-role', () => ({ useCanRevealKeys: () => member.isOwner }))
+ 
+ import { DisplayApiSettings } from './DisplayApiSettings'
+ import { customRender } from '@/tests/lib/custom-render'
+@@ -81,3 +85,36 @@ describe('DisplayApiSettings', () => {
+     expect(screen.queryByDisplayValue(/service-role-key/)).not.toBeInTheDocument()
+   })
+ })
++
++describe('DisplayApiSettings, a member who is not an owner', () => {
++  it('is not offered the reveal of the secret key', async () => {
++    member.isOwner = false
++    try {
++      addAPIMock({
++        method: 'get',
++        path: '/platform/projects/:ref/settings',
++        response: {
++          service_api_keys: [
++            { api_key: '', name: 'anon key', tags: 'anon' },
++            { api_key: '', name: 'service_role key', tags: 'service_role' },
++          ],
++        } as any,
++      })
++      addAPIMock({
++        method: 'get',
++        path: '/platform/projects/:ref/config/secrets/update-status',
++        response: { update_status: null } as any,
++      })
++      addAPIMock({
++        method: 'get',
++        path: '/v1/projects/:ref/api-keys',
++        response: [legacy('anon', 'the-anon-key')] as any,
++      })
++      customRender(<DisplayApiSettings />)
++      await screen.findByDisplayValue('the-anon-key')
++      expect(screen.queryByRole('button', { name: 'Reveal' })).toBeNull()
++    } finally {
++      member.isOwner = true
++    }
++  })
++})
+diff --git a/apps/studio/components/ui/ProjectSettings/DisplayApiSettings.tsx b/apps/studio/components/ui/ProjectSettings/DisplayApiSettings.tsx
+index 965fe2e4..eb751228 100644
+--- a/apps/studio/components/ui/ProjectSettings/DisplayApiSettings.tsx
++++ b/apps/studio/components/ui/ProjectSettings/DisplayApiSettings.tsx
+@@ -18,6 +18,7 @@ import { useJwtSecretUpdatingStatusQuery } from '@/data/config/jwt-secret-updati
+ import { useProjectSettingsV2Query } from '@/data/config/project-settings-v2-query'
+ import { FGA_PERMISSIONS, useAsyncCheckPermissionsV2 } from '@/hooks/misc/useCheckPermissionsV2'
+ import { useGrant } from '@/lib/grants'
++import { useCanRevealKeys } from '@/lib/member-role'
+ 
+ export const DisplayApiSettings = ({
+   showTitle = true,
+@@ -29,6 +30,9 @@ export const DisplayApiSettings = ({
+   showLegacyText?: boolean
+ }) => {
+   const { ref: projectRef } = useParams()
++  // supapace: only an owner may reveal the secret key; the gateway refuses everyone else
++  const isOwnerHere = useCanRevealKeys()
++  const canRevealKeys = IS_PLATFORM || isOwnerHere
+ 
+   const {
+     data: settings,
+@@ -170,7 +174,10 @@ export const DisplayApiSettings = ({
+                 x.tags === 'service_role' ? (
+                   <>
+                     This key has the ability to bypass Row Level Security. Never share it publicly.
+-                    If leaked, generate a new JWT secret immediately.{' '}
++                    {/* supapace: the platform's operator rotates it; no JWT secret is generated here */}
++                    {IS_PLATFORM
++                      ? ' If leaked, generate a new JWT secret immediately. '
++                      : ' If leaked, ask the operator of this platform to rotate it. '}
+                     {showLegacyText && (
+                       <span>
+                         Prefer using{' '}
+@@ -209,7 +216,7 @@ export const DisplayApiSettings = ({
+                 className="font-mono"
+                 copy={canReadAPIKeys && isNotUpdatingJwtSecret && !!keyOf(x.tags)}
+                 actions={
+-                  x.tags !== 'anon' && !serviceKey && canReadAPIKeys && isNotUpdatingJwtSecret ? (
++                  x.tags !== 'anon' && !serviceKey && canReadAPIKeys && isNotUpdatingJwtSecret && canRevealKeys ? (
+                     <InputGroupButton size="tiny" variant="default" onClick={handleReveal}>
+                       Reveal
+                     </InputGroupButton>
+diff --git a/apps/studio/lib/guarded-pages.test.ts b/apps/studio/lib/guarded-pages.test.ts
+index 2cba1966..6926690f 100644
+--- a/apps/studio/lib/guarded-pages.test.ts
++++ b/apps/studio/lib/guarded-pages.test.ts
+@@ -3,7 +3,7 @@
+ // and look-alike paths are not guarded.
+ import { describe, expect, it } from 'vitest'
+ 
+-import { GUARDED_PREFIXES, isGuardedPage } from './guarded-pages'
++import { GUARDED_PREFIXES, isGuardedPage, isOfferedLink } from './guarded-pages'
+ 
+ const P = '/project/abcdefghijklmnopqrst'
+ 
+@@ -83,3 +83,17 @@ describe('isGuardedPage', () => {
+     expect(isGuardedPage('/org/abcdefghijklmnopqrst/auth/users')).toBe(false)
+   })
+ })
++
++describe('isOfferedLink', () => {
++  it('leaves out a link to a guarded page, its query and fragment ignored', () => {
++    expect(isOfferedLink(`${P}/storage/files`)).toBe(false)
++    expect(isOfferedLink(`${P}/database/backups/scheduled?x=1`)).toBe(false)
++    expect(isOfferedLink(`${P}/observability/connections#top`)).toBe(false)
++  })
++
++  it('offers a link to a kept page (control)', () => {
++    expect(isOfferedLink(`${P}/editor?schema=public`)).toBe(true)
++    expect(isOfferedLink(`${P}/database/tables`)).toBe(true)
++    expect(isOfferedLink('/account/me')).toBe(true)
++  })
++})
+diff --git a/apps/studio/lib/guarded-pages.ts b/apps/studio/lib/guarded-pages.ts
+index d27f0088..86326106 100644
+--- a/apps/studio/lib/guarded-pages.ts
++++ b/apps/studio/lib/guarded-pages.ts
+@@ -56,3 +56,8 @@ export function isGuardedPage(pathname: string): boolean {
+   const rest = '/' + segs.slice(3).filter(Boolean).join('/')
+   return GUARDED_PREFIXES.some((p) => rest === p || rest.startsWith(p + '/'))
+ }
++
++/** Whether a link or a command to `href` is offered: not to a guarded page (its query ignored). */
++export function isOfferedLink(href: string): boolean {
++  return !isGuardedPage(href.split(/[?#]/)[0])
++}
+diff --git a/apps/studio/routes/project/$ref/settings/api-keys/index.tsx b/apps/studio/routes/project/$ref/settings/api-keys/index.tsx
+index 4abe4b26..bbd01924 100644
+--- a/apps/studio/routes/project/$ref/settings/api-keys/index.tsx
++++ b/apps/studio/routes/project/$ref/settings/api-keys/index.tsx
+@@ -54,7 +54,7 @@ function ApiKeysNewPage() {
+           />
+         )}
+         {/* Self-hosted here: the project's anon and service_role keys, from the control plane */}
+-        <DisplayApiSettings showTitle={false} showNotice={false} />
++        <DisplayApiSettings showTitle={false} showNotice={false} showLegacyText={false} />
+       </div>
+     )
+   }
+diff --git a/apps/studio/routes/project/$ref/settings/api-keys/legacy.tsx b/apps/studio/routes/project/$ref/settings/api-keys/legacy.tsx
+index 9e109e4e..860810b1 100644
+--- a/apps/studio/routes/project/$ref/settings/api-keys/legacy.tsx
++++ b/apps/studio/routes/project/$ref/settings/api-keys/legacy.tsx
+@@ -26,7 +26,7 @@ function ApiKeysLegacyPage() {
+ 
+   return (
+     <>
+-      <DisplayApiSettings showTitle={false} showNotice={false} />
++      <DisplayApiSettings showTitle={false} showNotice={false} showLegacyText={IS_PLATFORM} />
+       {IS_PLATFORM && <ToggleLegacyApiKeysPanel />}
+     </>
+   )
+diff --git a/packages/ui-patterns/src/CommandMenu/api/hooks/commandsHooks.ts b/packages/ui-patterns/src/CommandMenu/api/hooks/commandsHooks.ts
+index f69765e5..535166e5 100644
+--- a/packages/ui-patterns/src/CommandMenu/api/hooks/commandsHooks.ts
++++ b/packages/ui-patterns/src/CommandMenu/api/hooks/commandsHooks.ts
+@@ -9,6 +9,14 @@ import { isCommandsPage, PageDefinition } from '../../internal/state/pagesState'
+ import type { CommandOptions, ICommand } from '../types'
+ import { useCurrentPage } from './pagesHooks'
+ 
++// supapace: an application may leave out the commands whose route it does not serve
++let keepRoute: (route: string) => boolean = () => true
++const setCommandRouteFilter = (keep: (route: string) => boolean) => {
++  keepRoute = keep
++}
++const keptCommands = (commands: ICommand[]) =>
++  commands.filter((c) => typeof (c as { route?: unknown }).route !== 'string' || keepRoute((c as { route: string }).route))
++
+ const useCommands = () => {
+   const { commandsState } = useCommandContext()
+   const { commandSections } = useSnapshot(commandsState)
+@@ -49,7 +57,7 @@ const useRegisterCommands = (
+       unsubscribe.current?.()
+ 
+       unsubscribe.current = options.enabled
+-        ? registerSection(sectionName, commands, options)
++        ? registerSection(sectionName, keptCommands(commands), options)
+         : undefined
+ 
+       prevDeps.current = options.deps
+@@ -59,11 +67,11 @@ const useRegisterCommands = (
+ 
+   useEffect(() => {
+     unsubscribe.current = options.enabled
+-      ? registerSection(sectionName, commands, options)
++      ? registerSection(sectionName, keptCommands(commands), options)
+       : undefined
+ 
+     return () => unsubscribe.current?.()
+   }, [])
+ }
+ 
+-export { useCommands, useRegisterCommands }
++export { setCommandRouteFilter, useCommands, useRegisterCommands }

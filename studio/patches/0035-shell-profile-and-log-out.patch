@@ -1,0 +1,278 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Amphoze <184834775+Amphoze@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 00:00:00 +0000
+Subject: [PATCH 35/50] shell: profile and log-out from the session
+
+The profile names the member asking, by its name at the issuer or its subject. The account
+menu shows that name and a Log out, a navigation to the gateway's log-out on the page's own
+origin. Every request through the client's fetch that the gateway answers 401 login_required
+sends the browser to sign in again; the profile's own 401 handling, which signed out of the
+hosted platform, is not used.
+---
+ .../interfaces/LocalDropdown.test.tsx         | 22 ++++++++
+ .../components/interfaces/LocalDropdown.tsx   | 21 +++++++-
+ apps/studio/data/fetchers.ts                  | 10 ++--
+ apps/studio/data/sign-in-again.test.ts        | 54 +++++++++++++++++++
+ apps/studio/lib/profile.tsx                   |  4 +-
+ .../routes/api/platform/profile/index.ts      | 14 +++--
+ 6 files changed, 115 insertions(+), 10 deletions(-)
+ create mode 100644 apps/studio/data/sign-in-again.test.ts
+
+diff --git a/apps/studio/components/interfaces/LocalDropdown.test.tsx b/apps/studio/components/interfaces/LocalDropdown.test.tsx
+index df1b4dfe..ce28d399 100644
+--- a/apps/studio/components/interfaces/LocalDropdown.test.tsx
++++ b/apps/studio/components/interfaces/LocalDropdown.test.tsx
+@@ -82,6 +82,9 @@ vi.mock('./App/FeaturePreview/FeaturePreviewContext', () => ({
+ 
+ vi.mock('@/lib/telemetry/track', () => ({ useTrack: () => vi.fn() }))
+ 
++const mockProfile = vi.hoisted(() => ({ value: undefined as { username: string } | undefined }))
++vi.mock('@/lib/profile', () => ({ useProfile: () => ({ profile: mockProfile.value }) }))
++
+ vi.mock('dev-tools', () => ({
+   useDevToolbar: () => mockUseDevToolbar(),
+ }))
+@@ -259,4 +262,23 @@ describe('LocalDropdown', () => {
+     expect(mockDismissDevToolbar).toHaveBeenCalled()
+     expect(mockEnableToolbar).not.toHaveBeenCalled()
+   })
++
++  it('shows the member name as text and a Log out that is a navigation to the gateway', () => {
++    mockProfile.value = { username: '<img src=x onerror=alert(1)>' }
++    try {
++      const { container } = render(<LocalDropdown />)
++      // the name is text: no element is made of it
++      expect(screen.getByText('<img src=x onerror=alert(1)>')).toBeInTheDocument()
++      expect(container.querySelector('img')).toBeNull()
++      const logOut = screen.getByText('Log out').closest('a')
++      expect(logOut).toHaveAttribute('href', '/-/auth/logout')
++    } finally {
++      mockProfile.value = undefined
++    }
++  })
++
++  it('shows no name line without a profile, and still a Log out', () => {
++    render(<LocalDropdown />)
++    expect(screen.getByText('Log out').closest('a')).toHaveAttribute('href', '/-/auth/logout')
++  })
+ })
+diff --git a/apps/studio/components/interfaces/LocalDropdown.tsx b/apps/studio/components/interfaces/LocalDropdown.tsx
+index 8868f92b..2c7b9aba 100644
+--- a/apps/studio/components/interfaces/LocalDropdown.tsx
++++ b/apps/studio/components/interfaces/LocalDropdown.tsx
+@@ -1,4 +1,4 @@
+-import { FlaskConicalIcon, SettingsIcon } from 'lucide-react'
++import { FlaskConicalIcon, LogOutIcon, SettingsIcon } from 'lucide-react'
+ import { useTheme } from 'next-themes'
+ import Link from 'next/link'
+ import { useRouter } from 'next/router'
+@@ -20,6 +20,8 @@ import { ButtonTooltip } from '../ui/ButtonTooltip'
+ import { useFeaturePreviewModal } from './App/FeaturePreview/FeaturePreviewContext'
+ import { DevToolbarMenuGroup } from './DevToolbarMenuGroup'
+ import { ProfileImage } from '@/components/ui/ProfileImage'
++import { useProfile } from '@/lib/profile'
++import { LOGOUT_PATH } from '@/lib/project-host'
+ import { useTrack } from '@/lib/telemetry/track'
+ import { useAppStateSnapshot } from '@/state/app-state'
+ 
+@@ -35,6 +37,7 @@ export const LocalDropdown = ({
+   const appStateSnapshot = useAppStateSnapshot()
+   const { toggleFeaturePreviewModal } = useFeaturePreviewModal()
+   const track = useTrack()
++  const username = useProfile().profile?.username
+ 
+   return (
+     <DropdownMenu
+@@ -52,6 +55,14 @@ export const LocalDropdown = ({
+         </ButtonTooltip>
+       </DropdownMenuTrigger>
+       <DropdownMenuContent side="bottom" align="end" className={cn('w-44', contentClassName)}>
++        {!!username && (
++          <>
++            <div className="px-2 py-1 text-sm text-foreground truncate" title={username}>
++              {username}
++            </div>
++            <DropdownMenuSeparator />
++          </>
++        )}
+         <DropdownMenuItem className="flex gap-2 cursor-pointer" asChild>
+           <Link
+             href="/account/me"
+@@ -94,6 +105,14 @@ export const LocalDropdown = ({
+             ))}
+           </DropdownMenuRadioGroup>
+         </DropdownMenuGroup>
++        <DropdownMenuSeparator />
++        {/* A navigation from the page: the gateway ends the session the request carries */}
++        <DropdownMenuItem className="flex gap-2 cursor-pointer" asChild>
++          <a href={LOGOUT_PATH}>
++            <LogOutIcon size={14} strokeWidth={1.5} className="text-foreground-lighter" />
++            Log out
++          </a>
++        </DropdownMenuItem>
+       </DropdownMenuContent>
+     </DropdownMenu>
+   )
+diff --git a/apps/studio/data/fetchers.ts b/apps/studio/data/fetchers.ts
+index 3afabca8..b61afa27 100644
+--- a/apps/studio/data/fetchers.ts
++++ b/apps/studio/data/fetchers.ts
+@@ -14,6 +14,7 @@ import {
+ } from './error-classification'
+ import { guardMethod, type GuardedClientMethod } from './guarded-fetch'
+ import { API_URL } from '@/lib/constants'
++import { signInAgainOn } from '@/lib/project-host'
+ import {
+   deferStudioErrorReport,
+   reportStudioError,
+@@ -32,7 +33,10 @@ const requestEndpoints = new WeakMap<Request, string>()
+ 
+ export const fetchHandler: typeof fetch = async (input, init) => {
+   try {
+-    return await fetch(input, init)
++    const response = await fetch(input, init)
++    // The gateway's 401 login_required: the session is gone; sign in again on this origin
++    await signInAgainOn(response)
++    return response
+   } catch (err) {
+     const request = typeof Request !== 'undefined' && input instanceof Request ? input : undefined
+     throw classifyError(err, {
+@@ -376,7 +380,7 @@ export async function fetchGet<T = any>(
+       ...DEFAULT_HEADERS,
+       ...otherHeaders,
+     })
+-    const response = await fetch(url, {
++    const response = await fetchHandler(url, {
+       headers,
+       method: 'GET',
+       referrerPolicy: 'no-referrer-when-downgrade',
+@@ -407,7 +411,7 @@ export async function fetchPost<T = any>(
+       ...DEFAULT_HEADERS,
+       ...otherHeaders,
+     })
+-    const response = await fetch(url, {
++    const response = await fetchHandler(url, {
+       headers,
+       method: 'POST',
+       body: JSON.stringify(data),
+diff --git a/apps/studio/data/sign-in-again.test.ts b/apps/studio/data/sign-in-again.test.ts
+new file mode 100644
+index 00000000..39a57a9d
+--- /dev/null
++++ b/apps/studio/data/sign-in-again.test.ts
+@@ -0,0 +1,54 @@
++// SPDX-License-Identifier: Apache-2.0
++// Every request of the client's fetch that the gateway answers 401 login_required sends the
++// browser to sign in again on its own origin; no other answer does.
++import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
++
++import { fetchGet, fetchHandler, fetchPost } from './fetchers'
++
++const json = (status: number, body: unknown) =>
++  new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } })
++
++describe('the client fetch and the gateway login_required', () => {
++  const assign = vi.fn()
++  let answer: () => Response
++
++  beforeEach(() => {
++    assign.mockReset()
++    vi.stubGlobal('window', {
++      location: { host: 'abcdefghijklmnopqrst.studio.test', pathname: '/project/x/editor', search: '?a=1', assign },
++    })
++    vi.stubGlobal('fetch', vi.fn(async () => answer()))
++  })
++  afterEach(() => vi.unstubAllGlobals())
++
++  const SIGN_IN = '/-/auth/login?return=%2Fproject%2Fx%2Feditor%3Fa%3D1'
++
++  it('signs in again from fetchHandler, fetchGet and fetchPost', async () => {
++    answer = () => json(401, { code: 'login_required', message: 'x' })
++    await fetchHandler('/api/platform/profile')
++    expect(assign).toHaveBeenCalledWith(SIGN_IN)
++    assign.mockReset()
++    await fetchGet('/api/get-utc-time')
++    expect(assign).toHaveBeenCalledWith(SIGN_IN)
++    assign.mockReset()
++    await fetchPost('/api/parse-query', { sql: 'select 1' })
++    expect(assign).toHaveBeenCalledWith(SIGN_IN)
++  })
++
++  it('goes nowhere on any other answer, whatever its body says', async () => {
++    for (const r of [
++      () => json(401, { code: 'bad_assertion' }),
++      () => json(403, { code: 'login_required' }),
++      () => json(200, { code: 'login_required' }),
++      // a statement's error text is the database's: it cannot send the browser anywhere
++      () => json(400, { message: 'login_required', formattedError: '{"code":"login_required"}' }),
++      () => json(401, { message: 'x', formattedError: 'x', error: { code: 'login_required' } }),
++    ]) {
++      answer = r
++      await fetchHandler('/api/platform/pg-meta/x/query', { method: 'POST' })
++      await fetchGet('/api/get-utc-time')
++      await fetchPost('/api/parse-query', {})
++    }
++    expect(assign).not.toHaveBeenCalled()
++  })
++})
+diff --git a/apps/studio/lib/profile.tsx b/apps/studio/lib/profile.tsx
+index 431f1312..d3b12231 100644
+--- a/apps/studio/lib/profile.tsx
++++ b/apps/studio/lib/profile.tsx
+@@ -16,6 +16,7 @@ import { useProfileCreateMutation } from '@/data/profile/profile-create-mutation
+ import { useProfileIdentitiesQuery } from '@/data/profile/profile-identities-query'
+ import { useProfileQuery } from '@/data/profile/profile-query'
+ import type { Profile } from '@/data/profile/types'
++import { IS_PLATFORM } from '@/lib/constants'
+ import type { StudioError } from '@/lib/errors/studio-errors'
+ import { useTrack } from '@/lib/telemetry/track'
+ 
+@@ -96,7 +97,8 @@ export const ProfileProvider = ({ children }: PropsWithChildren<{}>) => {
+   // they have a bad token.
+   const isUnauthorized = isError && error?.code === 401
+   useEffect(() => {
+-    if (!isUnauthorized) return
++    // Self-hosted: the client's fetch sends the browser to the gateway's sign-in
++    if (!isUnauthorized || !IS_PLATFORM) return
+     signOut().then(() => router.push('/sign-in'))
+   }, [isUnauthorized, signOut, router])
+ 
+diff --git a/apps/studio/routes/api/platform/profile/index.ts b/apps/studio/routes/api/platform/profile/index.ts
+index ebdf26bb..b44ae2d8 100644
+--- a/apps/studio/routes/api/platform/profile/index.ts
++++ b/apps/studio/routes/api/platform/profile/index.ts
+@@ -3,6 +3,7 @@ import { NextApiRequest, NextApiResponse } from 'next'
+ 
+ import { toWebHandler } from '@/compat/next/api'
+ import { apiWrapper } from '@/lib/api/apiWrapper'
++import { getProjectContext } from '@/lib/api/self-hosted/project-context'
+ import { contextProject } from '@/lib/api/self-hosted/project-values'
+ 
+ const nextHandler = (req: NextApiRequest, res: NextApiResponse) => apiWrapper(req, res, handler)
+@@ -23,18 +24,21 @@ const handleGetAll = async (_req: NextApiRequest, res: NextApiResponse) => {
+   // Platform specific endpoint
+   // the request's project, under the name upstream's lines below use
+   const DEFAULT_PROJECT = contextProject()
++  // The member asking: its name at the issuer, else its subject. The id is 1 for every member,
++  // as the snippet store answers its author (owner_id 1: the member's own).
++  const { principal } = getProjectContext()
+   const response = {
+     id: 1,
+-    primary_email: 'johndoe@supabase.io',
+-    username: 'johndoe',
+-    first_name: 'John',
+-    last_name: 'Doe',
++    primary_email: '',
++    username: principal.name || principal.sub,
++    first_name: '',
++    last_name: '',
+     organizations: [
+       {
+         id: 1,
+         name: DEFAULT_PROJECT.name,
+         slug: 'default-org-slug',
+-        billing_email: 'billing@supabase.co',
++        billing_email: '',
+         projects: [{ ...DEFAULT_PROJECT, connectionString: '' }],
+       },
+     ],

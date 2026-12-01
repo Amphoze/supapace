@@ -1,0 +1,83 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Amphoze <184834775+Amphoze@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 00:00:00 +0000
+Subject: [PATCH 48/50] hiding: the page not found is the platform's own
+
+Self-hosted, an address that is no page shows "Page not found" with "Back to the project"
+(the page's own project) and Log out, instead of the hosted platform's page with its logo and
+a link to its organisations.
+---
+ .../App/NotFoundPage.selfhosted.test.tsx      | 24 +++++++++++++++++++
+ .../interfaces/App/NotFoundPage.tsx           | 21 +++++++++++++++-
+ 2 files changed, 44 insertions(+), 1 deletion(-)
+ create mode 100644 apps/studio/components/interfaces/App/NotFoundPage.selfhosted.test.tsx
+
+diff --git a/apps/studio/components/interfaces/App/NotFoundPage.selfhosted.test.tsx b/apps/studio/components/interfaces/App/NotFoundPage.selfhosted.test.tsx
+new file mode 100644
+index 00000000..0265f361
+--- /dev/null
++++ b/apps/studio/components/interfaces/App/NotFoundPage.selfhosted.test.tsx
+@@ -0,0 +1,24 @@
++// SPDX-License-Identifier: Apache-2.0
++// Self-hosted, the page not found is the platform's own: back to the page's project, and Log
++// out; nothing of the hosted platform (its logo, its organisations).
++import { render, screen } from '@testing-library/react'
++import { describe, expect, it, vi } from 'vitest'
++
++vi.mock('@/lib/constants', async (orig) => ({
++  ...(await orig<typeof import('@/lib/constants')>()),
++  IS_PLATFORM: false,
++}))
++vi.mock('next-themes', () => ({ useTheme: () => ({ resolvedTheme: 'light' }) }))
++
++import { NotFoundPage } from './NotFoundPage'
++
++describe('NotFoundPage, self-hosted', () => {
++  it('offers the project and Log out, and nothing of the hosted platform', () => {
++    window.history.replaceState(null, '', '/zzz')
++    render(<NotFoundPage />)
++    expect(screen.getByText('Page not found')).toBeTruthy()
++    expect(screen.getByText('Log out').closest('a')?.getAttribute('href')).toBe('/-/auth/logout')
++    expect(screen.getByText('Back to the project').closest('a')?.getAttribute('href')).toMatch(/^\/project\//)
++    expect(document.body.innerHTML).not.toMatch(/organizations|supabase-(dark|light)\.svg/)
++  })
++})
+diff --git a/apps/studio/components/interfaces/App/NotFoundPage.tsx b/apps/studio/components/interfaces/App/NotFoundPage.tsx
+index 138e36ec..4fc5e715 100644
+--- a/apps/studio/components/interfaces/App/NotFoundPage.tsx
++++ b/apps/studio/components/interfaces/App/NotFoundPage.tsx
+@@ -3,7 +3,8 @@ import { useTheme } from 'next-themes'
+ import { useEffect, useState } from 'react'
+ import { Button } from 'ui'
+ 
+-import { BASE_PATH } from '@/lib/constants'
++import { BASE_PATH, IS_PLATFORM } from '@/lib/constants'
++import { LOGOUT_PATH, projectHome } from '@/lib/project-host'
+ 
+ export function NotFoundPage() {
+   const { resolvedTheme } = useTheme()
+@@ -15,6 +16,24 @@ export function NotFoundPage() {
+     }, 500)
+   }, [])
+ 
++  // supapace: self-hosted, a plain page of this platform: back to the page's project, and Log out
++  if (!IS_PLATFORM) {
++    return (
++      <div className="mx-auto flex h-screen w-full flex-col items-center justify-center gap-4 text-center">
++        <h3 className="text-xl">Page not found</h3>
++        <p className="text-foreground-light">This address is not a page of this dashboard.</p>
++        <div className="flex items-center gap-4">
++          <Button variant="primary" asChild size="small">
++            <a href={projectHome()}>Back to the project</a>
++          </Button>
++          <Button variant="default" asChild size="small">
++            <a href={LOGOUT_PATH}>Log out</a>
++          </Button>
++        </div>
++      </div>
++    )
++  }
++
+   return (
+     <div className="relative mx-auto flex h-screen w-full flex-col items-center justify-center">
+       <div className="absolute top-0 mx-auto w-full max-w-7xl px-8 pt-6 sm:px-6 lg:px-8">

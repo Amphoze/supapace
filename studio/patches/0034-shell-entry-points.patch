@@ -1,0 +1,444 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Amphoze <184834775+Amphoze@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 00:00:00 +0000
+Subject: [PATCH 34/50] shell: every entry point leads to the page's project
+
+The root, the old sign-in addresses and the back links of the layouts go to the page's own
+project instead of a default one; the home icon goes to the sign-in host, where the member's
+projects are listed. The server, which redirects without the page's host, sends an entry point
+to /project/_, from which the browser goes on to its own project. Self-hosted, every address
+that is not under /project and is not /account or /account/me leads to the page's project,
+whatever upstream page it names (sign-in, sign-up, organisation, billing, partner and hosted
+account pages among them), so none of them renders and their captcha, payment and image
+scripts never load. A segment is compared decoded once and without regard to case, a trailing
+slash ignored, as the server's router matches.
+---
+ .../interfaces/App/RouteValidationWrapper.tsx |  3 +-
+ .../AccountLayout.selfhosted.test.tsx         |  5 +-
+ .../layouts/AccountLayout/AccountLayout.tsx   |  5 +-
+ .../components/layouts/DefaultLayout.tsx      |  3 +-
+ .../Navigation/LayoutHeader/HomeIcon.tsx      |  9 +-
+ apps/studio/redirects.shared.test.ts          | 91 ++++++++++++++++++-
+ apps/studio/redirects.shared.ts               | 60 ++++++++++--
+ apps/studio/routes/index.tsx                  |  5 +-
+ apps/studio/routes/project.[_].tsx            | 18 +++-
+ 9 files changed, 176 insertions(+), 23 deletions(-)
+
+diff --git a/apps/studio/components/interfaces/App/RouteValidationWrapper.tsx b/apps/studio/components/interfaces/App/RouteValidationWrapper.tsx
+index c4970732..1c545287 100644
+--- a/apps/studio/components/interfaces/App/RouteValidationWrapper.tsx
++++ b/apps/studio/components/interfaces/App/RouteValidationWrapper.tsx
+@@ -11,6 +11,7 @@ import { useLastVisitedOrganization } from '@/hooks/misc/useLastVisitedOrganizat
+ import { useLatest } from '@/hooks/misc/useLatest'
+ import { useSelectedOrganizationQuery } from '@/hooks/misc/useSelectedOrganization'
+ import { IS_PLATFORM } from '@/lib/constants'
++import { projectHome } from '@/lib/project-host'
+ 
+ export const RouteValidationWrapper = ({ children }: PropsWithChildren<{}>) => {
+   const navigate = useNavigate()
+@@ -32,7 +33,7 @@ export const RouteValidationWrapper = ({ children }: PropsWithChildren<{}>) => {
+     ? !!lastVisitedOrganization
+       ? `/org/${lastVisitedOrganization}`
+       : '/organizations'
+-    : '/project/default'
++    : projectHome()
+ 
+   /**
+    * Array of urls/routes that should be ignored
+diff --git a/apps/studio/components/layouts/AccountLayout/AccountLayout.selfhosted.test.tsx b/apps/studio/components/layouts/AccountLayout/AccountLayout.selfhosted.test.tsx
+index 1673940d..ae719ca6 100644
+--- a/apps/studio/components/layouts/AccountLayout/AccountLayout.selfhosted.test.tsx
++++ b/apps/studio/components/layouts/AccountLayout/AccountLayout.selfhosted.test.tsx
+@@ -122,7 +122,7 @@ describe('AccountLayout (self-hosted)', () => {
+     )
+ 
+     await waitFor(() => {
+-      expect(document.title).toBe('Preferences | Supabase')
++      expect(document.title).toBe('Preferences')
+     })
+ 
+     expect(screen.getByText('Preferences')).toBeInTheDocument()
+@@ -141,7 +141,8 @@ describe('AccountLayout (self-hosted)', () => {
+     )
+ 
+     await waitFor(() => {
+-      expect(mockRouter.push).toHaveBeenCalledWith('/project/default')
++      // the page's own project; a test host has none (lib/project-host.ts)
++      expect(mockRouter.push).toHaveBeenCalledWith('/project/_')
+     })
+   })
+ })
+diff --git a/apps/studio/components/layouts/AccountLayout/AccountLayout.tsx b/apps/studio/components/layouts/AccountLayout/AccountLayout.tsx
+index 40da6901..6dd64765 100644
+--- a/apps/studio/components/layouts/AccountLayout/AccountLayout.tsx
++++ b/apps/studio/components/layouts/AccountLayout/AccountLayout.tsx
+@@ -13,6 +13,7 @@ import { useCustomContent } from '@/hooks/custom-content/useCustomContent'
+ import { useLastVisitedOrganization } from '@/hooks/misc/useLastVisitedOrganization'
+ import { withAuth } from '@/hooks/misc/withAuth'
+ import { IS_PLATFORM } from '@/lib/constants'
++import { projectHome } from '@/lib/project-host'
+ import { buildStudioPageTitle } from '@/lib/page-title'
+ import { useAppStateSnapshot } from '@/state/app-state'
+ 
+@@ -39,7 +40,7 @@ const AccountLayout = ({ children, title }: PropsWithChildren<AccountLayoutProps
+         ? `/org/${lastVisitedOrganization}`
+         : IS_PLATFORM
+           ? '/organizations'
+-          : '/project/default'
++          : projectHome()
+ 
+   const pageTitle = buildStudioPageTitle({
+     section: title,
+@@ -126,7 +127,7 @@ const AccountLayout = ({ children, title }: PropsWithChildren<AccountLayoutProps
+ 
+   useEffect(() => {
+     if (!IS_PLATFORM && currentPath !== '/account/me') {
+-      router.push('/project/default')
++      router.push(projectHome())
+     }
+   }, [currentPath, router])
+ 
+diff --git a/apps/studio/components/layouts/DefaultLayout.tsx b/apps/studio/components/layouts/DefaultLayout.tsx
+index 14078ff8..1d4df8fd 100644
+--- a/apps/studio/components/layouts/DefaultLayout.tsx
++++ b/apps/studio/components/layouts/DefaultLayout.tsx
+@@ -23,6 +23,7 @@ import { useLastVisitedOrganization } from '@/hooks/misc/useLastVisitedOrganizat
+ import { useLocalStorage } from '@/hooks/misc/useLocalStorage'
+ import { useCheckLatestDeploy } from '@/hooks/use-check-latest-deploy'
+ import { IS_PLATFORM } from '@/lib/constants'
++import { projectHome } from '@/lib/project-host'
+ import { getPathSegment } from '@/lib/pathname.utils'
+ import { useAppStateSnapshot } from '@/state/app-state'
+ import { useSidebarManagerSnapshot } from '@/state/sidebar-manager-state'
+@@ -72,7 +73,7 @@ export const DefaultLayout = ({
+         ? `/org/${lastVisitedOrganization}`
+         : IS_PLATFORM
+           ? '/organizations'
+-          : '/project/default'
++          : projectHome()
+     : undefined
+ 
+   const contentMinSizePercentage = 50
+diff --git a/apps/studio/components/layouts/Navigation/LayoutHeader/HomeIcon.tsx b/apps/studio/components/layouts/Navigation/LayoutHeader/HomeIcon.tsx
+index 61dc4e3a..b7a29a11 100644
+--- a/apps/studio/components/layouts/Navigation/LayoutHeader/HomeIcon.tsx
++++ b/apps/studio/components/layouts/Navigation/LayoutHeader/HomeIcon.tsx
+@@ -7,6 +7,7 @@ import { useIsFeatureEnabled } from '@/hooks/misc/useIsFeatureEnabled'
+ import { useLastVisitedOrganization } from '@/hooks/misc/useLastVisitedOrganization'
+ import { useSelectedOrganizationQuery } from '@/hooks/misc/useSelectedOrganization'
+ import { IS_PLATFORM } from '@/lib/constants'
++import { signInHome } from '@/lib/project-host'
+ import { useTrack } from '@/lib/telemetry/track'
+ 
+ export const HomeIcon = ({ className }: { className?: string }) => {
+@@ -26,12 +27,14 @@ export const HomeIcon = ({ className }: { className?: string }) => {
+     return '/organizations'
+   }
+ 
+-  const href = IS_PLATFORM ? getDefaultOrgRedirect() : '/project/default'
++  // Self-hosted: the sign-in host, where the member's projects are listed (a page of another origin)
++  const href = IS_PLATFORM ? getDefaultOrgRedirect() : signInHome()
++  const Anchor = IS_PLATFORM ? Link : 'a'
+ 
+   return (
+     <Tooltip>
+       <TooltipTrigger asChild>
+-        <Link
++        <Anchor
+           href={href}
+           onClick={() => track('header_home_logo_clicked')}
+           className={cn('items-center justify-center shrink-0 flex', className)}
+@@ -43,7 +46,7 @@ export const HomeIcon = ({ className }: { className?: string }) => {
+             className={largeLogo ? 'h-[20px]' : 'h-[18px]'}
+           />
+           <span className="sr-only">Back to organization home</span>
+-        </Link>
++        </Anchor>
+       </TooltipTrigger>
+       <TooltipContent aria-hidden>Back to organization home</TooltipContent>
+     </Tooltip>
+diff --git a/apps/studio/redirects.shared.test.ts b/apps/studio/redirects.shared.test.ts
+index 0116df37..f868df7d 100644
+--- a/apps/studio/redirects.shared.test.ts
++++ b/apps/studio/redirects.shared.test.ts
+@@ -1,7 +1,7 @@
+ import { readdirSync } from 'node:fs'
+ import { createRequire } from 'node:module'
+ import { fileURLToPath } from 'node:url'
+-import { describe, expect, it } from 'vitest'
++import { describe, expect, it, vi } from 'vitest'
+ 
+ import {
+   getMaintenanceRedirects,
+@@ -284,7 +284,7 @@ describe('matchRedirect query/hash preservation', () => {
+       permanent: false,
+     })
+     expect(matchRedirect({ pathname: '/', search: {}, isPlatform: false })).toEqual({
+-      destination: '/project/default',
++      destination: '/project/_',
+       permanent: false,
+     })
+   })
+@@ -419,3 +419,90 @@ describe('matchRedirect maintenance mode', () => {
+     ).toEqual({ destination: '/', permanent: false })
+   })
+ })
++
++describe('matchRedirect self-hosted: one project per origin', () => {
++  it('sends the hosted platform pages to the page project', () => {
++    for (const pathname of [
++      '/sign-in',
++      '/sign-in-mfa',
++      '/sign-in-partner',
++      '/sign-in-recovery-code',
++      '/sign-in-sso',
++      '/sign-up',
++      '/forgot-password',
++      '/forgot-password-mfa',
++      '/reset-password',
++      '/logout',
++      '/new',
++      '/new/x',
++      '/organizations',
++      '/org',
++      '/org/x/billing',
++      // and every other page of the hosted platform, listed or not
++      '/redeem',
++      '/join',
++      '/authorize',
++      '/verify-email',
++      '/claim-project',
++      '/cli/login',
++      '/mcp/secrets',
++      '/support/new',
++      '/integrations/vercel/install',
++      '/integrations/github/authorize',
++      '/partners/stripe/projects/login',
++      '/aws-marketplace-onboarding',
++      '/account/security',
++      '/account/tokens',
++      '/account/me/x',
++      '/Redeem/',
++      '/%72edeem',
++      '/no-such-page',
++    ]) {
++      expect(matchRedirect({ pathname, search: {}, isPlatform: false }), pathname).toEqual({
++        destination: '/project/_',
++        permanent: false,
++      })
++    }
++  })
++
++  it('matches a typed address in any letter case, with a trailing slash or encoded, as the router does', () => {
++    for (const pathname of ['/SIGN-IN', '/Sign-Up/', '/sign%2Din', '/%73ign-in/', '/LOGOUT', '/ORG/x/Billing', '/New/x/']) {
++      expect(matchRedirect({ pathname, search: {}, isPlatform: false }), pathname).toEqual({
++        destination: '/project/_',
++        permanent: false,
++      })
++    }
++  })
++
++  it('resolves the page project from the page host', () => {
++    vi.stubGlobal('window', { location: { host: 'abcdefghijklmnopqrst.studio.test' } })
++    try {
++      expect(matchRedirect({ pathname: '/', search: {}, isPlatform: false })).toEqual({
++        destination: '/project/abcdefghijklmnopqrst',
++        permanent: false,
++      })
++    } finally {
++      vi.unstubAllGlobals()
++    }
++  })
++
++  it('leaves a project page (control)', () => {
++    expect(matchRedirect({ pathname: '/project/abc/editor', search: {}, isPlatform: false })).toBeNull()
++    for (const pathname of ['/account/me', '/Account/Me/', '/PROJECT/abc', '/%70roject/abc', '/project/_', '/project/_/sql/new']) {
++      expect(matchRedirect({ pathname, search: {}, isPlatform: false }), pathname).toBeNull()
++    }
++  })
++})
++
++describe('matchRedirect self-hosted: the API and gateway namespaces are not pages', () => {
++  it('leaves /api and /- in any spacing or encoding to the page not found', () => {
++    for (const pathname of ['/api%20/x', '/api', '/API/x', '/-%20/auth/login', '/-/x', '/%61pi/x']) {
++      expect(matchRedirect({ pathname, search: {}, isPlatform: false }), pathname).toBeNull()
++    }
++  })
++
++  it('still sends a hosted page on (control)', () => {
++    expect(matchRedirect({ pathname: '/apis', search: {}, isPlatform: false })).not.toBeNull()
++    expect(matchRedirect({ pathname: '/sign-in', search: {}, isPlatform: false })).not.toBeNull()
++  })
++})
+diff --git a/apps/studio/redirects.shared.ts b/apps/studio/redirects.shared.ts
+index 9d46393e..f9ed63bf 100644
+--- a/apps/studio/redirects.shared.ts
++++ b/apps/studio/redirects.shared.ts
+@@ -6,6 +6,8 @@
+ // `permanent`, optional `has`). Vercel doesn't apply the basePath, so
+ // `vercel.ts` prefixes it.
+ 
++import { projectHome } from './lib/project-host'
++
+ export interface StudioRedirect {
+   source: string
+   destination: string
+@@ -29,13 +31,16 @@ export const PLATFORM_REDIRECTS: StudioRedirect[] = [
+   { source: '/project/:ref/building', destination: '/project/:ref', permanent: false },
+ ]
+ 
++// The page's own project: one project per origin (lib/project-host.ts), resolved when matched.
++const PROJECT_HOME = '/project/:home'
++
+ export const SELF_HOSTED_REDIRECTS: StudioRedirect[] = [
+-  { source: '/', destination: '/project/default', permanent: false },
+-  { source: '/register', destination: '/project/default', permanent: false },
+-  { source: '/signup', destination: '/project/default', permanent: false },
+-  { source: '/signin', destination: '/project/default', permanent: false },
+-  { source: '/login', destination: '/project/default', permanent: false },
+-  { source: '/log-in', destination: '/project/default', permanent: false },
++  { source: '/', destination: PROJECT_HOME, permanent: false },
++  { source: '/register', destination: PROJECT_HOME, permanent: false },
++  { source: '/signup', destination: PROJECT_HOME, permanent: false },
++  { source: '/signin', destination: PROJECT_HOME, permanent: false },
++  { source: '/login', destination: PROJECT_HOME, permanent: false },
++  { source: '/log-in', destination: PROJECT_HOME, permanent: false },
+   { source: '/project/:ref/building', destination: '/project/:ref', permanent: false },
+ ]
+ 
+@@ -457,11 +462,38 @@ function matchPattern(pattern: string, pathname: string): Record<string, string>
+       params[p.slice(1)] = decodeURIComponent(v)
+       continue
+     }
+-    if (p !== pathParts[i]) return null
++    // supapace: a static segment matches as the server's router does: once decoded, in any case
++    if (p?.toLowerCase() !== decodeSegment(pathParts[i]).toLowerCase()) return null
+   }
+   return patternParts.length === pathParts.length ? params : null
+ }
+ 
++function decodeSegment(segment: string | undefined): string {
++  try {
++    return decodeURIComponent(segment ?? '')
++  } catch {
++    return segment ?? ''
++  }
++}
++
++// A page this dashboard serves: a project's, or the member's preferences (/account/me, to which
++// /account leads).
++function isOwnPage(pathname: string): boolean {
++  const [first, second, third] = pathname
++    .split('/')
++    .slice(1)
++    .map((s) => decodeSegment(s).toLowerCase())
++  if (first === 'account') return second === undefined || (second === 'me' && third === undefined)
++  return first === 'project'
++}
++
++// supapace: the API's and the gateway's own namespaces (/api, /-), however a segment is spaced or
++// encoded: never a page, so never sent on to the project; the page not found answers there.
++function isServerNamespace(pathname: string): boolean {
++  const first = decodeSegment(pathname.split('/')[1]).trim().toLowerCase()
++  return first === 'api' || first === '-'
++}
++
+ function substituteDestination(dest: string, params: Record<string, string>): string {
+   return dest.replace(/:(\w+)\*?/g, (_, name) => params[name] ?? '')
+ }
+@@ -530,7 +562,9 @@ export function matchRedirect(input: {
+   // Bare fragment without the leading `#` (TanStack's `location.hash` shape).
+   hash?: string
+ }): RedirectMatch | null {
+-  const { pathname, search, isPlatform, maintenanceMode = false, hash } = input
++  const { search, isPlatform, maintenanceMode = false, hash } = input
++  // supapace: the server's router ignores trailing slashes; so does the match
++  const pathname = input.pathname.length > 1 ? input.pathname.replace(/\/+$/, '') || '/' : input.pathname
+ 
+   // Maintenance mode handled inline — the maintenance-on rule uses a
+   // negative-lookahead regex source that the segment matcher above can't
+@@ -547,6 +581,14 @@ export function matchRedirect(input: {
+     return { destination: preserveQueryAndHash('/', search, { hash }), permanent: false }
+   }
+ 
++  // supapace: one project per origin. Besides a project's pages and the member's preferences,
++  // every address leads to the page's project: no page of the hosted platform (its account,
++  // organisation, billing, partner and support pages, with their captcha, payment and image
++  // scripts from other sites) is rendered here, whatever it is called.
++  if (!isPlatform && !isOwnPage(pathname) && !isServerNamespace(pathname)) {
++    return { destination: preserveQueryAndHash(projectHome(), search, { hash }), permanent: false }
++  }
++
+   const ordered = [
+     ...(isPlatform ? PLATFORM_REDIRECTS : SELF_HOSTED_REDIRECTS),
+     ...SHARED_REDIRECTS,
+@@ -558,7 +600,7 @@ export function matchRedirect(input: {
+     return {
+       // Next.js carries the incoming query and hash through to the
+       // destination; keys the rule matched on (`has`) are consumed.
+-      destination: preserveQueryAndHash(substituteDestination(rule.destination, params), search, {
++      destination: preserveQueryAndHash(rule.destination === PROJECT_HOME ? projectHome() : substituteDestination(rule.destination, params), search, {
+         consumedKeys: rule.has?.map((h) => h.key) ?? [],
+         hash,
+       }),
+diff --git a/apps/studio/routes/index.tsx b/apps/studio/routes/index.tsx
+index 9a6dad02..de23da0a 100644
+--- a/apps/studio/routes/index.tsx
++++ b/apps/studio/routes/index.tsx
+@@ -1,10 +1,11 @@
+ import { createFileRoute, redirect, type AnyRouter } from '@tanstack/react-router'
+ 
+ import { IS_PLATFORM } from '@/lib/constants'
++import { projectHome } from '@/lib/project-host'
+ 
+ // `/` is never rendered — it always redirects: platform sends users to `/org`
+ // (or `/new/new-project` when deep-linked with `?next=new-project`),
+-// self-hosted sends them straight to `/project/default`.
++// self-hosted sends them to the page's own project.
+ export const Route = createFileRoute('/')({
+   validateSearch: (search: Record<string, unknown>) => ({
+     next: typeof search.next === 'string' ? search.next : undefined,
+@@ -35,7 +36,7 @@ export const Route = createFileRoute('/')({
+       throw redirect<AnyRouter, string>({ to: '/org', search: carried(false), hash: location.hash })
+     }
+     throw redirect<AnyRouter, string>({
+-      to: '/project/default',
++      to: projectHome(),
+       search: carried(false),
+       hash: location.hash,
+     })
+diff --git a/apps/studio/routes/project.[_].tsx b/apps/studio/routes/project.[_].tsx
+index e3a0a0d3..e64c428e 100644
+--- a/apps/studio/routes/project.[_].tsx
++++ b/apps/studio/routes/project.[_].tsx
+@@ -1,9 +1,12 @@
+ import { createFileRoute } from '@tanstack/react-router'
++import { useEffect } from 'react'
+ 
+ import { SelectProjectPage } from '@/components/interfaces/Home/ProjectList/SelectProjectPage'
++import { IS_PLATFORM } from '@/lib/constants'
++import { projectHome } from '@/lib/project-host'
+ 
+ export const Route = createFileRoute('/project/_')({
+-  component: ProjectWildcardIndexRoute,
++  component: IS_PLATFORM ? ProjectWildcardIndexRoute : PageProjectRoute,
+ })
+ 
+ // Matches `/project/_`, and is also the parent of the splat route in
+@@ -14,3 +17,16 @@ export const Route = createFileRoute('/project/_')({
+ function ProjectWildcardIndexRoute() {
+   return <SelectProjectPage />
+ }
++
++// Self-hosted, one project per origin: the server, which redirects without the page's host,
++// sends an entry point here, and the browser goes on to the page's own project, with the rest
++// of the path, the query and the fragment.
++function PageProjectRoute() {
++  useEffect(() => {
++    const home = projectHome()
++    if (home === '/project/_') return // a host without a project: nowhere to go
++    const { pathname, search, hash } = window.location
++    window.location.replace(home + pathname.replace(/^\/project\/_/i, '') + search + hash)
++  }, [])
++  return null
++}

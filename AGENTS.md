@@ -9536,3 +9536,98 @@ Joined with the settings operation, stop and start (2026-12-01)
 - Suite: TestReach40, 43, 46, 50, 53, 57, 58 on a pooler node (the lab job's tenant run);
   TestReach50's pool_size and stop_start parts skip on a node without a pooler label.
 - Owed: the pooler's login helper does not yet exclude a shared service's database login.
+
+### 2026-12-01 — Studio: one project per origin, what is hidden, the recorded session
+
+What the dashboard's patches of topics `shell` and `hiding` provide, and the rules they leave.
+
+The page's project. A dashboard page is served on `<ref>.<studio domain>`; the client knows no
+studio domain. `lib/project-host.ts` reads the page's host and nothing else:
+- `hostRef()` the first label; `projectHome()` `/project/<ref>` (`/project/_` without a host);
+- `signInHome()` `https://sign-in.<host minus its first label>/` (the home icon's target);
+- `loginPath(pathAndQuery)` and `LOGOUT_PATH` (`/-/auth/logout`), both on the page's origin.
+The client still builds API paths from the address. A path that names another project is
+refused by the server's request guard (404), page and API alike: the client is never trusted
+with the project.
+
+Signed out. Every answer of the client's fetch (`fetchHandler`, `fetchGet`, `fetchPost`) passes
+`showSignedOutOn`: status 401 with the top-level member `code: "login_required"` puts a
+blocking "You are signed out" state over the page (`SIGNED_OUT_ID`), whose one link is the
+gateway's sign-in on this origin, returning to the page. Nothing navigates by itself: an open
+tab must not sign a member back in after a log-out. Rules:
+- a new fetch helper goes through `fetchHandler`;
+- code that reloads the page for a part that failed to load calls `reloadUnlessSignedOut`,
+  which asks the server first; `useChunkLoadReload` does not yet and still reloads;
+- the state covers the page and does not remove it: what the tab had loaded stays readable
+  to whoever is at the keyboard.
+
+Entry points. `matchRedirect` (root `beforeLoad`), when self-hosted: every address that is not
+under `/project`, is not `/account` or `/account/me`, and is not in the server's own
+namespaces (`/api`, `/-`) leads to the page's project, whatever upstream page it names.
+Segments are compared decoded once and without regard to case, a trailing slash ignored, as
+the router matches. `/project/_[/rest]` goes on to `/project/<ref>/rest`. An address that is
+no page shows "Page not found" with a link to the project and Log out. A new top-level page
+must be added to `isOwnPage` or it is never shown.
+
+Profile, role and log-out. `/api/platform/profile` names the member asking (its name at the
+issuer, else its subject) and its `role` on the project (owner, developer, read_only), both
+from the request's assertion; the id is 1 for every member. `lib/member-role.ts`
+(`useMemberRole`, `useIsReadOnlyMember`, `useCanRevealKeys`) lets a page leave out what the
+role may not do. It is presentation only, and may lag a changed role: the gateway and the
+database refuse whatever the page shows. The account menu shows the name as text and Log
+out, a plain link: the gateway ends the session.
+
+Hidden pages. `lib/guarded-pages.ts` `GUARDED_PREFIXES` lists the prefixes under
+`/project/<ref>` this dashboard does not serve; the project layout shows "Not available on
+this platform yet" in place of the page, which is never mounted. Rules:
+- to hide a page add its prefix there and to the list written out in its test;
+- a project route must have no `loader` and no `beforeLoad` that fetches: it would run before
+  the guard;
+- `isOfferedLink(href)` is false for a guarded page: the link component renders such a link
+  as its text, and the command menu registers no command whose route is one;
+- the routes a hidden page calls are not in the build or are refused by the request guard —
+  the notice is presentation, the guard is the refusal.
+Feature switches (`studio/features-off.txt`, checked against upstream's list by the build; and
+the build's define of `NEXT_PUBLIC_DISABLED_FEATURES`) only remove entries from menus, and only
+once the page's first fetch has answered. They refuse nothing.
+
+Not offered here: the assistant (never registered; its shortcuts off), branch creation, the
+support form and its commands, the documentation search and the docs assistant of the
+command menu (what a member types would leave for another origin). The connect sheet offers
+one tab: the project's API URL and its anon key. Settings the operator manages are shown
+read-only with one note; their saves are not served.
+
+Keys. No list of keys with their values is ever fetched (`revealedApiKeysQueryOptions` has no
+query function when self-hosted). One key is revealed by a click of its own, offered to an
+owner. Who may is decided by the gateway and the daemon, never by the page.
+
+Statement answers. A status a route handler sets that is not a whole number from 200 to 599 is
+answered 500. An answer of postgres-meta that is no database error is passed on with its
+status and at most 300 characters of its message when it carries no code or the result
+bound's; with any other code (a connection the database client could not make: the message
+names the address) the text is "the database service refused the statement".
+
+The recorded session. `studio/session.tsv` lists every request each kept or guarded page makes
+on its load, as owner, developer and read_only: role, page, method, path, query, trigger,
+outcome (`served`, `guarded`, `removed`). A ref is written `{ref}`, a query value as its
+length (the value itself only for `reveal`), another origin as `origin:<digest>`.
+`TestDashSession_Record -dash.session-out FILE` regenerates it and fails when a key, a
+password, a session cookie or a ref of the node is in a field — as written, percent-escaped
+or cut to 16 bytes — or when a page asks another origin. `TestDashSession_Replay` fails on a
+request the file does not list for its page (guarded pages included), on one that is not
+served, on another origin, on `reveal=true`, and on a guarded page without the notice.
+`TestDashSession_SecondTabAfterLogOut` holds that a second tab shows the signed-out state
+after a log-out and asks neither the sign-in nor the issuer. `make reach-dash` copies the
+file beside the test binary.
+
+Unit tests. `studio/build.sh test` runs the test files the series adds or changes and
+upstream's tests beside every source file a patch modifies. A patch that changes what such a
+test asserts changes the test too. A patch exported with one line of context is checked by
+comparing the tree its series gives with the private branch's.
+
+Known limits.
+- The recording sees a page's load only: not a click, a hover or an idle page.
+- The gateway's content policy on a dashboard host restricts frames, bases, forms and objects;
+  it names no script, connection or image source.
+- The router's error page is upstream's.
+- Text typed since a snippet's last save is lost when the session ends.
