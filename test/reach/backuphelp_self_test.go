@@ -284,9 +284,14 @@ func TestBackuphelp_S3(t *testing.T) {
 func TestBackuphelp_BackupsRestoreWaitPush(t *testing.T) {
 	dir := t.TempDir()
 	lastOK := filepath.Join(dir, "last_ok")
+	// The stub reads the file while the test replaces it: a write in place can be read empty.
+	put := func(s string) {
+		os.WriteFile(lastOK+".new", []byte(s), 0o600)
+		os.Rename(lastOK+".new", lastOK)
+	}
 	stubCLI(t, `"project backups") printf '{"ref":"%s","layout":2,"push":{"last_ok":%s}}' "$3" "$(cat `+lastOK+`)" ;;
 "project restore") echo "$@" > `+dir+`/restore; echo '{"id":9,"ref":"`+selfRef+`","kind":"restore","state":"done","result":`+strings.ReplaceAll(restoreResultDoc, "\n", "")+`}' ;;`)
-	os.WriteFile(lastOK, []byte("null"), 0o600)
+	put("null")
 	if _, failed, _ := ran(func(tb testing.TB) { backups(tb, selfRef) }); failed {
 		t.Error("backups failed on its own ref")
 	}
@@ -308,14 +313,14 @@ func TestBackuphelp_BackupsRestoreWaitPush(t *testing.T) {
 	pushWait = 3 * time.Second
 	t.Cleanup(func() { pushWait = oldWait })
 	// A push before the call never counts.
-	os.WriteFile(lastOK, []byte(`"`+time.Now().Add(-time.Minute).UTC().Format(time.RFC3339Nano)+`"`), 0o600)
+	put(`"` + time.Now().Add(-time.Minute).UTC().Format(time.RFC3339Nano) + `"`)
 	start := time.Now()
 	if _, failed, _ := ran(func(tb testing.TB) { waitPush(tb, selfRef) }); !failed || time.Since(start) < pushWait {
 		t.Errorf("waitPush with an old push: failed %v after %v", failed, time.Since(start))
 	}
 	pushAt := func(after time.Duration) {
 		time.Sleep(after)
-		os.WriteFile(lastOK, []byte(`"`+time.Now().UTC().Format(time.RFC3339Nano)+`"`), 0o600)
+		put(`"` + time.Now().UTC().Format(time.RFC3339Nano) + `"`)
 	}
 	// One push after the call may have listed the spool before it: not enough.
 	go pushAt(1500 * time.Millisecond)
