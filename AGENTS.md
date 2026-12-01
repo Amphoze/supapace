@@ -9548,15 +9548,19 @@ refused by the server's request guard (404), page and API alike: the client is n
 with the project.
 
 Signed out. Every answer of the client's fetch (`fetchHandler`, `fetchGet`, `fetchPost`) passes
-`showSignedOutOn`: status 401 with the top-level member `code: "login_required"` puts a
-blocking "You are signed out" state over the page (`SIGNED_OUT_ID`), whose one link is the
-gateway's sign-in on this origin, returning to the page. Nothing navigates by itself: an open
-tab must not sign a member back in after a log-out. Rules:
+`showSignedOutOn`: status 401 with the top-level member `code: "login_required"` shows a
+blocking "You are signed out" state (`SIGNED_OUT_ID`), whose one link is the gateway's
+sign-in on this origin, returning to the page. Nothing navigates by itself: an open tab must
+not sign a member back in after a log-out. The state marks everything else of the page
+`inert` and takes it out of rendering: nothing the page showed can be read, copied, searched,
+printed or reached by the keyboard. It stays in the tab's memory until the tab navigates.
+Rules:
 - a new fetch helper goes through `fetchHandler`;
 - code that reloads the page for a part that failed to load calls `reloadUnlessSignedOut`,
-  which asks the server first; `useChunkLoadReload` does not yet and still reloads;
-- the state covers the page and does not remove it: what the tab had loaded stays readable
-  to whoever is at the keyboard.
+  which asks the server first and shows the state instead when the session has ended;
+  `useChunkLoadReload` and the boundary's handler both do;
+- a page shown for an address that is no page, or for a page that failed, is `PlatformPage`:
+  its two links, the page's project and Log out, are plain anchors.
 
 Entry points. `matchRedirect` (root `beforeLoad`), when self-hosted: every address that is not
 under `/project`, is not `/account` or `/account/me`, and is not in the server's own
@@ -9712,3 +9716,17 @@ Known limits (still)
   network; the functions address is svccfg.Static(conf).GatewayEdge, the one the start gate
   and the node check use. A bundle that changes a platform container's networks, addresses
   or limits runs the whole `make reach` on a node before it merges.
+
+### 2026-12-01 — Studio: the signed-out state hides the page; one error page; small fixes
+
+- Patches 0051 and 0052; 0044 regenerated. The "Signed out" passage of the Studio entry above
+  is rewritten in place and is the rule now.
+- `/sql/new` opens a new empty query; a failed statement shows no row count; a click anywhere
+  on the index form's column field opens its list.
+- The router's error page and the boundary's fallback are one page: "Something went wrong",
+  the page's project, Log out. Self-hosted it no longer shows the error's text.
+- `TestDashSession_SecondTabAfterLogOut` holds that a row a second tab showed is not in the
+  page's text after the log-out and that a focus starts no sign-in. It drops its table: the
+  recorded session lists the routes the table editor asks, one more with one more table.
+- Open: a part of the page failing to load after the session ended is held by the hook's unit
+  test only; the layout at 800 px wide is not tuned.

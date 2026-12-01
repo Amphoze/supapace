@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Amphoze <184834775+Amphoze@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 00:00:00 +0000
-Subject: [PATCH 34/50] shell: every entry point leads to the page's project
+Subject: [PATCH 34/52] shell: every entry point leads to the page's project
 
 The root, the old sign-in addresses and the back links of the layouts go to the page's own
 project instead of a default one; the home icon goes to the sign-in host, where the member's

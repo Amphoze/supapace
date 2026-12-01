@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Amphoze <184834775+Amphoze@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 00:00:00 +0000
-Subject: [PATCH 40/50] hiding: a status that is not one is a server error
+Subject: [PATCH 40/52] hiding: a status that is not one is a server error
 
 A route handler that sets a status which is not a whole number from 200 to 599 (an error's
 missing code passed on) answers 500; the response used to be sent as 200.

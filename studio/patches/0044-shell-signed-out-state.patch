@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Amphoze <184834775+Amphoze@users.noreply.github.com>
 Date: Tue, 1 Dec 2026 00:00:00 +0000
-Subject: [PATCH 44/50] shell: a refused background request shows the
+Subject: [PATCH 44/52] shell: a refused background request shows the
  signed-out state
 
 A 401 login_required on a request of an open page no longer sends the browser to sign in: the
@@ -10,13 +10,120 @@ this origin, returning to the page. After a log-out an open tab therefore never 
 member back in through the issuer's own session; only the member's click, or a navigation of
 their own, starts a sign-in.
 ---
- apps/studio/data/fetchers.ts           |  6 +-
- apps/studio/data/sign-in-again.test.ts | 86 +++++++++++++++++++-------
- apps/studio/lib/project-host.test.ts   | 13 +---
- apps/studio/lib/project-host.ts        | 66 ++++++++++++++++++--
- apps/studio/routes/__root.tsx          |  4 +-
- 5 files changed, 133 insertions(+), 42 deletions(-)
+ .../ErrorBoundary/useChunkLoadReload.test.tsx |  33 +++++-
+ .../ui/ErrorBoundary/useChunkLoadReload.ts    |   5 +-
+ apps/studio/data/fetchers.ts                  |   6 +-
+ apps/studio/data/sign-in-again.test.ts        | 103 ++++++++++++++----
+ apps/studio/lib/project-host.test.ts          |  13 +--
+ apps/studio/lib/project-host.ts               |  72 +++++++++++-
+ apps/studio/routes/__root.tsx                 |   4 +-
+ 7 files changed, 189 insertions(+), 47 deletions(-)
 
+diff --git a/apps/studio/components/ui/ErrorBoundary/useChunkLoadReload.test.tsx b/apps/studio/components/ui/ErrorBoundary/useChunkLoadReload.test.tsx
+index 3802b242..32977fdc 100644
+--- a/apps/studio/components/ui/ErrorBoundary/useChunkLoadReload.test.tsx
++++ b/apps/studio/components/ui/ErrorBoundary/useChunkLoadReload.test.tsx
+@@ -1,8 +1,9 @@
+-import { renderHook } from '@testing-library/react'
++import { renderHook, waitFor } from '@testing-library/react'
+ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
+ 
+ import { useChunkLoadReload } from './useChunkLoadReload'
+ import { CHUNK_LOAD_RELOAD_STORAGE_KEY } from '@/lib/chunk-load-error'
++import { SIGNED_OUT_ID } from '@/lib/project-host'
+ 
+ const reload = vi.fn()
+ 
+@@ -10,6 +11,16 @@ function chunkError() {
+   return new TypeError('Importing a module script failed.')
+ }
+ 
++// supapace: the hook asks whether the session holds before it reloads
++const answers = (status: number, body: unknown) =>
++  vi.fn(
++    async () =>
++      new Response(JSON.stringify(body), {
++        status,
++        headers: { 'Content-Type': 'application/json' },
++      })
++  )
++
+ describe('useChunkLoadReload', () => {
+   const originalLocation = window.location
+ 
+@@ -20,22 +31,35 @@ describe('useChunkLoadReload', () => {
+       configurable: true,
+       value: { ...originalLocation, reload },
+     })
++    vi.stubGlobal('fetch', answers(200, {}))
+   })
+ 
+   afterEach(() => {
+     Object.defineProperty(window, 'location', { configurable: true, value: originalLocation })
+     vi.restoreAllMocks()
++    vi.unstubAllGlobals()
++    document.getElementById(SIGNED_OUT_ID)?.remove()
+   })
+ 
+-  test('claims the guard and reloads after commit for a chunk error', () => {
++  test('claims the guard and reloads after commit for a chunk error', async () => {
+     const error = chunkError()
+     const { result } = renderHook(() => useChunkLoadReload(error))
+ 
+     expect(result.current.isReloading).toBe(true)
+-    expect(reload).toHaveBeenCalledTimes(1)
++    await waitFor(() => expect(reload).toHaveBeenCalledTimes(1))
++    expect(document.getElementById(SIGNED_OUT_ID)).toBeNull()
+     expect(window.sessionStorage.getItem(CHUNK_LOAD_RELOAD_STORAGE_KEY)).not.toBeNull()
+   })
+ 
++  test('shows the signed-out state and does not reload when the session has ended', async () => {
++    vi.stubGlobal('fetch', answers(401, { code: 'login_required' }))
++    const error = chunkError()
++    renderHook(() => useChunkLoadReload(error))
++
++    await waitFor(() => expect(document.getElementById(SIGNED_OUT_ID)).not.toBeNull())
++    expect(reload).not.toHaveBeenCalled()
++  })
++
+   test('does nothing for a non-chunk error', () => {
+     const error = new Error('boom')
+     const { result } = renderHook(() => useChunkLoadReload(error))
+@@ -45,9 +69,10 @@ describe('useChunkLoadReload', () => {
+     expect(window.sessionStorage.getItem(CHUNK_LOAD_RELOAD_STORAGE_KEY)).toBeNull()
+   })
+ 
+-  test('shows the error state when a reload already happened within the window', () => {
++  test('shows the error state when a reload already happened within the window', async () => {
+     const first = chunkError()
+     renderHook(() => useChunkLoadReload(first))
++    await waitFor(() => expect(reload).toHaveBeenCalledTimes(1))
+     reload.mockClear()
+ 
+     const second = chunkError()
+diff --git a/apps/studio/components/ui/ErrorBoundary/useChunkLoadReload.ts b/apps/studio/components/ui/ErrorBoundary/useChunkLoadReload.ts
+index 2fc94ff0..4f6dfd79 100644
+--- a/apps/studio/components/ui/ErrorBoundary/useChunkLoadReload.ts
++++ b/apps/studio/components/ui/ErrorBoundary/useChunkLoadReload.ts
+@@ -1,6 +1,7 @@
+ import { useEffect, useState } from 'react'
+ 
+ import { getChunkLoadReloadDecision, peekChunkLoadReload } from '@/lib/chunk-load-error'
++import { reloadUnlessSignedOut } from '@/lib/project-host'
+ 
+ /**
+  * For error boundary fallbacks: reloads the page to recover from a failed
+@@ -18,7 +19,9 @@ export function useChunkLoadReload(error: unknown) {
+ 
+   useEffect(() => {
+     if (!canReload) return
+-    if (getChunkLoadReloadDecision(error)) window.location.reload()
++    // supapace: not when the session has ended (the gateway refused the part): a reload would be a
++    // navigation that signs in again by itself; the page shows that it is signed out instead
++    if (getChunkLoadReloadDecision(error)) void reloadUnlessSignedOut()
+     else setRefusedError(error)
+   }, [error, canReload])
+ 
 diff --git a/apps/studio/data/fetchers.ts b/apps/studio/data/fetchers.ts
 index b61afa27..bdf47831 100644
 --- a/apps/studio/data/fetchers.ts
@@ -42,10 +149,10 @@ index b61afa27..bdf47831 100644
    } catch (err) {
      const request = typeof Request !== 'undefined' && input instanceof Request ? input : undefined
 diff --git a/apps/studio/data/sign-in-again.test.ts b/apps/studio/data/sign-in-again.test.ts
-index 39a57a9d..9c7b8061 100644
+index 39a57a9d..ee676569 100644
 --- a/apps/studio/data/sign-in-again.test.ts
 +++ b/apps/studio/data/sign-in-again.test.ts
-@@ -1,46 +1,63 @@
+@@ -1,46 +1,80 @@
 +// @vitest-environment jsdom
  // SPDX-License-Identifier: Apache-2.0
 -// Every request of the client's fetch that the gateway answers 401 login_required sends the
@@ -110,16 +217,33 @@ index 39a57a9d..9c7b8061 100644
 +      box?.remove()
 +    }
 +    expect(window.location.href).toBe(before)
-   })
- 
--  it('goes nowhere on any other answer, whatever its body says', async () => {
++  })
++
++  it('takes what the page showed out of view and out of reach', async () => {
++    const page = document.createElement('main')
++    page.textContent = 'a row of the project'
++    document.body.append(page)
++    try {
++      answer = () => json(401, { code: 'login_required' })
++      await fetchHandler('/api/platform/profile')
++      expect(page.style.display).toBe('none')
++      expect(page.hasAttribute('inert')).toBe(true)
++      // the signed-out state itself stays shown and usable
++      expect(shown()?.style.display).toBe('flex')
++      expect(shown()?.hasAttribute('inert')).toBe(false)
++    } finally {
++      page.remove()
++    }
++  })
++
 +  it('is shown once, however many requests are refused', async () => {
 +    answer = () => json(401, { code: 'login_required' })
 +    await fetchHandler('/a')
 +    await fetchHandler('/b')
 +    expect(document.querySelectorAll(`#${SIGNED_OUT_ID}`)).toHaveLength(1)
-+  })
-+
+   })
+ 
+-  it('goes nowhere on any other answer, whatever its body says', async () => {
 +  it('is not shown on any other answer, whatever its body says', async () => {
      for (const r of [
        () => json(401, { code: 'bad_assertion' }),
@@ -130,7 +254,7 @@ index 39a57a9d..9c7b8061 100644
        () => json(400, { message: 'login_required', formattedError: '{"code":"login_required"}' }),
        () => json(401, { message: 'x', formattedError: 'x', error: { code: 'login_required' } }),
      ]) {
-@@ -49,6 +66,31 @@ describe('the client fetch and the gateway login_required', () => {
+@@ -49,6 +83,31 @@ describe('the client fetch and the gateway login_required', () => {
        await fetchGet('/api/get-utc-time')
        await fetchPost('/api/parse-query', {})
      }
@@ -195,10 +319,10 @@ index 3499cd0b..b62f5084 100644
    })
  })
 diff --git a/apps/studio/lib/project-host.ts b/apps/studio/lib/project-host.ts
-index 25f1a19a..df47a204 100644
+index 25f1a19a..49ad1ff1 100644
 --- a/apps/studio/lib/project-host.ts
 +++ b/apps/studio/lib/project-host.ts
-@@ -45,8 +45,66 @@ export function loginPath(pathAndQuery: string): string {
+@@ -45,8 +45,72 @@ export function loginPath(pathAndQuery: string): string {
    return `/-/auth/login?return=${encodeURIComponent(pathAndQuery)}`
  }
  
@@ -245,6 +369,12 @@ index 25f1a19a..df47a204 100644
 +  link.textContent = 'Sign in again'
 +  link.style.cssText = 'text-decoration:underline'
 +  box.append(title, text, link)
++  // What the page showed goes out of view, of the keyboard's reach and of a copy, a search or a
++  // print: covering it is not enough. It stays in the tab's memory until the tab navigates.
++  for (const shown of Array.from(doc.body.children) as HTMLElement[]) {
++    shown.setAttribute('inert', '')
++    shown.style.display = 'none'
++  }
 +  doc.body.append(box)
 +  link.focus()
 +}

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Amphoze <184834775+Amphoze@users.noreply.github.com>
 Date: Tue, 1 Dec 2026 00:00:00 +0000
-Subject: [PATCH 49/50] hiding: no link to a page that is not served; the
+Subject: [PATCH 49/52] hiding: no link to a page that is not served; the
  secret key's reveal for its owner
 
 Self-hosted, a link whose page is guarded is shown as its text, a tab to one is left out, and

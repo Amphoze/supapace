@@ -1,0 +1,61 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Amphoze <184834775+Amphoze@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 00:00:00 +0000
+Subject: [PATCH 51/52] hiding: a new query is new; no row count on an error;
+ the column field opens on a click
+
+/sql/new opens a new empty query instead of the last one (the SQL editor's own entry, /sql,
+still opens the last). The results show no row count when the statement failed. A click
+anywhere on an inline multiple-choice field, the index form's columns among them, opens its
+list.
+---
+ .../interfaces/SQLEditor/UtilityPanel/UtilityPanel.tsx        | 2 +-
+ apps/studio/routes/project/$ref/sql/$id.tsx                   | 4 +++-
+ packages/ui-patterns/src/multi-select/multi-select.tsx        | 2 ++
+ 3 files changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/apps/studio/components/interfaces/SQLEditor/UtilityPanel/UtilityPanel.tsx b/apps/studio/components/interfaces/SQLEditor/UtilityPanel/UtilityPanel.tsx
+index c08edc9b..a5e032c8 100644
+--- a/apps/studio/components/interfaces/SQLEditor/UtilityPanel/UtilityPanel.tsx
++++ b/apps/studio/components/interfaces/SQLEditor/UtilityPanel/UtilityPanel.tsx
+@@ -132,7 +132,7 @@ export const UtilityPanel = ({
+         </div>
+ 
+         <div className="flex items-center gap-4">
+-          {result?.rows !== undefined && !isExecuting && (
++          {result?.rows !== undefined && !result.error && !isExecuting && (
+             <Tooltip>
+               <TooltipTrigger>
+                 <p className="text-xs">
+diff --git a/apps/studio/routes/project/$ref/sql/$id.tsx b/apps/studio/routes/project/$ref/sql/$id.tsx
+index a6166049..c2f297dd 100644
+--- a/apps/studio/routes/project/$ref/sql/$id.tsx
++++ b/apps/studio/routes/project/$ref/sql/$id.tsx
+@@ -76,9 +76,11 @@ function SqlEditor() {
+     // eslint-disable-next-line react-hooks/exhaustive-deps
+   }, [ref, data, project])
+ 
+-  // Load the last visited snippet when landing on /new
++  // Load the last visited snippet when landing on /new (supapace: self-hosted, /new is a new
++  // query; the SQL editor's own entry, /sql, already opens the last one)
+   useEffect(() => {
+     if (
++      IS_PLATFORM &&
+       id === 'new' &&
+       skip !== 'true' && // [Joshen] Skip flag implies to skip loading the last visited snippet
+       history.sql !== undefined &&
+diff --git a/packages/ui-patterns/src/multi-select/multi-select.tsx b/packages/ui-patterns/src/multi-select/multi-select.tsx
+index 5f128b70..dc8f3cdb 100644
+--- a/packages/ui-patterns/src/multi-select/multi-select.tsx
++++ b/packages/ui-patterns/src/multi-select/multi-select.tsx
+@@ -385,8 +385,10 @@ const MultiSelectorTrigger = React.forwardRef<HTMLButtonElement, MultiSelectorTr
+           event.stopPropagation()
+           event.preventDefault()
+ 
++          // supapace: a click anywhere on the field opens its list, not only on the input's part
+           if (!open) {
+             setInputValue('')
++            setOpen(true)
+           }
+ 
+           setTimeout(() => {

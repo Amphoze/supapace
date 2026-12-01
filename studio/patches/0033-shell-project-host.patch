@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Amphoze <184834775+Amphoze@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 00:00:00 +0000
-Subject: [PATCH 33/50] shell: the page's project and the sign-in host, from
+Subject: [PATCH 33/52] shell: the page's project and the sign-in host, from
  the page's host
 
 One project per origin: the project's ref is the first label of the page's host, and the

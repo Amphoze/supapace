@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Amphoze <184834775+Amphoze@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 00:00:00 +0000
-Subject: [PATCH 42/50] hiding: a refused reveal says that only an owner may
+Subject: [PATCH 42/52] hiding: a refused reveal says that only an owner may
  reveal a key
 
 The keys page, a key's pill and the connection sheet said only that the reveal failed; the

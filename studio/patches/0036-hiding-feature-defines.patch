@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Amphoze <184834775+Amphoze@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 00:00:00 +0000
-Subject: [PATCH 36/50] hiding: the build's platform switch and its
+Subject: [PATCH 36/52] hiding: the build's platform switch and its
  runtime-only features off
 
 A define, in every environment, freezes NEXT_PUBLIC_IS_PLATFORM to false and

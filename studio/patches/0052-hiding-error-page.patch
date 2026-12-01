@@ -1,0 +1,159 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Amphoze <184834775+Amphoze@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 00:00:00 +0000
+Subject: [PATCH 52/52] hiding: a page that failed is the platform's own
+
+Self-hosted, the router's error page and the boundary's fallback show "Something went wrong"
+with Back to the project and Log out, the same plain page as the page not found, instead of
+the hosted platform's pages with its logo, organisations and support.
+---
+ .../interfaces/App/NotFoundPage.tsx           | 17 ++------------
+ .../interfaces/App/PlatformPage.tsx           | 23 +++++++++++++++++++
+ .../interfaces/App/ServerErrorPage.tsx        |  8 ++++++-
+ ...obalErrorBoundaryState.selfhosted.test.tsx | 18 +++++++++++++++
+ .../GlobalErrorBoundaryState.tsx              |  8 +++++++
+ 5 files changed, 58 insertions(+), 16 deletions(-)
+ create mode 100644 apps/studio/components/interfaces/App/PlatformPage.tsx
+ create mode 100644 apps/studio/components/ui/ErrorBoundary/GlobalErrorBoundaryState.selfhosted.test.tsx
+
+diff --git a/apps/studio/components/interfaces/App/NotFoundPage.tsx b/apps/studio/components/interfaces/App/NotFoundPage.tsx
+index 4fc5e715..e6979977 100644
+--- a/apps/studio/components/interfaces/App/NotFoundPage.tsx
++++ b/apps/studio/components/interfaces/App/NotFoundPage.tsx
+@@ -4,7 +4,7 @@ import { useEffect, useState } from 'react'
+ import { Button } from 'ui'
+ 
+ import { BASE_PATH, IS_PLATFORM } from '@/lib/constants'
+-import { LOGOUT_PATH, projectHome } from '@/lib/project-host'
++import { PlatformPage } from './PlatformPage'
+ 
+ export function NotFoundPage() {
+   const { resolvedTheme } = useTheme()
+@@ -18,20 +18,7 @@ export function NotFoundPage() {
+ 
+   // supapace: self-hosted, a plain page of this platform: back to the page's project, and Log out
+   if (!IS_PLATFORM) {
+-    return (
+-      <div className="mx-auto flex h-screen w-full flex-col items-center justify-center gap-4 text-center">
+-        <h3 className="text-xl">Page not found</h3>
+-        <p className="text-foreground-light">This address is not a page of this dashboard.</p>
+-        <div className="flex items-center gap-4">
+-          <Button variant="primary" asChild size="small">
+-            <a href={projectHome()}>Back to the project</a>
+-          </Button>
+-          <Button variant="default" asChild size="small">
+-            <a href={LOGOUT_PATH}>Log out</a>
+-          </Button>
+-        </div>
+-      </div>
+-    )
++    return <PlatformPage title="Page not found" text="This address is not a page of this dashboard." />
+   }
+ 
+   return (
+diff --git a/apps/studio/components/interfaces/App/PlatformPage.tsx b/apps/studio/components/interfaces/App/PlatformPage.tsx
+new file mode 100644
+index 00000000..b589b299
+--- /dev/null
++++ b/apps/studio/components/interfaces/App/PlatformPage.tsx
+@@ -0,0 +1,23 @@
++// SPDX-License-Identifier: Apache-2.0
++// A plain page of this platform for an address that is not a page or a page that failed: what
++// happened, the way back to the page's project, and Log out. Nothing of the hosted platform.
++import { Button } from 'ui'
++
++import { LOGOUT_PATH, projectHome } from '@/lib/project-host'
++
++export function PlatformPage({ title, text }: { title: string; text: string }) {
++  return (
++    <div className="mx-auto flex h-screen w-full flex-col items-center justify-center gap-4 text-center">
++      <h3 className="text-xl">{title}</h3>
++      <p className="text-foreground-light">{text}</p>
++      <div className="flex items-center gap-4">
++        <Button variant="primary" asChild size="small">
++          <a href={projectHome()}>Back to the project</a>
++        </Button>
++        <Button variant="default" asChild size="small">
++          <a href={LOGOUT_PATH}>Log out</a>
++        </Button>
++      </div>
++    </div>
++  )
++}
+diff --git a/apps/studio/components/interfaces/App/ServerErrorPage.tsx b/apps/studio/components/interfaces/App/ServerErrorPage.tsx
+index 8f03787c..56134a3a 100644
+--- a/apps/studio/components/interfaces/App/ServerErrorPage.tsx
++++ b/apps/studio/components/interfaces/App/ServerErrorPage.tsx
+@@ -5,7 +5,8 @@ import { Button } from 'ui'
+ import { SupportLink } from '@/components/interfaces/Support/SupportLink'
+ import { useLastVisitedOrganization } from '@/hooks/misc/useLastVisitedOrganization'
+ import { useSignOut } from '@/lib/auth'
+-import { BASE_PATH } from '@/lib/constants'
++import { BASE_PATH, IS_PLATFORM } from '@/lib/constants'
++import { PlatformPage } from './PlatformPage'
+ 
+ export function ServerErrorPage() {
+   const { pathname } = useLocation()
+@@ -18,6 +19,11 @@ export function ServerErrorPage() {
+     ? `/org/${lastVisitedOrganization}`
+     : '/organizations'
+ 
++  // supapace: self-hosted, a plain page of this platform: back to the project, and Log out
++  if (!IS_PLATFORM) {
++    return <PlatformPage title="Something went wrong" text="This page could not be shown. Try it again from the project." />
++  }
++
+   const onClickLogout = async () => {
+     await signOut()
+     await navigate({ to: '/sign-in' })
+diff --git a/apps/studio/components/ui/ErrorBoundary/GlobalErrorBoundaryState.selfhosted.test.tsx b/apps/studio/components/ui/ErrorBoundary/GlobalErrorBoundaryState.selfhosted.test.tsx
+new file mode 100644
+index 00000000..2ddb2909
+--- /dev/null
++++ b/apps/studio/components/ui/ErrorBoundary/GlobalErrorBoundaryState.selfhosted.test.tsx
+@@ -0,0 +1,18 @@
++// SPDX-License-Identifier: Apache-2.0
++// Self-hosted, a page that failed shows the platform's own page: back to the page's project and
++// Log out; nothing of the hosted platform.
++import { screen } from '@testing-library/react'
++import { describe, expect, it } from 'vitest'
++
++import { GlobalErrorBoundaryState } from './GlobalErrorBoundaryState'
++import { customRender } from '@/tests/lib/custom-render'
++
++describe('GlobalErrorBoundaryState, self-hosted', () => {
++  it('offers the project and Log out', () => {
++    customRender(<GlobalErrorBoundaryState error={new Error('boom')} resetErrorBoundary={() => {}} />)
++    expect(screen.getByText('Something went wrong')).toBeTruthy()
++    expect(screen.getByText('Log out').closest('a')?.getAttribute('href')).toBe('/-/auth/logout')
++    expect(screen.getByText('Back to the project').closest('a')?.getAttribute('href')).toMatch(/^\/project\//)
++    expect(document.body.innerHTML).not.toMatch(/supabase-logo|support\/new/)
++  })
++})
+diff --git a/apps/studio/components/ui/ErrorBoundary/GlobalErrorBoundaryState.tsx b/apps/studio/components/ui/ErrorBoundary/GlobalErrorBoundaryState.tsx
+index 62cab3a4..7c6d5589 100644
+--- a/apps/studio/components/ui/ErrorBoundary/GlobalErrorBoundaryState.tsx
++++ b/apps/studio/components/ui/ErrorBoundary/GlobalErrorBoundaryState.tsx
+@@ -5,7 +5,9 @@ import { useRouter } from 'next/router'
+ import { ClientSideExceptionHandler } from './ClientSideExceptionHandler'
+ import { InsertBeforeRemoveChildErrorHandler } from './InsertBeforeRemoveChildErrorHandler'
+ import { useChunkLoadReload } from './useChunkLoadReload'
++import { PlatformPage } from '@/components/interfaces/App/PlatformPage'
+ import { useIsFeatureEnabled } from '@/hooks/misc/useIsFeatureEnabled'
++import { IS_PLATFORM } from '@/lib/constants'
+ 
+ export type FallbackProps = {
+   error: unknown
+@@ -23,6 +25,12 @@ export const GlobalErrorBoundaryState = ({ error, resetErrorBoundary }: Fallback
+   // covers a later re-render that becomes eligible after `onError` already ran
+   const { isReloading } = useChunkLoadReload(error)
+   if (isReloading) return null
++  // supapace: self-hosted, a plain page of this platform: back to the project, and Log out
++  if (!IS_PLATFORM) {
++    return (
++      <PlatformPage title="Something went wrong" text="This page could not be shown. Try it again from the project." />
++    )
++  }
+ 
+   const errorMessage = checkIsError ? error.message : ''
+   const urlMessage = checkIsError ? `Path name: ${router.pathname}\n\n${error?.stack}` : ''

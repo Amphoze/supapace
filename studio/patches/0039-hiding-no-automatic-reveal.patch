@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Amphoze <184834775+Amphoze@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 00:00:00 +0000
-Subject: [PATCH 39/50] hiding: no automatic fetch of revealed keys
+Subject: [PATCH 39/52] hiding: no automatic fetch of revealed keys
 
 A list of keys with their secret values is never fetched: the component that shows one fetched
 it as it rendered, so opening the command menu, a cron job's form or a database webhook revealed

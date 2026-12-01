@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Amphoze <184834775+Amphoze@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 00:00:00 +0000
-Subject: [PATCH 37/50] hiding: a typed address of a page that is not served
+Subject: [PATCH 37/52] hiding: a typed address of a page that is not served
  shows a notice
 
 The project layout shows "Not available on this platform yet" in place of a page under a

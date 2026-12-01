@@ -613,8 +613,15 @@ func TestDashSession_SecondTabAfterLogOut(t *testing.T) {
 	issuer(t).SetSubject(t, dashOwnerA)
 	gatewayHasIssuer(t, A.Ref)
 	node := gatewayAt(t).addr.Addr().String()
-	editor := "/project/" + A.Ref + "/editor"
 	signedOut := "document.getElementById('supapace-signed-out') !== null"
+	// a table of A with one row; its value must not stay readable once the session has ended
+	table, marker := "reach_second_tab", "reach-second-tab-"+newUUID()[:8]
+	if _, err := sqlAs(t, A, "postgres", "create table if not exists public."+table+" (v text); delete from public."+table+"; insert into public."+table+" values ('"+marker+"')"); err != nil {
+		t.Fatal(err)
+	}
+	// dropped afterwards: a table more in the schema changes what the table editor asks on its load
+	t.Cleanup(func() { sqlAs(t, A, "postgres", "drop table if exists public."+table) })
+	readable := "document.body.innerText.includes(" + strconv.Quote(marker) + ")"
 	sc := dashScenario{Engine: "chromium", Timeout: 60000, Hosts: map[string]string{
 		A.Ref + "." + studio: node, dashcfg.SignInLabel + "." + studio: node, issuer(t).Host: "127.0.0.1"}}
 	sc.Steps = []map[string]any{
@@ -624,14 +631,12 @@ func TestDashSession_SecondTabAfterLogOut(t *testing.T) {
 		{"op": "goto", "tab": 1, "url": origin + "/project/" + A.Ref + "/sql/new"},
 		{"op": "wait", "tab": 1, "contains": origin + "/project/" + A.Ref + "/sql/"},
 		{"op": "pause", "ms": 3000},
-		// control: the click loads its page while the session holds
-		{"op": "click", "tab": 1, "selector": `a[href="` + editor + `"]`},
-		{"op": "wait", "tab": 1, "contains": origin + editor},
-		{"op": "pause", "ms": 2000},
-		{"op": "eval", "tab": 1, "expr": signedOut},
-		{"op": "click", "tab": 1, "selector": `a[href="/project/` + A.Ref + `/sql"]`},
-		{"op": "wait", "tab": 1, "contains": origin + "/project/" + A.Ref + "/sql"},
-		{"op": "pause", "ms": 2000},
+		// the second tab shows the table's row: a statement run in its SQL editor
+		{"op": "fill", "tab": 1, "selector": ".monaco-editor textarea", "value": "select v from public." + table},
+		{"op": "click", "tab": 1, "selector": `button:has-text("Run")`},
+		{"op": "wait", "tab": 1, "contains": origin + "/project/" + A.Ref + "/sql/", "text": marker},
+		// control: the row is readable and no signed-out state shows while the session holds
+		{"op": "eval", "tab": 1, "expr": "[" + signedOut + ", " + readable + "]"},
 		// log out from the first tab, through its account menu
 		{"op": "click", "selector": `header button:has(.sr-only:text-is("Account"))`},
 		{"op": "click", "selector": "text=Log out"},
@@ -641,7 +646,10 @@ func TestDashSession_SecondTabAfterLogOut(t *testing.T) {
 		// typed into it (no document loads)
 		{"op": "fill", "tab": 1, "selector": ".monaco-editor textarea", "value": "select 1 as second_tab"},
 		{"op": "pause", "ms": 6000},
-		{"op": "eval", "tab": 1, "expr": "[location.origin + location.pathname, " + signedOut + "]"},
+		// then the tab is shown again (a focus, a refetch): still nothing starts a sign-in
+		{"op": "eval", "tab": 1, "expr": "document.dispatchEvent(new Event('visibilitychange')); dispatchEvent(new Event('focus')); true"},
+		{"op": "pause", "ms": 4000},
+		{"op": "eval", "tab": 1, "expr": "[location.origin + location.pathname, " + signedOut + ", " + readable + "]"},
 		{"op": "requests"},
 	}
 	res := browsers(t, sc)
@@ -659,11 +667,11 @@ func TestDashSession_SecondTabAfterLogOut(t *testing.T) {
 	if err := json.Unmarshal(b, &steps); err != nil || len(steps) != len(sc.Steps) {
 		t.Fatalf("the browser's steps: %v (%d of %d)", err, len(steps), len(sc.Steps))
 	}
-	if string(steps[9].Value) != "false" {
-		t.Fatalf("control: the signed-out state shown while the session holds: %s", steps[9].Value)
+	if string(steps[9].Value) != "[false,true]" {
+		t.Fatalf("control: while the session holds, [signed-out state, row readable] = %s, want [false,true]", steps[9].Value)
 	}
 	var after []any
-	if json.Unmarshal(steps[len(steps)-2].Value, &after) != nil || len(after) != 2 {
+	if json.Unmarshal(steps[len(steps)-2].Value, &after) != nil || len(after) != 3 {
 		t.Fatalf("the second tab after the log-out: %s", steps[len(steps)-2].Value)
 	}
 	if after[1] != true {
@@ -671,6 +679,9 @@ func TestDashSession_SecondTabAfterLogOut(t *testing.T) {
 	}
 	if at, _ := after[0].(string); !strings.HasPrefix(at, origin+"/project/") {
 		t.Errorf("the second tab left the project's page by itself: %s", at)
+	}
+	if after[2] != false {
+		t.Errorf("behind the signed-out state the table's row is still readable in the page's text")
 	}
 	for _, r := range steps[len(steps)-1].Requests {
 		if t.Failed() {

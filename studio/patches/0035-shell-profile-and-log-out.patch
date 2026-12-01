@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Amphoze <184834775+Amphoze@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 00:00:00 +0000
-Subject: [PATCH 35/50] shell: profile and log-out from the session
+Subject: [PATCH 35/52] shell: profile and log-out from the session
 
 The profile names the member asking, by its name at the issuer or its subject. The account
 menu shows that name and a Log out, a navigation to the gateway's log-out on the page's own

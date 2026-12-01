@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Amphoze <184834775+Amphoze@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 00:00:00 +0000
-Subject: [PATCH 38/50] hiding: no entry point to what is not served
+Subject: [PATCH 38/52] hiding: no entry point to what is not served
 
 The Advisors entry of the navigation, and the advisor, assistant and inline editor buttons of
 the header, are not shown; the Integrations page offers no integration whose pages are guarded.

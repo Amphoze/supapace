@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Amphoze <184834775+Amphoze@users.noreply.github.com>
 Date: Tue, 1 Dec 2026 00:00:00 +0000
-Subject: [PATCH 48/50] hiding: the page not found is the platform's own
+Subject: [PATCH 48/52] hiding: the page not found is the platform's own
 
 Self-hosted, an address that is no page shows "Page not found" with "Back to the project"
 (the page's own project) and Log out, instead of the hosted platform's page with its logo and
