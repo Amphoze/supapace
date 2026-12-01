@@ -9417,3 +9417,18 @@ Tests: `TestBundle_*`, `TestFunctions_VersionsCapListDelete`, `TestWriteBundle_*
 `TestFnRestarts_*`, `TestCheckFunctions_Rows`, `TestGatewayFnKeyFile_ForTheGatewayAlone`,
 `TestSettings_StopRemovesTheRuntime`. Node: `TestNode_FnInvoke` (bare node),
 `TestReach81_FunctionsOnDemand` (full node, through the gateway container).
+
+### 2026-12-01 — Dashboard suite: test clients close their connections; what a landing is
+
+test/reach (dashnode_test.go, dash_browser_test.go, dashhelp_test.go). No product change.
+- dash() builds transports with DisableKeepAlives: the gateway caps a source at 64 connections
+  and keeps an idle one for 120 s, and every suite client dials from the node's own address,
+  so kept-alive test connections made the next tests' connections close (EOF).
+- dashGatewayConns counts the gateway's established connections of the node's address; both
+  browser tests end by waiting (15 s) for none and fail with the count otherwise. A new suite
+  helper that opens connections to the gateway must close them the same way.
+- dashForbiddenLanding judges DOCUMENT requests only (log-out, /api in any case, a path ending
+  in %20): a page a kept return path loads may make its own API requests, a refused return
+  path can only lead somewhere by a navigation. Self-test: TestDashHelp_ForbiddenLanding.
+- A host stall (Docker, nft and quota calls timing out for minutes) fails a create's cleanup
+  and then every test that finds the scratch project left behind; rerun at normal load.

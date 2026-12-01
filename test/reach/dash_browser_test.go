@@ -115,6 +115,20 @@ func dashBrowserEnv(t *testing.T) *dashEnv {
 	e := &dashEnv{S: S, signIn: dashcfg.SignInLabel + "." + S, A: A.Ref, B: B.Ref, iss: issuer(t), listed: S == dashListedDomain,
 		since: time.Now()}
 	gw := nodeAddr(t).String()
+	// The gateway caps a source's connections, and the browsers and the
+	// suite's clients share the node's address: whatever this test opened is
+	// closed when it ends, so the next test does not meet the cap.
+	t.Cleanup(func() {
+		var n int
+		for deadline := time.Now().Add(15 * time.Second); ; time.Sleep(time.Second) {
+			if n = dashGatewayConns(t)[gw]; n == 0 || time.Now().After(deadline) {
+				break
+			}
+		}
+		if n != 0 {
+			t.Errorf("the test leaves %d connections of the node's address open at the gateway", n)
+		}
+	})
 	e.hosts = map[string]string{S: gw, e.signIn: gw, e.host(A.Ref): gw, e.host(B.Ref): gw, e.iss.Host: "127.0.0.1"}
 	gatewayHasIssuer(t, A.Ref)
 	t.Logf("studio domain %s: taken as a listed suffix: %v (the tests know %s as the listed one)", S, e.listed, dashListedDomain)
@@ -750,10 +764,10 @@ func dashSignInEngine(t *testing.T, e *dashEnv, engine string) {
 			}
 		}
 		e.checkSession(t, dashJarOf(t, r.Steps[jar]), e.host(e.A))
+		// Documents only: a page that did load sends its own API calls.
 		for _, q := range dashReqsOf(t, r.Steps[reqs]) {
-			u, _ := url.Parse(q.URL)
-			if u.Host == e.host(e.A) && (u.Path == "/-/auth/logout" || strings.HasSuffix(u.EscapedPath(), "%20") || strings.HasPrefix(strings.ToLower(u.Path), "/api/")) {
-				t.Errorf("a request reached %s", dashShort(q.URL))
+			if dashForbiddenLanding(e.host(e.A), q.URL, q.ResourceType) {
+				t.Errorf("a navigation reached %s", dashShort(q.URL))
 			}
 		}
 	})

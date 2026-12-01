@@ -10,6 +10,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rsa"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -133,4 +134,18 @@ func dashPathForms(p, ref, foreign string) map[string]string {
 		}
 	}
 	return m
+}
+
+// dashForbiddenLanding reports whether a request a browser sent is a
+// document of host that a refused return path must never produce: the
+// log-out endpoint, an API path, or a path ending in an encoded space. A
+// request of another type — what a page that did load sends of its own, an
+// API call among them — is not a landing.
+func dashForbiddenLanding(host, rawURL, resourceType string) bool {
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Host != host || resourceType != "document" {
+		return false
+	}
+	p := strings.ToLower(u.Path)
+	return p == "/-/auth/logout" || p == "/api" || strings.HasPrefix(p, "/api/") || strings.HasSuffix(u.EscapedPath(), "%20")
 }

@@ -184,3 +184,32 @@ func TestDashHelp_PathForms(t *testing.T) {
 		t.Errorf("one segment: %v", one)
 	}
 }
+
+// TestDashHelp_ForbiddenLanding: a document on the host's log-out endpoint,
+// an API path in any case or a path ending in an encoded space is a landing a
+// refused return path must not make; the same path fetched by a loaded page,
+// a document of another host and a page are not.
+func TestDashHelp_ForbiddenLanding(t *testing.T) {
+	const h = "a.studio.test"
+	for raw, want := range map[string]bool{
+		"https://a.studio.test/-/auth/logout":           true,
+		"https://a.studio.test/api/platform/profile":    true,
+		"https://a.studio.test/API/v1/x?reveal=true":    true,
+		"https://a.studio.test/api":                     true,
+		"https://a.studio.test/api%20":                  true,
+		"https://a.studio.test/p/x%20?tab=1":            true,
+		"https://a.studio.test/api%20/x":                false,
+		"https://a.studio.test/project/a":               false,
+		"https://b.studio.test/api/platform/profile":    false,
+		"https://a.studio.test/-/auth/login?return=%2F": false,
+	} {
+		if got := dashForbiddenLanding(h, raw, "document"); got != want {
+			t.Errorf("document %s: %v, want %v", raw, got, want)
+		}
+	}
+	for _, typ := range []string{"fetch", "xhr", "script", "image"} {
+		if dashForbiddenLanding(h, "https://a.studio.test/api/platform/profile", typ) {
+			t.Errorf("a %s request of a loaded page counted as a landing", typ)
+		}
+	}
+}

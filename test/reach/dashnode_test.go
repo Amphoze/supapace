@@ -20,6 +20,7 @@ import (
 	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
@@ -247,7 +248,11 @@ func dash(t testing.TB, ref string, cookies ...*http.Cookie) *dashClient {
 	e := gatewayAt(t)
 	c := &dashClient{Origin: "https://" + host, Addr: e.addr}
 	client := func(h2 bool) *http.Client {
+		// One connection per request, closed after it: the gateway caps a
+		// source's connections, and an idle one counts until its 120 s idle
+		// timeout — connections kept here would refuse the next test's.
 		tr := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: e.roots, MinVersion: tls.VersionTLS12}, ForceAttemptHTTP2: h2,
+			DisableKeepAlives:   true,
 			TLSHandshakeTimeout: 10 * time.Second,
 			DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
 				return dialer(netip.Addr{}).DialContext(ctx, network, c.Addr.String())
@@ -486,4 +491,37 @@ func browsers(t testing.TB, sc dashScenario) map[string]any {
 		t.Fatalf("browsers (%s): %v: %v; %s", sc.Engine, err, jerr, brief(stderr.String()))
 	}
 	return r
+}
+
+// dashGatewayConns counts the gateway's established TCP connections by the
+// peer's address, as its network namespace lists them: what the gateway's
+// per-source cap counts.
+func dashGatewayConns(t testing.TB) map[string]int {
+	t.Helper()
+	pid, _ := containerPid(t, gatewayName)
+	n := map[string]int{}
+	for _, f := range []string{"tcp", "tcp6"} {
+		b, err := os.ReadFile(fmt.Sprintf("/proc/%d/net/%s", pid, f))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, l := range strings.Split(string(b), "\n")[1:] {
+			fs := strings.Fields(l)
+			if len(fs) < 4 || fs[3] != "01" { // ESTABLISHED
+				continue
+			}
+			host, _, _ := strings.Cut(fs[2], ":")
+			raw, err := hex.DecodeString(host)
+			if err != nil {
+				continue
+			}
+			for i := 0; i+4 <= len(raw); i += 4 { // each 32-bit word is little-endian
+				raw[i], raw[i+1], raw[i+2], raw[i+3] = raw[i+3], raw[i+2], raw[i+1], raw[i]
+			}
+			if a, ok := netip.AddrFromSlice(raw); ok {
+				n[a.Unmap().String()]++
+			}
+		}
+	}
+	return n
 }
