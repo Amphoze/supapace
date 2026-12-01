@@ -60,6 +60,10 @@ define POOL_PORTS = 24096-25119
 define NOT_PUBLIC4 = { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 }
 # the outbound network: what a cluster on it sends from another address is not its own
 define EGRESS_NET = 10.212.10.0/24
+# the function runtimes' addresses on the functions network
+define RUNTIME_ADDRS = 10.212.16.16-10.212.20.15
+define GATEWAY_EDGE_IP = 10.212.16.2
+define POOLER_EDGE_IP = 10.212.16.3
 
 table inet supapace {
 	# the declared off-site endpoint's addresses and port, as the agent last
@@ -89,6 +93,10 @@ table inet supapace {
 		# address of that network to public IPv4 addresses only
 		iifname "spe0" ct state established,related accept comment "F12"
 		iifname "spe0" ip saddr $EGRESS_NET ct state new ip daddr != $NOT_PUBLIC4 accept comment "F8"
+		# function runtimes: their own flows, and new ones from a runtime's address to
+		# public IPv4 addresses only; another member of the functions bridge gets nothing
+		iifname "spx0" ip saddr $RUNTIME_ADDRS ct state established,related accept comment "F14"
+		iifname "spx0" ip saddr $RUNTIME_ADDRS ct state new ip daddr != $NOT_PUBLIC4 accept comment "F15"
 		# nothing is routed out of any bridge
 		meta iifkind "bridge" drop comment "F2"
 		# clients to the gateway's published ports, and to the pooler's two; nothing
@@ -104,6 +112,8 @@ table inet supapace {
 		oifname "spb0" ct state established,related accept comment "F6"
 		# replies to clusters with outbound network; nothing new is routed in
 		oifname "spe0" ct state established,related accept comment "F9"
+		# replies to function runtimes; nothing new is routed in
+		oifname "spx0" ip daddr $RUNTIME_ADDRS ct state established,related accept comment "F16"
 		# nothing is routed into any other bridge
 		meta oifkind "bridge" drop comment "F4"
 	}
@@ -137,6 +147,15 @@ table bridge supapace {
 		meta ibrname "spb0" drop comment "B10"
 		# outbound bridge: clusters never reach each other
 		meta ibrname "spe0" drop comment "B17"
+		# functions bridge: ARP, the gateway to a runtime's port, a runtime to the
+		# gateway's listener and to the pooler's two ports, and the replies of these;
+		# nothing else between members, runtime to runtime included
+		meta ibrname "spx0" ether type arp accept comment "B18"
+		meta ibrname "spx0" ether type ip ct state established,related accept comment "B19"
+		meta ibrname "spx0" ether type ip ip saddr $GATEWAY_EDGE_IP ip daddr $RUNTIME_ADDRS tcp dport 9000 ct state new accept comment "B27"
+		meta ibrname "spx0" ether type ip ip saddr $RUNTIME_ADDRS ip daddr $GATEWAY_EDGE_IP tcp dport 443 ct state new accept comment "B28"
+		meta ibrname "spx0" ether type ip ip saddr $RUNTIME_ADDRS ip daddr $POOLER_EDGE_IP tcp dport { 5432, 6543 } ct state new accept comment "B29"
+		meta ibrname "spx0" drop comment "B30"
 		# everything else, including while a reload installs this chain before its policy
 		drop comment "B9"
 	}
@@ -229,7 +248,7 @@ func TestRender_NoProjectIndexNoContainerAddress(t *testing.T) {
 		t.Errorf("the pooler's static addresses are %v", pa)
 	}
 	want := []string{"10.212.0.2", "10.212.0.16", "10.212.4.15", "10.212.0.3", "10.212.0.4", "10.212.0.5", "10.212.0.6",
-		"10.212.8.2", "10.212.8.3", "10.212.0.8", "10.212.0.7"}
+		"10.212.8.2", "10.212.8.3", "10.212.0.8", "10.212.0.7", "10.212.16.16", "10.212.20.15", "10.212.16.2", "10.212.16.3"}
 	if !slices.Equal(quads, want) {
 		t.Errorf("addresses in the ruleset: %q, want the static platform addresses %q, each once", quads, want)
 	}
@@ -358,8 +377,9 @@ func TestRender_EveryRuleHasUniqueComment(t *testing.T) {
 		"I1": "inet supapace/input", "I2": "inet supapace/input",
 		"F1": "inet supapace/forward", "F5": "inet supapace/forward", "F6": "inet supapace/forward", "F7": "inet supapace/forward", "F2": "inet supapace/forward", "F3": "inet supapace/forward", "F4": "inet supapace/forward",
 		"F8": "inet supapace/forward", "F9": "inet supapace/forward", "F10": "inet supapace/forward", "F11": "inet supapace/forward", "F12": "inet supapace/forward", "F13": "inet supapace/forward",
+		"F14": "inet supapace/forward", "F15": "inet supapace/forward", "F16": "inet supapace/forward",
 	}
-	for _, l := range []string{"B1", "B2", "B3", "B4", "B11", "B12", "B13", "B14", "B15", "B16", "B17", "B6", "B8", "B9", "B10"} {
+	for _, l := range []string{"B1", "B2", "B3", "B4", "B11", "B12", "B13", "B14", "B15", "B16", "B17", "B18", "B19", "B27", "B28", "B29", "B30", "B6", "B8", "B9", "B10"} {
 		want[l] = "bridge supapace/forward"
 	}
 	seen := map[string]bool{}
@@ -412,7 +432,7 @@ func TestRender_B8MatchesNotEstablishedOrRelated(t *testing.T) {
 }
 
 // closedListOrder is the label order of the whole ruleset.
-const closedListOrder = "I1 I2 F1 F5 F7 F12 F8 F2 F3 F10 F13 F11 F6 F9 F4 B1 B2 B3 B4 B11 B12 B13 B14 B15 B16 B8 B6 B10 B17 B9"
+const closedListOrder = "I1 I2 F1 F5 F7 F12 F8 F14 F15 F2 F3 F10 F13 F11 F6 F9 F16 F4 B1 B2 B3 B4 B11 B12 B13 B14 B15 B16 B8 B6 B10 B17 B18 B19 B27 B28 B29 B30 B9"
 
 // closedListRecorded are the defines and the four flow rules of the default node.
 var closedListRecorded = []string{
@@ -544,7 +564,7 @@ func zeroRender(t testing.TB, zc zeroCase) []byte {
 	c := nodecfg.Default("sp.test")
 	a := dashcfg.Static(c)
 	zc.zero(&a)
-	b, err := renderAddrs(netip.MustParseAddr(c.GatewayIP), netip.MustParseAddr(c.GatewayIngressIP), a, poolcfg.Static(c), netip.MustParsePrefix(c.Egress()), notPublic(c), nil)
+	b, err := renderAddrs(netip.MustParseAddr(c.GatewayIP), netip.MustParseAddr(c.GatewayIngressIP), a, poolcfg.Static(c), edgeAddrs(c), netip.MustParsePrefix(c.Egress()), notPublic(c), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

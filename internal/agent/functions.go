@@ -3,6 +3,9 @@ package agent
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,12 +21,14 @@ import (
 	"syscall"
 
 	"github.com/Amphoze/supapace/deploy/edge"
+	"github.com/Amphoze/supapace/internal/dockerx"
 	"github.com/Amphoze/supapace/internal/jwtx"
 	"github.com/Amphoze/supapace/internal/nodecfg"
 	"github.com/Amphoze/supapace/internal/svccfg"
 )
 
-// A project's function runtime: fn-<ref>, one edge-runtime container at the
+// A project's function runtime: one edge-runtime container (named
+// runtimeName, found by its labels) at the
 // project's uid on the functions network, serving the project's deployed
 // bundles through the main service the daemon ships (deploy/edge). Host
 // side, mounted read-only and always as directories (a file replaced by
@@ -55,7 +60,32 @@ var (
 	fnPlatformVars = []string{"SUPABASE_ANON_KEY", "SUPABASE_SERVICE_ROLE_KEY"}
 )
 
-func runtimeName(ref string) string { return svccfg.RuntimePrefix + ref }
+// runtimeNameRE is the form of a runtime's container name.
+var runtimeNameRE = regexp.MustCompile(`^fn-[0-9a-f]{16}$`)
+
+// runtimeName is the container name of ref's runtime on this node: "fn-" and
+// 16 hexadecimal digits of an HMAC under the function key. Every member of
+// the functions network can ask Docker's resolver for names and addresses
+// there: the names say nothing of a ref. The daemon finds a runtime by its
+// labels, never by this name.
+func (a *Agent) runtimeName(ref string) (string, error) {
+	key, err := a.fnKey()
+	if err != nil {
+		return "", err
+	}
+	m := hmac.New(sha256.New, key)
+	m.Write([]byte("supapace/fn-name/" + ref))
+	return svccfg.RuntimePrefix + hex.EncodeToString(m.Sum(nil)[:8]), nil
+}
+
+// runtimesOf lists the containers of role fn whose ref label is ref, by label.
+func runtimesOf(ctx context.Context, ref string) ([]dockerx.Container, error) {
+	cs, err := dockerListContainers(ctx, labelRef+"="+ref)
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(cs, func(c dockerx.Container) bool { return c.Labels[labelRole] != fnRole }), nil
+}
 
 func (a *Agent) edgeDir() string               { return filepath.Join(a.p.PlatformDir(), "edge") }
 func (a *Agent) fnRenderDir(ref string) string { return filepath.Join(a.p.RenderDir(ref), "fn") }
@@ -102,15 +132,20 @@ func (a *Agent) fnSpec(s Spec) error {
 	return nil
 }
 
-// StartRuntime makes fn-<ref> run: a running runtime of the current
-// configuration at its address is left alone; anything else of that name is
-// removed, and a new one created (never pulling), passed through the
-// runtime's start gate and started. It has no restart policy.
+// StartRuntime makes s's runtime run: a running runtime of the current
+// configuration at its address is left alone; every other container of the
+// role with s's ref is removed, and a new one created (never pulling),
+// passed through the runtime's start gate and started. It has no restart
+// policy.
 func (a *Agent) StartRuntime(ctx context.Context, s Spec) error {
 	if err := a.fnSpec(s); err != nil {
 		return err
 	}
-	flags, tail, err := a.runtimeArgs(s)
+	name, err := a.runtimeName(s.Ref)
+	if err != nil {
+		return err
+	}
+	flags, tail, err := a.runtimeArgs(s, name)
 	if err != nil {
 		return err
 	}
@@ -118,17 +153,16 @@ func (a *Agent) StartRuntime(ctx context.Context, s Spec) error {
 	if err != nil {
 		return err
 	}
-	name := runtimeName(s.Ref)
-	c, err := dockerInspectContainer(ctx, name)
+	cs, err := runtimesOf(ctx, s.Ref)
 	if err != nil {
 		return err
 	}
-	if c != nil {
-		if c.Running && c.Labels[labelConfig] == label && c.Labels[labelRole] == fnRole &&
+	for _, c := range cs {
+		if len(cs) == 1 && c.Name == name && c.Running && c.Labels[labelConfig] == label &&
 			c.IPs[svccfg.EdgeNetwork] == svccfg.RuntimeAddr(a.cfg, s.SubnetIndex).String() {
 			return nil
 		}
-		if _, err := dockerRun(ctx, "rm", "-f", "--", name); err != nil {
+		if _, err := dockerRun(ctx, "rm", "-f", "--", c.Name); err != nil {
 			return err
 		}
 	}
@@ -154,31 +188,38 @@ func (a *Agent) StartRuntime(ctx context.Context, s Spec) error {
 	return nil
 }
 
-// StopRuntime removes fn-<ref> (it holds no state); nil when absent.
+// StopRuntime removes ref's runtime (it holds no state), found by its labels;
+// nil when there is none.
 func (a *Agent) StopRuntime(ctx context.Context, ref string) error {
 	if err := checkRef(ref); err != nil {
 		return err
 	}
-	name := runtimeName(ref)
-	c, err := dockerInspectContainer(ctx, name)
-	if err != nil || c == nil {
+	cs, err := runtimesOf(ctx, ref)
+	if err != nil {
 		return err
 	}
-	if _, err := dockerRun(ctx, "rm", "-f", "--", name); err != nil {
-		if c, ierr := dockerInspectContainer(ctx, name); ierr == nil && c == nil {
-			return nil
+	for _, c := range cs {
+		if _, err := dockerRun(ctx, "rm", "-f", "--", c.Name); err != nil {
+			if c, ierr := dockerInspectContainer(ctx, c.Name); ierr == nil && c == nil {
+				continue
+			}
+			return err
 		}
-		return err
 	}
 	return nil
 }
 
-// runtimeEnded reports whether fn-<ref> exists and has stopped, and whether
-// it ended out of memory (exit status 137).
+// runtimeEnded reports whether ref's runtime exists and has stopped, and
+// whether it ended out of memory (exit status 137).
 func runtimeEnded(ctx context.Context, ref string) (ended, oom bool, err error) {
-	out, err := dockerRun(ctx, "container", "inspect", "--format", "{{.State.Running}} {{.State.ExitCode}}", "--", runtimeName(ref))
+	cs, err := runtimesOf(ctx, ref)
+	if err != nil || len(cs) == 0 {
+		return false, false, err
+	}
+	id := cs[0].Name
+	out, err := dockerRun(ctx, "container", "inspect", "--format", "{{.State.Running}} {{.State.ExitCode}}", "--", id)
 	if err != nil {
-		if c, ierr := dockerInspectContainer(ctx, runtimeName(ref)); ierr == nil && c == nil {
+		if c, ierr := dockerInspectContainer(ctx, id); ierr == nil && c == nil {
 			return false, false, nil
 		}
 		return false, false, err
@@ -186,15 +227,15 @@ func runtimeEnded(ctx context.Context, ref string) (ended, oom bool, err error) 
 	running, code, ok := strings.Cut(strings.TrimSpace(out), " ")
 	n, cerr := strconv.Atoi(code)
 	if !ok || cerr != nil || (running != "true" && running != "false") {
-		return false, false, fmt.Errorf("agent: %s: unreadable state %q", runtimeName(ref), out)
+		return false, false, fmt.Errorf("agent: runtime of %s: unreadable state %q", ref, out)
 	}
 	return running == "false", running == "false" && n == exit137, nil
 }
 
 // roundFunctions is the service round's part for the function runtimes:
 // every project of specs with functions that is neither stopped nor asleep
-// has its runtime running (one that ended out of memory is logged and started again), and
-// every other container of the role is removed.
+// has its runtime running (one that ended out of memory is logged and
+// started again), and every other container of the role is removed.
 func (a *Agent) roundFunctions(ctx context.Context, specs []Spec) error {
 	want := map[string]Spec{}
 	for _, s := range specs {
@@ -208,9 +249,8 @@ func (a *Agent) roundFunctions(ctx context.Context, specs []Spec) error {
 	}
 	var errs []error
 	for _, c := range cs {
-		ref := c.Labels[labelRef]
-		if _, ok := want[ref]; ok && c.Name == runtimeName(ref) {
-			continue
+		if _, ok := want[c.Labels[labelRef]]; ok {
+			continue // StartRuntime judges it
 		}
 		if _, err := dockerRun(ctx, "rm", "-f", "--", c.Name); err != nil {
 			errs = append(errs, err)
@@ -236,37 +276,40 @@ func (a *Agent) checkFunctions(ctx context.Context, s Spec) []nodecfg.CheckResul
 	row := func(ok bool, detail string) []nodecfg.CheckResult {
 		return []nodecfg.CheckResult{{Name: "svc-functions", OK: ok, Detail: detail}}
 	}
-	c, err := dockerInspectContainer(ctx, runtimeName(s.Ref))
+	cs, err := runtimesOf(ctx, s.Ref)
 	switch {
 	case err != nil:
 		return row(false, "not known: "+err.Error())
-	case s.Functions == nil && c == nil:
+	case s.Functions == nil && len(cs) == 0:
 		return row(true, "off")
 	case s.Functions == nil:
-		return row(false, runtimeName(s.Ref)+" exists and functions are off")
-	case c == nil:
-		return row(false, runtimeName(s.Ref)+" absent")
-	case !c.Running:
+		return row(false, "a runtime exists and functions are off")
+	case len(cs) == 0:
+		return row(false, "the runtime is absent")
+	case len(cs) > 1:
+		return row(false, fmt.Sprintf("%d runtimes", len(cs)))
+	case !cs[0].Running:
 		if _, oom, _ := runtimeEnded(ctx, s.Ref); oom {
-			return row(false, runtimeName(s.Ref)+" ended out of memory")
+			return row(false, "the runtime ended out of memory")
 		}
-		return row(false, runtimeName(s.Ref)+" stopped")
+		return row(false, "the runtime is stopped")
 	}
 	return row(true, "running")
 }
 
-// runtimeArgs is fn-<ref>'s create options (without its configuration
+// runtimeArgs is the runtime's create options, named name, (without its configuration
 // label) and, from "--" on, image and command: the cluster's hardening at
 // the project's uid, the runtime's limits, the functions network only, the
-// project's API host resolved to the gateway's edge address, and three
+// project's API host resolved to the gateway's edge address, the node's
+// public resolvers and no search domain, and three
 // read-only directory mounts (four with the node CA). No event worker, no
 // inspector, one listener at the runtime's address.
-func (a *Agent) runtimeArgs(s Spec) (flags, tail []string, err error) {
+func (a *Agent) runtimeArgs(s Spec, name string) (flags, tail []string, err error) {
 	img, err := nodecfg.EdgeRuntimeImage()
 	if err != nil {
 		return nil, nil, err
 	}
-	name, addr := runtimeName(s.Ref), svccfg.RuntimeAddr(a.cfg, s.SubnetIndex).String()
+	addr := svccfg.RuntimeAddr(a.cfg, s.SubnetIndex).String()
 	memMB := svccfg.RuntimeMemMB
 	if s.Functions.MemMB > 0 {
 		memMB = s.Functions.MemMB
@@ -281,8 +324,14 @@ func (a *Agent) runtimeArgs(s Spec) (flags, tail []string, err error) {
 		"--network", svccfg.EdgeNetwork, "--ip", addr,
 		"--sysctl", "net.ipv6.conf.all.disable_ipv6=1", "--sysctl", "net.ipv4.ping_group_range=1 0",
 		"--add-host", s.Ref + "." + a.cfg.Domain + ":" + svccfg.Static(a.cfg).GatewayEdge.String(),
+		"--dns-search", ".",
 		"--label", labelRole + "=" + fnRole, "--label", labelRef + "=" + s.Ref,
 		"-e", "DENO_DIR=/tmp/deno"}
+	// The node's public resolvers, never the host's: Docker's own resolver
+	// forwards what it does not answer itself to these alone.
+	for _, d := range a.cfg.FnDNS() {
+		flags = append(flags, "--dns", d)
+	}
 	if _, err := os.Stat(a.nodeCA()); err == nil {
 		flags = append(flags, "-e", "DENO_TLS_CA_STORE=mozilla,system", "-e", "SSL_CERT_FILE=/srv/ca/"+fnCAFile,
 			"-v", filepath.Join(a.edgeDir(), "ca")+":/srv/ca:ro")

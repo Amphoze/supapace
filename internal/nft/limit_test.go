@@ -19,7 +19,7 @@ import (
 )
 
 // mainOrder is the label order of the main file on a default node.
-const mainOrder = "I1 I2 F1 F5 F7 F12 F8 F2 F3 F10 F13 F11 F6 F9 F4 B1 B2 B3 B4 B11 B12 B13 B14 B15 B16 B8 B6 B10 B17 B9"
+const mainOrder = "I1 I2 F1 F5 F7 F12 F8 F14 F15 F2 F3 F10 F13 F11 F6 F9 F16 F4 B1 B2 B3 B4 B11 B12 B13 B14 B15 B16 B8 B6 B10 B17 B18 B19 B27 B28 B29 B30 B9"
 
 func TestRender_LabelOrder(t *testing.T) {
 	if got := labelOrder(t, render(t, defaultConfig(t))); got != mainOrder {
@@ -33,13 +33,15 @@ func TestRender_LabelOrder(t *testing.T) {
 		{"F9", "F4"},                 // replies into the outbound bridge before the drop of everything into a bridge
 		{"B15", "B8"}, {"B16", "B8"}, // the closed list before its drop
 		{"B17", "B9"},
+		{"F14", "F2"}, {"F15", "F2"}, {"F16", "F4"}, // a runtime's flows before the drops of everything out of and into a bridge
+		{"B30", "B9"},
 	} {
 		fields := strings.Fields(mainOrder)
 		if slices.Index(fields, pair[0]) >= slices.Index(fields, pair[1]) {
 			t.Errorf("%s is not before %s", pair[0], pair[1])
 		}
 	}
-	if got := labelOrder(t, string(RenderLimit(defaultConfig(t)))); got != "L1 L2 L3 L4" {
+	if got := labelOrder(t, string(RenderLimit(defaultConfig(t)))); got != "L1 L2 L3 L4 L5 L6" {
 		t.Errorf("limit table's rule order %q", got)
 	}
 }
@@ -157,7 +159,7 @@ var refusedNodes = []struct {
 	}, []string{"F10", "L1", "L2"}},
 	// The same slice count takes the dashboard's meta ports past 65535 and the
 	// PostgREST range out of the platform subnet: its two rules go as well.
-	{"the pool ports pass 65535", func(c *nodecfg.Config) { c.ProjectBlock, c.SlicePrefix = "10.213.0.0/16", 32 }, []string{"B16", "B11", "B14"}},
+	{"the pool ports pass 65535", func(c *nodecfg.Config) { c.ProjectBlock, c.SlicePrefix = "10.213.0.0/16", 32 }, []string{"B16", "B11", "B14", "F14", "F15", "F16", "B27", "B28", "B29"}},
 }
 
 func TestRender_UsesStaticAndCannotFailOnAPoolerSetting(t *testing.T) {
@@ -192,7 +194,7 @@ func TestRender_OmitsEveryRuleThatNamesAZeroMember(t *testing.T) {
 	for _, r := range append(rules(t, render(t, def)), rules(t, string(RenderLimit(def)))...) {
 		full[r.label] = r.text
 	}
-	if len(full) != len(strings.Fields(mainOrder))+4 {
+	if len(full) != len(strings.Fields(mainOrder))+6 {
 		t.Fatalf("%d rules on the default node", len(full))
 	}
 	zero := regexp.MustCompile(`(^|[^0-9.])0\.0\.0\.0([^0-9./]|$)|[^0-9]0-0([^0-9]|$)`)
@@ -245,7 +247,7 @@ func TestRender_OmitsEveryRuleThatNamesAZeroMember(t *testing.T) {
 	gw, gwi := netip.MustParseAddr(c.GatewayIP), netip.MustParseAddr(c.GatewayIngressIP)
 	a := dashcfg.Static(c)
 	a.Pgcap = netip.Addr{}
-	b, err := renderAddrs(gw, gwi, a, poolcfg.Static(c), netip.MustParsePrefix(c.Egress()), notPublic(c), nil)
+	b, err := renderAddrs(gw, gwi, a, poolcfg.Static(c), edgeAddrs(c), netip.MustParsePrefix(c.Egress()), notPublic(c), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -254,7 +256,7 @@ func TestRender_OmitsEveryRuleThatNamesAZeroMember(t *testing.T) {
 	}
 	pa := poolcfg.Static(c)
 	pa.PoolPortLo, pa.PoolPortHi = 0, 0
-	if b, err = renderAddrs(gw, gwi, dashcfg.Static(c), pa, netip.MustParsePrefix(c.Egress()), notPublic(c), nil); err != nil {
+	if b, err = renderAddrs(gw, gwi, dashcfg.Static(c), pa, edgeAddrs(c), netip.MustParsePrefix(c.Egress()), notPublic(c), nil); err != nil {
 		t.Fatal(err)
 	}
 	if got, want := labelOrder(t, string(b)), strings.Replace(mainOrder, " B16", "", 1); got != want || strings.Contains(string(b), "POOL_PORTS") {
@@ -262,7 +264,7 @@ func TestRender_OmitsEveryRuleThatNamesAZeroMember(t *testing.T) {
 	}
 	pa = poolcfg.Static(c)
 	pa.PoolPortHi = pa.PoolPortLo // nft refuses a range of one
-	if b, err = renderAddrs(gw, gwi, dashcfg.Static(c), pa, netip.MustParsePrefix(c.Egress()), notPublic(c), nil); err != nil || !strings.Contains(string(b), fmt.Sprintf("\ndefine POOL_PORTS = %d\n", poolcfg.PoolPortBase)) {
+	if b, err = renderAddrs(gw, gwi, dashcfg.Static(c), pa, edgeAddrs(c), netip.MustParsePrefix(c.Egress()), notPublic(c), nil); err != nil || !strings.Contains(string(b), fmt.Sprintf("\ndefine POOL_PORTS = %d\n", poolcfg.PoolPortBase)) {
 		t.Errorf("a node of one slice: %v\n%s", err, b)
 	}
 	nftCheck(t, b)
@@ -273,7 +275,8 @@ func TestRender_OmitsEveryRuleThatNamesAZeroMember(t *testing.T) {
 
 // limitGolden is the limit table's file on a default node, byte for byte.
 const limitGolden = `# supapace limit table: concurrent connections per source address to the
-# pooler's two ports, and tracked flows per cluster with outbound network.
+# pooler's two ports, and tracked flows per cluster with outbound network and
+# per function runtime.
 # It is a table of its own, loaded only when it is absent or this file has
 # changed, so a reload of the node's other tables keeps its counts. Its chain
 # hooks at priority filter - 11, ahead of theirs: a refusal here is final, an
@@ -285,12 +288,15 @@ delete table inet supapace_limit
 table inet supapace_limit {
 	set pool_src4 { type ipv4_addr; flags dynamic; size 65536; }
 	set egress_src4 { type ipv4_addr; flags dynamic; size 4096; }
+	set edge_src4 { type ipv4_addr; flags dynamic; size 4096; }
 	chain forward {
 		type filter hook forward priority filter - 11; policy accept;
 		oifname "spi0" ip daddr 10.212.8.3 tcp dport { 5432, 6543 } ct state new add @pool_src4 { ip saddr ct count over 64 } reject with tcp reset comment "L1"
 		oifname "spi0" ip daddr 10.212.8.3 tcp dport { 5432, 6543 } ct state new ip saddr != @pool_src4 drop comment "L2"
 		iifname "spe0" ct state new add @egress_src4 { ip saddr ct count over 4096 } drop comment "L3"
 		iifname "spe0" ct state new ip saddr != @egress_src4 drop comment "L4"
+		iifname "spx0" ct state new add @edge_src4 { ip saddr ct count over 4096 } drop comment "L5"
+		iifname "spx0" ct state new ip saddr != @edge_src4 drop comment "L6"
 	}
 }
 `

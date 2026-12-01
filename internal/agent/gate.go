@@ -17,6 +17,7 @@ import (
 	"github.com/Amphoze/supapace/internal/dockerx"
 	"github.com/Amphoze/supapace/internal/nodecfg"
 	"github.com/Amphoze/supapace/internal/poolcfg"
+	"github.com/Amphoze/supapace/internal/svccfg"
 )
 
 // refuse is the gate's error: ErrContainment, the reason, and the cause when
@@ -60,6 +61,9 @@ func refuse(cause error, format string, args ...any) error {
 //     of it is a cluster created with the settings of dashcfg.NoForwardArgs;
 //     for any project, its cluster is on tenant-egress only with the option
 //     and its PostgREST never (egressViolation).
+//  9. where the functions network exists, every member of it passes
+//     edgeViolation for s (the gateway, the pooler and runtimes, each at its
+//     address; a cluster or a PostgREST is never on it).
 //
 // It takes the spec, not a container name: conditions 3, 4, 6, 7 and 8 cover
 // both tenant containers whenever each exists. Everything is read from Docker's
@@ -160,6 +164,12 @@ func (a *Agent) checkProject(ctx context.Context, s Spec) error {
 		}
 		nets = append(nets, nodecfg.EgressNetwork)
 	}
+	// 9: the functions network's members, where it exists.
+	if en, err := dockerInspectNetwork(ctx, svccfg.EdgeNetwork); err != nil {
+		return refuse(incomplete{err}, "inspect %s", svccfg.EdgeNetwork)
+	} else if en != nil {
+		nets = append(nets, svccfg.EdgeNetwork)
+	}
 	var ids []string
 	for _, n := range nets {
 		m, err := memberIDs(ctx, n)
@@ -201,6 +211,9 @@ func (a *Agent) checkProject(ctx context.Context, s Spec) error {
 		}
 		// 8
 		if why := egressViolation(c, s); why != "" {
+			return refuse(nil, "%s", why)
+		}
+		if why := a.edgeViolation(c, s); why != "" { // 9
 			return refuse(nil, "%s", why)
 		}
 		// 4

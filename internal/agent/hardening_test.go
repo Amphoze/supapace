@@ -962,7 +962,8 @@ func fastReread(t *testing.T) {
 }
 
 // A healthy adoption costs exactly the Docker calls it cost before
-// endpoint keys were re-read: one member read per network.
+// endpoint keys were re-read: one member read per network, and one look for
+// the functions network (absent here).
 func TestCheckAdopted_HealthyCost(t *testing.T) {
 	a, f, s := prAgent(t, 14)
 	prRunning(t, a, f, s)
@@ -970,8 +971,8 @@ func TestCheckAdopted_HealthyCost(t *testing.T) {
 		t.Fatal(err)
 	}
 	log := f.calls()
-	if n := len(log); n != 19 {
-		t.Fatalf("healthy adoption made %d calls, want 19:\n%s", n, strings.Join(log, "\n"))
+	if n := len(log); n != 20 {
+		t.Fatalf("healthy adoption made %d calls, want 20:\n%s", n, strings.Join(log, "\n"))
 	}
 	if n := strings.Count(strings.Join(log, "\n"), "{{json .Containers}}"); n != 3 {
 		t.Fatalf("healthy adoption read members %d times, want 3", n)

@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/netip"
 	"slices"
@@ -59,7 +60,8 @@ func (a *Agent) edgeNetMismatch(n *dockerx.Network) string {
 // edgeViolation says why container c may not be on the functions network as
 // Docker records it, judged for the start of s's runtime, or "": the gateway
 // at the gateway's edge address, the pooler at the pooler's, and runtimes —
-// fn-<x>, role fn, ref label x, at an address of the runtimes' range. A
+// named as runtimeName names them, role fn, a ref label, at an address of the
+// runtimes' range. A
 // runtime holds s's address if and only if it is s's own: the rule needs no
 // other project's switch or slice. With a zero s (Ref "") no address is any
 // project's own: the node check's view. A member's capabilities do not
@@ -84,10 +86,10 @@ func (a *Agent) edgeViolation(c ctrConf, s Spec) string {
 			return bad("the pooler may be only at " + ad.PoolerEdge.String())
 		}
 	case strings.HasPrefix(name, svccfg.RuntimePrefix):
-		ref := strings.TrimPrefix(name, svccfg.RuntimePrefix)
+		ref := c.Labels[labelRef]
 		own := svccfg.RuntimeAddr(a.cfg, s.SubnetIndex)
 		switch {
-		case !refRE.MatchString(ref) || c.Labels[labelRole] != fnRole || c.Labels[labelRef] != ref:
+		case !runtimeNameRE.MatchString(name) || !refRE.MatchString(ref) || c.Labels[labelRole] != fnRole:
 			return bad("not a runtime by its name and labels")
 		case !a.runtimeRange(at):
 			return bad("outside the runtimes' addresses")
@@ -95,7 +97,7 @@ func (a *Agent) edgeViolation(c ctrConf, s Spec) string {
 		case ref == s.Ref && at != own:
 			return bad("the project's runtime may be only at " + own.String())
 		case ref != s.Ref && at == own:
-			return bad("the address of " + runtimeName(s.Ref))
+			return bad("the address of the runtime of " + s.Ref)
 		}
 	default:
 		return bad("it may hold only the gateway, the pooler and runtimes")
@@ -113,9 +115,10 @@ func (a *Agent) runtimeRange(at netip.Addr) bool {
 // it starts; ErrContainment unless: the node is not containment_failed, the
 // bridge-nf switches are off and our tables verified; edge is ours (bridge
 // spx0, the edge subnet, IPv6 off, no other option); every member of edge
-// and fn-<ref> pass edgeViolation, and none of them, nor a container sharing
-// one's network namespace, can hold a capability; fn-<ref> is on edge alone,
-// has no restart policy and shares no namespace. Read from Docker's record
+// and s's runtime (by its labels) pass edgeViolation, and none of them, nor
+// a container sharing one's network namespace, can hold a capability; s has
+// one runtime, named runtimeName, on edge alone, without restart policy,
+// sharing no namespace. Read from Docker's record
 // and the host only; any error on the way is a refusal.
 func (a *Agent) checkRuntime(ctx context.Context, s Spec) error {
 	if err := s.valid(a.cfg); err != nil {
@@ -147,12 +150,18 @@ func (a *Agent) checkRuntime(ctx context.Context, s Spec) error {
 	if err != nil {
 		return refuse(err, "members of %s", svccfg.EdgeNetwork)
 	}
-	name := runtimeName(s.Ref)
-	c, err := dockerInspectContainer(ctx, name)
+	name, err := a.runtimeName(s.Ref)
 	if err != nil {
-		return refuse(incomplete{err}, "inspect %s", name)
+		return refuse(err, "the runtime's name")
 	}
-	if c != nil {
+	own, err := runtimesOf(ctx, s.Ref)
+	if err != nil {
+		return refuse(incomplete{err}, "list the runtimes of %s", s.Ref)
+	}
+	if len(own) > 1 {
+		return refuse(nil, "%d runtimes of %s", len(own), s.Ref)
+	}
+	for _, c := range own {
 		ids = append(ids, c.ID)
 	}
 	slices.Sort(ids)
@@ -167,8 +176,11 @@ func (a *Agent) checkRuntime(ctx context.Context, s Spec) error {
 		if why := a.edgeViolation(c, s); why != "" {
 			return refuse(nil, "%s", why)
 		}
-		if c.name() != name {
+		if c.Labels[labelRole] != fnRole || c.Labels[labelRef] != s.Ref {
 			continue
+		}
+		if c.name() != name {
+			return refuse(nil, "the runtime of %s is named %s, want %s", s.Ref, c.name(), name)
 		}
 		if _, on := c.addr(svccfg.EdgeNetwork); !on || len(c.Networks) != 1 {
 			return refuse(nil, "%s is not on %s alone", name, svccfg.EdgeNetwork)
@@ -191,6 +203,54 @@ func (a *Agent) checkRuntime(ctx context.Context, s Spec) error {
 	for _, c := range more {
 		if why := c.capViolation(); why != "" {
 			return refuse(nil, "%s (network mode %q): %s", c.name(), c.NetMode, why)
+		}
+	}
+	return nil
+}
+
+// checkEdgeMembers is the node check's row edge-members (blocking): where
+// the functions network exists it is ours (as EnsureEdgeNetwork makes it),
+// and every member, and every container sharing a member's network
+// namespace, passes edgeViolation without a project and holds no
+// capability. No network: nothing to judge.
+func (a *Agent) checkEdgeMembers(ctx context.Context) error {
+	n, err := dockerInspectNetwork(ctx, svccfg.EdgeNetwork)
+	if err != nil || n == nil {
+		return err
+	}
+	if why := a.edgeNetMismatch(n); why != "" {
+		return fmt.Errorf("%s: %s", svccfg.EdgeNetwork, why)
+	}
+	if err := refuseIPv6(ctx, svccfg.EdgeNetwork); err != nil {
+		return err
+	}
+	ids, err := memberIDs(ctx, svccfg.EdgeNetwork)
+	if err != nil {
+		return err
+	}
+	confs, err := inspectConfigs(ctx, ids)
+	if err != nil {
+		return err
+	}
+	for _, c := range confs {
+		if why := c.capViolation(); why != "" {
+			return fmt.Errorf("%s: %s: %s", svccfg.EdgeNetwork, c.name(), why)
+		}
+		if why := a.edgeViolation(c, Spec{}); why != "" {
+			return errors.New(why)
+		}
+	}
+	sharers, err := namespaceSharers(ctx, confs)
+	if err != nil {
+		return err
+	}
+	more, err := inspectConfigs(ctx, sharers)
+	if err != nil {
+		return err
+	}
+	for _, c := range more {
+		if why := c.capViolation(); why != "" {
+			return fmt.Errorf("%s (network mode %q): %s", c.name(), c.NetMode, why)
 		}
 	}
 	return nil

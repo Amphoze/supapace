@@ -8769,3 +8769,76 @@ Known limits:
   margin, not the product.
 - The log-out ticket's rows send a ticket that does not verify; the rows that need a valid
   one are the gateway's TestLogout_TicketRefusals.
+
+### 2026-11-30 — Edge Functions: the functions bridge's rows, opaque runtime names, resolvers
+
+This entry replaces three statements of "Edge Functions: the per-project runtime and its main
+worker": the runtime is no longer named `fn-<ref>`, the functions bridge now has its rows, and
+the node check knows the network. Everything else there stands.
+
+STILL NOT IN FORCE. No admin route or CLI verb enables functions and the service round is not
+wired; the gateway is not on `edge`, so nothing serves a function; no admission of a runtime's
+memory, no runtime in a project's logs, no removal of a runtime by delete or purge. The
+pooler's per-source connection count does not cover connections arriving over the bridge.
+
+Names. A runtime's container is `fn-` and 16 hexadecimal digits of an HMAC-SHA256 under the
+node's function key over `supapace/fn-name/<ref>` (`(*Agent).runtimeName`). Every member of the
+functions network can ask Docker's resolver for names and addresses there; a name says nothing
+of a ref and cannot be computed or tested without the key. Rule for all code: FIND A RUNTIME BY
+ITS LABELS (`supapace.role=fn` and the ref label; `runtimesOf(ctx, ref)`), never by name. The
+name is used twice: to create, and in the gate's check that the project's runtime carries it.
+- `StartRuntime`: a single running runtime of the ref with its name, the current configuration
+  and its address is left alone; otherwise every runtime of the ref is removed and one made.
+- `StopRuntime`, the exit-137 reading, `checkFunctions`, the round: by label. The round leaves
+  a wanted project's containers to `StartRuntime` and removes every other of the role.
+- A container holding a runtime's name without the labels makes the create fail; remove it by
+  hand.
+
+Resolvers. A runtime is created with `--dns` for each address of the node file's
+`functions_dns` and `--dns-search .`. No test resolves an outside name yet.
+`functions_dns`: one to three distinct IPv4 addresses, none in `nodecfg.NotPublic4` or in a
+network of the node; refused by `Config.Validate` otherwise (an empty list too). Absent:
+`nodecfg.DefaultFunctionsDNS`, two public resolvers named in docs/node-install.md.
+`Config.FnDNS()` returns what is used. A change re-creates the runtime at its next start.
+Consequence: a node with no route to a public resolver gives its functions no names.
+
+Node tables (`internal/nft`). Defines `RUNTIME_ADDRS` (the runtime address of the first slice
+to that of the last), `GATEWAY_EDGE_IP`, `POOLER_EDGE_IP`; one that `svccfg.Static` cannot
+state is left out with every rule naming it. The edge subnet is in the not-public set.
+- routed: `F14` a runtime's established flows out, `F15` new ones from a runtime's address to
+  public IPv4 only (both before the drop of everything routed out of a bridge), `F16` replies
+  to a runtime's address in. Another member of the bridge is routed nowhere.
+- bridge `spx0`: `B18` ARP, `B19` replies, `B27` the gateway to a runtime's 9000, `B28` a
+  runtime to the gateway's 443, `B29` a runtime to the pooler's 5432 and 6543, `B30` drop.
+  Runtime to runtime is dropped; so is any other port of the gateway or the pooler.
+- a runtime to the node: dropped by the input row for every bridge, on every address the node
+  holds. A published port reached through a node address is rewritten to a private address
+  first and then dropped: a function reaches its own project's API by `<ref>.<domain>` (mapped
+  to the gateway's edge address), no other project's public host on the same node.
+- limit table (its own file; absent with `no_flow_limits`): set `edge_src4`, `L5` drops a
+  runtime's new flow beyond `poolcfg.EgressFlowMax` tracked flows of its address, `L6` drops a
+  source the full set cannot take. Lookups count as flows. The main tables are the same bytes
+  with and without the limit table.
+
+Gate and node check (`internal/agent`).
+- `checkRuntime` also refuses: more than one runtime of the project; the project's runtime
+  under another name. `edgeViolation` takes a runtime to be a container named
+  `^fn-[0-9a-f]{16}$` with role `fn` and a valid ref label at an address of the range.
+- The start gate of a project's containers (condition 9): where `edge` exists, every member
+  passes `edgeViolation` for that project — a cluster or a PostgREST there refuses the start.
+- Node check: `docker-networks` knows `edge`; row `edge-members` (blocking) — the network as
+  `EnsureEdgeNetwork` makes it, IPv6 off, every member and every container sharing a member's
+  network namespace without a capability, every member by `edgeViolation` without a project.
+  No network: the row passes.
+
+Tests. Unit: `TestRuleset_EdgeRows`, `TestRuleset_EdgeRowsOfAZeroMember`,
+`TestValidate_FunctionsDNS`, `TestRuntimeArgs_Resolvers`, `TestRuntimeName_OpaquePerRefAndNode`,
+`TestStartRuntime_FindsRuntimesByLabel`, `TestStartRuntime_AnotherNameIsMadeAgain`,
+`TestStartRuntime_TwoOfAProjectAreMadeAgain`, `TestRoundFunctions_LeavesARunningRuntimeAlone`,
+`TestNodeCheck_EdgeMembers`, `TestNodeCheck_Rows` (the row and its fault),
+`TestCheckContainment_EdgeMembers`, `TestCheckContainment_StrangerOnTheFunctionsNetwork`.
+Node: `TestNode_FunctionsBridgeRows` (full node; every refusal with an inserted accept as its
+control on the same path; names and reverse lookups), `TestLimit_RuntimeFlowsCountedPerRuntime`
+(`internal/nft`; needs the limit table's modules), and
+`TestNode_RuntimeStartsServesAndHoldsItsGuards`, which loads the main tables alone through a
+scratch node file with `no_flow_limits`.

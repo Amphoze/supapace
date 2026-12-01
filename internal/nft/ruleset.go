@@ -7,8 +7,9 @@
 // from the node configuration and the off-site endpoint's addresses, and a
 // third, "inet supapace_limit", in a file of its own: it holds the counts of
 // connections per source, so a reload of the first two never replaces it.
-// Every rule carries a comment with its label (I1–I2, F1–F13, B1–B4, B6,
-// B8–B17, L1–L4), unique within its chain, so a rule can be found by comment.
+// Every rule carries a comment with its label (I1–I2, F1–F16, B1–B4, B6,
+// B8–B19, B27–B30, L1–L6), unique within its chain, so a rule can be found
+// by comment.
 //
 // The bridge chain drops every frame no rule accepts, on every bridge in the
 // network namespace: also on bridges this ruleset does not name, such as other
@@ -27,6 +28,7 @@ import (
 	"github.com/Amphoze/supapace/internal/dashcfg"
 	"github.com/Amphoze/supapace/internal/nodecfg"
 	"github.com/Amphoze/supapace/internal/poolcfg"
+	"github.com/Amphoze/supapace/internal/svccfg"
 )
 
 //go:embed ruleset.tmpl
@@ -57,7 +59,7 @@ func RenderWith(c nodecfg.Config, offsite []netip.AddrPort) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return renderAddrs(gw, gwi, dashcfg.Static(c), poolcfg.Static(c), egress, notPublic(c), offsite)
+	return renderAddrs(gw, gwi, dashcfg.Static(c), poolcfg.Static(c), edgeAddrs(c), egress, notPublic(c), offsite)
 }
 
 // nodeNetworks returns the outbound network, or an error naming a network of
@@ -66,7 +68,7 @@ func RenderWith(c nodecfg.Config, offsite []netip.AddrPort) ([]byte, error) {
 // validation refuses such a node before any rendering.
 func nodeNetworks(c nodecfg.Config) (egress netip.Prefix, err error) {
 	for _, n := range []struct{ name, s string }{{"project_block", c.ProjectBlock}, {"platform_subnet", c.PlatformSubnet},
-		{"ingress_subnet", c.IngressSubnet}, {"docker_pool", c.DockerPool}, {"backup_subnet", c.BackupSubnet}, {"egress_subnet", c.Egress()}} {
+		{"ingress_subnet", c.IngressSubnet}, {"docker_pool", c.DockerPool}, {"backup_subnet", c.BackupSubnet}, {"edge_subnet", c.Edge()}, {"egress_subnet", c.Egress()}} {
 		p, err := netip.ParsePrefix(n.s)
 		if err != nil || !p.Addr().Is4() {
 			return netip.Prefix{}, fmt.Errorf("nft: %s %q is not an IPv4 network", n.name, n.s)
@@ -79,7 +81,7 @@ func nodeNetworks(c nodecfg.Config) (egress netip.Prefix, err error) {
 // renderAddrs renders the ruleset with the platform bridge's closed list from a
 // and pa. A zero member of either is rendered nowhere: its define and every
 // rule naming it are left out, and a set keeps only its valid members.
-func renderAddrs(gw, gwi netip.Addr, a dashcfg.Addrs, pa poolcfg.Addrs, egress netip.Prefix, notPublic []netip.Prefix, offsite []netip.AddrPort) ([]byte, error) {
+func renderAddrs(gw, gwi netip.Addr, a dashcfg.Addrs, pa poolcfg.Addrs, ea edge, egress netip.Prefix, notPublic []netip.Prefix, offsite []netip.AddrPort) ([]byte, error) {
 	set, err := normalize(offsite)
 	if err != nil {
 		return nil, err
@@ -103,12 +105,14 @@ func renderAddrs(gw, gwi netip.Addr, a dashcfg.Addrs, pa poolcfg.Addrs, egress n
 	if err := rulesetTmpl.Execute(&b, struct {
 		GatewayIP, RestAddrs, StudioIP, PgcapIP, MetaPorts               string
 		GatewayIngressIP, PoolerIngressIP, PoolerIP, PlatDBIP, PoolPorts string
+		RuntimeAddrs, GatewayEdgeIP, PoolerEdgeIP                        string
 		PgMetaIPs                                                        []netip.Addr
 		EgressNet                                                        netip.Prefix
 		NotPublic                                                        []netip.Prefix
 		Offsite                                                          []netip.AddrPort
 	}{gw.String(), rest, addr4(a.Studio), addr4(a.Pgcap), metaPorts,
 		gwi.String(), addr4(pa.PoolerIngress), addr4(pa.Pooler), addr4(pa.PlatformDB), ports(pa.PoolPortLo, pa.PoolPortHi),
+		ea.runtimes, addr4(ea.gateway), addr4(ea.pooler),
 		pgmeta, egress, notPublic, set}); err != nil {
 		return nil, fmt.Errorf("nft: render: %w", err)
 	}
@@ -137,8 +141,7 @@ func ports(lo, hi int) string {
 // specialPurpose4 are the IPv4 blocks that hold no public address: this
 // network, the private and the shared address space, loopback, link-local,
 // multicast and everything above it.
-var specialPurpose4 = []string{"0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
-	"172.16.0.0/12", "192.168.0.0/16", "224.0.0.0/3"}
+var specialPurpose4 = nodecfg.NotPublic4
 
 // notPublic is the set a cluster with outbound network never opens a
 // connection into: the special-purpose blocks, then each network of the node
@@ -152,7 +155,7 @@ func notPublic(c nodecfg.Config) []netip.Prefix {
 		all = append(all, netip.MustParsePrefix(s))
 	}
 	var own []netip.Prefix
-	for _, s := range []string{c.ProjectBlock, c.PlatformSubnet, c.IngressSubnet, c.DockerPool, c.BackupSubnet, c.Egress()} {
+	for _, s := range []string{c.ProjectBlock, c.PlatformSubnet, c.IngressSubnet, c.DockerPool, c.BackupSubnet, c.Egress(), c.Edge()} {
 		if p, err := netip.ParsePrefix(s); err == nil && p.Addr().Is4() {
 			own = append(own, p.Masked())
 		}
@@ -176,10 +179,11 @@ func notPublic(c nodecfg.Config) []netip.Prefix {
 	return out
 }
 
-// limitText is the limit table's file; its two %s are the pooler's rules, or
-// nothing, and the outbound flows' count.
+// limitText is the limit table's file; its %s is the pooler's rules, or
+// nothing, its two %d the outbound flows' count and the runtimes'.
 const limitText = `# supapace limit table: concurrent connections per source address to the
-# pooler's two ports, and tracked flows per cluster with outbound network.
+# pooler's two ports, and tracked flows per cluster with outbound network and
+# per function runtime.
 # It is a table of its own, loaded only when it is absent or this file has
 # changed, so a reload of the node's other tables keeps its counts. Its chain
 # hooks at priority filter - 11, ahead of theirs: a refusal here is final, an
@@ -191,10 +195,13 @@ delete table inet supapace_limit
 table inet supapace_limit {
 	set pool_src4 { type ipv4_addr; flags dynamic; size 65536; }
 	set egress_src4 { type ipv4_addr; flags dynamic; size 4096; }
+	set edge_src4 { type ipv4_addr; flags dynamic; size 4096; }
 	chain forward {
 		type filter hook forward priority filter - 11; policy accept;
 %s		iifname "spe0" ct state new add @egress_src4 { ip saddr ct count over %d } drop comment "L3"
 		iifname "spe0" ct state new ip saddr != @egress_src4 drop comment "L4"
+		iifname "spx0" ct state new add @edge_src4 { ip saddr ct count over %d } drop comment "L5"
+		iifname "spx0" ct state new ip saddr != @edge_src4 drop comment "L6"
 	}
 }
 `
@@ -213,5 +220,25 @@ func RenderLimit(c nodecfg.Config) []byte {
 	if a := poolcfg.Static(c).PoolerIngress; a.Is4() {
 		pooler = fmt.Sprintf(limitPooler, a, poolcfg.SourceConnMax)
 	}
-	return fmt.Appendf(nil, limitText, pooler, poolcfg.EgressFlowMax)
+	return fmt.Appendf(nil, limitText, pooler, poolcfg.EgressFlowMax, poolcfg.EgressFlowMax)
+}
+
+// edge is the functions network's members as the ruleset names them: the
+// runtimes' address range, the gateway's and the pooler's fixed addresses;
+// a member svccfg.Static cannot state is zero and rendered nowhere.
+type edge struct {
+	runtimes        string
+	gateway, pooler netip.Addr
+}
+
+func edgeAddrs(c nodecfg.Config) edge {
+	ad := svccfg.Static(c)
+	e := edge{gateway: ad.GatewayEdge, pooler: ad.PoolerEdge}
+	if lo, hi := svccfg.RuntimeAddr(c, 0), svccfg.RuntimeAddr(c, c.Slices()-1); lo.Is4() && hi.Is4() {
+		e.runtimes = lo.String()
+		if hi != lo {
+			e.runtimes += "-" + hi.String()
+		}
+	}
+	return e
 }

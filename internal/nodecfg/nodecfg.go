@@ -55,6 +55,7 @@ type Config struct {
 	RekeySettleS     int      `json:"rekey_settle_s,omitempty"`   // development nodes only; 0: the built-in wait
 	EdgeSubnet       string   `json:"edge_subnet,omitempty"`      // the functions network; empty: defaultEdgeSubnet
 	StorageQuotaMB   int      `json:"storage_quota_mb,omitempty"` // every project's objects together; 0: defaultStorageQuotaMB
+	FunctionsDNS     []string `json:"functions_dns,omitempty"`    // the function runtimes' resolvers; empty: DefaultFunctionsDNS
 }
 
 type Images struct {
@@ -86,8 +87,8 @@ const defaultBackupSubnet = "10.212.9.0/24"
 // flow-limit table (no_flow_limits): the node check's row and the daemon's
 // line at every start carry it.
 const NoFlowLimitsWarning = "flow limits are off (no_flow_limits in the node file): the per-source flow counts and the connection limits of the limit table are not in force. " +
-	"Nothing bounds the connections one source address holds to the pooler's ports (64 with the limits) or the flows one cluster with outbound network holds (4096 with them): " +
-	"one source can occupy the pooler before any login, and one cluster can fill the host's connection-tracking table, which every project's traffic needs"
+	"Nothing bounds the connections one source address holds to the pooler's ports (64 with the limits) or the flows one cluster with outbound network or one function runtime holds (4096 with them): " +
+	"one source can occupy the pooler before any login, and one cluster or runtime can fill the host's connection-tracking table, which every project's traffic needs"
 
 // CheckResult is one row of a node check; shared by the agent and the admin API.
 type CheckResult struct {
@@ -380,6 +381,7 @@ func (c Config) Validate() error {
 		}
 	}
 	c.validatePooler(valid, bad)
+	c.validateFunctionsDNS(valid, bad)
 	// The last uid, base + count − 1, must not pass maxUID; tested without the sum, which can overflow.
 	if c.UIDBase <= 0 || c.UIDBase > maxUID || c.UIDCount <= 0 || c.UIDCount > maxUID-c.UIDBase+1 {
 		bad("uid_base/uid_count: %d/%d out of range", c.UIDBase, c.UIDCount)
@@ -596,6 +598,61 @@ func (c Config) validatePooler(nets []netip.Prefix, bad func(string, ...any)) {
 	}{{"proxy_max_conns", c.ProxyMaxConns}, {"offsite_window_s", c.OffsiteWindowS}, {"rekey_settle_s", c.RekeySettleS}, {"storage_quota_mb", c.StorageQuotaMB}} {
 		if f.v < 0 {
 			bad("%s: %d must not be negative", f.name, f.v)
+		}
+	}
+}
+
+// NotPublic4 are the IPv4 blocks that hold no public address: this network,
+// the private and the shared address space, loopback, link-local, multicast
+// and everything above it. The node ruleset adds the node's own networks.
+var NotPublic4 = []string{"0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
+	"172.16.0.0/12", "192.168.0.0/16", "224.0.0.0/3"}
+
+// DefaultFunctionsDNS are the function runtimes' resolvers of a node file
+// without functions_dns: two public resolvers (docs/node-install.md names them).
+var DefaultFunctionsDNS = []string{"1.1.1.1", "9.9.9.9"}
+
+// maxFunctionsDNS bounds functions_dns (Docker's resolver takes three).
+const maxFunctionsDNS = 3
+
+// FnDNS is functions_dns, or the default.
+func (c Config) FnDNS() []string {
+	if len(c.FunctionsDNS) == 0 {
+		return DefaultFunctionsDNS
+	}
+	return c.FunctionsDNS
+}
+
+// validateFunctionsDNS: one to three distinct IPv4 addresses, each outside
+// NotPublic4 and the node's networks nets — a runtime may open connections to
+// public addresses only, and its resolvers are where its names go.
+func (c Config) validateFunctionsDNS(nets []netip.Prefix, bad func(string, ...any)) {
+	if c.FunctionsDNS == nil {
+		return
+	}
+	if n := len(c.FunctionsDNS); n < 1 || n > maxFunctionsDNS {
+		bad("functions_dns: %d addresses, 1 to %d", n, maxFunctionsDNS)
+	}
+	seen := map[netip.Addr]bool{}
+	for _, s := range c.FunctionsDNS {
+		a, err := netip.ParseAddr(s)
+		if err != nil || !a.Is4() {
+			bad("functions_dns: %q is not an IPv4 address", s)
+			continue
+		}
+		if seen[a] {
+			bad("functions_dns: %s twice", s)
+		}
+		seen[a] = true
+		for _, p := range NotPublic4 {
+			if netip.MustParsePrefix(p).Contains(a) {
+				bad("functions_dns: %s is not a public address (%s)", s, p)
+			}
+		}
+		for _, p := range nets {
+			if p.Contains(a) {
+				bad("functions_dns: %s lies in the node's network %s", s, p)
+			}
 		}
 	}
 }

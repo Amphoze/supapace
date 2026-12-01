@@ -124,7 +124,7 @@ REACH_ARGS ?=
 # load stops at once; any other failed step fails the reset after the rest has run.
 # $(1) is the supapaced binary.
 reset = s=0; rm -f /run/supapace/failpoint || s=1; $(1) nft load || exit 1; \
-	$(if $(nolimits),,nft flush set inet supapace_limit pool_src4 || s=1; nft flush set inet supapace_limit egress_src4 || s=1;) \
+	$(if $(nolimits),,nft flush set inet supapace_limit pool_src4 || s=1; nft flush set inet supapace_limit egress_src4 || s=1; nft flush set inet supapace_limit edge_src4 || s=1;) \
 	docker ps -aq --filter label=supapace.test=1 | xargs -r docker rm -f -v || s=1; \
 	docker network ls -q --filter label=supapace.test=1 | xargs -r docker network rm || s=1; \
 	{ pkill -x -f "$(NODE_BIN)/sp-probe listen .*"; [ $$? -le 1 ]; } || s=1; \

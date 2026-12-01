@@ -53,6 +53,16 @@ define POOL_PORTS = {{.PoolPorts}}
 define NOT_PUBLIC4 = { {{range $i, $e := .NotPublic}}{{if $i}}, {{end}}{{$e}}{{end}} }
 # the outbound network: what a cluster on it sends from another address is not its own
 define EGRESS_NET = {{.EgressNet}}
+{{- if .RuntimeAddrs}}
+# the function runtimes' addresses on the functions network
+define RUNTIME_ADDRS = {{.RuntimeAddrs}}
+{{- end}}
+{{- if .GatewayEdgeIP}}
+define GATEWAY_EDGE_IP = {{.GatewayEdgeIP}}
+{{- end}}
+{{- if .PoolerEdgeIP}}
+define POOLER_EDGE_IP = {{.PoolerEdgeIP}}
+{{- end}}
 
 table inet supapace {
 	# the declared off-site endpoint's addresses and port, as the agent last
@@ -85,6 +95,12 @@ table inet supapace {
 		# address of that network to public IPv4 addresses only
 		iifname "spe0" ct state established,related accept comment "F12"
 		iifname "spe0" ip saddr $EGRESS_NET ct state new ip daddr != $NOT_PUBLIC4 accept comment "F8"
+{{- if .RuntimeAddrs}}
+		# function runtimes: their own flows, and new ones from a runtime's address to
+		# public IPv4 addresses only; another member of the functions bridge gets nothing
+		iifname "spx0" ip saddr $RUNTIME_ADDRS ct state established,related accept comment "F14"
+		iifname "spx0" ip saddr $RUNTIME_ADDRS ct state new ip daddr != $NOT_PUBLIC4 accept comment "F15"
+{{- end}}
 		# nothing is routed out of any bridge
 		meta iifkind "bridge" drop comment "F2"
 		# clients to the gateway's published ports, and to the pooler's two; nothing
@@ -102,6 +118,10 @@ table inet supapace {
 		oifname "spb0" ct state established,related accept comment "F6"
 		# replies to clusters with outbound network; nothing new is routed in
 		oifname "spe0" ct state established,related accept comment "F9"
+{{- if .RuntimeAddrs}}
+		# replies to function runtimes; nothing new is routed in
+		oifname "spx0" ip daddr $RUNTIME_ADDRS ct state established,related accept comment "F16"
+{{- end}}
 		# nothing is routed into any other bridge
 		meta oifkind "bridge" drop comment "F4"
 	}
@@ -147,6 +167,19 @@ table bridge supapace {
 		meta ibrname "spb0" drop comment "B10"
 		# outbound bridge: clusters never reach each other
 		meta ibrname "spe0" drop comment "B17"
+		# functions bridge: ARP, the gateway to a runtime's port, a runtime to the
+		# gateway's listener and to the pooler's two ports, and the replies of these;
+		# nothing else between members, runtime to runtime included
+		meta ibrname "spx0" ether type arp accept comment "B18"
+		meta ibrname "spx0" ether type ip ct state established,related accept comment "B19"
+{{- if and .RuntimeAddrs .GatewayEdgeIP}}
+		meta ibrname "spx0" ether type ip ip saddr $GATEWAY_EDGE_IP ip daddr $RUNTIME_ADDRS tcp dport 9000 ct state new accept comment "B27"
+		meta ibrname "spx0" ether type ip ip saddr $RUNTIME_ADDRS ip daddr $GATEWAY_EDGE_IP tcp dport 443 ct state new accept comment "B28"
+{{- end}}
+{{- if and .RuntimeAddrs .PoolerEdgeIP}}
+		meta ibrname "spx0" ether type ip ip saddr $RUNTIME_ADDRS ip daddr $POOLER_EDGE_IP tcp dport { 5432, 6543 } ct state new accept comment "B29"
+{{- end}}
+		meta ibrname "spx0" drop comment "B30"
 		# everything else, including while a reload installs this chain before its policy
 		drop comment "B9"
 	}

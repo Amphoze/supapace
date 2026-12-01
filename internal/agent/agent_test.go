@@ -2029,7 +2029,7 @@ func rows(t *testing.T, a *Agent) map[string]nodecfg.CheckResult {
 
 var blockingRows = []string{"nft", "docker-version", "daemon.json", "live-restore", "docker-networks", "docker-seccomp",
 	"uplinks", "quota-accounting", "quota-enforcement", "ptrace_scope", "kek", "platform-members", "core_pattern",
-	"br_netfilter", "file-max", "forwarding", "project-addresses", "kernel-modules"}
+	"br_netfilter", "file-max", "forwarding", "project-addresses", "kernel-modules", "edge-members"}
 
 func TestNodeCheck_Rows(t *testing.T) {
 	a, _ := goodNode(t)
@@ -2155,6 +2155,12 @@ func TestNodeCheck_Rows(t *testing.T) {
 			delete(f.nets, "platform")
 			delete(f.ctrs["sp-gateway"].Nets, "platform")
 			delete(f.ctrs[pr].Nets, "platform")
+		}},
+		{"a stranger on the functions network", "edge-members", func(a *Agent, f *fakeHost) {
+			if err := a.EnsureEdgeNetwork(context.Background()); err != nil {
+				panic(err)
+			}
+			f.ctr(fakeCtr{Name: "sp-test-x", Running: true, CapDrop: []string{"ALL"}, Nets: map[string]string{"edge": "10.212.16.6"}})
 		}},
 		{"core_pattern pipe", "core_pattern", func(a *Agent, f *fakeHost) { put(a, "proc/sys/kernel/core_pattern", "|/usr/lib/crash %p\n") }},
 		{"br_netfilter loaded", "br_netfilter", func(a *Agent, f *fakeHost) { os.MkdirAll(filepath.Join(a.p.Root, "sys/module/br_netfilter"), 0o755) }},

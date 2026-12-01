@@ -411,9 +411,9 @@ func TestLoad_ThenCheckPasses(t *testing.T) {
 	load(t, p)
 	// Every rule is installed with its label, once.
 	for _, c := range []struct{ table, family, chain, labels string }{
-		{"supapace", "inet", "input", "I1 I2"}, {"supapace", "inet", "forward", "F1 F5 F7 F12 F8 F2 F3 F10 F13 F11 F6 F9 F4"},
-		{"supapace", "bridge", "forward", "B1 B2 B3 B4 B11 B12 B13 B14 B15 B16 B8 B6 B10 B17 B9"},
-		{"supapace_limit", "inet", "forward", "L1 L2 L3 L4"},
+		{"supapace", "inet", "input", "I1 I2"}, {"supapace", "inet", "forward", "F1 F5 F7 F12 F8 F14 F15 F2 F3 F10 F13 F11 F6 F9 F16 F4"},
+		{"supapace", "bridge", "forward", "B1 B2 B3 B4 B11 B12 B13 B14 B15 B16 B8 B6 B10 B17 B18 B19 B27 B28 B29 B30 B9"},
+		{"supapace_limit", "inet", "forward", "L1 L2 L3 L4 L5 L6"},
 	} {
 		m := labelsOf(t, c.table, c.family, c.chain)
 		var got []string
@@ -457,7 +457,7 @@ func TestLoad_ThenCheckPasses(t *testing.T) {
 func TestCheck_FailsAfterRuleDeleted(t *testing.T) {
 	ctx := context.Background()
 	p := fullNode(t)
-	for _, r := range ruleRefs(append(strings.Fields(mainOrder), "L1", "L2", "L3", "L4")...) {
+	for _, r := range ruleRefs(append(strings.Fields(mainOrder), "L1", "L2", "L3", "L4", "L5", "L6")...) {
 		withDeleted(t, p, []ruleRef{r}, func() {
 			if err := Check(ctx, p); !errors.Is(err, ErrDrift) {
 				t.Errorf("Check with %s deleted: %v, want ErrDrift", r, err)

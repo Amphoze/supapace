@@ -254,6 +254,15 @@ Without the key, no project secret on the node can be read.
   `/etc/supapace/ca/ca.pem` (`project keys` prints its path as `ca_cert`). The `dev-mode`
   marker makes the host-global rows `core_pattern`, `br_netfilter` and `file-max`
   informational; every other row stays blocking.
+- **Resolvers of the function runtimes:** a project's function runtime resolves names through
+  the node file's `functions_dns` (one to three public IPv4 addresses), never through the
+  host's resolvers, and with no search domain. Without the member the runtimes use two
+  public resolvers: `1.1.1.1` (Cloudflare) and `9.9.9.9` (Quad9). An address in a private,
+  shared, loopback, link-local or multicast block, or in one of the node's own networks, is
+  refused wherever the node file is validated (`supapaced init`, the daemon's start). The
+  runtimes reach them, as any public address, over the functions network's way out; a
+  function cannot resolve another project's runtime from its ref (runtime containers carry
+  names derived from a node key).
 
 ## The reboot check
 

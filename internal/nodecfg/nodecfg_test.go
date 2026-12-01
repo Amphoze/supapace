@@ -661,12 +661,44 @@ func TestConfig_NoFlowLimitsDefaultAndRoundTrip(t *testing.T) {
 // things that are then unbounded, with what each can do to the node.
 func TestNoFlowLimitsWarning_NamesWhatIsNotInForce(t *testing.T) {
 	for _, s := range []string{"no_flow_limits", "per-source flow counts", "connection limits of the limit table",
-		"the pooler's ports", "before any login", "cluster with outbound network", "connection-tracking table"} {
+		"the pooler's ports", "before any login", "cluster with outbound network", "function runtime", "connection-tracking table"} {
 		if !strings.Contains(NoFlowLimitsWarning, s) {
 			t.Errorf("the warning does not say %q: %s", s, NoFlowLimitsWarning)
 		}
 	}
 	if strings.Contains(NoFlowLimitsWarning, "\n") {
 		t.Error("the warning is more than one line")
+	}
+}
+
+func TestValidate_FunctionsDNS(t *testing.T) {
+	c := Default("sp.test")
+	if got := c.FnDNS(); len(got) != 2 || got[0] != "1.1.1.1" || got[1] != "9.9.9.9" {
+		t.Errorf("default %v", got)
+	}
+	for _, ok := range [][]string{nil, {"203.0.113.53"}, {"1.1.1.1", "9.9.9.9", "192.0.2.53"}, {"198.51.100.7"}} {
+		c.FunctionsDNS = ok
+		if err := c.Validate(); err != nil {
+			t.Errorf("%v: %v", ok, err)
+		}
+	}
+	c.FunctionsDNS = []string{"203.0.113.53"}
+	if got := c.FnDNS(); len(got) != 1 || got[0] != "203.0.113.53" {
+		t.Errorf("set: %v", got)
+	}
+	for _, bad := range [][]string{{}, {"203.0.113.53", "203.0.113.54", "192.0.2.53", "198.51.100.53"}, {"10.212.0.1"}, {"127.0.0.53"}, {"169.254.0.0"},
+		{"192.168.0.1"}, {"172.16.0.1"}, {"100.64.0.1"}, {"224.0.0.251"}, {"240.0.0.1"}, {"2001:db8::53"},
+		{"203.0.113.53", "203.0.113.53"}, {"dns.example"}, {"198.051.100.7"}, {""}} {
+		c.FunctionsDNS = bad
+		if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "functions_dns") {
+			t.Errorf("%q accepted: %v", bad, err)
+		}
+	}
+	// A node network outside the private blocks holds no resolver either.
+	c = Default("sp.test")
+	c.FunctionsDNS = []string{"198.51.100.7"}
+	c.BackupSubnet = "198.51.100.0/24"
+	if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "functions_dns") {
+		t.Errorf("a resolver in the backup network accepted: %v", err)
 	}
 }

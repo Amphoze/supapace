@@ -2,9 +2,13 @@ package agent
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -15,6 +19,7 @@ import (
 	"github.com/Amphoze/supapace/deploy/edge"
 	"github.com/Amphoze/supapace/internal/dockerx"
 	"github.com/Amphoze/supapace/internal/jwtx"
+	"github.com/Amphoze/supapace/internal/nodecfg"
 	"github.com/Amphoze/supapace/internal/secrets"
 	"github.com/Amphoze/supapace/internal/svccfg"
 )
@@ -26,6 +31,7 @@ func fnAgent(t *testing.T) (*Agent, *fakeHost, Spec) {
 	t.Helper()
 	a, f, s := newTestAgent(t)
 	s.Functions = &FunctionsSpec{EnvGen: 3}
+	t.Cleanup(swap(&loadKEK, func(string) (secrets.KEK, error) { return fnTestKEK, nil }))
 	for _, d := range []string{a.fnDir(s.Ref), a.fnRenderDir(s.Ref)} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			t.Fatal(err)
@@ -47,7 +53,7 @@ func fnAgent(t *testing.T) (*Agent, *fakeHost, Spec) {
 
 func TestRuntimeArgs_Hardening(t *testing.T) {
 	a, _, s := fnAgent(t)
-	flags, tail, err := a.runtimeArgs(s)
+	flags, tail, err := a.runtimeArgs(s, fnTestName(s.Ref))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -57,7 +63,8 @@ func TestRuntimeArgs_Hardening(t *testing.T) {
 		"--security-opt seccomp=" + a.seccompFile(), "--read-only", "--tmpfs /tmp:rw,noexec,nosuid,size=128m",
 		"--memory 512m", "--memory-swap 512m", "--cpus 1", "--pids-limit 256", "--ulimit core=0", "--ulimit nofile=4096:4096",
 		"--no-healthcheck", "--ipc private", "--network edge", "--ip " + addr, "--sysctl net.ipv6.conf.all.disable_ipv6=1",
-		"--add-host " + s.Ref + ".sp.test:10.212.16.2", "--label supapace.role=fn", "--label supapace.ref=" + s.Ref, "-e DENO_DIR=/tmp/deno"} {
+		"--add-host " + s.Ref + ".sp.test:10.212.16.2", "--label supapace.role=fn", "--label supapace.ref=" + s.Ref, "-e DENO_DIR=/tmp/deno",
+		"--name " + fnTestName(s.Ref), "--hostname " + fnTestName(s.Ref), "--dns-search .", "--dns 1.1.1.1", "--dns 9.9.9.9"} {
 		if !strings.Contains(joined, " "+want+" ") {
 			t.Errorf("missing %q", want)
 		}
@@ -103,7 +110,7 @@ func TestRuntimeArgs_Hardening(t *testing.T) {
 	if err := os.WriteFile(a.nodeCA(), []byte("ca"), 0o444); err != nil {
 		t.Fatal(err)
 	}
-	flags, _, err = a.runtimeArgs(s)
+	flags, _, err = a.runtimeArgs(s, fnTestName(s.Ref))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -342,15 +349,16 @@ func TestGate_EdgeMembers(t *testing.T) {
 		c    ctrConf
 		ok   bool
 	}{
-		{"own runtime at its address", member("fn-"+s.Ref, "fn", s.Ref, own), true},
-		{"own runtime at another project's address", member("fn-"+s.Ref, "fn", s.Ref, other), false},
-		{"another runtime at its address", member("fn-"+b, "fn", b, other), true},
-		{"another runtime at this project's address", member("fn-"+b, "fn", b, own), false},
-		{"a runtime with another ref label", member("fn-"+b, "fn", s.Ref, other), false},
-		{"a runtime without the role", member("fn-"+b, "cluster", b, other), false},
+		{"own runtime at its address", member(fnTestName(s.Ref), "fn", s.Ref, own), true},
+		{"own runtime at another project's address", member(fnTestName(s.Ref), "fn", s.Ref, other), false},
+		{"another runtime at its address", member(fnTestName(b), "fn", b, other), true},
+		{"a runtime named by its ref", member("fn-"+b, "fn", b, other), false},
+		{"another runtime at this project's address", member(fnTestName(b), "fn", b, own), false},
+		{"a runtime with another ref label", member(fnTestName(b), "fn", s.Ref, other), false},
+		{"a runtime without the role", member(fnTestName(b), "cluster", b, other), false},
 		{"a runtime of a malformed ref", member("fn-B", "fn", "B", other), false},
-		{"a runtime below the range", member("fn-"+b, "fn", b, "10.212.16.15"), false},
-		{"a runtime past the range", member("fn-"+b, "fn", b, svccfg.RuntimeAddr(a.cfg, a.cfg.Slices()-1).Next().String()), false},
+		{"a runtime below the range", member(fnTestName(b), "fn", b, "10.212.16.15"), false},
+		{"a runtime past the range", member(fnTestName(b), "fn", b, svccfg.RuntimeAddr(a.cfg, a.cfg.Slices()-1).Next().String()), false},
 		{"the gateway at its address", member("sp-gateway", "gateway", "", "10.212.16.2"), true},
 		{"the gateway elsewhere", member("sp-gateway", "gateway", "", "10.212.16.4"), false},
 		{"the pooler at its address", member("sp-pooler", "pooler", "", "10.212.16.3"), true},
@@ -376,14 +384,14 @@ func TestGate_EdgeMembers(t *testing.T) {
 func TestStartRuntime_GateThenStart(t *testing.T) {
 	a, f, s := fnAgent(t)
 	ctx := context.Background()
-	f.ctr(fakeCtr{Name: "fn-bbbbbbbbbb0123456789", Running: true, CapDrop: []string{"ALL"},
+	f.ctr(fakeCtr{Name: fnTestName("bbbbbbbbbb0123456789"), Running: true, CapDrop: []string{"ALL"},
 		Labels: map[string]string{"supapace.role": "fn", "supapace.ref": "bbbbbbbbbb0123456789"},
 		Nets:   map[string]string{"edge": svccfg.RuntimeAddr(a.cfg, s.SubnetIndex).String()}})
 	err := a.StartRuntime(ctx, s)
-	if !errors.Is(err, ErrContainment) || !strings.Contains(err.Error(), "the address of fn-"+s.Ref) {
+	if !errors.Is(err, ErrContainment) || !strings.Contains(err.Error(), "the address of the runtime of "+s.Ref) {
 		t.Fatalf("a runtime at this project's address: %v", err)
 	}
-	if c, _ := dockerInspectContainer(ctx, runtimeName(s.Ref)); c != nil {
+	if c, _ := dockerInspectContainer(ctx, fnTestName(s.Ref)); c != nil {
 		t.Error("the refused runtime was left")
 	}
 	if len(f.argv("start")) != 0 {
@@ -391,11 +399,11 @@ func TestStartRuntime_GateThenStart(t *testing.T) {
 	}
 
 	// Control: the squatter gone, the same start passes.
-	f.ctrs["fn-bbbbbbbbbb0123456789"].Nets["edge"] = svccfg.RuntimeAddr(a.cfg, s.SubnetIndex+1).String()
+	f.ctrs[fnTestName("bbbbbbbbbb0123456789")].Nets["edge"] = svccfg.RuntimeAddr(a.cfg, s.SubnetIndex+1).String()
 	if err := a.StartRuntime(ctx, s); err != nil {
 		t.Fatal(err)
 	}
-	c, _ := dockerInspectContainer(ctx, runtimeName(s.Ref))
+	c, _ := dockerInspectContainer(ctx, fnTestName(s.Ref))
 	if c == nil || !c.Running {
 		t.Fatal("not running")
 	}
@@ -404,14 +412,14 @@ func TestStartRuntime_GateThenStart(t *testing.T) {
 	}
 
 	// Any of the gate's conditions refuses: a member that adds a capability.
-	f.ctr(fakeCtr{Name: "fn-cccccccccc0123456789", Running: true, CapDrop: []string{"ALL"}, CapAdd: []string{"NET_ADMIN"},
+	f.ctr(fakeCtr{Name: fnTestName("cccccccccc0123456789"), Running: true, CapDrop: []string{"ALL"}, CapAdd: []string{"NET_ADMIN"},
 		Labels: map[string]string{"supapace.role": "fn", "supapace.ref": "cccccccccc0123456789"},
 		Nets:   map[string]string{"edge": svccfg.RuntimeAddr(a.cfg, s.SubnetIndex+2).String()}})
-	f.ctrs[runtimeName(s.Ref)].Running = false
+	f.ctrs[fnTestName(s.Ref)].Running = false
 	if err := a.StartRuntime(ctx, s); !errors.Is(err, ErrContainment) {
 		t.Errorf("a member with a capability: %v", err)
 	}
-	delete(f.ctrs, "fn-cccccccccc0123456789")
+	delete(f.ctrs, fnTestName("cccccccccc0123456789"))
 	f.nftErr = errors.New("tables differ")
 	if err := a.StartRuntime(ctx, s); !errors.Is(err, ErrContainment) {
 		t.Errorf("unverified tables: %v", err)
@@ -485,18 +493,18 @@ func TestRuntimeEnded_Exit137IsOutOfMemory(t *testing.T) {
 	if ended, oom, err := runtimeEnded(ctx, s.Ref); err != nil || ended || oom {
 		t.Errorf("absent: %v %v %v", ended, oom, err)
 	}
-	c := f.ctr(fakeCtr{Name: runtimeName(s.Ref), Running: true})
+	c := f.ctr(fakeCtr{Name: fnTestName(s.Ref), Running: true, Labels: map[string]string{"supapace.role": "fn", "supapace.ref": s.Ref}})
 	if ended, oom, _ := runtimeEnded(ctx, s.Ref); ended || oom {
 		t.Error("running read as ended")
 	}
 	c.Running = false
 	for code, want := range map[string]bool{"137": true, "0": false, "1": false, "143": false} {
-		codes[runtimeName(s.Ref)] = code
+		codes[fnTestName(s.Ref)] = code
 		if ended, oom, err := runtimeEnded(ctx, s.Ref); err != nil || !ended || oom != want {
 			t.Errorf("exit %s: ended %v oom %v %v", code, ended, oom, err)
 		}
 	}
-	codes[runtimeName(s.Ref)] = "x"
+	codes[fnTestName(s.Ref)] = "x"
 	if _, _, err := runtimeEnded(ctx, s.Ref); err == nil {
 		t.Error("an unreadable state accepted")
 	}
@@ -509,11 +517,11 @@ func TestRuntimeEnded_Exit137IsOutOfMemory(t *testing.T) {
 func TestRoundFunctions_KeepsWantedRemovesOthers(t *testing.T) {
 	a, f, s := fnAgent(t)
 	ctx := context.Background()
-	fnState(f, map[string]string{runtimeName(s.Ref): "137"})
+	fnState(f, map[string]string{fnTestName(s.Ref): "137"})
 	if err := a.StartRuntime(ctx, s); err != nil {
 		t.Fatal(err)
 	}
-	f.ctrs[runtimeName(s.Ref)].Running = false // ended out of memory
+	f.ctrs[fnTestName(s.Ref)].Running = false // ended out of memory
 	off := Spec{Ref: "bbbbbbbbbb0123456789", SubnetIndex: 15}
 	stopped := Spec{Ref: "cccccccccc0123456789", SubnetIndex: 16}
 	stopped.Functions = &FunctionsSpec{}
@@ -521,7 +529,7 @@ func TestRoundFunctions_KeepsWantedRemovesOthers(t *testing.T) {
 	asleep := Spec{Ref: "eeeeeeeeee0123456789", SubnetIndex: 18}
 	asleep.Functions = &FunctionsSpec{Asleep: true}
 	for i, ref := range []string{off.Ref, stopped.Ref, "dddddddddd0123456789", asleep.Ref} {
-		f.ctr(fakeCtr{Name: runtimeName(ref), Running: true, CapDrop: []string{"ALL"}, Labels: map[string]string{"supapace.role": "fn", "supapace.ref": ref},
+		f.ctr(fakeCtr{Name: fnTestName(ref), Running: true, CapDrop: []string{"ALL"}, Labels: map[string]string{"supapace.role": "fn", "supapace.ref": ref},
 			Nets: map[string]string{"edge": svccfg.RuntimeAddr(a.cfg, 15+i).String()}})
 	}
 	pg := f.ctr(fakeCtr{Name: clusterName(off.Ref), Running: true, Labels: map[string]string{"supapace.role": "cluster", "supapace.ref": off.Ref}})
@@ -533,16 +541,16 @@ func TestRoundFunctions_KeepsWantedRemovesOthers(t *testing.T) {
 		names = append(names, n)
 	}
 	slices.Sort(names)
-	if want := []string{runtimeName(s.Ref), clusterName(off.Ref)}; !slices.Equal(names, want) {
+	if want := []string{fnTestName(s.Ref), clusterName(off.Ref)}; !slices.Equal(names, want) {
 		t.Errorf("containers %q", names)
 	}
-	if c := f.ctrs[runtimeName(s.Ref)]; c == nil || !c.Running {
+	if c := f.ctrs[fnTestName(s.Ref)]; c == nil || !c.Running {
 		t.Error("the runtime that ended was not started again")
 	}
 	if !pg.Running {
 		t.Error("another role touched")
 	}
-	if !slices.ContainsFunc(f.calls(), func(c string) bool { return strings.HasPrefix(c, "docker start -- "+runtimeName(s.Ref)) }) {
+	if !slices.ContainsFunc(f.calls(), func(c string) bool { return strings.HasPrefix(c, "docker start -- "+fnTestName(s.Ref)) }) {
 		t.Error("no start")
 	}
 }
@@ -565,7 +573,7 @@ func TestDisableFunctions_RemovesRuntimeAndSecrets(t *testing.T) {
 	if err := a.DisableFunctions(ctx, s); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := f.ctrs[runtimeName(s.Ref)]; ok {
+	if _, ok := f.ctrs[fnTestName(s.Ref)]; ok {
 		t.Error("the runtime is left")
 	}
 	if _, err := os.Stat(dir); !os.IsNotExist(err) {
@@ -584,7 +592,7 @@ func TestCheckRuntime_RefusesWhatTheStartNeverMakes(t *testing.T) {
 	ctx := context.Background()
 	addr := svccfg.RuntimeAddr(a.cfg, s.SubnetIndex).String()
 	put := func(c fakeCtr) {
-		c.Name, c.CapDrop = runtimeName(s.Ref), []string{"ALL"}
+		c.Name, c.CapDrop = fnTestName(s.Ref), []string{"ALL"}
 		c.Labels = map[string]string{"supapace.role": "fn", "supapace.ref": s.Ref}
 		if c.Nets == nil {
 			c.Nets = map[string]string{"edge": addr}
@@ -634,7 +642,7 @@ func TestStartRuntime_NewConfigurationMakesItAgain(t *testing.T) {
 	if err := a.StartRuntime(ctx, s); err != nil || len(f.argv("create")) != 2 {
 		t.Errorf("a changed main: %v, %d creates", err, len(f.argv("create")))
 	}
-	f.ctrs[runtimeName(s.Ref)].Nets["edge"] = svccfg.RuntimeAddr(a.cfg, s.SubnetIndex+1).String()
+	f.ctrs[fnTestName(s.Ref)].Nets["edge"] = svccfg.RuntimeAddr(a.cfg, s.SubnetIndex+1).String()
 	if err := a.StartRuntime(ctx, s); err != nil || len(f.argv("create")) != 3 {
 		t.Errorf("another address: %v, %d creates", err, len(f.argv("create")))
 	}
@@ -677,7 +685,7 @@ func TestWriteManifest_RefusesALink(t *testing.T) {
 func TestGate_EdgeMembersWithoutAProject(t *testing.T) {
 	a, _, _ := fnAgent(t)
 	var c ctrConf
-	c.Name, c.Labels = "/fn-bbbbbbbbbb0123456789", map[string]string{"supapace.role": "fn", "supapace.ref": "bbbbbbbbbb0123456789"}
+	c.Name, c.Labels = "/"+fnTestName("bbbbbbbbbb0123456789"), map[string]string{"supapace.role": "fn", "supapace.ref": "bbbbbbbbbb0123456789"}
 	c.Networks = map[string]struct {
 		IPAMConfig *struct{ IPv4Address string }
 		IPAddress  string
@@ -703,24 +711,24 @@ func TestStopAllTenants_KillsFunctionRuntimes(t *testing.T) {
 	healthy(a, f, s)
 	tenants(a, f, s)
 	f.ctrs["sp-gateway"].Nets["edge"] = svccfg.Static(a.cfg).GatewayEdge.String()
-	f.ctr(fakeCtr{Name: runtimeName(s.Ref), Running: true, CapDrop: []string{"ALL"},
+	f.ctr(fakeCtr{Name: fnTestName(s.Ref), Running: true, CapDrop: []string{"ALL"},
 		Labels: map[string]string{"supapace.role": "fn", "supapace.ref": s.Ref},
 		Nets:   map[string]string{"edge": svccfg.RuntimeAddr(a.cfg, s.SubnetIndex).String()}})
-	f.ctr(fakeCtr{Name: "fn-bbbbbbbbbb0123456789", Labels: map[string]string{"supapace.role": "fn", "supapace.ref": "bbbbbbbbbb0123456789"}})
+	f.ctr(fakeCtr{Name: fnTestName("bbbbbbbbbb0123456789"), Labels: map[string]string{"supapace.role": "fn", "supapace.ref": "bbbbbbbbbb0123456789"}})
 	if err := a.StopAllTenants(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if c := f.ctrs[runtimeName(s.Ref)]; c.Running || len(c.Nets) != 0 {
+	if c := f.ctrs[fnTestName(s.Ref)]; c.Running || len(c.Nets) != 0 {
 		t.Errorf("the runtime: running %v, networks %v", c.Running, c.Nets)
 	}
-	if k := f.argv("kill"); !slices.ContainsFunc(k, func(x []string) bool { return slices.Equal(x, []string{"kill", "--", runtimeName(s.Ref)}) }) {
+	if k := f.argv("kill"); !slices.ContainsFunc(k, func(x []string) bool { return slices.Equal(x, []string{"kill", "--", fnTestName(s.Ref)}) }) {
 		t.Errorf("kills %q: the runtime was not killed", k)
 	}
 	if g := f.ctrs["sp-gateway"]; !g.Running || g.Nets["edge"] == "" {
 		t.Errorf("control, the gateway: running %v, networks %v", g.Running, g.Nets)
 	}
 	for _, m := range f.mutations() {
-		if strings.Contains(m, "sp-gateway") || strings.Contains(m, "bbbbbbbbbb") || (strings.HasPrefix(m, "docker stop") && strings.Contains(m, runtimeName(s.Ref))) {
+		if strings.Contains(m, "sp-gateway") || strings.Contains(m, "bbbbbbbbbb") || (strings.HasPrefix(m, "docker stop") && strings.Contains(m, fnTestName(s.Ref))) {
 			t.Errorf("unexpected call %q", m)
 		}
 	}
@@ -745,5 +753,242 @@ func TestStartRuntime_NotRenderedMakesNothing(t *testing.T) {
 	}
 	if err := a.StartRuntime(ctx, s); err != nil || len(f.argv("create")) != 1 {
 		t.Fatalf("control: %v, creates %q", err, f.argv("create"))
+	}
+}
+
+// fnTestKEK is the node key fnAgent's agent derives its function key from.
+var fnTestKEK = secrets.KEK{9, 8, 7}
+
+// fnTestName is runtimeName under fnTestKEK.
+func fnTestName(ref string) string {
+	m := hmac.New(sha256.New, svccfg.Secret(fnTestKEK, nodecfg.Default("sp.test").NodeID, svccfg.FnKeyName, 32))
+	m.Write([]byte("supapace/fn-name/" + ref))
+	return "fn-" + hex.EncodeToString(m.Sum(nil)[:8])
+}
+
+// The runtime's resolvers are the node file's, never the host's, with no
+// search domain.
+func TestRuntimeArgs_Resolvers(t *testing.T) {
+	a, _, s := fnAgent(t)
+	flags, _, err := a.runtimeArgs(s, fnTestName(s.Ref))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := flagValues(flags, "--dns"); !slices.Equal(got, nodecfg.DefaultFunctionsDNS) {
+		t.Errorf("default resolvers %q", got)
+	}
+	if got := flagValues(flags, "--dns-search"); !slices.Equal(got, []string{"."}) {
+		t.Errorf("search domains %q", got)
+	}
+	a.cfg.FunctionsDNS = []string{"198.51.100.53"}
+	if flags, _, err = a.runtimeArgs(s, fnTestName(s.Ref)); err != nil || !slices.Equal(flagValues(flags, "--dns"), []string{"198.51.100.53"}) {
+		t.Errorf("the node's resolvers: %q %v", flagValues(flags, "--dns"), err)
+	}
+	for _, x := range flags {
+		if strings.HasPrefix(x, "--dns-opt") || x == "--network-alias" {
+			t.Errorf("has %s", x)
+		}
+	}
+}
+
+// A runtime's name says nothing of its ref: it is an HMAC under the node's
+// function key, other for another ref and another node.
+func TestRuntimeName_OpaquePerRefAndNode(t *testing.T) {
+	a, _, s := fnAgent(t)
+	n, err := a.runtimeName(s.Ref)
+	if err != nil || n != fnTestName(s.Ref) || !runtimeNameRE.MatchString(n) {
+		t.Fatalf("%q %v", n, err)
+	}
+	if strings.Contains(n, s.Ref[:6]) {
+		t.Errorf("%q holds the ref", n)
+	}
+	if other, _ := a.runtimeName("bbbbbbbbbb0123456789"); other == n {
+		t.Error("another ref, the same name")
+	}
+	a.cfg.NodeID = "another-node"
+	if other, _ := a.runtimeName(s.Ref); other == n {
+		t.Error("another node, the same name")
+	}
+	t.Cleanup(swap(&loadKEK, func(string) (secrets.KEK, error) { return secrets.KEK{}, errors.New("no key") }))
+	if _, err := a.runtimeName(s.Ref); err == nil {
+		t.Error("a name without the node key")
+	}
+}
+
+// A runtime is found by its labels: one of another name (an earlier one
+// named after its ref) is removed and the new one made; the gate refuses a
+// runtime of the project under another name, and two of them.
+func TestStartRuntime_FindsRuntimesByLabel(t *testing.T) {
+	a, f, s := fnAgent(t)
+	ctx := context.Background()
+	old := "fn-" + s.Ref
+	f.ctr(fakeCtr{Name: old, Running: true, CapDrop: []string{"ALL"}, Labels: map[string]string{"supapace.role": "fn", "supapace.ref": s.Ref},
+		Nets: map[string]string{"edge": svccfg.RuntimeAddr(a.cfg, s.SubnetIndex).String()}})
+	if err := a.StartRuntime(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	if _, left := f.ctrs[old]; left {
+		t.Error("the runtime of another name is left")
+	}
+	if c := f.ctrs[fnTestName(s.Ref)]; c == nil || !c.Running {
+		t.Fatal("the runtime under its name does not run")
+	}
+	if err := a.checkRuntime(ctx, s); err != nil {
+		t.Fatalf("control: %v", err)
+	}
+	f.ctr(fakeCtr{Name: "fn-0123456789abcdef", CapDrop: []string{"ALL"}, Labels: map[string]string{"supapace.role": "fn", "supapace.ref": s.Ref},
+		Nets: map[string]string{"edge": svccfg.RuntimeAddr(a.cfg, s.SubnetIndex).String()}})
+	if err := a.checkRuntime(ctx, s); !errors.Is(err, ErrContainment) || !strings.Contains(err.Error(), "2 runtimes") {
+		t.Errorf("two runtimes of the project: %v", err)
+	}
+	delete(f.ctrs, fnTestName(s.Ref))
+	if err := a.checkRuntime(ctx, s); !errors.Is(err, ErrContainment) || !strings.Contains(err.Error(), "is named") {
+		t.Errorf("the project's runtime under another name: %v", err)
+	}
+	pg := f.ctr(fakeCtr{Name: clusterName(s.Ref), Running: true, Labels: map[string]string{"supapace.role": "cluster", "supapace.ref": s.Ref}})
+	if err := a.StopRuntime(ctx, s.Ref); err != nil || len(f.ctrs) != 1 {
+		t.Errorf("stop by label: %v, left %d", err, len(f.ctrs))
+	}
+	if !pg.Running {
+		t.Error("the stop touched the cluster")
+	}
+}
+
+// The node check knows the functions network, and its row edge-members
+// refuses what the member rule refuses.
+func TestNodeCheck_EdgeMembers(t *testing.T) {
+	a, f, s := fnAgent(t)
+	ctx := context.Background()
+	if err := a.checkNetworks([]dockerNet{{"edge", "bridge"}}, nil); err != nil {
+		t.Errorf("edge: %v", err)
+	}
+	if err := a.checkNetworks([]dockerNet{{"edge2", "bridge"}}, nil); err == nil {
+		t.Error("control: edge2 known")
+	}
+	if err := a.checkEdgeMembers(ctx); err != nil {
+		t.Errorf("an empty network: %v", err)
+	}
+	f.ctr(fakeCtr{Name: fnTestName(s.Ref), Running: true, CapDrop: []string{"ALL"}, Labels: map[string]string{"supapace.role": "fn", "supapace.ref": s.Ref},
+		Nets: map[string]string{"edge": svccfg.RuntimeAddr(a.cfg, s.SubnetIndex).String()}})
+	if err := a.checkEdgeMembers(ctx); err != nil {
+		t.Errorf("control, a runtime: %v", err)
+	}
+	stranger := f.ctr(fakeCtr{Name: "sp-test-x", Running: true, CapDrop: []string{"ALL"}, Nets: map[string]string{"edge": "10.212.16.5"}})
+	if err := a.checkEdgeMembers(ctx); err == nil {
+		t.Error("a stranger on the network")
+	}
+	stranger.Nets = map[string]string{}
+	f.ctrs[fnTestName(s.Ref)].CapAdd = []string{"NET_RAW"}
+	if err := a.checkEdgeMembers(ctx); err == nil {
+		t.Error("a runtime with a capability")
+	}
+	f.ctrs[fnTestName(s.Ref)].CapAdd = nil
+	f.nets["edge"].Internal = true
+	if err := a.checkEdgeMembers(ctx); err == nil {
+		t.Error("another network named edge")
+	}
+	delete(f.nets, "edge")
+	if err := a.checkEdgeMembers(ctx); err != nil {
+		t.Errorf("no network: %v", err)
+	}
+}
+
+// The start gate of a project's containers judges the functions network's
+// members too: a cluster there is refused, a runtime at its address is not.
+func TestCheckContainment_EdgeMembers(t *testing.T) {
+	a, f, s := fnAgent(t)
+	healthy(a, f, s)
+	ctx := context.Background()
+	f.ctr(fakeCtr{Name: fnTestName(s.Ref), Running: true, CapDrop: []string{"ALL"}, Labels: map[string]string{"supapace.role": "fn", "supapace.ref": s.Ref},
+		Nets: map[string]string{"edge": svccfg.RuntimeAddr(a.cfg, s.SubnetIndex).String()}})
+	if err := a.CheckContainment(ctx, s); err != nil {
+		t.Fatalf("control: %v", err)
+	}
+	f.ctr(fakeCtr{Name: clusterName(s.Ref), CapDrop: []string{"ALL"}, Labels: map[string]string{"supapace.role": "cluster", "supapace.ref": s.Ref},
+		Nets: map[string]string{"edge": "10.212.16.6", networkName(s.Ref): a.cfg.ClusterAddr(s.SubnetIndex).String()}})
+	if err := a.CheckContainment(ctx, s); !errors.Is(err, ErrContainment) || !strings.Contains(err.Error(), "edge") {
+		t.Errorf("a cluster on the functions network: %v", err)
+	}
+}
+
+// A running runtime of the current configuration at its address, but of
+// another name, is not adopted: it is made again under its name.
+func TestStartRuntime_AnotherNameIsMadeAgain(t *testing.T) {
+	a, f, s := fnAgent(t)
+	ctx := context.Background()
+	if err := a.StartRuntime(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	c := *f.ctrs[fnTestName(s.Ref)]
+	delete(f.ctrs, c.Name)
+	c.Name, c.ID = "fn-0000000000000000", ""
+	f.ctr(c)
+	if err := a.StartRuntime(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	if _, left := f.ctrs["fn-0000000000000000"]; left || f.ctrs[fnTestName(s.Ref)] == nil {
+		t.Errorf("a runtime of another name was adopted: %v", slices.Collect(maps.Keys(f.ctrs)))
+	}
+}
+
+// A stranger on the functions network refuses a project's start; the gate
+// finds it among the network's members.
+func TestCheckContainment_StrangerOnTheFunctionsNetwork(t *testing.T) {
+	a, f, s := fnAgent(t)
+	healthy(a, f, s)
+	ctx := context.Background()
+	if err := a.CheckContainment(ctx, s); err != nil {
+		t.Fatalf("control: %v", err)
+	}
+	f.ctr(fakeCtr{Name: "sp-test-x", Running: true, CapDrop: []string{"ALL"}, Nets: map[string]string{"edge": "10.212.16.6"}})
+	if err := a.CheckContainment(ctx, s); !errors.Is(err, ErrContainment) || !strings.Contains(err.Error(), "sp-test-x") {
+		t.Errorf("a stranger on the functions network: %v", err)
+	}
+}
+
+// The round leaves a wanted runtime that runs alone: nothing is removed,
+// made or started. Control: TestRoundFunctions_KeepsWantedRemovesOthers,
+// where the same round starts one that ended.
+func TestRoundFunctions_LeavesARunningRuntimeAlone(t *testing.T) {
+	a, f, s := fnAgent(t)
+	ctx := context.Background()
+	fnState(f, nil)
+	if err := a.StartRuntime(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	before := f.mutations()
+	if err := a.roundFunctions(ctx, []Spec{s}); err != nil {
+		t.Fatal(err)
+	}
+	if after := f.mutations(); len(after) != len(before) {
+		t.Errorf("the round touched a running runtime: %q", after[len(before):])
+	}
+	if c := f.ctrs[fnTestName(s.Ref)]; c == nil || !c.Running {
+		t.Error("the runtime does not run")
+	}
+}
+
+// Two runtimes of one project are never left, whichever Docker lists first:
+// all go and one is made under the project's name. Control: the single
+// runtime before, which a second start leaves alone.
+func TestStartRuntime_TwoOfAProjectAreMadeAgain(t *testing.T) {
+	a, f, s := fnAgent(t)
+	ctx := context.Background()
+	if err := a.StartRuntime(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.StartRuntime(ctx, s); err != nil || len(f.argv("create")) != 1 {
+		t.Fatalf("control, one runtime: %v, %d creates", err, len(f.argv("create")))
+	}
+	for i, n := range []string{"fn-0000000000000000", "fn-ffffffffffffffff"} {
+		f.ctr(fakeCtr{Name: n, Running: true, CapDrop: []string{"ALL"}, Labels: map[string]string{"supapace.role": "fn", "supapace.ref": s.Ref},
+			Nets: map[string]string{"edge": svccfg.RuntimeAddr(a.cfg, s.SubnetIndex+1+i).String()}})
+	}
+	if err := a.StartRuntime(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	cs, err := runtimesOf(ctx, s.Ref)
+	if err != nil || len(cs) != 1 || cs[0].Name != fnTestName(s.Ref) || !cs[0].Running || len(f.argv("create")) != 2 {
+		t.Errorf("after a start with three runtimes: %v %v, %d creates", cs, err, len(f.argv("create")))
 	}
 }

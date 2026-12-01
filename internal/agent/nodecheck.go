@@ -23,6 +23,7 @@ import (
 	"github.com/Amphoze/supapace/internal/nodecfg"
 	"github.com/Amphoze/supapace/internal/pgsock"
 	"github.com/Amphoze/supapace/internal/poolcfg"
+	"github.com/Amphoze/supapace/internal/svccfg"
 )
 
 // NodeCheck reports one row per node-wide condition containment rests on.
@@ -82,6 +83,7 @@ func (a *Agent) NodeCheck(ctx context.Context) []nodecfg.CheckResult {
 	add("kek", a.checkKEK())
 	add("platform-members", a.checkPlatformMembers(ctx))
 	add("project-addresses", orErr(netsErr, func() error { return a.checkProjectAddresses(ctx, nets) }))
+	add("edge-members", a.checkEdgeMembers(ctx))
 	add("forwarding", a.checkForwarding(ctx))
 	// The wire proxy, where the node has one: where it sits and what its table
 	// serves (blocking), and below, with the platform's services, its liveness.
@@ -498,7 +500,7 @@ func (a *Agent) checkNetworks(nets []dockerNet, links map[string]string) error {
 	for _, n := range nets {
 		ref, isProject := strings.CutPrefix(n.name, "proj-")
 		known := n.name == "bridge" || n.name == "host" || n.name == "none" || n.name == platformNet ||
-			n.name == ingressNet || n.name == nodecfg.BackupNetwork || n.name == nodecfg.EgressNetwork || (isProject && refRE.MatchString(ref))
+			n.name == ingressNet || n.name == nodecfg.BackupNetwork || n.name == nodecfg.EgressNetwork || n.name == svccfg.EdgeNetwork || (isProject && refRE.MatchString(ref))
 		if !known {
 			return fmt.Errorf("network %s is not the platform's", n.name)
 		}

@@ -137,10 +137,10 @@ func (r fnRT) call(path string, hdr map[string]string) (int, string) {
 // the listener as the gateway's does.
 func (r fnRT) client() *http.Client {
 	target := func(context.Context) (nsdial.Target, error) {
-		out, _ := exec.Command("docker", "inspect", "-f", "{{.State.Pid}}", runtimeName(r.s.Ref)).Output()
+		out, _ := exec.Command("docker", "inspect", "-f", "{{.State.Pid}}", fnName(r.t, r.a, r.s.Ref)).Output()
 		pid, err := strconv.Atoi(strings.TrimSpace(string(out)))
 		if err != nil || pid <= 0 {
-			return nsdial.Target{}, fmt.Errorf("%s is not running", runtimeName(r.s.Ref))
+			return nsdial.Target{}, fmt.Errorf("%s is not running", fnName(r.t, r.a, r.s.Ref))
 		}
 		return nsdial.TargetOf(pid)
 	}
@@ -187,14 +187,14 @@ func (r fnRT) healthy(within time.Duration) {
 			return
 		}
 		if time.Now().After(end) {
-			r.t.Fatalf("%s: health %d %s after %v", runtimeName(r.s.Ref), code, body, within)
+			r.t.Fatalf("%s: health %d %s after %v", fnName(r.t, r.a, r.s.Ref), code, body, within)
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
 }
 
 func (r fnRT) state() string {
-	return nodeDocker(r.t, "inspect", "-f", "{{.State.Status}} {{.State.ExitCode}}", runtimeName(r.s.Ref))
+	return nodeDocker(r.t, "inspect", "-f", "{{.State.Status}} {{.State.ExitCode}}", fnName(r.t, r.a, r.s.Ref))
 }
 
 // TestNode_RuntimeStartsServesAndHoldsItsGuards: two projects' runtimes as
@@ -221,9 +221,9 @@ func TestNode_RuntimeStartsServesAndHoldsItsGuards(t *testing.T) {
 		return s
 	}
 	sa, sb := mk(1), mk(2)
-	squatter := "fn-nodetest0fnrt0000009"
+	squatter := fnName(t, a, "nodetest0fnrt0000009")
 	cleanup := func() {
-		for _, n := range []string{runtimeName(sa.Ref), runtimeName(sb.Ref), squatter} {
+		for _, n := range []string{fnName(t, a, sa.Ref), fnName(t, a, sb.Ref), squatter} {
 			nodeDockerQuiet("rm", "-f", n)
 		}
 		nodeDockerQuiet("network", "rm", svccfg.EdgeNetwork)
@@ -256,6 +256,14 @@ func TestNode_RuntimeStartsServesAndHoldsItsGuards(t *testing.T) {
 	if err := os.WriteFile(np.NftFile(), rules, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// The main tables alone: this test needs none of the limit table's modules.
+	noLimits := a.cfg
+	noLimits.NoFlowLimits = true
+	if b, err := json.Marshal(noLimits); err != nil {
+		t.Fatal(err)
+	} else if err := os.WriteFile(np.NodeJSON(), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if err := nft.Load(ctx, np); err != nil {
 		t.Fatal(err)
 	}
@@ -280,7 +288,7 @@ func TestNode_RuntimeStartsServesAndHoldsItsGuards(t *testing.T) {
 		got := nodeDocker(t, "inspect", "-f", "{{.Config.User}}|{{.HostConfig.ReadonlyRootfs}}|{{.HostConfig.CapDrop}}|{{.HostConfig.CapAdd}}|"+
 			"{{.HostConfig.Privileged}}|{{.HostConfig.SecurityOpt}}|{{.HostConfig.IpcMode}}|{{.HostConfig.Memory}}|{{.HostConfig.MemorySwap}}|"+
 			"{{.HostConfig.PidsLimit}}|{{range .HostConfig.Ulimits}}{{.Name}}={{.Soft}}:{{.Hard}} {{end}}|{{.HostConfig.RestartPolicy.Name}}|"+
-			"{{json .HostConfig.Tmpfs}}|{{len .NetworkSettings.Networks}}", runtimeName(sa.Ref))
+			"{{json .HostConfig.Tmpfs}}|{{len .NetworkSettings.Networks}}", fnName(t, a, sa.Ref))
 		f := strings.Split(got, "|")
 		want := []string{"700301:700301", "true", "[ALL]", "[]", "false", "", "private", "536870912", "536870912", "256",
 			"core=0:0 nofile=4096:4096 ", "no", `{"/tmp":"rw,noexec,nosuid,size=128m"}`, "1"}
@@ -296,7 +304,7 @@ func TestNode_RuntimeStartsServesAndHoldsItsGuards(t *testing.T) {
 			}
 		}
 		// Every mount a read-only directory.
-		mounts := nodeDocker(t, "inspect", "-f", `{{range .Mounts}}{{.Source}} {{.RW}};{{end}}`, runtimeName(sa.Ref))
+		mounts := nodeDocker(t, "inspect", "-f", `{{range .Mounts}}{{.Source}} {{.RW}};{{end}}`, fnName(t, a, sa.Ref))
 		for _, m := range strings.Split(strings.TrimSuffix(mounts, ";"), ";") {
 			src, rw, _ := strings.Cut(m, " ")
 			fi, err := os.Stat(src)
@@ -304,7 +312,7 @@ func TestNode_RuntimeStartsServesAndHoldsItsGuards(t *testing.T) {
 				t.Errorf("mount %q is not a read-only directory (%v)", m, err)
 			}
 		}
-		st := nodeDocker(t, "exec", runtimeName(sa.Ref), "sh", "-c", `grep -E "^(Uid|CapEff|CapBnd|NoNewPrivs|Seccomp):" /proc/1/status`)
+		st := nodeDocker(t, "exec", fnName(t, a, sa.Ref), "sh", "-c", `grep -E "^(Uid|CapEff|CapBnd|NoNewPrivs|Seccomp):" /proc/1/status`)
 		for _, w := range []string{"Uid:\t700301", "CapEff:\t0000000000000000", "CapBnd:\t0000000000000000", "NoNewPrivs:\t1", "Seccomp:\t2"} {
 			if !strings.Contains(st, w) {
 				t.Errorf("/proc/1/status lacks %q:\n%s", w, st)
@@ -312,7 +320,7 @@ func TestNode_RuntimeStartsServesAndHoldsItsGuards(t *testing.T) {
 		}
 		// One listener, at the runtime's address (tcp 9000 = 2328), nothing on loopback
 		// but Docker's own resolver (127.0.0.11).
-		ls := strings.Fields(nodeDocker(t, "exec", runtimeName(sa.Ref), "sh", "-c", `awk '$4 == "0A" && $2 !~ /^0B00007F:/ {print $2}' /proc/net/tcp`))
+		ls := strings.Fields(nodeDocker(t, "exec", fnName(t, a, sa.Ref), "sh", "-c", `awk '$4 == "0A" && $2 !~ /^0B00007F:/ {print $2}' /proc/net/tcp`))
 		if len(ls) != 1 || !strings.HasSuffix(ls[0], ":2328") || strings.HasPrefix(ls[0], "0100007F") || strings.HasPrefix(ls[0], "00000000") {
 			t.Errorf("listeners %q", ls)
 		}
@@ -359,7 +367,7 @@ func TestNode_RuntimeStartsServesAndHoldsItsGuards(t *testing.T) {
 		// secret at the first request that carries it, nothing restarts; the
 		// old secret is refused from then on.
 		old, _ := os.ReadFile(filepath.Join(a.fnRenderDir(sa.Ref), "gw"))
-		id := nodeDocker(t, "inspect", "-f", "{{.Id}}", runtimeName(sa.Ref))
+		id := nodeDocker(t, "inspect", "-f", "{{.Id}}", fnName(t, a, sa.Ref))
 		sa.Functions.EnvGen = 2
 		if err := a.EnableFunctions(ctx, sa); err != nil {
 			t.Fatal(err)
@@ -370,7 +378,7 @@ func TestNode_RuntimeStartsServesAndHoldsItsGuards(t *testing.T) {
 		if code, _ := A.call("/probe?t=env", map[string]string{"x-supapace-fn": string(old)}); code != 403 {
 			t.Errorf("the old generation's header: %d", code)
 		}
-		if nodeDocker(t, "inspect", "-f", "{{.Id}}", runtimeName(sa.Ref)) != id {
+		if nodeDocker(t, "inspect", "-f", "{{.Id}}", fnName(t, a, sa.Ref)) != id {
 			t.Error("a new generation re-created the runtime")
 		}
 		// An emptied secret file admits nothing: a request without the header
@@ -501,18 +509,18 @@ func TestNode_RuntimeStartsServesAndHoldsItsGuards(t *testing.T) {
 		// By name as by address (control: its own name resolves and answers);
 		// nothing answers at the link-local metadata address, and the node does
 		// not answer at the bridge's own address, not even with a refusal.
-		if ok, v := A.try("probe", "fetch&url=http://"+runtimeName(sa.Ref)+":9000/probe"); !ok || !strings.HasPrefix(v, `"403 `) {
+		if ok, v := A.try("probe", "fetch&url=http://"+fnName(t, a, sa.Ref)+":9000/probe"); !ok || !strings.HasPrefix(v, `"403 `) {
 			t.Errorf("control, own name: %v %s", ok, v)
 		}
 		host := netip.MustParsePrefix(a.cfg.Edge()).Masked().Addr().Next().String()
-		for _, u := range []string{"http://" + runtimeName(sb.Ref) + ":9000/_internal/health", "http://169.254.169.254/latest/meta-data/",
+		for _, u := range []string{"http://" + fnName(t, a, sb.Ref) + ":9000/_internal/health", "http://169.254.169.254/latest/meta-data/",
 			"http://" + host + ":22/", "http://" + host + ":9000/"} {
 			if ok, v := A.try("probe", "fetch&url="+u); ok || strings.Contains(v, "refused") {
 				t.Errorf("%s: %v %s", u, ok, v)
 			}
 		}
 		// What the network's resolver tells a function about the other members.
-		for _, q := range []string{"n=" + runtimeName(sb.Ref), "rt=PTR&n=" + reverseName(B.addr)} {
+		for _, q := range []string{"n=" + fnName(t, a, sb.Ref), "rt=PTR&n=" + reverseName(B.addr)} {
 			ok, v := A.try("probe", "dns&"+q)
 			t.Logf("resolver, %s: %v %s", q, ok, v)
 		}
@@ -615,7 +623,7 @@ func TestNode_RuntimeStartsServesAndHoldsItsGuards(t *testing.T) {
 		if err := a.StartRuntime(ctx, sa); !errors.Is(err, ErrContainment) {
 			t.Errorf("a runtime at A's address: %v", err)
 		}
-		if c, err := dockerInspectContainer(ctx, runtimeName(sa.Ref)); err != nil || c != nil {
+		if c, err := dockerInspectContainer(ctx, fnName(t, a, sa.Ref)); err != nil || c != nil {
 			t.Error("the refused runtime was left")
 		}
 		nodeDocker(t, "rm", "-f", squatter)
@@ -632,7 +640,7 @@ func TestNode_RuntimeStartsServesAndHoldsItsGuards(t *testing.T) {
 		if err := a.DisableFunctions(ctx, sa); err != nil {
 			t.Fatal(err)
 		}
-		if c, err := dockerInspectContainer(ctx, runtimeName(sa.Ref)); err != nil || c != nil {
+		if c, err := dockerInspectContainer(ctx, fnName(t, a, sa.Ref)); err != nil || c != nil {
 			t.Error("the runtime is left")
 		}
 		if _, err := os.Stat(a.fnRenderDir(sa.Ref)); !os.IsNotExist(err) {
@@ -642,4 +650,14 @@ func TestNode_RuntimeStartsServesAndHoldsItsGuards(t *testing.T) {
 			t.Errorf("control, B: %d", code)
 		}
 	})
+}
+
+// fnName is the container name of ref's runtime on this node.
+func fnName(t *testing.T, a *Agent, ref string) string {
+	t.Helper()
+	n, err := a.runtimeName(ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return n
 }
