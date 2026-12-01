@@ -41,7 +41,7 @@ func TestDesiredPoolerTenant_IsTheRowARegistrationIsComparedWith(t *testing.T) {
 	want := PoolerTenantRow{Ref: x.s.Ref, DBHost: dashcfg.Static(x.a.cfg).Pgcap.String(), AuthQuery: poolcfg.AuthQuery,
 		DBPort: poolcfg.PoolPort(x.s.SubnetIndex), PoolSize: poolcfg.DefaultPoolSize, MaxClients: poolcfg.DefaultMaxClients,
 		AllowList: []string{"0.0.0.0/0"}, EnforceSSL: true}
-	if got := x.a.DesiredPoolerTenant(x.s); !got.equal(want) {
+	if got := x.a.DesiredPoolerTenant(x.s); !got.Equal(want) {
 		t.Fatalf("defaults: %+v, want %+v", got, want)
 	}
 	if got := x.a.DesiredPoolerTenant(own); got.PoolSize != 7 || got.MaxClients != 50 ||

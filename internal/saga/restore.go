@@ -982,6 +982,11 @@ func (x *job) restoreFinish(ctx context.Context) error {
 	if err := x.r.ag.RemoveFetch(ctx, s); err != nil {
 		return err
 	}
+	// The re-key removed any read-only setting the restored data held: the
+	// record follows, and the reconciler's next pass decides afresh from the quota.
+	if err := x.r.st.SetReadOnlySince(ctx, x.op.Ref, nil); err != nil {
+		return err
+	}
 	res, err := x.restoreResult(ctx)
 	if err != nil {
 		return err

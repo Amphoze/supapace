@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/Amphoze/supapace/internal/bootstrap"
@@ -21,6 +22,7 @@ type rcPG struct {
 	timelineErr         error
 	reset               bool
 	resetErr            error
+	roErr               error
 	rekeyCalls, inCalls int
 }
 
@@ -37,6 +39,10 @@ func rcFake(t *testing.T, f *fakeHost) *rcPG {
 			f.record("in recovery")
 			rc.inCalls++
 			return rc.inRecovery, rc.inRecoveryErr
+		}),
+		swap(&bootstrapSetReadOnlySignal, func(ctx context.Context, c *pgx.Conn, on bool) error {
+			f.record(fmt.Sprintf("read-only %v", on))
+			return rc.roErr
 		}),
 		swap(&bootstrapReadTimeline, func(ctx context.Context, c *pgx.Conn) (int, error) {
 			f.record("read timeline")

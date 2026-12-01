@@ -339,6 +339,11 @@ var severities = map[string]string{
 	"orphan-container": "warn", "orphan-network": "warn", "orphan-directory": "warn", "orphan-tenant": "page",
 	"orphan-route": "warn", "orphan-slice": "warn", "tenant-row-drift": "page", "allow-list-node-address": "page",
 	"rendered-file-drift": "warn", "proxy-table-drift": "warn", "route-drift": "warn", "host-check-failed": "warn",
+	// the reconciler's and the round's since: a cluster whose IO limits cannot be written (its
+	// repair drains its route), a project whose specification cannot be read, a
+	// live list that cannot be read (the proxy's and the services' rounds wait),
+	// a function runtime that ends after each restart
+	"io-limits-failed": "page", "project-unreadable": "warn", "live-list-failed": "warn", "fn-runtime-failing": "warn",
 	// the backup notices
 	"unlisted-entry": "warn", "history-rewritten": "warn", "offsite-differs": "warn", "walk-truncated": "warn",
 	"unreadable-entry": "warn", "segment-without-history": "warn", "budget-exceeded": "warn",

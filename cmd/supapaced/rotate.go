@@ -11,6 +11,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -87,8 +89,21 @@ func (d *daemon) keysConverger(ctx context.Context, first bool) error {
 			ka.OweKeySetSignal(s.Ref)
 		}
 	}
+	// From where the last round stopped: a round cut at its deadline leaves
+	// the rest of the list to the next, which begins there, not at the head.
+	d.mu.Lock()
+	after := d.keysAfter
+	d.mu.Unlock()
+	slices.SortFunc(live, func(a, b agent.Spec) int { return strings.Compare(a.Ref, b.Ref) })
+	i := slices.IndexFunc(live, func(s agent.Spec) bool { return s.Ref > after })
+	if i > 0 {
+		live = append(live[i:], live[:i]...)
+	}
 	var errs []error
-	for _, s := range live {
+	for n, s := range live {
+		if ctx.Err() != nil {
+			break
+		}
 		if _, _, err := ka.SwapRouteKeys(ctx, s.Ref); err != nil {
 			errs = append(errs, fmt.Errorf("%s: gateway keys: %w", s.Ref, err))
 		}
@@ -99,6 +114,14 @@ func (d *daemon) keysConverger(ctx context.Context, first bool) error {
 			if _, err := d.refreshFunctions(ctx, s.Ref); err != nil {
 				errs = append(errs, fmt.Errorf("%s: function files: %w", s.Ref, err))
 			}
+		}
+		// A project cut by the deadline is taken again first — unless the round
+		// began with it: then the list moves on, so one slow project cannot hold
+		// every other behind it.
+		if ctx.Err() == nil || n == 0 {
+			d.mu.Lock()
+			d.keysAfter = s.Ref
+			d.mu.Unlock()
 		}
 	}
 	return errors.Join(errs...)

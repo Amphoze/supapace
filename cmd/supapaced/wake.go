@@ -181,15 +181,36 @@ func (w *waker) wakeREST(ctx context.Context, s agent.Spec) error {
 	return w.ag.WakePostgREST(ctx, s)
 }
 
-// claim takes ref's lock (tried) and returns its specification, for an
-// active, adopted project with no open operation; unlock releases the lock.
+// wakeLockWait bounds how long a wake (REST or a function runtime's) and
+// the sleeper wait for a project's lock that is held — the reconciler's pass
+// holds each project's for a second or few every minute — trying it again
+// every wakeLockStep. It lies well inside the gateway's hold of a first
+// request (wakesock.WakeBound, 10 s), which also bounds the start and the
+// probe; an operation's lock outlasts it, and the wake answers busy.
+var wakeLockWait, wakeLockStep = 3 * time.Second, 100 * time.Millisecond
+
+// claim takes ref's lock (tried, again for wakeLockWait) and returns its
+// specification, for an active, adopted project with no open operation;
+// unlock releases the lock.
 func (w *waker) claim(ctx context.Context, ref string) (s agent.Spec, unlock func(), err error) {
-	unlock, _, ok, err := w.d.st.TryLockRefChecked(ctx, ref)
-	if err != nil {
-		return s, nil, err
-	}
-	if !ok {
-		return s, nil, wakesock.ErrBusy
+	until := time.Now().Add(wakeLockWait)
+	for {
+		var ok bool
+		unlock, _, ok, err = w.d.st.TryLockRefChecked(ctx, ref)
+		if err != nil {
+			return s, nil, err
+		}
+		if ok {
+			break
+		}
+		if time.Now().Add(wakeLockStep).After(until) {
+			return s, nil, wakesock.ErrBusy
+		}
+		select {
+		case <-ctx.Done():
+			return s, nil, wakesock.ErrBusy
+		case <-time.After(wakeLockStep):
+		}
 	}
 	fail := func(err error) (agent.Spec, func(), error) {
 		unlock()

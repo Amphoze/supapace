@@ -16,9 +16,11 @@ import (
 	"time"
 
 	"github.com/Amphoze/supapace/internal/agent"
+	"github.com/Amphoze/supapace/internal/alert"
 	"github.com/Amphoze/supapace/internal/dashcfg"
 	"github.com/Amphoze/supapace/internal/nodecfg"
 	"github.com/Amphoze/supapace/internal/poolcfg"
+	"github.com/Amphoze/supapace/internal/reconcile"
 	"github.com/Amphoze/supapace/internal/store"
 )
 
@@ -86,6 +88,7 @@ type opsStore struct {
 	allocs      []string
 	hold, abort []time.Duration
 	alerts      []string
+	cleared     []string
 }
 
 func (s *opsStore) SetNodeAllocs(_ context.Context, conns int, desc int64) error {
@@ -435,5 +438,133 @@ func TestHalfFileMax(t *testing.T) {
 		if (want < 0) != (err != nil) || (err == nil && n != want) {
 			t.Errorf("%q: %d %v, want %s", in, n, err, strconv.FormatInt(want, 10))
 		}
+	}
+}
+
+func (s *opsStore) ClearAlert(_ context.Context, subject, code string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cleared = append(s.cleared, subject+" "+code)
+	return nil
+}
+
+// TestRound_ConvergersAtTheirPlaces: the first place before anything of the
+// round, the last after the runtimes' round and the projects; on a node not
+// contained the first place runs and nothing after it.
+func TestRound_ConvergersAtTheirPlaces(t *testing.T) {
+	w, _, os_ := opsWorld(t, "", "db")
+	w.d.st, w.d.rn = os_, w.rn
+	w.d.conv = &reconcile.Convergers{}
+	w.d.conv.Add(reconcile.Converger{Name: "f", Run: func(context.Context, bool) error { w.c.add("first"); return nil }})
+	w.d.conv.Add(reconcile.Converger{Name: "l", Last: true, Run: func(context.Context, bool) error { w.c.add("last"); return nil }})
+	w.d.ensureActive(context.Background())
+	all := w.c.all()
+	if len(all) < 3 || all[0] != "first" || all[len(all)-1] != "last" || !slices.Contains(all, "RoundFunctions") {
+		t.Fatalf("the round %q", all)
+	}
+	resetCalls(w.c)
+	w.ag.failed.Store(true)
+	w.d.ensureActive(context.Background())
+	if all := w.c.all(); !slices.Equal(all, []string{"first"}) {
+		t.Fatalf("not contained: %q", all)
+	}
+}
+
+// TestRound_ALiveListThatCannotBeReadIsAlerted: the node alert while it
+// fails, cleared at the next list read whole.
+func TestRound_ALiveListThatCannotBeReadIsAlerted(t *testing.T) {
+	w, _, os_ := opsWorld(t, "", "db")
+	w.d.st = os_
+	w.d.rn = nil // the list is read through the worker: not open
+	if _, err := w.d.liveChecked(context.Background()); err == nil {
+		t.Fatal("no error")
+	}
+	w.d.rn = w.rn
+	if _, err := w.d.liveChecked(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := os_.alerted(); !slices.Equal(got, []string{"node live-list-failed warn"}) || !slices.Equal(os_.cleared, []string{"node live-list-failed"}) {
+		t.Fatalf("alerts %q, cleared %q", got, os_.cleared)
+	}
+}
+
+// TestNodeCheck_AlertsRowSaysWhereAlertsGo: with no destination the row
+// says plainly that alerts stay in the store and the log; with one, its
+// scheme and host only.
+func TestNodeCheck_AlertsRowSaysWhereAlertsGo(t *testing.T) {
+	w, _, os_ := opsWorld(t, "", "db")
+	w.d.st = os_
+	d := w.d
+	d.be = &backend{alertDecl: func() (alert.Declaration, bool, error) { return alert.Declaration{}, false, nil }}
+	rows := w.d.alertRows(context.Background())
+	if len(rows) != 1 || rows[0].Name != "alerts" || !rows[0].OK ||
+		!strings.Contains(rows[0].Detail, "no destination declared: alerts stay rows in the store and lines in the daemon's log") {
+		t.Fatalf("rows %+v", rows)
+	}
+	w.d.be.alertDecl = func() (alert.Declaration, bool, error) {
+		return alert.Declaration{URL: "https://hooks.example.test:8443/p/tokenvalue?k=v"}, true, nil
+	}
+	rows = w.d.alertRows(context.Background())
+	if d := rows[0].Detail; !strings.Contains(d, "sent to https://hooks.example.test:8443") || strings.Contains(d, "tokenvalue") {
+		t.Fatalf("detail %q", d)
+	}
+}
+
+// TestRunAlerts_StartsTheLoopAndTheSenderOnce: each of the two is started
+// once, and neither where the backend has none.
+func TestRunAlerts_StartsTheLoopAndTheSenderOnce(t *testing.T) {
+	d := &daemon{be: &backend{loop: reconcile.New(nil, nil, nil, nodecfg.Config{}, nodecfg.Paths{}),
+		alerts: alert.NewSender(nil, "n", nil)}}
+	n := 0
+	d.runAlerts(context.Background(), func(func()) { n++ })
+	if n != 2 {
+		t.Fatalf("%d started, want the loop and the sender", n)
+	}
+	d.be, n = &backend{}, 0
+	d.runAlerts(context.Background(), func(func()) { n++ })
+	if n != 0 {
+		t.Fatalf("%d started without either", n)
+	}
+}
+
+// TestRound_TheProxyAndTheServicesReadTheCheckedList: both rounds take the
+// live list through liveChecked, so a list that cannot be read is the node
+// alert from either.
+func TestRound_TheProxyAndTheServicesReadTheCheckedList(t *testing.T) {
+	w, _, os_ := opsWorld(t, "", "db")
+	w.d.st, w.d.rn = os_, nil // the list is read through the worker: not open
+	w.d.ensurePlatform(context.Background(), nil)
+	if w.c.count("EnsureProxy") != 1 || w.c.count("EnsureServices") != 1 {
+		t.Fatalf("the round %q", w.c.all())
+	}
+	if got := os_.alerted(); !slices.Equal(got, []string{"node live-list-failed warn", "node live-list-failed warn"}) {
+		t.Fatalf("alerts %q: want one from each round", got)
+	}
+}
+
+// alertListStore is opsStore with open alert rows to list.
+type alertListStore struct {
+	*opsStore
+	open []store.Alert
+}
+
+func (s alertListStore) OpenAlerts(context.Context, string) ([]store.Alert, error) {
+	return s.open, nil
+}
+
+// TestNodeCheck_AlertsRowNamesAtMost32: the row names 32 rows and counts the
+// rest.
+func TestNodeCheck_AlertsRowNamesAtMost32(t *testing.T) {
+	w, _, os_ := opsWorld(t, "", "db")
+	st := alertListStore{opsStore: os_}
+	for i := range 40 {
+		st.open = append(st.open, store.Alert{Subject: refN(i + 1), Code: "host-check-failed"})
+	}
+	w.d.st = st
+	d := w.d
+	d.be = &backend{alertDecl: func() (alert.Declaration, bool, error) { return alert.Declaration{}, false, nil }}
+	det := w.d.alertRows(context.Background())[0].Detail
+	if n := strings.Count(det, "host-check-failed "); n != 32 || !strings.Contains(det, "40 open: ") || !strings.Contains(det, "and 8 more") {
+		t.Fatalf("%d named: %s", n, det)
 	}
 }

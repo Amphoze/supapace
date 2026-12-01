@@ -304,7 +304,7 @@ func (d *daemon) ensureLoop(ctx context.Context) {
 // starts run on. An honoured drift hold (see hold) pauses the project
 // repairs, not the platform ensures or the pending adoptions.
 func (d *daemon) ensureActive(ctx context.Context) {
-	d.converge(ctx) // starts nothing: also while the node is not contained
+	d.conv.Converge(ctx) // starts nothing: also while the node is not contained
 	if d.ag.ContainmentFailed() {
 		return // the gate would refuse every start; the drift timer signals when it clears
 	}
@@ -371,9 +371,7 @@ func (d *daemon) ensureActive(ctx context.Context) {
 	// The read-only clean-up opens sessions to clusters: after the
 	// containment check and the projects. A round that returned early skips
 	// it; its records wait for the next.
-	if err := d.cleanupConverger(ctx, false); err != nil {
-		slog.Error("converge: the read-only clean-up; repeated at the next round", "err", clean(err))
-	}
+	d.conv.ConvergeLast(ctx)
 }
 
 // runningNames lists the containers carrying label (a key, or key=value):
@@ -423,7 +421,7 @@ func (d *daemon) ensurePlatform(ctx context.Context, running map[string]bool) {
 	}
 	list = append(list, ensure{name: gatewayContainer, ensure: d.ag.EnsureGateway})
 	if dash {
-		list = append(list, ensure{dashcfg.PgcapName, func(ctx context.Context) error { return da.EnsureProxy(ctx, d.live) }, true})
+		list = append(list, ensure{dashcfg.PgcapName, func(ctx context.Context) error { return da.EnsureProxy(ctx, d.liveChecked) }, true})
 	}
 	for _, p := range list {
 		pctx, cancel := context.WithTimeout(ctx, d.budget)

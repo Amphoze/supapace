@@ -22,8 +22,11 @@ import (
 	"github.com/Amphoze/supapace/internal/agent"
 	"github.com/Amphoze/supapace/internal/alert"
 	"github.com/Amphoze/supapace/internal/dashcfg"
+	"github.com/Amphoze/supapace/internal/nodecfg"
 	"github.com/Amphoze/supapace/internal/poolcfg"
+	"github.com/Amphoze/supapace/internal/reconcile"
 	"github.com/Amphoze/supapace/internal/saga"
+	"github.com/Amphoze/supapace/internal/secrets"
 	"github.com/Amphoze/supapace/internal/store"
 )
 
@@ -219,4 +222,98 @@ func halfFileMax(root string) (int64, error) {
 		return 0, errors.Join(errors.New("fs.file-max is not a count"), err)
 	}
 	return n / 2, nil
+}
+
+// wireAlerts gives the backend the reconciler's loop, where the agent has
+// what a pass asks, and the sender of the store's alert rows to the
+// operator's declared destination (alert.Load at every round: a new
+// declaration takes effect without a restart).
+func wireAlerts(be *backend, d *daemon, st *store.Store, ag fullAgent, kek secrets.KEK, cfg nodecfg.Config, p nodecfg.Paths) {
+	be.alertDecl = func() (alert.Declaration, bool, error) { return alert.Load(p, kek) }
+	be.alerts = alert.NewSender(st, cfg.NodeID, be.alertDecl)
+	if ra, ok := ag.(reconcile.Agent); ok {
+		be.loop = reconcile.New(st, ra, reconcileProjects{projects{d, be.rn}}, cfg, p)
+	}
+}
+
+// reconcileProjects is the pass's view of the projects: the job runner's,
+// and the runner's one writer of a route outside an operation.
+type reconcileProjects struct{ projects }
+
+func (r reconcileProjects) RewriteRoute(ctx context.Context, ref string) (bool, error) {
+	return r.rn.RewriteRoute(ctx, ref)
+}
+
+// runAlerts runs the reconciler's pass and the alerts' sender beside the
+// round, each until ctx ends.
+func (d *daemon) runAlerts(ctx context.Context, run func(func())) {
+	if l := d.be.loop; l != nil {
+		run(func() { l.Run(ctx) })
+	}
+	if s := d.be.alerts; s != nil {
+		run(func() { s.Run(ctx) })
+	}
+}
+
+// liveChecked is live for the wire proxy's and the services' rounds: a list
+// that cannot be read is the node alert live-list-failed (both rounds then
+// wait), cleared at the next list read whole.
+func (d *daemon) liveChecked(ctx context.Context) ([]agent.Spec, error) {
+	l, err := d.live(ctx)
+	r, ok := d.st.(interface {
+		alertRaiser
+		ClearAlert(ctx context.Context, subject, code string) error
+	})
+	switch {
+	case !ok:
+	case err != nil:
+		d.raise(ctx, "live-list-failed")
+	default:
+		if cerr := r.ClearAlert(ctx, "node", "live-list-failed"); cerr != nil {
+			slog.Warn("alert live-list-failed: clearing", "err", clean(cerr))
+		}
+	}
+	return l, err
+}
+
+// alertRows is the node check's row alerts: the open alert rows, by code,
+// and where they go — the declared destination, or, with none, nowhere but
+// the store and the daemon's log. It gates nothing.
+func (d *daemon) alertRows(ctx context.Context) []nodecfg.CheckResult {
+	r := nodecfg.CheckResult{Name: "alerts", OK: true}
+	dest := "no destination declared: alerts stay rows in the store and lines in the daemon's log (supapaced alert set)"
+	if d.be == nil || d.be.alertDecl == nil {
+		return nil
+	}
+	if decl, ok, err := d.be.alertDecl(); err != nil {
+		dest = "the destination declaration does not load: alerts stay rows and log lines"
+	} else if ok {
+		dest = "sent to " + alert.Redact(decl.URL)
+	}
+	lister, ok := d.st.(interface {
+		OpenAlerts(context.Context, string) ([]store.Alert, error)
+	})
+	if !ok {
+		r.Detail = dest
+		return []nodecfg.CheckResult{r}
+	}
+	open, err := lister.OpenAlerts(ctx, "")
+	if err != nil {
+		r.Detail = "open alerts not known: " + clean(err) + "; " + dest
+		return []nodecfg.CheckResult{r}
+	}
+	var l []string
+	for i, a := range open {
+		if i == 32 {
+			l = append(l, fmt.Sprintf("and %d more", len(open)-32))
+			break
+		}
+		l = append(l, a.Code+" "+a.Subject)
+	}
+	r.Detail = fmt.Sprintf("%d open", len(open))
+	if len(l) > 0 {
+		r.Detail += ": " + strings.Join(l, ", ")
+	}
+	r.Detail += "; " + dest
+	return []nodecfg.CheckResult{r}
 }

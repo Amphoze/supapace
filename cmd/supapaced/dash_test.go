@@ -23,6 +23,7 @@ import (
 	"github.com/Amphoze/supapace/internal/dashtok"
 	"github.com/Amphoze/supapace/internal/jwtx"
 	"github.com/Amphoze/supapace/internal/nodecfg"
+	"github.com/Amphoze/supapace/internal/reconcile"
 	"github.com/Amphoze/supapace/internal/store"
 )
 
@@ -707,17 +708,19 @@ func TestRound_ConvergeIsFirst_BeforeTheContainmentCheck(t *testing.T) {
 func TestConverge_FirstRoundFlagOnlyOnce(t *testing.T) {
 	x := newDashWorld(t)
 	var got []bool
-	x.d.convergers = append([]converger{{"failing", func(context.Context, bool) error { return errors.New("x") }}},
-		converger{"recording", func(_ context.Context, first bool) error { got = append(got, first); return nil }})
+	x.d.conv = &reconcile.Convergers{}
+	x.d.conv.Add(reconcile.Converger{Name: "failing", Run: func(context.Context, bool) error { return errors.New("x") }})
+	x.d.conv.Add(reconcile.Converger{Name: "recording", Run: func(_ context.Context, first bool) error { got = append(got, first); return nil }})
 	for range 3 {
 		x.d.ensureActive(context.Background())
 	}
 	if !slices.Equal(got, []bool{true, false, false}) {
 		t.Fatalf("first flags %v", got)
 	}
-	if fresh := newDaemon(x.d.p, x.ag); len(fresh.convergers) != 2 || fresh.convergers[0].name != "the dashboard push" ||
-		fresh.convergers[1].name != "the service keys" {
-		t.Fatalf("the constructor registers %d convergers", len(fresh.convergers))
+	fresh := newDaemon(x.d.p, x.ag)
+	if f, l := fresh.conv.Names(false), fresh.conv.Names(true); !slices.Equal(f, []string{"the dashboard push", "the service keys"}) ||
+		!slices.Equal(l, []string{"the read-only clean-up"}) {
+		t.Fatalf("the constructor registers %q first and %q last", f, l)
 	}
 }
 

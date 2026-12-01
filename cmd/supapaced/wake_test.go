@@ -454,3 +454,41 @@ func TestIdle_AnOldReportIsPassedOver(t *testing.T) {
 		t.Fatal("control: A not put to sleep on a fresh report")
 	}
 }
+
+// TestWake_WaitsBoundedlyForAHeldLock: a lock held for a moment (the
+// reconciler's pass) is waited for and the wake goes through, REST's and a
+// function runtime's alike; one held past wakeLockWait is busy, answered
+// within the bound.
+func TestWake_WaitsBoundedlyForAHeldLock(t *testing.T) {
+	old := wakeLockWait
+	wakeLockWait = 600 * time.Millisecond
+	t.Cleanup(func() { wakeLockWait = old })
+	w, f, h := wakeWorld(t)
+	w.st.add(wkA, "active")
+	f.setRoute(wkA, "asleep")
+	ctx := context.Background()
+	releaseAfter := func(d time.Duration) {
+		w.st.lock(wkA, true)
+		go func() { time.Sleep(d); w.st.lock(wkA, false) }()
+	}
+	releaseAfter(200 * time.Millisecond)
+	if err := h.Wake(ctx, wkA); err != nil || w.c.count("WakePostgREST:"+wkA) != 1 {
+		t.Fatalf("a lock held 200 ms: %v, %d wakes", err, w.c.count("WakePostgREST:"+wkA))
+	}
+	w.st.lock(wkA, true)
+	start := time.Now()
+	err := h.Wake(ctx, wkA)
+	if took := time.Since(start); !errors.Is(err, wakesock.ErrBusy) || took < 400*time.Millisecond || took > 5*time.Second {
+		t.Fatalf("a lock held past the wait: %v after %v", err, took)
+	}
+	w.st.lock(wkA, false)
+
+	// The function runtime's wake shares the claim.
+	w.d.ag = fnRuntimeFake{f}
+	w.d.rn = fnRecRunner{w.d.rn, w.c}
+	fw := newFnWaker(h)
+	releaseAfter(200 * time.Millisecond)
+	if err := fw.WakeFn(ctx, wkA); err != nil || w.c.count("WakeFn:"+wkA) != 1 {
+		t.Fatalf("a runtime's wake under a lock held 200 ms: %v", err)
+	}
+}

@@ -432,13 +432,13 @@ func TestRekey_Order_VerifiersThenRoleThenTimelineThenReset(t *testing.T) {
 	}
 	var got []string
 	for _, c := range f.calls() {
-		if strings.HasPrefix(c, "dial ") || slices.Contains([]string{"rekey", "in recovery", "read timeline", "reset statement stats"}, c) {
+		if strings.HasPrefix(c, "dial ") || slices.Contains([]string{"rekey", "in recovery", "read-only false", "read timeline", "reset statement stats"}, c) {
 			got = append(got, strings.Fields(c)[0])
 		}
 	}
 	// bootstrap.Rekey sends the verifier statements first, then the backup
 	// role's (tested in bootstrap); nothing of the session precedes it.
-	if want := []string{"dial", "rekey", "read", "reset"}; !slices.Equal(got, want) {
+	if want := []string{"dial", "rekey", "read-only", "read", "reset"}; !slices.Equal(got, want) {
 		t.Fatalf("session %q, want %q", got, want)
 	}
 	// A failed re-key ends the session there.
@@ -561,5 +561,24 @@ func TestRecoveryState_SessionCutByTheServersExitIsExited(t *testing.T) {
 	pg.dialAlways = errors.New("pgsock: project x: login: read: connection reset by peer")
 	if _, e, err := a.RecoveryState(context.Background(), s); e || err == nil {
 		t.Fatalf("exited %v err %v", e, err)
+	}
+}
+
+// TestRekey_RemovesTheReadOnlySignal: a restored cluster can hold the
+// quota's read-only setting with no record of it in the store; the re-key's
+// session removes it, and a failure there fails the re-key (the step is
+// tried again) before the timeline is read.
+func TestRekey_RemovesTheReadOnlySignal(t *testing.T) {
+	a, f, s, _, rc := rcStarted(t)
+	if _, err := a.Rekey(context.Background(), s); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(f.calls(), "read-only false") || slices.Contains(f.calls(), "read-only true") {
+		t.Fatalf("calls %q", f.calls())
+	}
+	a, f, s, _, rc = rcStarted(t)
+	rc.roErr = errors.New("refused")
+	if _, err := a.Rekey(context.Background(), s); err == nil || slices.Contains(f.calls(), "read timeline") {
+		t.Fatalf("a failed removal: %v, calls %q", err, f.calls())
 	}
 }

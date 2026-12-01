@@ -140,7 +140,8 @@ func (a *Agent) RecoveryState(ctx context.Context, s Spec) (promoted, exited boo
 
 // Rekey gives the restored cluster the platform's verifiers in one trust
 // session to the recorded recovery start: the verifier statements first
-// (bootstrap.Rekey), then the timeline read, then the statistics reset, which
+// (bootstrap.Rekey), then the removal of the quota's read-only
+// signal, then the timeline read, then the statistics reset, which
 // is best effort and logged. It never asks whether the server is still in
 // recovery (RecoveryState does, in a session of its own). It can be repeated:
 // the session needs no password, so a re-key cut short never locks the
@@ -157,6 +158,12 @@ func (a *Agent) Rekey(ctx context.Context, s Spec) (timeline int, err error) {
 	defer closeSession(conn)
 	if err := bootstrapRekey(ctx, conn, s.Secrets); err != nil {
 		return 0, fmt.Errorf("agent: %s: re-key: %w", s.Ref, pgsock.Clean(err))
+	}
+	// The quota's read-only signal is a setting of the database: a restored
+	// cluster can hold one the store has no record of. It is removed here; the
+	// restore clears the record, and the next pass sets it again from the quota.
+	if err := bootstrapSetReadOnlySignal(ctx, conn, false); err != nil {
+		return 0, fmt.Errorf("agent: %s: read-only signal: %w", s.Ref, pgsock.Clean(err))
 	}
 	if timeline, err = bootstrapReadTimeline(ctx, conn); err != nil {
 		return 0, fmt.Errorf("agent: %s: timeline: %w", s.Ref, pgsock.Clean(err))

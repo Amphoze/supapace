@@ -196,7 +196,7 @@ func TestReadRegistry_SessionShapeAndRows(t *testing.T) {
 	}
 	want := PoolerTenantRow{Ref: strings.Repeat("a", 20), DBHost: "10.212.0.6", AuthQuery: poolcfg.AuthQuery, DBPort: 24101,
 		PoolSize: 5, MaxClients: 100, AllowList: []string{"0.0.0.0/0", "203.0.113.0/24"}, EnforceSSL: true}
-	if len(rows) != 2 || !rows[0].equal(want) || rows[1].AuthQuery != "" || rows[1].SNI != "" {
+	if len(rows) != 2 || !rows[0].Equal(want) || rows[1].AuthQuery != "" || rows[1].SNI != "" {
 		t.Fatalf("rows %+v", rows)
 	}
 	f.mu.Lock()

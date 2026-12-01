@@ -10011,10 +10011,10 @@ When the old password stops working
 Known limits
 - A re-key asked for while another operation of the project is open (a second removal within
   the 615 s of the first is one) is only recorded (`project.rekey_pending`): the old password
-  STAYS VALID. Nothing submits it by itself yet; the command's answer says so and names
-  `project reset-password`, which submits it once the project has no open operation.
-  `store.PendingRekeys`, `FailedRekeys` and `OverdueRekeys(ctx, after)` list what a later pass
-  must submit and report; until then a failed re-key is seen only in `op show` / `op list`.
+  STAYS VALID until it runs. A pass of the reconciler submits it once the project has no open
+  operation (at most a minute after); the command's answer still names `project
+  reset-password`, which does the same by hand. The page `rekey-pending` names a login queued
+  over 15 min, one whose newest re-key failed, and an overdue open one.
 - `--keep-db-password`: the member's database password stays valid, and a read_only member
   keeps the means to schedule jobs.
 - `project keys` shows the operator the postgres password on every node, unrecorded; after a
@@ -10173,3 +10173,80 @@ Known limits.
 - No rule changed. A client never meets this: it reaches the pooler routed through the node,
   never bridged from another ingress member.
 - A control that opens a bridge after probes the policy dropped needs the same flush.
+
+### 2026-12-01 — The reconciler: a pass a minute, the reaper, drift, the quota signal, alerts out
+
+internal/reconcile compares the node with the store. It never removes, stops or restarts anything.
+
+Provided:
+- Convergers {Add, Names, Converge, ConvergeLast}: the steps of every round that start and stop
+  nothing. First place (before the containment check): the dashboard push, the service keys. Last
+  place (after the check and the projects): the read-only clean-up. Each runs under
+  ConvergerDeadline (30 s); one still running from an earlier round is not started again. Keep every
+  converger's own budget under 30 s.
+- New(st, ag, pr, cfg, paths) *Loop; Run (a Pass every 60 s); Pass(ctx) Report{At, Projects,
+  Skipped, Findings}. Agent, Store and Projects are the interfaces it needs; *agent.Agent and
+  *store.Store satisfy them (compile-time checked in the tests).
+- Codes: the alert codes a pass raises and clears; every one is on the alert table.
+- agent.PoolerTenantRow.Equal: the one comparison of registry rows (the agent and the pass).
+
+A pass:
+- Nothing while containment has failed; the flag is read again under each project's lock.
+- Bound 300 s; projects four at a time, 30 s each; the ref lock only tried; a project with a
+  pending, running, waiting_job or aborting operation, or not yet adopted, is skipped and keeps its
+  rows. The re-keys, the pooler's memory and the raising of findings have their own 30 s after the
+  projects, so a pass at its bound still raises what it found.
+- Reaper: containers with the ref label (role job is never an orphan), proj-* networks, entries of
+  projects/, repo/, platform/projects/ (cp explained), route entries, pooler slices of the wire
+  proxy, pooler tenants. Explained by any project of this node not purged. One row per kind on
+  subject node, figure found; names only in the log, sanitised, at most ten of 64 bytes.
+- Per active project: rendered digests both ways by key (a call error is a finding; the override
+  file rendered without its last line, client_connection_check_interval, is accepted as an earlier
+  start's file); failing host-check rows; IO limits re-applied, io-limits-failed (page) when that
+  fails; the tenant row against DesiredPoolerTenant and the route entry against RouteFor (keys
+  excluded). On a difference both are read again under the lock and put back only if they still
+  differ: the tenant by RegisterPoolerTenant (a stopped project's row is removed), the route by
+  the runner's RewriteRoute (never from draining or asleep; a stopped entry stays stopped). The
+  proxy's pooler allowance by AttachProxy. project-unreadable when the specification cannot be
+  read or the lock's connection died.
+- Quota signal: at 90 % of the disk quota (host accounting) SetReadOnly(on), then the record; below
+  80 % SetReadOnly(off), then the record cleared; between, nothing. A failed set or terminate is
+  retried next pass (at most one terminate a minute). Advisory: open sessions keep their value and
+  a session may turn it off; the hard limit is the quota. Platform sessions connect read-write.
+- Re-keys (after the projects, in their own 30 s): every queued re-key is submitted through the
+  store's submit — queued again while the project has an open operation, a settling re-key among
+  them — making at most 16 operations a pass (a login queued again costs none, so busy projects
+  never hold back the others), not within 15 min of that login's last failed operation; a node
+  without a pooler label submits none. The pass submits only while the node is contained. One
+  queued login gives at most one operation: the submit queues again while one is open.
+  rekey-pending (page) on the project, with a figure queued_<login>, failed_<login> or
+  overdue_<login>: queued over 15 min, newest re-key failed, or an open one whose second
+  termination is over 15 min past; cleared when none is left; a list that cannot be read keeps
+  the rows and submits nothing. Store reads and operation rows only: no cluster is reached.
+- Pooler memory: a rise in max or oom_kill is pooler-memory; a lower reading is a new container's
+  baseline.
+
+Daemon:
+- The sender of alert rows runs beside the round (every 15 s) with the pass; node check row alerts
+  lists open rows (at most 32 named) and where they go (scheme://host[:port], or none declared).
+  live-list-failed (warn) when the proxy's or the services' live list cannot be read.
+- Convergers: the dashboard push and the service keys first, the read-only clean-up last. The
+  service keys continue from the project after the last one finished; a project cut by the
+  deadline is taken first next round, unless the round began with it: then the list moves on.
+- A wake, REST's or a function runtime's, and the sleepers wait up to 3 s (100 ms steps) for a
+  project lock that is held, inside the gateway's 10 s hold; then busy. Each waiting wake holds one
+  of the four wake places meanwhile.
+- A restore removes the read-only setting in its re-key session and clears the record; the next
+  pass decides from the quota.
+
+Known limits: sleep is not kept across a daemon restart (boot drains every route); orphan tenant,
+route and slice are proven by unit tests and in the exit run; the services and function runtimes
+have no rows in the builders' test; a restore that fails after its re-key session leaves the
+record set without the setting, until usage goes below 80 % and back.
+
+In the credentials entry, the limit "Nothing submits it by itself yet" becomes: "A pass of the
+reconciler submits it once the project has no open operation (at most a minute after); until
+then the old password STAYS VALID."
+
+Open after the merge: a wake takes one of the node's four wake places before its 3 s wait for a
+held project lock; answering busy at once while the project has an open operation would free it.

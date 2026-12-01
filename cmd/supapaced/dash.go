@@ -23,6 +23,7 @@ import (
 	"github.com/Amphoze/supapace/internal/dashsock"
 	"github.com/Amphoze/supapace/internal/dashtok"
 	"github.com/Amphoze/supapace/internal/nodecfg"
+	"github.com/Amphoze/supapace/internal/reconcile"
 	"github.com/Amphoze/supapace/internal/store"
 )
 
@@ -71,22 +72,19 @@ const (
 	cleanupRun    = 15 * time.Second
 )
 
-// converger is one step of every round that starts and stops nothing, so it
-// runs before the containment check. first is true in the round of the start.
-type converger struct {
-	name string
-	run  func(ctx context.Context, first bool) error
-}
-
-// converge runs the convergers in order; a failure is logged, and the next
-// round repeats it.
-func (d *daemon) converge(ctx context.Context) {
-	first := !d.converged.Swap(true)
-	for _, c := range d.convergers {
-		if err := c.run(ctx, first); err != nil {
-			slog.Error("converge: "+c.name+"; repeated at the next round", "err", clean(err))
-		}
-	}
+// convergers registers the steps of every round that start and stop nothing,
+// each under the loop's deadline, in this order: the dashboard push and the
+// service keys first, before the containment check; the read-only clean-up
+// last, after the projects' ensures (it opens sessions into clusters). The
+// round's own steps between them start things and are not convergers: the
+// platform's ensures (the pooler and the service round among them, in
+// ensurePlatform's order), then the function runtimes' round.
+func (d *daemon) convergers() *reconcile.Convergers {
+	cs := &reconcile.Convergers{}
+	cs.Add(reconcile.Converger{Name: "the dashboard push", Run: d.pushConverger})
+	cs.Add(reconcile.Converger{Name: "the service keys", Run: d.keysConverger})
+	cs.Add(reconcile.Converger{Name: "the read-only clean-up", Last: true, Run: d.cleanupConverger})
+	return cs
 }
 
 // pushConverger writes the dashboard file when it is not the store's

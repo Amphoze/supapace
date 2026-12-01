@@ -69,6 +69,11 @@ var defaults = [][2]string{
 	{"max_parallel_workers_per_gather", "0"},
 	{"max_prepared_transactions", "0"},
 	{"temp_file_limit", "1GB"},
+	// A backend ends a session whose client has gone at its next check, not
+	// at its next write: a session through the wire proxy otherwise holds its
+	// resources (a replication slot's WAL among them) after its client died.
+	// Reloadable; kept last, so that the file without it is the earlier one.
+	{"client_connection_check_interval", "10s"},
 }
 
 // OverrideFile is the name the output of Overrides is written under in the

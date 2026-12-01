@@ -92,7 +92,7 @@ func TestDesiredRow_IsTheDocumentThatIsSent(t *testing.T) {
 	}
 	sent := PoolerTenantRow{Ref: s.Ref, DBHost: d.DBHost, AuthQuery: d.AuthQuery, DBPort: d.DBPort, PoolSize: d.PoolSize,
 		MaxClients: d.MaxClients, AllowList: d.AllowList, RequireUser: *d.RequireUser, EnforceSSL: *d.EnforceSSL}
-	if row := desiredRow(s.Ref, x.a.desiredTenant(s)); !row.equal(sent) || row.AuthQuery != poolcfg.AuthQuery || row.RequireUser || !row.EnforceSSL {
+	if row := desiredRow(s.Ref, x.a.desiredTenant(s)); !row.Equal(sent) || row.AuthQuery != poolcfg.AuthQuery || row.RequireUser || !row.EnforceSSL {
 		t.Fatalf("desired row %+v, document %+v", row, sent)
 	}
 	if len(d.Users) != 1 || d.Users[0].User != poolcfg.ManagerRole || !d.Users[0].Manager || d.Users[0].Password != s.Secrets.PoolerPassword {

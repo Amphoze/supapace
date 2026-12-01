@@ -47,7 +47,8 @@ type PoolerTenantRow struct {
 	RequireUser, EnforceSSL      bool
 }
 
-func (r PoolerTenantRow) equal(o PoolerTenantRow) bool {
+// Equal reports whether r and o are the same registry row, every column.
+func (r PoolerTenantRow) Equal(o PoolerTenantRow) bool {
 	return r.Ref == o.Ref && r.DBHost == o.DBHost && r.AuthQuery == o.AuthQuery && r.SNI == o.SNI && r.DBPort == o.DBPort &&
 		r.PoolSize == o.PoolSize && r.MaxClients == o.MaxClients && slices.Equal(r.AllowList, o.AllowList) &&
 		r.RequireUser == o.RequireUser && r.EnforceSSL == o.EnforceSSL
@@ -108,7 +109,7 @@ func (a *Agent) RegisterPoolerTenant(ctx context.Context, s Spec) error {
 	if err != nil {
 		return err
 	}
-	if slices.ContainsFunc(rows, row.equal) {
+	if slices.ContainsFunc(rows, row.Equal) {
 		return nil
 	}
 	c, err := a.poolerClient()

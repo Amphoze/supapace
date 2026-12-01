@@ -1588,3 +1588,20 @@ func TestRestoreSubmit_RepositoryMarginIsExact(t *testing.T) {
 	sql(t, "update backup_state set repo_used_kb = $1 where subject = $2", hard-agent.QuotaFullKB, x.ref)
 	x.mustSubmit("latest", 0, "")
 }
+
+// TestRestore_ClearsTheReadOnlyRecord: the re-key removed the setting (the
+// agent's), so the restore clears the record and the next pass decides from
+// the quota alone.
+func TestRestore_ClearsTheReadOnlyRecord(t *testing.T) {
+	x := newRx(t)
+	at := time.Now()
+	if err := x.e.st.SetReadOnlySince(context.Background(), x.ref, &at); err != nil {
+		t.Fatal(err)
+	}
+	if op := x.run("latest", 0, ""); op.State != "done" {
+		t.Fatalf("%+v", op)
+	}
+	if got, err := x.e.st.ReadOnlySince(context.Background(), x.ref); err != nil || got != nil {
+		t.Fatalf("after the restore: %v %v", got, err)
+	}
+}

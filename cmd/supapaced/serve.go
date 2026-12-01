@@ -20,6 +20,7 @@ import (
 
 	"github.com/Amphoze/supapace/internal/adminapi"
 	"github.com/Amphoze/supapace/internal/agent"
+	"github.com/Amphoze/supapace/internal/alert"
 	"github.com/Amphoze/supapace/internal/backup"
 	"github.com/Amphoze/supapace/internal/bklimit"
 	"github.com/Amphoze/supapace/internal/dashcfg"
@@ -30,6 +31,7 @@ import (
 	"github.com/Amphoze/supapace/internal/nodecfg"
 	"github.com/Amphoze/supapace/internal/offsite"
 	"github.com/Amphoze/supapace/internal/pgsock"
+	"github.com/Amphoze/supapace/internal/reconcile"
 	"github.com/Amphoze/supapace/internal/routes"
 	"github.com/Amphoze/supapace/internal/saga"
 	"github.com/Amphoze/supapace/internal/secrets"
@@ -124,6 +126,11 @@ type backend struct {
 	close  func()
 	// dash writes the dashboard file; nil only in tests that write none.
 	dash dashPusher
+	// The reconciler's pass and the alerts' sender, with the declaration it
+	// reads; nil only in tests that run neither.
+	loop      *reconcile.Loop
+	alerts    *alert.Sender
+	alertDecl func() (alert.Declaration, bool, error)
 }
 
 // daemon is one run of `supapaced serve`. Its function values and timings
@@ -183,11 +190,10 @@ type daemon struct {
 	tlDue map[string]bool
 	bg    sync.WaitGroup // advisory checks
 
-	// The dashboard: the convergers of every round, in order, and whether the
-	// first round has run; the bounds of a push and of the
-	// read-only clean-up; the dashboard socket's listener.
-	convergers            []converger
-	converged             atomic.Bool
+	// The convergers of every round (convergers); the bounds of a push and of
+	// the read-only clean-up; the dashboard socket's listener.
+	conv                  *reconcile.Convergers
+	keysAfter             string // the keys converger's place: the last ref it took (under mu)
 	pushMax               time.Duration
 	cleanBudget, cleanRun time.Duration
 	listenDash            func(dashcfg.Paths) (net.Listener, error)
@@ -207,8 +213,7 @@ func newDaemon(p nodecfg.Paths, ag nodeAgent) *daemon {
 		pending: map[string]bool{}, drained: map[string]bool{}, wake: make(chan struct{}, 1),
 		neverPush: map[string]time.Time{}, neverRepl: map[string]time.Time{}, archFail: map[string]time.Time{},
 		tlDue: map[string]bool{}, pushMax: pushMax, cleanBudget: cleanupBudget, cleanRun: cleanupRun, listenDash: dashsock.Listen}
-	d.convergers = []converger{{"the dashboard push", d.pushConverger}}
-	d.convergers = append(d.convergers, converger{"the service keys", d.keysConverger})
+	d.conv = d.convergers()
 	d.setKeySource()
 	return d
 }
@@ -278,7 +283,7 @@ type fullAgent interface {
 // endpoint resolver.
 func wire(d *daemon, st *store.Store, ag fullAgent, kek secrets.KEK, cfg nodecfg.Config, p nodecfg.Paths) *backend {
 	rn := saga.New(st, ag, kek, cfg, p)
-	return &backend{st: st, rn: rn, bk: backup.New(st, ag, projects{d, rn}, kek, cfg, p), res: newResolver(cfg, p, kek), close: st.Close,
+	be := &backend{st: st, rn: rn, bk: backup.New(st, ag, projects{d, rn}, kek, cfg, p), res: newResolver(cfg, p, kek), close: st.Close,
 		// The set as `escrow show` and `escrow ack` build it, read from the
 		// daemon's own store; only its "rest" part is kept.
 		escrow: func(ctx context.Context) ([]byte, error) {
@@ -289,6 +294,8 @@ func wire(d *daemon, st *store.Store, ag fullAgent, kek secrets.KEK, cfg nodecfg
 		},
 		api:  func(o adminapi.Ops) http.Handler { return adminapi.New(st, kek, o, cfg.Domain, p) },
 		dash: dashpush.New(st, cfg, p)}
+	wireAlerts(be, d, st, ag, kek, cfg, p)
+	return be
 }
 
 // projects is the job runner's view of the projects (backup.Projects).
@@ -421,6 +428,7 @@ func (d *daemon) serve(ctx context.Context) int {
 	run(func() { d.driftLoop(wctx) })
 	run(func() { d.rn.Run(wctx) })
 	run(func() { d.ensureLoop(wctx) })
+	d.runAlerts(wctx, run)
 	if d.be.bk != nil {
 		if r := d.be.res; r != nil {
 			r.onChange = func([]netip.AddrPort) { d.handOffsite() }
@@ -576,7 +584,7 @@ func clean(err error) string { return pgsock.Sanitize(err.Error(), 1024) }
 func (d *daemon) ensureServices(ctx context.Context) {
 	sctx, cancel := context.WithTimeout(ctx, d.budget)
 	defer cancel()
-	if err := d.ag.EnsureServices(sctx, d.live); err != nil {
+	if err := d.ag.EnsureServices(sctx, d.liveChecked); err != nil {
 		slog.Warn("repair: the services' round; retried at the next round", "err", clean(err))
 	}
 }

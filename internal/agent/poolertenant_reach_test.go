@@ -254,7 +254,7 @@ func TestRegistryRead_ShapeAtThePin(t *testing.T) {
 	}
 	got, ok := rowOf(t, a, s.Ref)
 	want := desiredRow(s.Ref, a.desiredTenant(s))
-	if !ok || !got.equal(want) {
+	if !ok || !got.Equal(want) {
 		t.Fatalf("registry row %+v (present %v), want %+v", got, ok, want)
 	}
 	t.Logf("registry row after the registration: %+v", got)
@@ -327,7 +327,7 @@ func TestRegistryRead_ShapeAtThePin(t *testing.T) {
 	if err := a.RegisterPoolerTenant(ctx, s); err != nil {
 		t.Fatal(err)
 	}
-	if got, ok := rowOf(t, a, s.Ref); !ok || !got.equal(desiredRow(s.Ref, a.desiredTenant(s))) {
+	if got, ok := rowOf(t, a, s.Ref); !ok || !got.Equal(desiredRow(s.Ref, a.desiredTenant(s))) {
 		t.Fatalf("after the update: %+v %v", got, ok)
 	}
 	t.Logf("RECORD update: the open session-mode client then answered %v", pooledOne(t, sess))
@@ -446,7 +446,7 @@ func TestNode_TenantCallsOnAKitCluster(t *testing.T) {
 		logs, _ := exec.Command("docker", "logs", "--tail", "30", poolcfg.PoolerName).CombinedOutput()
 		t.Fatalf("register: %v\n%s", err, logs)
 	}
-	if got, ok := rowOf(t, a, s.Ref); !ok || !got.equal(desiredRow(s.Ref, a.desiredTenant(s))) {
+	if got, ok := rowOf(t, a, s.Ref); !ok || !got.Equal(desiredRow(s.Ref, a.desiredTenant(s))) {
 		t.Fatalf("registry row %+v %v", got, ok)
 	}
 	for _, p := range []int{poolcfg.SessionPort, poolcfg.TxnPort} {
