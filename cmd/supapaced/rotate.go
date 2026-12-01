@@ -201,6 +201,9 @@ func rotateSteps(ctx context.Context, ka keyAgent, kr keyRunner, ref string, fn 
 		set(func() {
 			if ferr != nil {
 				out = "owed: " + clean(ferr)
+				if ctx.Err() != nil {
+					out = saga.FnKeysOwed // the bound ended: one answer, whichever side saw it first
+				}
 			}
 			o.Functions = out
 		})
