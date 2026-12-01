@@ -56,6 +56,12 @@ func TestReach52_PoolerListeners(t *testing.T) {
 		}
 		// The bridge chain's policy drops what B9 does: the control accepts the bridge.
 		withRuleInserted(t, "bridge supapace", "forward", `meta ibrname "spi0" accept`, func() {
+			// The probes above left the member's neighbour entry for the pooler
+			// waiting on ARP requests the policy dropped: a connection queued on
+			// it fails with EHOSTUNREACH when its last request goes unanswered,
+			// whatever the rule now accepts. The entry is flushed, so the control
+			// resolves afresh with the bridge open.
+			flushNeighbour(t, m, ing)
 			wantVerdict(t, "control: an ingress member → the pooler's 5432 with the ingress bridge accepted", m, "connected", "tcp", ing+":5432")
 		})
 	})
@@ -455,4 +461,15 @@ func TestReach53_PoolerTenant(t *testing.T) {
 			t.Log("the statement running at the delete had not ended 60 s later")
 		}
 	})
+}
+
+// flushNeighbour removes container's neighbour entry for addr (as root in its
+// network namespace) and logs the state it was in.
+func flushNeighbour(t testing.TB, container, addr string) {
+	t.Helper()
+	pid, _ := containerPid(t, container)
+	ns := []string{"nsenter", "--net=" + "/proc/" + strconv.Itoa(pid) + "/ns/net", "--"}
+	r, _ := run(cmdTimeout, nil, append(ns, "ip", "neigh", "show", "to", addr)...)
+	t.Logf("neighbour entry of %s for %s before the control: %q", container, addr, strings.TrimSpace(r.stdout))
+	must(t, cmdTimeout, append(ns, "ip", "neigh", "flush", "to", addr)...)
 }

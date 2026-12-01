@@ -10162,3 +10162,14 @@ Known limits.
 - A project whose contents differ from the recording's may make a kept page ask a served
   route the file does not list for it. The replay then fails on that request; if the request
   depends on the project's contents, the fix is an optional row.
+
+### 2026-12-01 — Suite: the pooler listeners' control flushes the member's neighbour entry
+
+- `TestReach52_PoolerListeners/from_ingress` failed about every second run in the limits job:
+  the control after the dropped probes got EHOSTUNREACH. The bridge chain's policy drops ARP
+  between ingress members too, so the probes leave the member's neighbour entry for the pooler
+  unresolved; a connection queued on it after its last request fails whatever the inserted rule
+  accepts. The control now flushes that entry first (`flushNeighbour`) and logs the state found.
+- No rule changed. A client never meets this: it reaches the pooler routed through the node,
+  never bridged from another ingress member.
+- A control that opens a bridge after probes the policy dropped needs the same flush.
