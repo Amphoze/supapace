@@ -8,7 +8,9 @@
 #   query    name=length for each parameter, in order (the value itself only for reveal); - for none
 #   trigger  load: the page's load caused it
 #   outcome  served (a route of the build answers it), guarded (the page shows the notice that it
-#            is not available) or removed (the request is no longer made)
+#            is not available), removed (the request is no longer made) or optional (served, and
+#            asked only for some contents of the project, a table in a schema for one; written
+#            by hand, and kept by a new recording that did not see it)
 # Regenerate with TestDashSession_Record -dash.session-out; TestDashSession_Replay holds it.
 developer	/account/me	GET	/account/me	-	load	served
 developer	/account/me	GET	/api/enabled-features-overrides	-	load	served
@@ -30,6 +32,7 @@ developer	/project/{ref}	GET	/api/platform/integrations/github/authorization	-	l
 developer	/project/{ref}	GET	/api/platform/organizations	-	load	served
 developer	/project/{ref}	GET	/api/platform/profile	-	load	served
 developer	/project/{ref}	GET	/api/platform/projects/{ref}	-	load	served
+developer	/project/{ref}	GET	/api/platform/projects/{ref}/config/postgrest	-	load	optional
 developer	/project/{ref}	GET	/api/platform/projects/{ref}/databases	-	load	served
 developer	/project/{ref}	GET	/api/platform/projects/{ref}/run-lints	-	load	served
 developer	/project/{ref}	GET	/api/platform/projects/{ref}/settings	-	load	served
@@ -367,6 +370,7 @@ developer	/project/{ref}/editor	GET	/api/platform/integrations/github/authorizat
 developer	/project/{ref}/editor	GET	/api/platform/organizations	-	load	served
 developer	/project/{ref}/editor	GET	/api/platform/profile	-	load	served
 developer	/project/{ref}/editor	GET	/api/platform/projects/{ref}	-	load	served
+developer	/project/{ref}/editor	GET	/api/platform/projects/{ref}/config/postgrest	-	load	optional
 developer	/project/{ref}/editor	GET	/api/platform/projects/{ref}/databases	-	load	served
 developer	/project/{ref}/editor	GET	/api/platform/projects/{ref}/run-lints	-	load	served
 developer	/project/{ref}/editor	GET	/api/v1/projects/{ref}/api-keys	reveal=false	load	served
@@ -800,6 +804,7 @@ owner	/project/{ref}	GET	/api/platform/integrations/github/authorization	-	load	
 owner	/project/{ref}	GET	/api/platform/organizations	-	load	served
 owner	/project/{ref}	GET	/api/platform/profile	-	load	served
 owner	/project/{ref}	GET	/api/platform/projects/{ref}	-	load	served
+owner	/project/{ref}	GET	/api/platform/projects/{ref}/config/postgrest	-	load	optional
 owner	/project/{ref}	GET	/api/platform/projects/{ref}/databases	-	load	served
 owner	/project/{ref}	GET	/api/platform/projects/{ref}/run-lints	-	load	served
 owner	/project/{ref}	GET	/api/platform/projects/{ref}/settings	-	load	served
@@ -1137,6 +1142,7 @@ owner	/project/{ref}/editor	GET	/api/platform/integrations/github/authorization	
 owner	/project/{ref}/editor	GET	/api/platform/organizations	-	load	served
 owner	/project/{ref}/editor	GET	/api/platform/profile	-	load	served
 owner	/project/{ref}/editor	GET	/api/platform/projects/{ref}	-	load	served
+owner	/project/{ref}/editor	GET	/api/platform/projects/{ref}/config/postgrest	-	load	optional
 owner	/project/{ref}/editor	GET	/api/platform/projects/{ref}/databases	-	load	served
 owner	/project/{ref}/editor	GET	/api/platform/projects/{ref}/run-lints	-	load	served
 owner	/project/{ref}/editor	GET	/api/v1/projects/{ref}/api-keys	reveal=false	load	served
@@ -1570,6 +1576,7 @@ read_only	/project/{ref}	GET	/api/platform/integrations/github/authorization	-	l
 read_only	/project/{ref}	GET	/api/platform/organizations	-	load	served
 read_only	/project/{ref}	GET	/api/platform/profile	-	load	served
 read_only	/project/{ref}	GET	/api/platform/projects/{ref}	-	load	served
+read_only	/project/{ref}	GET	/api/platform/projects/{ref}/config/postgrest	-	load	optional
 read_only	/project/{ref}	GET	/api/platform/projects/{ref}/databases	-	load	served
 read_only	/project/{ref}	GET	/api/platform/projects/{ref}/run-lints	-	load	served
 read_only	/project/{ref}	GET	/api/platform/projects/{ref}/settings	-	load	served
@@ -1907,6 +1914,7 @@ read_only	/project/{ref}/editor	GET	/api/platform/integrations/github/authorizat
 read_only	/project/{ref}/editor	GET	/api/platform/organizations	-	load	served
 read_only	/project/{ref}/editor	GET	/api/platform/profile	-	load	served
 read_only	/project/{ref}/editor	GET	/api/platform/projects/{ref}	-	load	served
+read_only	/project/{ref}/editor	GET	/api/platform/projects/{ref}/config/postgrest	-	load	optional
 read_only	/project/{ref}/editor	GET	/api/platform/projects/{ref}/databases	-	load	served
 read_only	/project/{ref}/editor	GET	/api/platform/projects/{ref}/run-lints	-	load	served
 read_only	/project/{ref}/editor	GET	/api/v1/projects/{ref}/api-keys	reveal=false	load	served

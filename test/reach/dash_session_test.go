@@ -118,15 +118,6 @@ type dashLoadedPage struct {
 	Guarded bool
 }
 
-// dashRow is one line of the file.
-type dashRow struct {
-	Role, Page, Method, Path, Query, Trigger, Outcome string
-}
-
-func (r dashRow) String() string {
-	return strings.Join([]string{r.Role, r.Page, r.Method, r.Path, r.Query, r.Trigger, r.Outcome}, "\t")
-}
-
 // dashServed: the answer is one a served route gives — not the request
 // guard's 404 or 405, not a server error, and not missing.
 func dashServed(status int) bool {
@@ -173,29 +164,6 @@ func dashQuery(raw string) string {
 		out = append(out, name+"="+value)
 	}
 	return strings.Join(out, "&")
-}
-
-// dashNames is the parameter names of a dashQuery form, in order.
-func dashNames(q string) string {
-	if q == "-" {
-		return q
-	}
-	var names []string
-	for _, kv := range strings.Split(q, "&") {
-		n, _, _ := strings.Cut(kv, "=")
-		names = append(names, n)
-	}
-	return strings.Join(names, "&")
-}
-
-// dashRecorded: a request that leaves the page (not a blob: or data: URL,
-// which the page holds itself) and is not a file of the build's assets, whose
-// names change with every build.
-func dashRecorded(u *url.URL, origin string) bool {
-	if u.Scheme == "blob" || u.Scheme == "data" {
-		return false
-	}
-	return u.Scheme+"://"+u.Host != origin || !strings.HasPrefix(u.Path, "/assets/")
 }
 
 // dashRows turns one page's requests into rows of the file.
@@ -333,7 +301,7 @@ func dashLoadPages(t *testing.T, ref, sub string, pages []string) ([]dashLoadedP
 					// gateway gave the same method and path earlier in the run.
 					s.Status = access.status(r.Method, u.EscapedPath(), 0, end.T+2000)
 				}
-			} else if err == nil {
+			} else if err == nil && dashRecorded(u, origin) {
 				t.Logf("%s %s: a request to another origin: %s %s://%s", sub, p, r.Method, u.Scheme, u.Host)
 			}
 			out[i].Seen = append(out[i].Seen, s)
@@ -457,7 +425,8 @@ func TestDashSession_Record(t *testing.T) {
 	}
 	rows = dashUnique(rows)
 	for _, r := range rows {
-		if r.Outcome != "served" {
+		// a guarded page's rows are expected; a removed one is a finding
+		if r.Outcome == "removed" {
 			t.Logf("not served: %s", r)
 		}
 		if strings.Contains(r.Query, "reveal=true") {
@@ -470,15 +439,10 @@ func TestDashSession_Record(t *testing.T) {
 	if *dashSessionOut == "" {
 		return
 	}
-	// The removed rows of the committed file stay: their entry points are gone,
-	// so a recording of the patched image no longer makes them.
+	// What the committed file keeps that this run may not see: its removed and its
+	// optional rows (dashCarried).
 	if old, err := dashReadSession(dashSessionFile); err == nil {
-		for _, r := range old {
-			if r.Outcome == "removed" {
-				rows = append(rows, r)
-			}
-		}
-		rows = dashUnique(rows)
+		rows = dashUnique(append(rows, dashCarried(old, rows)...))
 	}
 	var b strings.Builder
 	b.WriteString(dashSessionHeader)
@@ -500,7 +464,9 @@ const dashSessionHeader = `# The recorded session of the dashboard's pages (test
 #   query    name=length for each parameter, in order (the value itself only for reveal); - for none
 #   trigger  load: the page's load caused it
 #   outcome  served (a route of the build answers it), guarded (the page shows the notice that it
-#            is not available) or removed (the request is no longer made)
+#            is not available), removed (the request is no longer made) or optional (served, and
+#            asked only for some contents of the project, a table in a schema for one; written
+#            by hand, and kept by a new recording that did not see it)
 # Regenerate with TestDashSession_Record -dash.session-out; TestDashSession_Replay holds it.
 `
 
@@ -510,26 +476,6 @@ func dashUnique(rows []dashRow) []dashRow {
 	return slices.CompactFunc(rows, func(a, b dashRow) bool { return a == b })
 }
 
-// dashReadSession reads a recording.
-func dashReadSession(path string) ([]dashRow, error) {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	var rows []dashRow
-	for i, l := range strings.Split(string(b), "\n") {
-		if l == "" || strings.HasPrefix(l, "#") {
-			continue
-		}
-		f := strings.Split(l, "\t")
-		if len(f) != 7 {
-			return nil, fmt.Errorf("%s:%d: %d fields, want 7", path, i+1, len(f))
-		}
-		rows = append(rows, dashRow{f[0], f[1], f[2], f[3], f[4], f[5], f[6]})
-	}
-	return rows, nil
-}
-
 func TestDashSession_Replay(t *testing.T) {
 	A, _ := fixtureAB(t)
 	rows, err := dashReadSession(dashSessionFile)
@@ -537,31 +483,13 @@ func TestDashSession_Replay(t *testing.T) {
 		t.Fatalf("the recording: %v", err)
 	}
 	origin := "https://" + A.Ref + "." + needDash(t)
-	type key struct{ role, page string }
-	listed := map[key]map[string]bool{}
-	guarded := map[key]bool{}
-	var order []key
-	for _, r := range rows {
-		k := key{r.Role, r.Page}
-		if listed[k] == nil {
-			listed[k] = map[string]bool{}
-			order = append(order, k)
-		}
-		switch r.Outcome {
-		case "served":
-			listed[k][r.Method+" "+r.Path+" "+dashNames(r.Query)] = true
-		case "guarded":
-			// what the layout around the notice asks: the page itself must ask nothing more
-			listed[k][r.Method+" "+r.Path+" "+dashNames(r.Query)] = true
-			guarded[k] = true
-		}
-	}
-	if len(order) == 0 {
+	l := dashListingOf(rows)
+	if len(l.order) == 0 {
 		t.Fatal("the recording lists no page")
 	}
 	for _, m := range dashSessionRoles {
 		var pages []string
-		for _, k := range order {
+		for _, k := range l.order {
 			if k.role == m.role {
 				pages = append(pages, strings.ReplaceAll(k.page, "{ref}", A.Ref))
 			}
@@ -572,8 +500,8 @@ func TestDashSession_Replay(t *testing.T) {
 		}
 		got, _ := dashLoadPages(t, A.Ref, m.sub, pages)
 		for _, pg := range got {
-			k := key{m.role, dashTemplate(pg.Path, A.Ref)}
-			if guarded[k] && !pg.Guarded {
+			k := dashPageKey{m.role, dashTemplate(pg.Path, A.Ref)}
+			if l.guarded[k] && !pg.Guarded {
 				t.Errorf("%s %s: the page is guarded in the recording and does not show the notice", m.role, k.page)
 			}
 			for _, s := range pg.Seen {
@@ -593,7 +521,7 @@ func TestDashSession_Replay(t *testing.T) {
 				if !dashServed(s.Status) {
 					t.Errorf("%s %s: %s %s?%s is not served (%d)", m.role, k.page, s.Method, path, q, s.Status)
 				}
-				if !listed[k][s.Method+" "+path+" "+dashNames(q)] {
+				if !l.allows(k.role, k.page, s.Method, path, q) {
 					t.Errorf("%s %s: %s %s?%s is not in the recording", m.role, k.page, s.Method, path, q)
 				}
 			}

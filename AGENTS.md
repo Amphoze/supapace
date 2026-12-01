@@ -10117,3 +10117,48 @@ Known limits:
 - A server name is lower-cased as text, not as a domain name: a few characters outside
   ASCII lower-case into letters. Being in the zone grants nothing, so it is left so.
 - The 421 that remains is a refusal a browser may show without trying again.
+
+### 2026-12-01 — The recorded session: optional rows; what the replay counts
+
+`studio/session.tsv` has a fourth outcome, `optional`: a request a page makes only for some
+contents of the project. Six rows carry it, the Data API settings read
+(`GET /api/platform/projects/{ref}/config/postgrest`) on the project's home and on the table
+editor, for each of the three roles. The home asks it once a table has no row-level security;
+the table editor's menu asks it once the schema it shows holds a table. A fresh project asks
+neither, a project other tests have filled asks both. The answer holds no secret (the anon
+role's name, the exposed schemas, the search path, the row limit) and was already served to
+every role on three other pages.
+
+What the outcome means.
+- To the replay an optional row is a served row: allowed on its page, and it must be served
+  when asked. The replay requires no row of any outcome; it refuses what no row lists.
+- To a new recording it is a row to keep: `TestDashSession_Record` carries the committed
+  file's optional rows it did not see, as it carries the removed ones. An optional row the
+  new recording did see is written with the outcome it saw.
+- It is written by hand. Add one only for a read (GET) of the project's own routes, on a page
+  that is kept, that depends on what the project holds. A unit test refuses anything else, an
+  unknown outcome, and a request of a page that has two outcomes.
+
+What the replay counts.
+- A request is counted on the page that started it: the browser harness logs a request when
+  it starts. A page's window runs from its navigation to its `requests` step, five seconds
+  after its load.
+- Counted: every request to the page's origin but the build's own `/assets/` files, and every
+  request to another origin. Not counted: `blob:` and `data:` URLs, which name an object the
+  page holds (the SQL editor's worker is one).
+- Refused, whatever the page: another origin, an answer that is not a served route's (404,
+  405, a server error, none), `reveal=true`. Refused for its page: a request no row lists
+  for that role and page — by method, path with the ref written `{ref}`, and the names of
+  the query's parameters (not their values).
+- The replay loads pages in the file's order, the recording in the order of its page list.
+
+Helpers and their tests. The file's rows, what is counted, the listing and the carry are in
+`test/reach/dash_session_help_test.go`, with no build tag; `go test -run TestDashSessionHelp
+./test/reach` needs no node and also reads the committed file.
+
+Known limits.
+- A page is watched for five seconds. What it starts later is not seen, except in the
+  milliseconds before the next navigation, where it is held to the next page's list.
+- A project whose contents differ from the recording's may make a kept page ask a served
+  route the file does not list for it. The replay then fails on that request; if the request
+  depends on the project's contents, the fix is an optional row.
