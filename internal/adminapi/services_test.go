@@ -78,6 +78,10 @@ func TestAPI_SettingsPatchRefusesServices(t *testing.T) {
 	m := e.create(t, demoRef)
 	e.activate(t, demoRef, m.OperationID)
 	e.wantCode(t, "PATCH", "/v1/projects/"+demoRef+"/settings", `{"services":{"storage":{}}}`, 400, "bad_request")
+	// The same members in another letter case are the same members.
+	for _, body := range []string{`{"Services":{"storage":{}}}`, `{"Stopped":true}`, `{"STOPPED":true}`} {
+		e.wantCode(t, "PATCH", "/v1/projects/"+demoRef+"/settings", body, 400, "bad_request")
+	}
 	set, err := e.st.GetSettings(context.Background(), demoRef)
 	must(t, err)
 	if set.Services != (store.ServiceSettings{}) {
