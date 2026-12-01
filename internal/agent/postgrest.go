@@ -62,7 +62,7 @@ func (a *Agent) EnsurePostgREST(ctx context.Context, s Spec) error {
 	if s.Stopped {
 		return a.StopPostgREST(ctx, s.Ref)
 	}
-	fileHash, err := a.renderPostgREST(s)
+	fileHash, err := a.renderPostgRESTCtx(ctx, s)
 	if err != nil {
 		return err
 	}
@@ -101,6 +101,7 @@ func (a *Agent) EnsurePostgREST(ctx context.Context, s Spec) error {
 	if err := a.CheckContainment(ctx, s); err != nil {
 		return a.removeRefused(ctx, name, err)
 	}
+	n := a.startCount(s.Ref)
 	if _, err := dockerRun(ctx, "start", "--", name); err != nil {
 		// Docker frees a stopped member's address; someone else holding it is
 		// a containment fault, never a transient one.
@@ -109,6 +110,7 @@ func (a *Agent) EnsurePostgREST(ctx context.Context, s Spec) error {
 		}
 		return err
 	}
+	a.started(s.Ref, n) // it read the key set as of the start, unless replaced since
 	return nil
 }
 
@@ -188,8 +190,25 @@ func (a *Agent) adoptable(c ctrConf, s Spec, label string) bool {
 // PostgREST's uid), each complete when renamed into place, and returns the
 // configuration hash of postgrest.conf as read back from disk. Everything is
 // checked before the first write: the key set is built only from keys the
-// token package accepts and is parsed back before it is written.
+// token package accepts and is parsed back before it is written. With a key
+// source the keys are the source's, asked under the key-set lock, which is
+// held through the writes; a key set whose bytes differ from the file's
+// owes the reload signal (a start of the container clears it).
 func (a *Agent) renderPostgREST(s Spec) (string, error) {
+	return a.renderPostgRESTCtx(context.Background(), s)
+}
+
+func (a *Agent) renderPostgRESTCtx(ctx context.Context, s Spec) (string, error) {
+	ks := a.keys()
+	ks.mu.Lock()
+	defer ks.mu.Unlock()
+	if src := a.keySource(); src != nil {
+		keys, err := src(ctx, s.Ref)
+		if err != nil {
+			return "", fmt.Errorf("agent: keys of %s: %w", s.Ref, err)
+		}
+		s.Keys = keys
+	}
 	files, err := a.postgrestFiles(s)
 	if err != nil {
 		return "", err
@@ -203,7 +222,10 @@ func (a *Agent) renderPostgREST(s Spec) (string, error) {
 			return "", err
 		}
 	}
-	for _, f := range files {
+	if err := a.writeKeySetLocked(ks, s.Ref, files[0].data, true); err != nil {
+		return "", err
+	}
+	for _, f := range files[1:] {
 		if err := writeFile(a.p, f.dir, f.name, f.data, f.mode, f.uid, f.gid); err != nil {
 			return "", err
 		}

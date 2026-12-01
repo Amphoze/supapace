@@ -2000,8 +2000,7 @@ func TestPostgRESTArgs_ForwardingSettings(t *testing.T) {
 			t.Errorf("created with %s=%q", k, c.Sysctls[k])
 		}
 	}
-	// The label of the arguments an older daemon created it with: the three
-	// settings it did not have are left out.
+	// Another label: the arguments without the settings.
 	fileHash, err := renderedHash(a.postgrestDir(s.Ref), postgrestConf)
 	if err != nil {
 		t.Fatal(err)

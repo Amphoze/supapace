@@ -9200,3 +9200,51 @@ Known limits:
   settings and the member is back until the retry's last step takes it out again.
 - An enable of a sleeping project is not probed (its entry is not active).
 - Shared containers are admitted by memory only.
+
+### 2026-12-01 — Service-key rotation: immediate, with a key-set reload; membership changes
+
+What it provides:
+- store: `Rotation`, `SealedSecret`, `RotationSecrets` (jwt.service_role.private,
+  token.service_role, jwt.secret); `RotateServiceKey(ctx, r)`; `ChangeMemberRotating(ctx, ref,
+  issuer, subject, from, to, r)` (member change and rotation in one transaction).
+- saga: `(*Runner).RouteKeys(ctx, ref)` (stored public keys, the agent's key source);
+  `NewRotation(ctx, ref)` (new RSA key, token, jwt.secret, sealed); `Failpoint(name)`.
+- agent: `SetKeySource(f)`; `SwapRouteKeys(ctx, ref) (gen, changed, err)`; `SyncKeySet(ctx, ref)`
+  with outcomes `done`, `unchanged`, `owed: signal follows`, `skipped: no running service`;
+  `OweKeySetSignal(ref)`.
+- daemon: `ops.RotateServiceKey`, `ops.ChangeMemberRotating`; converger "the service keys".
+
+Order of a rotation (in the request, nothing queued): commit -> route entry swapped -> wait until
+the gateway serves that generation -> key set rendered from the store -> SIGUSR2 to PostgREST.
+Steps after the commit are bounded at 30 s together; a step that has not returned answers
+`503 not_in_force`, and the next round repairs it.
+
+Contracts and caller rules:
+- Every writer of a route entry (SetRoute, ReplaceRoute, SwapRouteKeys) takes the entry's keys
+  from the key source while it holds the route file's lock. A new writer must do the same
+  (`sourceKeys`), or a snapshot read before a rotation writes the old key back.
+- The key set (jwks.json, root 0444, public keys only) is written only under the key-set lock,
+  from the source asked under that lock, by SyncKeySet and EnsurePostgREST's rendering.
+- The reload signal is sent only while the node is contained, the container runs, the route is
+  active and the container started at least 5 s ago; otherwise it stays owed. A delivered signal,
+  a start issued after the last replacement, or the container's absence clears it. At a daemon
+  start every live project is owed one.
+- Owed marks live in memory per agent; the first round re-derives them.
+- The store rotates only active, restarting or restoring projects (a stopped project is active:
+  its start renders the new key). A rotation whose dropped key is no longer current is
+  ErrConflict and changes nothing.
+- Without the agent's, worker's or store's capability a rotation is refused before anything is
+  changed: "service-key rotation is not available in this daemon; nothing was changed".
+
+Known limits:
+- Until the owed signal is delivered (worst case one retry period, about a minute, after a daemon
+  stopped mid-rotation) PostgREST itself still accepts the old key. Only the gateway can open a
+  connection to PostgREST's port; it refuses the old key. A new platform flow to port 3000 would
+  void this.
+- A function runtime's own key check follows the round that renders its environment; a function
+  given the service token as a variable keeps the old token after a rotation.
+- A member added back can use a session cookie kept from before the removal; `supapace dashboard
+  revoke` ends it.
+- `--keep-service-key` leaves the removed owner's key valid; the answer says so (still_valid).
+- adminapi logs each member change once ("admin API: member changed": ref, issuer, subject,
+  from, to, and whether the service key was rotated, kept or unchanged).

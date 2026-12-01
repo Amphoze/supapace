@@ -157,6 +157,8 @@ func TestNode_ForwardingDefaultsAndApplied(t *testing.T) {
 	// strict is what the settings come to on every interface: no forwarding,
 	// IPv6 off, the strict reverse-path filter (1; 2 is the loose one, 0 none),
 	// arp_ignore 1.
+	// The IPv6 column cannot fail for the setting: the runtime turns IPv6 off on
+	// every interface of an IPv4-only network. The pinned lists hold the setting.
 	strict := effect{"0", "1", "1", "1"}
 	var keys []string
 	for _, s := range settings {

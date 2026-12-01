@@ -87,7 +87,8 @@ func (a *Agent) svcUpstreams(f *routes.File) {
 // writes r as ref's entry only while ref has an entry that is not draining
 // and whose state is r's, so it never undoes a drain, a removal or a stop,
 // and never changes a project's own state: only an operation does. ok is
-// false, and nothing is written, otherwise. Every check of SetRoute applies.
+// false, and nothing is written, otherwise. Every check of SetRoute applies, and
+// with a key source the entry's keys are the source's, as SetRoute's are.
 func (a *Agent) ReplaceRoute(ctx context.Context, ref string, r routes.Project) (gen int64, ok bool, err error) {
 	if err := checkRef(ref); err != nil {
 		return 0, false, err
@@ -111,6 +112,9 @@ func (a *Agent) ReplaceRoute(ctx context.Context, ref string, r routes.Project) 
 	}
 	if cur, ok := f.Projects[ref]; !ok || cur.State == "draining" || cur.State != r.State {
 		return 0, false, nil
+	}
+	if err := a.sourceKeys(ctx, ref, &r); err != nil {
+		return 0, false, err
 	}
 	if err := a.checkRoute(f, ref, r); err != nil {
 		return 0, false, err

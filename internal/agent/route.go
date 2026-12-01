@@ -67,15 +67,78 @@ func (a *Agent) RouteFor(s Spec, state string) routes.Project {
 	if s.Rate != nil {
 		r.Rate = &routes.Rate{RPS: s.Rate.RPS, Burst: s.Rate.Burst}
 	}
-	for _, k := range s.Keys {
+	r.Keys = routeKeys(s.Keys)
+	a.routeSvc(s, &r)
+	return r
+}
+
+// sourceKeys replaces r's keys by the key source's, asked now (under the
+// route file's lock, by every writer of an entry): the store's keys at the
+// moment of the write, not those of a specification read earlier. Without a
+// source r is left as it is.
+func (a *Agent) sourceKeys(ctx context.Context, ref string, r *routes.Project) error {
+	src := a.keySource()
+	if src == nil {
+		return nil
+	}
+	keys, err := src(ctx, ref)
+	if err != nil {
+		return fmt.Errorf("agent: keys of %s: %w", ref, err)
+	}
+	r.Keys = routeKeys(keys)
+	return nil
+}
+
+// routeKeys is keys as route entry keys, never nil.
+func routeKeys(keys []jwtx.Key) []routes.Key {
+	out := []routes.Key{}
+	for _, k := range keys {
 		rk := routes.Key{KID: k.KID, Class: string(k.Class), Kty: "RSA"}
 		if k.Pub != nil && k.Pub.N != nil {
 			rk.N, rk.E = jwkMembers(k)
 		}
-		r.Keys = append(r.Keys, rk)
+		out = append(out, rk)
 	}
-	a.routeSvc(s, &r)
-	return r
+	return out
+}
+
+// SwapRouteKeys writes ref's route entry back with the key source's keys
+// when they differ from its own, its state and every other member
+// untouched, under the route file's lock. No entry, or equal keys: nothing
+// is written, changed is false, and the generation is the file's.
+func (a *Agent) SwapRouteKeys(ctx context.Context, ref string) (generation int64, changed bool, err error) {
+	if err := checkRef(ref); err != nil {
+		return 0, false, err
+	}
+	src := a.keySource()
+	if src == nil {
+		return 0, false, errors.New("agent: no key source")
+	}
+	routeMu.Lock()
+	defer routeMu.Unlock()
+	f, err := a.readRoutes()
+	if err != nil {
+		return 0, false, err
+	}
+	p, ok := f.Projects[ref]
+	if !ok {
+		return f.Generation, false, nil
+	}
+	keys, err := src(ctx, ref)
+	if err != nil {
+		return 0, false, fmt.Errorf("agent: keys of %s: %w", ref, err)
+	}
+	rk := routeKeys(keys)
+	if slices.Equal(rk, p.Keys) {
+		return f.Generation, false, nil
+	}
+	p.Keys = rk
+	if err := a.checkRoute(f, ref, p); err != nil {
+		return 0, false, err
+	}
+	f.Projects[ref] = p
+	gen, err := a.writeRoutes(f)
+	return gen, err == nil, err
 }
 
 // SetRoute writes ref's entry (r == nil removes it) and returns the new
@@ -88,7 +151,9 @@ func (a *Agent) RouteFor(s Spec, state string) routes.Project {
 // must also point at PlatformAddr of the index its project network
 // (proj-<ref>, read from Docker) belongs to; draining entries and removals
 // need no Docker read. A route file that does not parse is never
-// overwritten here (it would drop other projects' entries).
+// overwritten here (it would drop other projects' entries). With a key
+// source, a written entry's keys are the source's, asked under the lock; a
+// source error fails the write.
 func (a *Agent) SetRoute(ctx context.Context, ref string, r *routes.Project) (int64, error) {
 	if err := checkRef(ref); err != nil {
 		return 0, err
@@ -115,6 +180,11 @@ func (a *Agent) SetRoute(ctx context.Context, ref string, r *routes.Project) (in
 	if r == nil {
 		delete(f.Projects, ref)
 	} else {
+		cp := *r
+		if err := a.sourceKeys(ctx, ref, &cp); err != nil {
+			return 0, err
+		}
+		r = &cp
 		if err := a.checkRoute(f, ref, *r); err != nil {
 			return 0, err
 		}

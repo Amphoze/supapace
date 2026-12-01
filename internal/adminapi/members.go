@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math/big"
 	"net/http"
 	"net/url"
@@ -404,6 +405,9 @@ func (a *api) changeMember(r *http.Request, req any, issuer **string, subject, t
 			doc.ServiceKey, doc.StillValid = "kept", &sv
 		}
 	}
+	// The one record of who changed whose role, and of a service key kept.
+	slog.Info("admin API: member changed", "ref", ref, "issuer", iss, "subject", *subject,
+		"from", from, "to", toRole, "service_key", doc.ServiceKey)
 	return a.inForce(ctx, p, &doc, outcome, jobs)
 }
 

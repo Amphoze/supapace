@@ -208,6 +208,8 @@ func newDaemon(p nodecfg.Paths, ag nodeAgent) *daemon {
 		neverPush: map[string]time.Time{}, neverRepl: map[string]time.Time{}, archFail: map[string]time.Time{},
 		tlDue: map[string]bool{}, pushMax: pushMax, cleanBudget: cleanupBudget, cleanRun: cleanupRun, listenDash: dashsock.Listen}
 	d.convergers = []converger{{"the dashboard push", d.pushConverger}}
+	d.convergers = append(d.convergers, converger{"the service keys", d.keysConverger})
+	d.setKeySource()
 	return d
 }
 

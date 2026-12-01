@@ -715,7 +715,8 @@ func TestConverge_FirstRoundFlagOnlyOnce(t *testing.T) {
 	if !slices.Equal(got, []bool{true, false, false}) {
 		t.Fatalf("first flags %v", got)
 	}
-	if fresh := newDaemon(x.d.p, x.ag); len(fresh.convergers) != 1 || fresh.convergers[0].name != "the dashboard push" {
+	if fresh := newDaemon(x.d.p, x.ag); len(fresh.convergers) != 2 || fresh.convergers[0].name != "the dashboard push" ||
+		fresh.convergers[1].name != "the service keys" {
 		t.Fatalf("the constructor registers %d convergers", len(fresh.convergers))
 	}
 }
