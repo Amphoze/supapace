@@ -304,20 +304,21 @@ func TestEnsureServices_UnusedSharedContainerRemoved(t *testing.T) {
 	}
 }
 
-// The runtimes' round runs only while a project has functions.
-func TestEnsureServices_FunctionsRoundOnlyWhenUsed(t *testing.T) {
+// The services' round never starts or removes a function runtime: the
+// daemon's round keeps them in a step of its own. Control: the same round
+// with a project with Storage does its part.
+func TestEnsureServices_LeavesTheRuntimesAlone(t *testing.T) {
 	x := newSvcFix(t)
-	called := 0
-	saved := roundFunctionsHook
-	t.Cleanup(func() { roundFunctionsHook = saved })
-	roundFunctionsHook = func(*Agent, context.Context, []Spec) error { called++; return nil }
-	x.ensureSvc(t, x.project(3))
-	if called != 0 {
-		t.Errorf("the runtimes' round ran without a project with functions")
-	}
+	x.f.ctr(fakeCtr{Name: "fn-0123456789abcdef", Running: true, Labels: map[string]string{"supapace.role": "fn", "supapace.ref": "aaaaaaaaaa0123456789"}})
+	x.f.resetLog()
 	x.ensureSvc(t, withFunctions(x.project(3)))
-	if called != 1 {
-		t.Errorf("the runtimes' round ran %d times with one project with functions", called)
+	for _, m := range x.f.mutations() {
+		if strings.Contains(m, "fn-") {
+			t.Errorf("the services' round touched a runtime: %s", m)
+		}
+	}
+	if _, ok := x.f.ctrs["fn-0123456789abcdef"]; !ok {
+		t.Error("a runtime was removed by the services' round")
 	}
 }
 

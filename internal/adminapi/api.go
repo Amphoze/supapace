@@ -194,6 +194,7 @@ func New(st *store.Store, kek secrets.KEK, ops Ops, domain string, p nodecfg.Pat
 	m.HandleFunc("GET /v1/dashboard/issuer", read(a.showIssuer))
 	m.HandleFunc("PUT /v1/dashboard/issuer", read(a.setIssuer))
 	m.HandleFunc("POST /v1/dashboard/revocations", read(a.revoke))
+	a.routeFunctions(m)
 	noRoute := read(func(*http.Request) (any, error) { return nil, notFound("no such route") })
 	m.HandleFunc("/", noRoute)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -315,10 +316,13 @@ func (a *api) mutation(h handler) http.HandlerFunc {
 	})
 }
 
-func serve(ok int, h handler) http.HandlerFunc {
+func serve(ok int, h handler) http.HandlerFunc { return serveLimited(ok, maxBody, h) }
+
+// serveLimited is serve with a body of at most limit bytes.
+func serveLimited(ok int, limit int64, h handler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		status := ok
-		r.Body = http.MaxBytesReader(w, r.Body, maxBody)
+		r.Body = http.MaxBytesReader(w, r.Body, limit)
 		v, err := h(r)
 		if err != nil {
 			status, v = toError(r, err)

@@ -125,6 +125,79 @@
   Content-Security-Policy: ["sandbox"]
   Content-Type: ["application/json"]
   X-Content-Type-Options: ["nosniff"]
+== rest head
+200 
+  Content-Length: ["11"]
+  Content-Security-Policy: ["sandbox"]
+  Content-Type: ["application/json"]
+  X-Content-Type-Options: ["nosniff"]
+  upstream HEAD /todos raw="" query="" host=10.212.0.16:3000 body=""
+    Authorization: ["Bearer <anon-A>"]
+    X-Forwarded-For: ["192.0.2.10"]
+    X-Forwarded-Host: ["aaaaaaaaaaaaaaaaaaa1.sp.test"]
+    X-Forwarded-Proto: ["https"]
+    X-Pg-Application-Name: ["supapace-gateway"]
+== rest options
+200 {"ok":true}
+  Content-Length: ["11"]
+  Content-Security-Policy: ["sandbox"]
+  Content-Type: ["application/json"]
+  X-Content-Type-Options: ["nosniff"]
+  upstream OPTIONS /todos raw="" query="" host=10.212.0.16:3000 body=""
+    Accept-Encoding: ["gzip"]
+    Authorization: ["Bearer <anon-A>"]
+    X-Forwarded-For: ["192.0.2.10"]
+    X-Forwarded-Host: ["aaaaaaaaaaaaaaaaaaa1.sp.test"]
+    X-Forwarded-Proto: ["https"]
+    X-Pg-Application-Name: ["supapace-gateway"]
+== rest put
+200 {"ok":true}
+  Content-Length: ["11"]
+  Content-Security-Policy: ["sandbox"]
+  Content-Type: ["application/json"]
+  X-Content-Type-Options: ["nosniff"]
+  upstream PUT /todos raw="" query="id=eq.1" host=10.212.0.16:3000 body="{\"id\":1}"
+    Accept-Encoding: ["gzip"]
+    Authorization: ["Bearer <anon-A>"]
+    Content-Length: ["8"]
+    X-Forwarded-For: ["192.0.2.10"]
+    X-Forwarded-Host: ["aaaaaaaaaaaaaaaaaaa1.sp.test"]
+    X-Forwarded-Proto: ["https"]
+    X-Pg-Application-Name: ["supapace-gateway"]
+== rest patch
+200 {"ok":true}
+  Content-Length: ["11"]
+  Content-Security-Policy: ["sandbox"]
+  Content-Type: ["application/json"]
+  X-Content-Type-Options: ["nosniff"]
+  upstream PATCH /todos raw="" query="id=eq.1" host=10.212.0.16:3000 body="{\"x\":1}"
+    Accept-Encoding: ["gzip"]
+    Authorization: ["Bearer <anon-A>"]
+    Content-Length: ["7"]
+    X-Forwarded-For: ["192.0.2.10"]
+    X-Forwarded-Host: ["aaaaaaaaaaaaaaaaaaa1.sp.test"]
+    X-Forwarded-Proto: ["https"]
+    X-Pg-Application-Name: ["supapace-gateway"]
+== functions head
+404 {"code":"not_found"}
+  Content-Security-Policy: ["sandbox"]
+  Content-Type: ["application/json"]
+  X-Content-Type-Options: ["nosniff"]
+== functions options no key
+401 {"code":"no_apikey"}
+  Content-Security-Policy: ["sandbox"]
+  Content-Type: ["application/json"]
+  X-Content-Type-Options: ["nosniff"]
+== functions put
+404 {"code":"not_found"}
+  Content-Security-Policy: ["sandbox"]
+  Content-Type: ["application/json"]
+  X-Content-Type-Options: ["nosniff"]
+== functions patch
+404 {"code":"not_found"}
+  Content-Security-Policy: ["sandbox"]
+  Content-Type: ["application/json"]
+  X-Content-Type-Options: ["nosniff"]
 == other project's key
 401 {"code":"invalid_apikey","message":"token kid is not a key of this project"}
   Content-Security-Policy: ["sandbox"]

@@ -94,7 +94,7 @@ func svcStep(enable bool, f func(*job, context.Context, store.ServiceParams) err
 // (its network's firewall rows and node-check rows) is not complete is refused
 // at admission, before anything is made. Storage and Realtime are still held
 // by their own stubs; the bundle that completes a node side opens its service.
-var svcOpen = map[string]bool{"storage": true, "realtime": true, "functions": false}
+var svcOpen = map[string]bool{"storage": true, "realtime": true, "functions": true}
 
 // V1: the node can host services (svccfg.For; a node whose wire proxy is
 // wanted), the image is present, and the admission of the service.
@@ -128,12 +128,18 @@ func (x *job) svcAdmit(ctx context.Context, p store.ServiceParams) error {
 }
 
 // V2, W3: the node side, with this project's services as the target has them.
+// The functions' node side is their network, which their enable makes: they
+// do not wait for the shared services' node side to be built.
 func (x *job) svcNode(ctx context.Context, p store.ServiceParams) error {
 	own, err := x.svcSpecWith(ctx, p.Target.Services)
 	if err != nil {
 		return err
 	}
-	return x.r.ag.EnsureServices(ctx, func(ctx context.Context) ([]agent.Spec, error) { return x.r.liveSpecs(ctx, own) })
+	err = x.r.ag.EnsureServices(ctx, func(ctx context.Context) ([]agent.Spec, error) { return x.r.liveSpecs(ctx, own) })
+	if p.Service == "functions" && errors.Is(err, agent.ErrNotBuilt) {
+		return nil
+	}
+	return err
 }
 
 // V3: the per-project secrets of the service, then the cluster side.
@@ -437,6 +443,9 @@ func (r *Runner) svcSpec(ctx context.Context, dek []byte, ref string, set store.
 	}
 	if s := set.Functions; s != nil {
 		out.Functions = &agent.FunctionsSpec{MemMB: cmp.Or(s.MemMB, svccfg.RuntimeMemMB), Asleep: st.FunctionsAsleep}
+		if dek != nil { // the deployed functions, the environment and its generation, the two tokens
+			errs = append(errs, r.fillFunctions(ctx, dek, ref, out.Functions))
+		}
 	}
 	return out, errors.Join(errs...)
 }

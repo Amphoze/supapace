@@ -48,6 +48,9 @@ func TestEnsureGateway_RecreatesContainerWithOtherArguments(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := f.mutations()
+	if len(m) > 0 && strings.HasSuffix(m[0], "-- edge") { // the functions network, made once
+		m = m[1:]
+	}
 	if len(m) == 0 || m[0] != "docker rm -f -- sp-gateway" || len(f.argv("create")) != 1 {
 		t.Fatalf("an older gateway was adopted as it is: %q", m)
 	}
@@ -1649,8 +1652,10 @@ func TestGatewayArgs_ForwardingSettings(t *testing.T) {
 	if older == conf {
 		t.Fatal("the label does not cover the settings")
 	}
+	gwSysctls := maps.Clone(noForward())
+	gwSysctls["net.ipv4.ip_unprivileged_port_start"] = "443" // the functions network's listener
 	gw := f.ctrs["sp-gateway"]
-	if !maps.Equal(gw.Sysctls, noForward()) || gw.Labels["supapace.config"] != conf {
+	if !maps.Equal(gw.Sysctls, gwSysctls) || gw.Labels["supapace.config"] != conf {
 		t.Fatalf("created with %v and label %s", gw.Sysctls, gw.Labels["supapace.config"])
 	}
 	// A gateway of the older arguments: made again once, then left alone.
@@ -1659,10 +1664,10 @@ func TestGatewayArgs_ForwardingSettings(t *testing.T) {
 	if err := a.EnsureGateway(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if m := f.mutations(); len(m) != 4 || m[0] != "docker rm -f -- sp-gateway" {
+	if m := f.mutations(); len(m) != 5 || m[0] != "docker rm -f -- sp-gateway" {
 		t.Fatalf("a gateway created without the settings: %q", m)
 	}
-	if gw := f.ctrs["sp-gateway"]; !maps.Equal(gw.Sysctls, noForward()) || gw.Labels["supapace.config"] != conf {
+	if gw := f.ctrs["sp-gateway"]; !maps.Equal(gw.Sysctls, gwSysctls) || gw.Labels["supapace.config"] != conf {
 		t.Fatalf("made again with %v and label %s", gw.Sysctls, gw.Labels["supapace.config"])
 	}
 	for range 2 {

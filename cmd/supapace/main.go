@@ -12,6 +12,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -250,7 +251,7 @@ Dashboard (a node with a studio domain):
                            revocation changes. It exits 0 only when
                            the gateway reads the file the store renders
 
-` + svcUsage + `Operations:
+` + svcUsage + fnUsage + `Operations:
   op list [REF]
   op show ID
   op retry ID [--no-wait]          put a failed operation back in the queue
@@ -407,6 +408,8 @@ var arity = map[string][2]int{
 	"project logs": {1, 1}, "node logs": {0, 0},
 	"service show": {1, 1}, "service enable": {2, 2}, "service disable": {2, 2},
 	"project settings": {1, 1}, "project stop": {1, 1}, "project start": {1, 1},
+	"functions deploy": {2, 2}, "functions list": {1, 1}, "functions delete": {2, 2},
+	"functions env set": {2, 257}, "functions env unset": {2, 257}, "functions env list": {1, 1},
 }
 
 func isHelp(s string) bool { return s == "help" || s == "-h" || s == "-help" || s == "--help" }
@@ -418,7 +421,7 @@ func verbOf(args []string) (verb string, rest []string) {
 		return "", nil
 	}
 	verb, rest = args[0]+" "+args[1], args[2:]
-	if verb == "dashboard issuer" && len(rest) > 0 && !strings.HasPrefix(rest[0], "-") && !isHelp(rest[0]) {
+	if (verb == "dashboard issuer" || verb == "functions env") && len(rest) > 0 && !strings.HasPrefix(rest[0], "-") && !isHelp(rest[0]) {
 		verb, rest = verb+" "+rest[0], rest[1:]
 	}
 	return verb, rest
@@ -428,7 +431,7 @@ func parse(args []string) (c call, err error) {
 	if len(args) > 0 && isHelp(args[0]) {
 		return call{}, errHelp
 	}
-	if len(args) > 1 && isHelp(args[1]) && slices.Contains([]string{"project", "op", "node", "member", "dashboard", "service"}, args[0]) {
+	if len(args) > 1 && isHelp(args[1]) && slices.Contains([]string{"project", "op", "node", "member", "dashboard", "service", "functions"}, args[0]) {
 		return call{}, errHelp
 	}
 	if len(args) < 2 {
@@ -516,6 +519,9 @@ func parse(args []string) (c call, err error) {
 	}
 	if build == nil {
 		build = settingsCall(verb, fs)
+	}
+	if build == nil {
+		build = fnCall(verb, fs)
 	}
 	// Flags may come before, between and after positional arguments; "--"
 	// ends them.
@@ -928,6 +934,14 @@ func reach(sock string, err error) error {
 // do makes one call and returns the status and the raw body.
 func do(ctx context.Context, hc *http.Client, method, path string, body any) (int, []byte, error) {
 	var rd io.Reader
+	if raw, ok := body.(rawBody); ok {
+		req, err := http.NewRequestWithContext(ctx, method, "http://supapace"+path, bytes.NewReader(raw))
+		if err != nil {
+			return 0, nil, err
+		}
+		req.Header.Set("Content-Type", "application/octet-stream")
+		return send(hc, req)
+	}
 	if body != nil {
 		b, err := json.Marshal(body)
 		if err != nil {
@@ -942,6 +956,11 @@ func do(ctx context.Context, hc *http.Client, method, path string, body any) (in
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
+	return send(hc, req)
+}
+
+// send makes the request and reads its answer, at most maxResponse bytes.
+func send(hc *http.Client, req *http.Request) (int, []byte, error) {
 	resp, err := hc.Do(req)
 	if err != nil {
 		return 0, nil, err

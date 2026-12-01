@@ -516,6 +516,27 @@ only to stop or replace a tenant container on purpose while the daemon runs (oth
 round starts it again). It also suspends the firewall drift check: keep it as short as the
 work, refresh it within 15 minutes only if needed, and remove it afterwards.
 
+## Edge Functions
+
+The guide for developers is `docs/functions.md`. For the operator:
+
+- A project's runtime is a container of role `fn` with the project's ref label, on the network `edge`. The
+  platform finds it by its labels only. A container that holds a runtime's name without those labels is never
+  adopted or removed: the runtime's create then fails, loudly, until the operator removes that container.
+- The daemon's round keeps the runtime of every live project with functions that is neither stopped nor asleep,
+  restarts one that ended (10 s, doubling to 10 min, between restarts; exit 137 is out of memory) and raises one
+  alert `fn-runtime-failing` after three restarts in a row. It removes the runtime of every project that is
+  stopped, deleted or has functions off. A runtime that serves nothing for 400 s + 5 min is stopped; the next
+  request starts it again (its answer waits for the start, about 2 s). The round leaves the runtime of a
+  project whose functions are asleep to that stop and start, which hold the project's lock: one left running by
+  a stop that failed stays until the project's next request and idle period. It also leaves the runtime of a
+  project with an open operation (its steps start and remove it) or whose specification cannot be read.
+- The gateway sits on `edge` too, at a fixed address, with its default route on the ingress network. It serves
+  the project API alone there, on port 443, for the runtimes (`SUPABASE_URL`); it reads the functions' header-secret
+  key from `<platform>/gateway/fn/key`, which the first enable writes.
+- Deployed bundles live in the project's directory (in its disk quota): the current version of each function
+  and the one before.
+
 ## Logs
 
 - The daemon: one text line per event on stderr, which systemd puts in the journal

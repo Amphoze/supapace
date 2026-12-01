@@ -512,8 +512,8 @@ func TestRuntimeEnded_Exit137IsOutOfMemory(t *testing.T) {
 
 // The round keeps the runtime of every project with functions running —
 // starting again one that ended — and removes every other of the role:
-// a project without functions, a stopped one, an asleep one, one no longer
-// listed.
+// a project without functions, a stopped one, one no longer listed. An
+// asleep member's runtime is not the round's to remove.
 func TestRoundFunctions_KeepsWantedRemovesOthers(t *testing.T) {
 	a, f, s := fnAgent(t)
 	ctx := context.Background()
@@ -541,7 +541,10 @@ func TestRoundFunctions_KeepsWantedRemovesOthers(t *testing.T) {
 		names = append(names, n)
 	}
 	slices.Sort(names)
-	if want := []string{fnTestName(s.Ref), clusterName(off.Ref)}; !slices.Equal(names, want) {
+	// The asleep member's runtime stays: a wake or an idle stop owns it.
+	want := []string{fnTestName(s.Ref), fnTestName(asleep.Ref), clusterName(off.Ref)}
+	slices.Sort(want)
+	if !slices.Equal(names, want) {
 		t.Errorf("containers %q", names)
 	}
 	if c := f.ctrs[fnTestName(s.Ref)]; c == nil || !c.Running {

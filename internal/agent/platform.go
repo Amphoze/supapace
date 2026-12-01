@@ -28,6 +28,7 @@ import (
 	"github.com/Amphoze/supapace/internal/dockerx"
 	"github.com/Amphoze/supapace/internal/nodecfg"
 	"github.com/Amphoze/supapace/internal/pgconf"
+	"github.com/Amphoze/supapace/internal/svccfg"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -385,6 +386,10 @@ func (a *Agent) EnsureGateway(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if err := a.EnsureEdgeNetwork(ctx); err != nil {
+		return err
+	}
+	edgeIP := svccfg.Static(a.cfg).GatewayEdge.String()
 	confs, err := a.existing(ctx, gatewayName)
 	if err != nil {
 		return err
@@ -393,9 +398,16 @@ func (a *Agent) EnsureGateway(ctx context.Context) error {
 		c := confs[0]
 		ing, onIng := c.addr(ingressNet)
 		plat, onPlat := c.addr(platformNet)
-		if c.Labels[labelConfig] == conf && onIng && ing == a.cfg.GatewayIngressIP && (!onPlat || plat == a.cfg.GatewayIP) {
+		edge, onEdge := c.addr(svccfg.EdgeNetwork)
+		if c.Labels[labelConfig] == conf && onIng && ing == a.cfg.GatewayIngressIP && (!onPlat || plat == a.cfg.GatewayIP) &&
+			(!onEdge || edge == edgeIP) {
 			if !onPlat { // interrupted between create and connect
 				if _, err := dockerRun(ctx, "network", "connect", "--ip", a.cfg.GatewayIP, "--", platformNet, gatewayName); err != nil {
+					return err
+				}
+			}
+			if !onEdge {
+				if _, err := dockerRun(ctx, edgeConnect(edgeIP)...); err != nil {
 					return err
 				}
 			}
@@ -420,8 +432,44 @@ func (a *Agent) EnsureGateway(ctx context.Context) error {
 	if _, err := dockerRun(ctx, "network", "connect", "--ip", a.cfg.GatewayIP, "--", platformNet, gatewayName); err != nil {
 		return err
 	}
+	if _, err := dockerRun(ctx, edgeConnect(edgeIP)...); err != nil {
+		return err
+	}
 	_, err = dockerRun(ctx, "start", "--", gatewayName)
 	return err
+}
+
+// edgeConnect attaches the gateway to the functions network at its address,
+// below the ingress network for the default route: Docker would otherwise
+// pick the default gateway by network name, and edge sorts first, so replies
+// to clients would leave by the functions bridge.
+func edgeConnect(ip string) []string {
+	return []string{"network", "connect", "--ip", ip, "--gw-priority", "-1", "--", svccfg.EdgeNetwork, gatewayName}
+}
+
+// writeGatewayFnKey writes the key of the functions' header secret into the
+// gateway's directory, readable by the gateway's uid alone; the gateway reads
+// it at its first function request after it appeared.
+func (a *Agent) writeGatewayFnKey() error {
+	key, err := a.fnKey()
+	if err != nil {
+		return err
+	}
+	f := a.gatewayFnKeyFile(key)
+	if err := a.ensurePlatformDir(); err != nil {
+		return err
+	}
+	for _, d := range []string{a.p.GatewayDir(), f.dir} {
+		if err := ensureDir(d, 0o755, -1, -1); err != nil {
+			return err
+		}
+	}
+	return writeFile(a.p, f.dir, f.name, f.data, f.mode, f.uid, f.gid)
+}
+
+// gatewayFnKeyFile is the key file as written: 0400 at the gateway's uid.
+func (a *Agent) gatewayFnKeyFile(key []byte) renderedFile {
+	return renderedFile{filepath.Join(a.p.GatewayDir(), "fn"), "key", key, 0o400, gatewayUID, gatewayUID}
 }
 
 // gatewayConfig is sp-gateway's create options, command and configuration
@@ -434,15 +482,17 @@ func (a *Agent) gatewayConfig(ctx context.Context) (opts, cmd []string, conf str
 	gw := a.p.GatewayDir()
 	opts = []string{"create", "--name", gatewayName, "--user", fmt.Sprintf("%d:%d", gatewayUID, gatewayUID),
 		"--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--security-opt", "seccomp=" + a.seccompFile(),
-		"--read-only", "--memory", "768m", "--memory-swap", "768m", "--pids-limit", "256", "--ulimit", "core=0",
+		"--read-only", "--memory", "1g", "--memory-swap", "1g", "--pids-limit", "256", "--ulimit", "core=0",
 		"--stop-timeout", "15", "--restart", "unless-stopped", "--label", labelRole + "=gateway",
 		"--network", ingressNet, "--ip", a.cfg.GatewayIngressIP, "-p", "0.0.0.0:443:8443", "-p", "0.0.0.0:80:8080",
 		"-v", gw + ":/etc/supapace/gateway:ro"}
+	// The functions network's listener is on port 443, as SUPABASE_URL names it.
+	opts = append(opts, "--sysctl", "net.ipv4.ip_unprivileged_port_start=443")
 	if a.wake != "" {
 		opts = append(opts, "-v", a.wake+":/run/wake:ro")
 	}
 	opts = append(opts, dashcfg.NoForwardArgs()...) // on ingress and platform: nothing is forwarded between them
-	cmd = []string{a.cfg.Images.Gateway}
+	cmd = []string{a.cfg.Images.Gateway, "-edge", svccfg.Static(a.cfg).GatewayEdge.String()}
 	extra, err := fileDigests(filepath.Join(gw, "tls", "cert.pem"), a.seccompFile())
 	if err != nil {
 		return nil, nil, "", err

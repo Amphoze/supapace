@@ -27,7 +27,7 @@ Shared per node:
 - `sp-cp-db` — the control-plane Postgres (`postgres:17-alpine`): no network at all, uid 70,
   read-only root, peer authentication over its mounted socket. It holds projects, operations,
   placement, wrapped data keys, sealed secrets and project keys.
-- `sp-gateway` — the gateway (static Go binary on `scratch`, uid 65531, 768 MiB, 256 pids),
+- `sp-gateway` — the gateway (static Go binary on `scratch`, uid 65531, 1 GiB, 256 pids),
   publishing `0.0.0.0:443` (TLS) and `0.0.0.0:80` (a redirect to HTTPS).
 - The nftables tables `inet supapace` and `bridge supapace`, loaded by
   `supapace-nft.service` before Docker starts.

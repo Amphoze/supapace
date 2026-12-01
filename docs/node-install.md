@@ -113,7 +113,7 @@ The node's firewall tables and checks assume nothing else runs on the host:
   in `/etc/passwd`, `/etc/group`, `/etc/subuid` or `/etc/subgid`.
 - **Memory.** Each project reserves 768 MiB (512 MiB cluster, 256 MiB PostgREST) against an
   admission ceiling of 75 % of the host's memory (or of the daemon's cgroup limit, if lower);
-  the platform containers come on top (gateway limit 768 MiB, control-plane database
+  the platform containers come on top (gateway limit 1 GiB, control-plane database
   256 MiB). A 4 GiB host admits 4 projects.
 - **Connections.** Admission also counts each project's share of the node's connection proxy:
   72 connections at the default `max_connections` (120), more above it (`max_connections`

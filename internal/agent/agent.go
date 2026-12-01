@@ -126,10 +126,11 @@ func (s Spec) valid(c nodecfg.Config) error {
 
 // Agent applies desired state on one node.
 type Agent struct {
-	cfg    nodecfg.Config
-	p      nodecfg.Paths
-	failed atomic.Bool
-	wake   string // SetWakeDir: the directory mounted into the gateway at /run/wake
+	cfg        nodecfg.Config
+	p          nodecfg.Paths
+	failed     atomic.Bool
+	wake       string     // SetWakeDir: the directory mounted into the gateway at /run/wake
+	fnRestarts fnRestarts // the round's restarts of ended runtimes
 }
 
 func New(c nodecfg.Config, p nodecfg.Paths) *Agent { return &Agent{cfg: c, p: p} }

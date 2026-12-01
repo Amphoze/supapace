@@ -86,7 +86,7 @@ func sleepy(gen int64, idle int, asleep []string, active ...string) routes.File 
 }
 
 // wakeEnv is a gateway on f with a stand-in on a temporary wake socket.
-func wakeEnv(t *testing.T, f routes.File, s *standIn) *env {
+func wakeEnv(t *testing.T, f routes.File, s wakesock.Handler) *env {
 	t.Helper()
 	e := newEnv(t, &f)
 	dir, err := os.MkdirTemp("", "wk")

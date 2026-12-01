@@ -43,9 +43,6 @@ type svcContainer struct {
 // platform database has a lock of its own, pdbMu, for its other callers.)
 var svcMu sync.Mutex
 
-// roundFunctionsHook is the runtimes' round (a seam for the tests).
-var roundFunctionsHook = (*Agent).roundFunctions
-
 // sharedSvc is one shared service: its container's name and role label, the
 // names without which it is never created and the names it must never be
 // given (svccfg's lists, whatever its description says), whether a
@@ -70,8 +67,10 @@ var sharedSvcs = []sharedSvc{
 // specifications of the live projects (placed and not deleting or later):
 // the platform database (EnsurePlatformDB) and each shared container while at least one of live
 // uses its service — made or kept by its service's description, or removed
-// with its env file when none does — then each used service's round, and the
-// runtimes' round while a project has functions. An error of live is
+// with its env file when none does — then each used service's round. The function runtimes are not
+// its: the daemon's round keeps them in a step of their own (and an enable
+// renders a runtime's files only after this step, so starting one here
+// would fail). An error of live is
 // returned before anything is changed; every other part is tried and the
 // errors are joined. It is also the daemon's round, which runs after the
 // proxy's ensure on the same list: that ensure writes each project's service
@@ -111,9 +110,6 @@ func (a *Agent) EnsureServices(ctx context.Context, live func(context.Context) (
 			err = v.round(a, ctx, specs)
 		}
 		errs = append(errs, err)
-	}
-	if slices.ContainsFunc(specs, func(s Spec) bool { return s.Functions != nil }) {
-		errs = append(errs, roundFunctionsHook(a, ctx, specs))
 	}
 	return errors.Join(errs...)
 }

@@ -51,9 +51,14 @@ type socketLimits struct {
 	sockets   int    // the project's socket cap
 	bytesPerS int    // bytes a second over the project's sockets together, each way
 	origin    string // "": any Origin; otherwise the only Origin accepted
-	// keep reports whether a newer route entry of the project still
-	// carries the service; false closes the socket.
+	// keep reports whether a newer route entry of the project (neither
+	// draining nor stopped) still serves the socket; false closes it.
 	keep func(p *project) bool
+	// header is sent upstream beside the gateway's own request headers (an
+	// allow-list its caller builds); transport dials the upstream (nil: the
+	// shared services' one).
+	header    http.Header
+	transport *http.Transport
 }
 
 // sockets counts the relayed sockets; under Gateway.mu.
@@ -177,7 +182,7 @@ func (g *Gateway) relay(w http.ResponseWriter, r *http.Request, upstream string,
 		fail(w, http.StatusBadGateway, "upstream_unavailable")
 		return
 	}
-	up, upR, err := g.dialSocket(r.Context(), u, lim.host, key)
+	up, upR, err := g.dialSocket(r.Context(), u, lim, key)
 	if err != nil {
 		var ne net.Error
 		switch {
@@ -264,17 +269,27 @@ func acceptKey(key string) string {
 // request carries only the target, the Host, the upgrade and the key, and
 // the answer must be a 101 that switches to a WebSocket with no extension
 // or subprotocol. It returns the connection and the reader of its frames.
-func (g *Gateway) dialSocket(ctx context.Context, u *url.URL, host, key string) (net.Conn, *bufio.Reader, error) {
+func (g *Gateway) dialSocket(ctx context.Context, u *url.URL, lim socketLimits, key string) (net.Conn, *bufio.Reader, error) {
 	ctx, cancel := context.WithTimeout(ctx, relayHandshake)
 	defer cancel()
-	c, err := g.svcTransport.DialContext(ctx, "tcp", u.Host)
+	tr := lim.transport
+	if tr == nil {
+		tr = g.svcTransport
+	}
+	c, err := tr.DialContext(ctx, "tcp", u.Host)
 	if err != nil {
 		return nil, nil, err
 	}
 	deadline, _ := ctx.Deadline()
 	c.SetDeadline(deadline)
-	_, err = io.WriteString(c, "GET "+u.RequestURI()+" HTTP/1.1\r\nHost: "+host+"\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"+
-		"Sec-WebSocket-Key: "+key+"\r\nSec-WebSocket-Version: 13\r\n\r\n")
+	var extra strings.Builder
+	for k, vs := range lim.header {
+		for _, v := range vs {
+			extra.WriteString(k + ": " + v + "\r\n")
+		}
+	}
+	_, err = io.WriteString(c, "GET "+u.RequestURI()+" HTTP/1.1\r\nHost: "+lim.host+"\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"+
+		"Sec-WebSocket-Key: "+key+"\r\nSec-WebSocket-Version: 13\r\n"+extra.String()+"\r\n")
 	lr := &io.LimitedReader{R: c, N: maxUpstreamHeader}
 	br := bufio.NewReaderSize(lr, 4<<10)
 	var resp *http.Response
@@ -319,7 +334,7 @@ func (s *socket) supervise(t *Table, lim socketLimits) {
 		changed := t.Changed()
 		if tb := t.cur.Load(); tb != nil {
 			p := tb.projects[lim.ref]
-			if p == nil || p.draining || p.stopped || p.asleep || !lim.keep(p) {
+			if p == nil || p.draining || p.stopped || !lim.keep(p) {
 				s.closeWith(closeRestart)
 				return
 			}

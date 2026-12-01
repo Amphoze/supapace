@@ -1716,12 +1716,13 @@ func TestEnsureGateway_Args(t *testing.T) {
 	for _, want := range []string{
 		"create --name sp-gateway ", "--user 65531:65531", "--cap-drop ALL", "--security-opt no-new-privileges",
 		"--security-opt seccomp=" + filepath.Join(a.p.PlatformDir(), "seccomp.json"), "--read-only",
-		"--memory 768m", "--memory-swap 768m", "--pids-limit 256", "--ulimit core=0", "--stop-timeout 15",
+		"--memory 1g", "--memory-swap 1g", "--pids-limit 256", "--ulimit core=0", "--stop-timeout 15",
+		"--sysctl net.ipv4.ip_unprivileged_port_start=443",
 		"--restart unless-stopped", "--label supapace.role=gateway", "--network ingress --ip 10.212.8.2",
 		"--sysctl net.ipv4.ip_forward=0", "--sysctl net.ipv4.conf.all.rp_filter=1", "--sysctl net.ipv4.conf.all.arp_ignore=1",
 		"--sysctl net.ipv4.conf.default.rp_filter=1", "--sysctl net.ipv4.conf.default.arp_ignore=1",
 		"--sysctl net.ipv6.conf.all.disable_ipv6=1",
-		"-p 0.0.0.0:443:8443", "-p 0.0.0.0:80:8080", "-v " + gw + ":/etc/supapace/gateway:ro", "-- supapace-gateway:local",
+		"-p 0.0.0.0:443:8443", "-p 0.0.0.0:80:8080", "-v " + gw + ":/etc/supapace/gateway:ro", "-- supapace-gateway:local -edge 10.212.16.2",
 	} {
 		if !strings.Contains(argv, want) {
 			t.Errorf("argv lacks %q:\n%s", want, argv)
@@ -1733,7 +1734,9 @@ func TestEnsureGateway_Args(t *testing.T) {
 		}
 	}
 	m := f.mutations()
-	want := []string{"docker " + strings.Join(creates[0], " "), "docker network connect --ip 10.212.0.2 -- platform sp-gateway", "docker start -- sp-gateway"}
+	want := []string{"docker network create --driver bridge --subnet 10.212.16.0/21 --ipv6=false -o com.docker.network.bridge.name=spx0 -- edge",
+		"docker " + strings.Join(creates[0], " "), "docker network connect --ip 10.212.0.2 -- platform sp-gateway",
+		"docker network connect --ip 10.212.16.2 --gw-priority -1 -- edge sp-gateway", "docker start -- sp-gateway"}
 	if !slices.Equal(m, want) {
 		t.Fatalf("calls:\n got %q\nwant %q", m, want)
 	}
@@ -1778,8 +1781,18 @@ func TestEnsureGateway_Args(t *testing.T) {
 	if err := a.EnsureGateway(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if m := f.mutations(); !slices.Equal(m, want[1:]) {
+	if m := f.mutations(); !slices.Equal(m, []string{want[2], want[4]}) {
 		t.Fatalf("resume: %q", m)
+	}
+	// Resumed before the functions network's connect: that connect, at its
+	// lower gateway priority.
+	delete(f.ctrs["sp-gateway"].Nets, "edge")
+	f.resetLog()
+	if err := a.EnsureGateway(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if m := f.mutations(); !slices.Equal(m, []string{want[3]}) {
+		t.Fatalf("resume before edge: %q", m)
 	}
 	// At a wrong address: removed and created again.
 	f.ctrs["sp-gateway"].Nets["platform"] = "10.212.0.3"
@@ -1787,20 +1800,21 @@ func TestEnsureGateway_Args(t *testing.T) {
 	if err := a.EnsureGateway(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if m := f.mutations(); len(m) != 4 || m[0] != "docker rm -f -- sp-gateway" {
+	if m := f.mutations(); len(m) != 5 || m[0] != "docker rm -f -- sp-gateway" {
 		t.Fatalf("wrong address: %q", m)
 	}
 	// At a wrong ingress address, or not on ingress at all: the same.
 	for name, nets := range map[string]map[string]string{
 		"ingress address": {"ingress": "10.212.8.3", "platform": a.cfg.GatewayIP},
 		"no ingress":      {"platform": a.cfg.GatewayIP},
+		"edge address":    {"ingress": a.cfg.GatewayIngressIP, "platform": a.cfg.GatewayIP, "edge": "10.212.16.3"},
 	} {
 		f.ctrs["sp-gateway"].Nets = nets
 		f.resetLog()
 		if err := a.EnsureGateway(context.Background()); err != nil {
 			t.Fatal(err)
 		}
-		if m := f.mutations(); len(m) != 4 || m[0] != "docker rm -f -- sp-gateway" {
+		if m := f.mutations(); len(m) != 5 || m[0] != "docker rm -f -- sp-gateway" {
 			t.Fatalf("%s: %q", name, m)
 		}
 	}

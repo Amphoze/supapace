@@ -46,6 +46,8 @@ type waker struct {
 	last      map[string]time.Time // ref → its last request
 	wasActive map[string]bool      // the refs active at the last idle report
 	holding   map[string]int       // requests in awake per ref, until they leave it
+	fnLast    map[string]time.Time // ref → the last request or socket end of its functions
+	fnActive  map[string]bool      // the refs whose runtime was active at the last idle report
 }
 
 type askKey struct {
@@ -94,16 +96,32 @@ func (g *Gateway) awake(w http.ResponseWriter, r *http.Request, ref string, p *p
 		k.mu.Unlock()
 		return p, true
 	}
+	np, ok := g.hold(w, r, ref, ref, func(ctx context.Context) error { return k.c.Wake(ctx, ref) },
+		func(np *project) bool { return !np.asleep && !np.draining && !np.stopped })
+	if !ok {
+		return nil, false
+	}
+	return g.awake(w, r, ref, np) // noted as busy
+}
+
+// hold asks for a wake under key (its flight, back-off and holds; the
+// project's ref for REST, "fn:" and the ref for its function runtime) or
+// joins the one in flight, waits at most the hold for it to succeed and for
+// the table to show ref's entry ready, and returns that entry; false once it
+// has answered.
+func (g *Gateway) hold(w http.ResponseWriter, r *http.Request, key, ref string, ask func(context.Context) error,
+	ready func(*project) bool) (*project, bool) {
+	k := &g.wake
 	ctx, cancel := context.WithTimeout(r.Context(), k.hold())
 	defer cancel()
-	f, ask := k.join(ref, r.RemoteAddr, g.projectCap)
+	f, asks := k.join(key, r.RemoteAddr, g.projectCap)
 	if f == nil {
 		fail(w, http.StatusServiceUnavailable, "project_restarting")
 		return nil, false
 	}
-	defer k.leave(ref)
-	if ask {
-		k.run(ref, f)
+	defer k.leave(key)
+	if asks {
+		k.run(key, f, ask)
 	}
 	select {
 	case <-f.done:
@@ -117,8 +135,8 @@ func (g *Gateway) awake(w http.ResponseWriter, r *http.Request, ref string, p *p
 	defer tick.Stop()
 	for {
 		if tb := g.table.cur.Load(); tb != nil {
-			if np := tb.projects[ref]; np != nil && !np.asleep && !np.draining && !np.stopped {
-				return g.awake(w, r, ref, np) // noted as busy
+			if np := tb.projects[ref]; np != nil && ready(np) {
+				return np, true
 			}
 		}
 		select {
@@ -185,16 +203,16 @@ func (k *waker) join(ref, remote string, held int) (*flight, bool) {
 	return f, true
 }
 
-// run asks for ref's wake, bounded by the hold whatever the asking request
-// does, and ends its flight.
-func (k *waker) run(ref string, f *flight) {
+// run asks for the wake of key, bounded by the hold whatever the asking
+// request does, and ends its flight.
+func (k *waker) run(key string, f *flight, ask func(context.Context) error) {
 	ctx, cancel := context.WithTimeout(context.Background(), k.hold())
-	err := k.c.Wake(ctx, ref)
+	err := ask(ctx)
 	cancel()
 	k.mu.Lock()
-	delete(k.flights, ref)
+	delete(k.flights, key)
 	if errors.Is(err, wakesock.ErrFailed) || errors.Is(err, context.DeadlineExceeded) {
-		k.backoff[ref] = k.clock().Add(wakesock.Backoff)
+		k.backoff[key] = k.clock().Add(wakesock.Backoff)
 	}
 	f.err = err
 	k.mu.Unlock()
@@ -256,11 +274,16 @@ func (g *Gateway) reportIdle(ctx context.Context) {
 		}
 	}
 	k.wasActive = active
+	idleFn := g.idleFunctions(tb, now)
 	k.mu.Unlock()
 	g.mu.Unlock()
 	slices.Sort(idle)
 	for c := range slices.Chunk(idle, wakesock.MaxIdleRefs) {
 		k.c.Idle(ctx, c) // a report that fails is sent again next round
+	}
+	slices.Sort(idleFn)
+	for c := range slices.Chunk(idleFn, wakesock.MaxIdleRefs) {
+		k.c.IdleFn(ctx, c)
 	}
 }
 

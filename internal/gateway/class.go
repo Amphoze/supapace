@@ -18,7 +18,11 @@ type class struct {
 	prefix  bool
 
 	// auth is the class's authenticator; nil is the key rule (authenticate).
-	auth func(h http.Header, queryKeys []string, p *project, now time.Time) (bearer, code, msg string)
+	auth func(r *http.Request, queryKeys []string, p *project, now time.Time) (bearer, code, msg string)
+	// preflight reports a request the gateway answers itself as a CORS
+	// preflight, before the authenticator: it spends no key, no token of the
+	// project's bucket and reaches nothing. nil: none.
+	preflight func(r *http.Request, p *project) bool
 	// member reports whether the project's entry carries the class's
 	// service; false answers 404, as for a path that does not exist.
 	member func(p *project) bool
@@ -106,11 +110,16 @@ func (g *Gateway) serveProject(w http.ResponseWriter, r *http.Request, name, ref
 		fail(w, http.StatusBadRequest, "bad_request")
 		return
 	}
-	auth := c.auth
-	if auth == nil {
-		auth = authenticate
+	if c.preflight != nil && c.preflight(r, p) {
+		answerPreflight(w)
+		return
 	}
-	bearer, code, msg := auth(r.Header, queryKeys, p, time.Now())
+	var bearer, code, msg string
+	if c.auth == nil {
+		bearer, code, msg = authenticate(r.Header, queryKeys, p, time.Now())
+	} else {
+		bearer, code, msg = c.auth(r, queryKeys, p, time.Now())
+	}
 	if code != "" {
 		refuse(w, http.StatusUnauthorized, code, msg)
 		return

@@ -101,6 +101,9 @@ func (a *Agent) EnableFunctions(ctx context.Context, s Spec) error {
 	if err := a.EnsureEdgeNetwork(ctx); err != nil {
 		return err
 	}
+	if err := a.writeGatewayFnKey(); err != nil {
+		return err
+	}
 	if err := a.renderFunctions(s); err != nil {
 		return err
 	}
@@ -235,11 +238,22 @@ func runtimeEnded(ctx context.Context, ref string) (ended, oom bool, err error) 
 // roundFunctions is the service round's part for the function runtimes:
 // every project of specs with functions that is neither stopped nor asleep
 // has its runtime running (one that ended out of memory is logged and
-// started again), and every other container of the role is removed.
+// started again), and every other container of the role is removed, except
+// the runtime of a project whose member is asleep. That one is the wake's and
+// the idle stop's, which hold the project's lock while the round holds none:
+// a wake has started its runtime before it records the member awake, and an
+// idle stop records it asleep before the gateway has stopped sending.
+// ponytail: a runtime left by an idle stop that failed stays until the
+// project's next request and idle period; remove it here under the
+// project's lock if that memory matters.
 func (a *Agent) roundFunctions(ctx context.Context, specs []Spec) error {
-	want := map[string]Spec{}
+	want, asleep := map[string]Spec{}, map[string]bool{}
 	for _, s := range specs {
-		if s.Functions != nil && !s.Stopped && !s.Functions.Asleep {
+		switch {
+		case s.Functions == nil || s.Stopped:
+		case s.Functions.Asleep:
+			asleep[s.Ref] = true
+		default:
 			want[s.Ref] = s
 		}
 	}
@@ -249,7 +263,9 @@ func (a *Agent) roundFunctions(ctx context.Context, specs []Spec) error {
 	}
 	var errs []error
 	for _, c := range cs {
-		if _, ok := want[c.Labels[labelRef]]; ok {
+		if ref := c.Labels[labelRef]; asleep[ref] {
+			continue // its wake's and its idle stop's
+		} else if _, ok := want[ref]; ok {
 			continue // StartRuntime judges it
 		}
 		if _, err := dockerRun(ctx, "rm", "-f", "--", c.Name); err != nil {
@@ -257,11 +273,22 @@ func (a *Agent) roundFunctions(ctx context.Context, specs []Spec) error {
 		}
 	}
 	for _, ref := range slices.Sorted(maps.Keys(want)) {
-		if _, oom, err := runtimeEnded(ctx, ref); err != nil {
+		ended, oom, err := runtimeEnded(ctx, ref)
+		switch {
+		case err != nil:
 			errs = append(errs, err)
 			continue
-		} else if oom {
-			slog.Warn("function runtime ended out of memory; starting it again", "ref", ref)
+		case !ended:
+			a.fnRestarts.running(ref)
+		case !a.fnRestarts.due(ref):
+			continue // ended again soon after its last restart: the back-off
+		default:
+			if oom {
+				slog.Warn("function runtime ended out of memory; starting it again", "ref", ref)
+			}
+			if a.fnRestarts.started(ref) {
+				errs = append(errs, &RuntimeFailing{Ref: ref})
+			}
 		}
 		if err := a.StartRuntime(ctx, want[ref]); err != nil {
 			errs = append(errs, fmt.Errorf("agent: runtime of %s: %w", ref, err))
@@ -271,7 +298,8 @@ func (a *Agent) roundFunctions(ctx context.Context, specs []Spec) error {
 }
 
 // checkFunctions is the row svc-functions of a project check: the runtime
-// runs while functions are enabled, and none exists otherwise.
+// runs while functions are enabled and the member is not asleep, and none
+// exists while they are off.
 func (a *Agent) checkFunctions(ctx context.Context, s Spec) []nodecfg.CheckResult {
 	row := func(ok bool, detail string) []nodecfg.CheckResult {
 		return []nodecfg.CheckResult{{Name: "svc-functions", OK: ok, Detail: detail}}
@@ -284,6 +312,10 @@ func (a *Agent) checkFunctions(ctx context.Context, s Spec) []nodecfg.CheckResul
 		return row(true, "off")
 	case s.Functions == nil:
 		return row(false, "a runtime exists and functions are off")
+	case s.Functions.Asleep:
+		// Stopped for idleness. A container still there is a wake's or a stop's
+		// under way, or one left stopped: the next wake replaces it.
+		return row(true, "asleep")
 	case len(cs) == 0:
 		return row(false, "the runtime is absent")
 	case len(cs) > 1:

@@ -26,6 +26,7 @@ type project struct {
 	aud       []string     // an issuer token must carry one of these
 	rate      *routes.Rate // nil: no bucket
 	realtime  *rtRoute     // nil: Realtime is off
+	functions *fnRoute     // nil: functions are off
 }
 
 // rtRoute is a project's Realtime member.
@@ -139,6 +140,9 @@ func build(f routes.File) (*table, error) {
 			stopped: p.State == "stopped", aud: p.Aud, rate: p.Rate}
 		if r := p.Realtime; r != nil { // Parse has checked the node's upstream is there
 			np.realtime = &rtRoute{up: strings.TrimPrefix(f.Realtime, "http://"), sockets: r.Sockets, bytesPerS: r.BytesPerS}
+		}
+		if fr := p.Functions; fr != nil {
+			np.functions = newFnRoute(fr)
 		}
 		for _, k := range p.Keys {
 			key, err := jwtx.KeyFromJWK(k.KID, jwtx.Class(k.Class), k.N, k.E)

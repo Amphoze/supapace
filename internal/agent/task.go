@@ -286,7 +286,7 @@ func (a *Agent) PurgeDir(ctx context.Context, s Spec) error {
 		return err
 	}
 	flags = append(flags, "-v", pd+":/p")
-	code, out, err := a.runTask(ctx, s, "purge", flags, "/supapaced", "rmtree", "/p/data", "/p/sock", "/p/spool", "/p/rspool")
+	code, out, err := a.runTask(ctx, s, "purge", flags, "/supapaced", "rmtree", "/p/data", "/p/sock", "/p/spool", "/p/rspool", "/p/functions")
 	if err != nil {
 		return err
 	}

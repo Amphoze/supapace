@@ -147,12 +147,13 @@ func opsWorld(t *testing.T, domain, label string) (*world, *opsAgent, *opsStore)
 func round(w *world, os_ *opsStore) {
 	w.d.st, w.d.rn = os_, w.rn
 	w.d.ensurePlatform(context.Background(), nil)
+	w.d.roundFunctions(context.Background()) // its own step, after the platform's
 }
 
 func TestEnsurePlatform_OrderOfTheNewEnsures(t *testing.T) {
 	w, _, os_ := opsWorld(t, "", "db")
 	round(w, os_)
-	want := []string{"EnsureControlPlaneDB", "EnsureDashboard", "EnsureGateway", "EnsureProxy", "EnsureEgressNetwork", "EnsurePlatformDB", "EnsurePooler", "EnsureServices"}
+	want := []string{"EnsureControlPlaneDB", "EnsureDashboard", "EnsureGateway", "EnsureProxy", "EnsureEgressNetwork", "EnsurePlatformDB", "EnsurePooler", "EnsureServices", "RoundFunctions"}
 	if got := w.c.all(); !slices.Equal(got, want) {
 		t.Errorf("the round's ensures %q, want %q", got, want)
 	}

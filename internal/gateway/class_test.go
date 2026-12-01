@@ -30,14 +30,12 @@ func TestServeProject_FileWithoutMembersAsBefore(t *testing.T) {
 // TestServeProject_UnservedMembersAsBefore: a file whose entries carry
 // service members loads, and a member no class serves yet changes no
 // answer: its paths are 404, as for a service that is off. (Realtime's is
-// served: relay_test.go.)
+// served: relay_test.go; the functions': fn_test.go.)
 func TestServeProject_UnservedMembersAsBefore(t *testing.T) {
 	wantGolden(t, restAnswers(t, func(f *routes.File) {
 		f.Storage = "http://10.212.0.10:5000"
 		for ref, p := range f.Projects {
 			p.Storage = &routes.StorageRoute{State: "active", SignKID: "k1", BodyMB: 50, Resumable: 4}
-			p.Functions = &routes.FunctionsRoute{State: "active", Addr: "http://10.212.16.16:9000", EnvGen: 1, InFlight: 64,
-				Fns: map[string]routes.Fn{"hello": {VerifyJWT: true}}}
 			f.Projects[ref] = p
 		}
 	}))
@@ -73,6 +71,14 @@ func restAnswers(t *testing.T, mod func(*routes.File)) string {
 		{"realtime broadcast", "active", "POST", hostA, "/realtime/v1/api/broadcast", `{"messages":[]}`, []string{"apikey", anon}},
 		{"functions", "active", "POST", hostA, "/functions/v1/hello", "{}", []string{"apikey", anon}},
 		{"rest upgrade", "active", "GET", hostA, "/rest/v1/", "", []string{"apikey", anon, "Upgrade", "h2c"}},
+		{"rest head", "active", "HEAD", hostA, "/rest/v1/todos", "", []string{"apikey", anon}},
+		{"rest options", "active", "OPTIONS", hostA, "/rest/v1/todos", "", []string{"apikey", anon}},
+		{"rest put", "active", "PUT", hostA, "/rest/v1/todos?id=eq.1", `{"id":1}`, []string{"apikey", anon}},
+		{"rest patch", "active", "PATCH", hostA, "/rest/v1/todos?id=eq.1", `{"x":1}`, []string{"apikey", anon}},
+		{"functions head", "active", "HEAD", hostA, "/functions/v1/hello", "", []string{"apikey", anon}},
+		{"functions options no key", "active", "OPTIONS", hostA, "/functions/v1/hello", "", nil},
+		{"functions put", "active", "PUT", hostA, "/functions/v1/hello/x", "{}", []string{"apikey", anon}},
+		{"functions patch", "active", "PATCH", hostA, "/functions/v1/hello", "{}", []string{"apikey", anon}},
 		{"other project's key", "active", "GET", hostA, "/rest/v1/todos", "", []string{"apikey", anonB}},
 		{"header and query differ", "active", "GET", hostA, "/rest/v1/todos?apikey=" + svc, "", []string{"apikey", anon}},
 		{"semicolon query", "active", "GET", hostA, "/rest/v1/todos?a=1;b=2", "", []string{"apikey", anon}},
@@ -209,7 +215,7 @@ func TestServeProject_ClassOrder(t *testing.T) {
 	run("body over the cap", big, 413, "body_too_large")
 
 	withClasses(t, class{name: "t", path: "/svc/v1/x", member: row.member, forward: row.forward,
-		auth: func(http.Header, []string, *project, time.Time) (string, string, string) {
+		auth: func(*http.Request, []string, *project, time.Time) (string, string, string) {
 			return "", "invalid_token", "x"
 		}})
 	run("class authenticator", k(req("GET", hostA, "/svc/v1/x", nil)), 401, "invalid_token")

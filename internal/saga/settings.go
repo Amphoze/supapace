@@ -239,7 +239,10 @@ func (x *job) settingsRoute(ctx context.Context) error {
 	}
 	switch {
 	case s.Stopped:
-		return x.setRoute(ctx, s, "stopped")
+		if err := x.setRoute(ctx, s, "stopped"); err != nil {
+			return err
+		}
+		return x.stopRuntime(ctx, s)
 	case x.asleep(): // G2 left it asleep
 		if !route {
 			return nil
@@ -250,6 +253,11 @@ func (x *job) settingsRoute(ctx context.Context) error {
 	// adoption of the running container.
 	if !rest {
 		if err := x.r.ag.EnsurePostgREST(ctx, s); err != nil {
+			return err
+		}
+	}
+	if p.Base.Stopped && !p.Target.Stopped {
+		if err := x.startRuntime(ctx, s); err != nil {
 			return err
 		}
 	}

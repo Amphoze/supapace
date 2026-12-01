@@ -83,19 +83,24 @@ func (d *daemon) serveWake(ctx context.Context) {
 		return
 	}
 	w := newWaker(d, ag)
+	fw := newFnWaker(w)
 	path := filepath.Join(dir, wakesock.SocketName)
 	done := make(chan struct{})
-	d.bg.Add(2)
+	d.bg.Add(3)
 	go func() {
 		defer d.bg.Done()
 		defer close(done)
-		if err := wakesock.Serve(ctx, path, agent.GatewayUID, w); err != nil {
+		if err := wakesock.Serve(ctx, path, agent.GatewayUID, fw); err != nil {
 			slog.Error("wake socket", "err", clean(err))
 		}
 	}()
 	go func() {
 		defer d.bg.Done()
 		w.sleeper(ctx)
+	}()
+	go func() {
+		defer d.bg.Done()
+		fw.fnSleeper(ctx)
 	}()
 	for end := time.Now().Add(5 * time.Second); time.Now().Before(end); {
 		if c, err := net.DialTimeout("unix", path, time.Second); err == nil {

@@ -27,8 +27,8 @@ func hasRealtime(p *project) bool { return p.realtime != nil }
 // authRealtime is the key rule, and then the credential that Realtime will
 // read must not carry a role Realtime reserves for itself (the platform's
 // own keys never do; an issuer token may name any role the project lists).
-func authRealtime(h http.Header, queryKeys []string, p *project, now time.Time) (bearer, code, msg string) {
-	bearer, code, msg = authenticate(h, queryKeys, p, now)
+func authRealtime(r *http.Request, queryKeys []string, p *project, now time.Time) (bearer, code, msg string) {
+	bearer, code, msg = authenticate(r.Header, queryKeys, p, now)
 	if code != "" {
 		return "", code, msg
 	}
@@ -55,7 +55,9 @@ func upgradeRealtime(g *Gateway, w http.ResponseWriter, r *http.Request, c *clas
 	}
 	rt := c.p.realtime
 	g.relay(w, r, "http://"+rt.up+"/socket/websocket?"+q, socketLimits{ref: c.ref, host: c.name,
-		sockets: rt.sockets, bytesPerS: rt.bytesPerS, keep: hasRealtime})
+		sockets: rt.sockets, bytesPerS: rt.bytesPerS,
+		// A sleeping project keeps no Realtime socket (an open one keeps it out of the idle report).
+		keep: func(p *project) bool { return hasRealtime(p) && !p.asleep }})
 }
 
 // forwardRealtime sends a broadcast to Realtime's /api/broadcast under the

@@ -5,7 +5,12 @@
 // in size and time and trusts nothing in it but a ref of the fixed form.
 //
 //	POST /v1/wake/<ref>   no body   204 woken | 409 busy | 504 failed or not in time
-//	POST /v1/idle         {"refs":[<ref>,…]}, at most 1,024 refs   204
+//	POST /v1/wake-fn/<ref> no body   as /v1/wake, for the project's function runtime
+//	POST /v1/idle         {"refs":[<ref>,…], "fn":[<ref>,…]}, at most 1,024 refs each   204
+//
+// "refs" are projects whose REST service is idle, "fn" projects whose function
+// runtime is. A handler without the functions' calls (FnHandler) answers
+// wake-fn 404 and is not told of "fn".
 //
 // Every other request, and any not of HTTP/1.1, is refused (400, 404, 405,
 // 505) without reaching the handler. Bodies are at most 64 KiB of strict JSON.
@@ -23,6 +28,7 @@ import (
 	"net/http"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -45,6 +51,7 @@ const (
 	maxConns   = 16       // open connections to the listener
 	peerWindow = 2 * time.Second
 	wakePath   = "/v1/wake/"
+	wakeFnPath = "/v1/wake-fn/"
 	idlePath   = "/v1/idle"
 )
 
@@ -60,6 +67,13 @@ var refRE = regexp.MustCompile(`^[a-z0-9]{20}$`)
 type Handler interface {
 	Wake(ctx context.Context, ref string) error // nil when the project's route is active again; it must return within WakeBound
 	Idle(ctx context.Context, refs []string)
+}
+
+// FnHandler is the daemon's half of the function runtimes' wake and idle
+// stop, with the same bounds as Handler's.
+type FnHandler interface {
+	WakeFn(ctx context.Context, ref string) error
+	IdleFn(ctx context.Context, refs []string)
 }
 
 // Client is the gateway's half.
@@ -87,11 +101,16 @@ func NewClient(path string) *Client {
 // an operation holds it, ErrFailed when the daemon gave up, ErrUnavailable
 // when there is no socket or no answer (joined with the context's error when
 // the call ran out of time). It returns within WakeBound whatever ctx allows.
-func (c *Client) Wake(ctx context.Context, ref string) error {
+func (c *Client) Wake(ctx context.Context, ref string) error { return c.wake(ctx, wakePath, ref) }
+
+// WakeFn is Wake for ref's function runtime.
+func (c *Client) WakeFn(ctx context.Context, ref string) error { return c.wake(ctx, wakeFnPath, ref) }
+
+func (c *Client) wake(ctx context.Context, path, ref string) error {
 	if !refRE.MatchString(ref) {
 		return ErrUnavailable
 	}
-	switch code, err := c.post(ctx, wakePath+ref, nil); {
+	switch code, err := c.post(ctx, path+ref, nil); {
 	case err != nil:
 		return err
 	case code == http.StatusNoContent:
@@ -107,12 +126,22 @@ func (c *Client) Wake(ctx context.Context, ref string) error {
 
 // Idle reports refs as idle; at most 1,024, each of the ref form.
 func (c *Client) Idle(ctx context.Context, refs []string) error {
-	if len(refs) > MaxIdleRefs {
-		return fmt.Errorf("wakesock: %d refs, at most %d", len(refs), MaxIdleRefs)
+	return c.idle(ctx, refs, nil)
+}
+
+// IdleFn reports refs whose function runtime is idle; at most 1,024.
+func (c *Client) IdleFn(ctx context.Context, refs []string) error {
+	return c.idle(ctx, []string{}, refs)
+}
+
+func (c *Client) idle(ctx context.Context, refs, fns []string) error {
+	if len(refs) > MaxIdleRefs || len(fns) > MaxIdleRefs {
+		return fmt.Errorf("wakesock: %d and %d refs, at most %d", len(refs), len(fns), MaxIdleRefs)
 	}
 	b, err := json.Marshal(struct {
 		Refs []string `json:"refs"`
-	}{refs})
+		Fn   []string `json:"fn,omitempty"`
+	}{refs, fns})
 	if err != nil {
 		return err
 	}
@@ -206,6 +235,11 @@ type server struct{ h Handler }
 
 func (s server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ref, isWake := strings.CutPrefix(r.RequestURI, wakePath)
+	fnRef, isWakeFn := strings.CutPrefix(r.RequestURI, wakeFnPath)
+	fh, hasFn := s.h.(FnHandler)
+	if isWakeFn && hasFn {
+		isWake, ref = true, fnRef
+	}
 	switch {
 	case r.ProtoMajor != 1 || r.ProtoMinor != 1:
 		answer(w, http.StatusHTTPVersionNotSupported, "http_version_not_supported")
@@ -222,7 +256,11 @@ func (s server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			answer(w, http.StatusBadRequest, "bad_request")
 			return
 		}
-		switch err := bounded(r.Context(), func(ctx context.Context) error { return s.h.Wake(ctx, ref) }); {
+		wake := s.h.Wake
+		if isWakeFn {
+			wake = fh.WakeFn
+		}
+		switch err := bounded(r.Context(), func(ctx context.Context) error { return wake(ctx, ref) }); {
 		case err == nil:
 			w.WriteHeader(http.StatusNoContent)
 		case errors.Is(err, ErrBusy):
@@ -234,10 +272,11 @@ func (s server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	var body struct {
 		Refs []string `json:"refs"`
+		Fn   []string `json:"fn"`
 	}
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBody))
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(&body); err != nil || len(body.Refs) > MaxIdleRefs {
+	if err := dec.Decode(&body); err != nil || len(body.Refs) > MaxIdleRefs || len(body.Fn) > MaxIdleRefs {
 		answer(w, http.StatusBadRequest, "bad_request")
 		return
 	}
@@ -245,13 +284,19 @@ func (s server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		answer(w, http.StatusBadRequest, "bad_request")
 		return
 	}
-	for _, ref := range body.Refs {
+	for _, ref := range slices.Concat(body.Refs, body.Fn) {
 		if !refRE.MatchString(ref) {
 			answer(w, http.StatusBadRequest, "bad_request")
 			return
 		}
 	}
-	if err := bounded(r.Context(), func(ctx context.Context) error { s.h.Idle(ctx, body.Refs); return nil }); err != nil {
+	if err := bounded(r.Context(), func(ctx context.Context) error {
+		s.h.Idle(ctx, body.Refs)
+		if hasFn && len(body.Fn) > 0 {
+			fh.IdleFn(ctx, body.Fn)
+		}
+		return nil
+	}); err != nil {
 		answer(w, http.StatusGatewayTimeout, "failed")
 		return
 	}

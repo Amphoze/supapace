@@ -63,34 +63,93 @@ func TestService_SleepingProjectStaysAsleep(t *testing.T) {
 	}
 }
 
-// Functions cannot be enabled until their node side is complete: an enable
-// is refused at once (not_built) and leaves nothing — no call to the agent,
-// no route member, no admission. The table is pinned; storage and realtime
-// are open (control: TestService_StepsInOrder… enables storage).
-func TestService_FunctionsEnableClosed(t *testing.T) {
-	if want := map[string]bool{"storage": true, "realtime": true, "functions": false}; !maps.Equal(svcOpen, want) {
+// Functions enable is open: admission holds the runtime's memory and
+// processes for the project, and an operation's spec carries what is
+// deployed — the functions, the environment at its generation and the two
+// tokens — so its Disable (and every operation's render) sees them. Control:
+// a node without room refuses the enable at admission (node_full), with no
+// agent call and nothing admitted.
+func TestService_FunctionsEnableAdmitsAndCarriesTheDeployment(t *testing.T) {
+	if want := map[string]bool{"storage": true, "realtime": true, "functions": true}; !maps.Equal(svcOpen, want) {
 		t.Fatalf("svcOpen %v, want %v", svcOpen, want)
 	}
 	e := newSvcEnv(t)
-	ref := e.active()
-	e.start(e.runner())
-	op := e.waitState(e.svcSubmit(ref, "functions", true), "failed")
-	if !strings.HasPrefix(op.LastError, "not_built: ") || op.Attempts != 1 || op.Step != "" {
-		t.Errorf("op %+v", op)
+	ctx := context.Background()
+	ref, other := e.active(), e.active()
+	r := e.runner()
+	// The shared services' node side is not built: functions do not wait for
+	// it; control: Storage, on the same path, fails not_built.
+	e.ag.setErr(func(c call) error {
+		if c.Method == "EnsureServices" {
+			return agent.ErrNotBuilt
+		}
+		return nil
+	})
+	stop := e.start(r)
+	e.waitState(e.svcSubmit(ref, "functions", true), "done")
+	if op := e.waitState(e.svcSubmit(other, "storage", true), "failed"); !strings.HasPrefix(op.LastError, "not_built: ") {
+		t.Errorf("control, storage: %+v", op)
 	}
-	for _, m := range e.ag.methods("") {
-		if slices.Contains([]string{"ServiceImage", "EnsureServices", "EnableFunctions", "SetRoute"}, m) {
+	stop()
+	e.ag.setErr(nil)
+	if mem := sqlInt(t, "select (svc_admit->'functions'->>'mem_mb')::int from project where ref = $1", ref); mem != 512 {
+		t.Errorf("admitted %d MiB, want 512", mem)
+	}
+	files := &fakeFiles{}
+	if _, err := r.DeployFunction(ctx, files, ref, "hello", true, testBundle("x")); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := r.SetFunctionEnv(ctx, files, ref, map[string]string{"MY_VAR": "v"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	e.ag.reset()
+	e.start(r)
+	op, err := e.st.SubmitService(ctx, ref, "functions", mustSettings(t, e, ref), withoutFunctions(mustSettings(t, e, ref)))
+	must(t, err)
+	e.waitState(op, "done")
+	var got *agent.FunctionsSpec
+	e.ag.locked(func() {
+		for _, s := range e.ag.specs {
+			if s.Functions != nil {
+				got = s.Functions
+			}
+		}
+	})
+	if got == nil {
+		t.Fatal("no functions spec reached the agent")
+	}
+	if len(got.Fns) != 1 || got.Fns[0].Slug != "hello" || got.EnvGen != 1 || got.Env["MY_VAR"] != "v" ||
+		got.Env["SUPABASE_ANON_KEY"] != e.secret(ref, "token.anon") {
+		t.Fatalf("the operation's functions spec: gen %d, fns %+v", got.EnvGen, got.Fns)
+	}
+
+	e2 := newSvcEnv(t)
+	ref2 := e2.active()
+	sql(t, "update node set mem_alloc_mb = (select sum(mem_mb) + 511 from project where uid is not null)") // one MiB short of a runtime
+	e2.start(e2.runner())
+	op2 := e2.waitState(e2.svcSubmit(ref2, "functions", true), "failed")
+	if !strings.HasPrefix(op2.LastError, "node_full: ") {
+		t.Errorf("no room: %+v", op2)
+	}
+	for _, m := range e2.ag.methods("") {
+		if slices.Contains([]string{"EnsureServices", "EnableFunctions"}, m) {
 			t.Errorf("the agent was called: %s", m)
 		}
 	}
-	e.ag.locked(func() {
-		if e.ag.route[ref].Functions != nil {
-			t.Error("a functions member")
-		}
-	})
 	if n := sqlInt(t, "select count(*) from project where svc_admit <> '{}'"); n != 0 {
-		t.Error("admitted")
+		t.Error("admitted without room")
 	}
+}
+
+func mustSettings(t *testing.T, e *env, ref string) store.ProjectSettings {
+	s, err := e.st.GetSettings(context.Background(), ref)
+	must(t, err)
+	return s
+}
+
+func withoutFunctions(s store.ProjectSettings) store.ProjectSettings {
+	s.Services.Functions = nil
+	return s
 }
 
 // A delete, and the purge after it, undo what a project's services left:

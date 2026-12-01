@@ -312,6 +312,7 @@ func (d *daemon) ensureActive(ctx context.Context) {
 		slog.Warn("repair: listing containers; only pending projects this round", "err", clean(lerr))
 	}
 	d.ensurePlatform(ctx, running)
+	d.roundFunctions(ctx) // after the gateway; the node is contained here
 	if d.noBackupNet.Load() {
 		d.ensureBackupNetwork(ctx)
 	}

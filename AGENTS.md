@@ -9248,3 +9248,172 @@ Known limits:
 - `--keep-service-key` leaves the removed owner's key valid; the answer says so (still_valid).
 - adminapi logs each member change once ("admin API: member changed": ref, issuer, subject,
   from, to, and whether the service key was rotated, kept or unchanged).
+
+### 2026-12-01 — Edge Functions: deploy, the gateway's class, environment, wake and idle stop
+
+A project with functions enabled (`supapace service enable REF functions`, the service
+switch) takes pre-built bundles, serves them at
+`https://<ref>.<domain>/functions/v1/<name>[/...]` through the gateway, and has its runtime
+stopped when idle and started again by the next request. Guide: docs/functions.md; operator's
+part: docs/operations.md "Edge Functions".
+
+Who starts and removes a runtime (keep this list whole when adding a path)
+- enable: `EnableFunctions` (files, then the runtime); disable, delete, purge:
+  `DisableFunctions`; a purge also removes `<project>/functions`;
+- a project's stop removes it after the route says stopped; its start starts it before the
+  route is active, unless the member is asleep;
+- the wake and the idle stop, under the project's lock;
+- the daemon's round (below) for everything else. The shared services' round
+  (`EnsureServices`) does not touch runtimes.
+
+Bundle (internal/svccfg/bundle.go)
+- `CheckBundle(b, cap)`: magic `ESZIP2.3`; options header of 2 to 64 bytes in pairs, each
+  option once, inside the file; option 0 must be 1 (SHA-256 module checksums), option 1, when
+  there, 32; the header's own SHA-256 must follow and match. Nothing after it is read: the
+  bundle is the tenant's code. `ErrBundle`.
+- `BundleCap(memMB) = min(20 MiB, memMB MiB / 64)`: the main reads a whole bundle per request,
+  32 at a time, so 32 take at most half the container. 8 MiB at 512 MiB.
+
+Store (internal/store/function.go; table `function`, key ref+slug+version)
+- `NextFunctionVersion`, `PutFunction` (the project's row locked; a version not above the
+  newest, or a new slug past `svccfg.FnMax`, is `ErrConflict`), `ListFunctions` (newest per
+  slug), `DeleteFunction` (`ErrNotFound`), `ReplaceSecret`.
+- `GetServiceState` / `SetFunctionsAsleep`: the fact "the runtime is stopped for idleness".
+
+Files (internal/agent/fndeploy.go)
+- `WriteBundle(spec, slug, version, b)`: checks b again, writes
+  `<project>/functions/<slug>/.<v>.tmp/bundle.eszip` (O_EXCL, no link followed, 0400 at the
+  project's uid, synced) and renames the directory to `<v>`. Directories 0700 at the uid; an
+  entry that is a link or another owner's is refused. A directory `<v>` already there is an
+  interrupted deploy's (no stored version names it) and is replaced. Versions below v-1 are
+  removed. `RemoveBundles(spec, slug)`, `RenderFunctionFiles(spec)`.
+- The daemon is the only writer below `<project>/functions`; the runtime mounts it read-only
+  and no other tenant container mounts it.
+
+Calls (internal/saga/functions.go; all under the project's lock, tried, never waited for)
+- `DeployFunction`, `DeleteFunction`, `SetFunctionEnv`, `FunctionEnvNames`,
+  `FunctionsSpecFor` (= `SpecFor`: the member carries the functions, the environment, its
+  generation, the two tokens and the asleep fact). Refusals: `ErrFnInput` (a name, a bundle,
+  an environment), `ErrFnBusy` (lock held or an operation open), `ErrFunctionsOff`,
+  `store.ErrConflict` (the project not active; its newest service operation failed; the
+  function cap).
+- A deploy: bundle checked at the cap of the project's runtime, next version, files, row,
+  manifest, route. Nothing restarts; the runtime reads manifest and environment per request.
+- Versions only go up while a function exists. A delete removes rows, manifest entry, route
+  entry and bundles, and raises the environment's generation twice: before (whatever follows,
+  a later deploy of the name is under another generation) and after the bundles are gone. The
+  runtime pools workers by slug, version and generation and reads manifest and environment
+  separately, so a request during the delete may pool the removed code under the first new
+  generation; none can under the second. Keep that order when changing the delete.
+- Environment: one sealed secret `fn.env` = `{gen, vars}`; every change is gen+1 and with it
+  a new header secret and new pool keys. Names `^[A-Za-z_][A-Za-z0-9_]{0,255}$`, none
+  beginning `SUPABASE_`, `SP_` or `SB_` in any case; no NUL in a value; names and values at
+  most `svccfg.EnvMaxBytes`. Values are write-only: no answer, error or log line carries one.
+  The CLI takes them on its command line.
+- env.json also holds the two tokens and the project's verification keys, and only enable,
+  deploy, delete, an environment change and the wake write it. Whatever changes a project's
+  keys or tokens later must render the function files and raise the generation. KNOWN GAP:
+  the service-key rotation does not do so yet, so after a rotation a running function keeps
+  the old service token (refused by the gateway) until its next deploy or environment change.
+
+Admin API and CLI (internal/adminapi/functions.go, cmd/supapace/functions.go)
+- `PUT /v1/projects/{ref}/functions/{slug}?verify_jwt=true|false` (raw body, at most 20 MiB,
+  413 `too_large`), `GET .../functions`, `GET|DELETE .../functions/{slug}`,
+  `GET|PUT .../functions-env` (`{"set":{},"unset":[]}`, 1 to 256 names). 200, no operation.
+  Writes are refused while containment is not verified.
+- `supapace functions deploy|list|delete`, `functions env set|unset|list`.
+
+Gateway (internal/gateway/fn.go)
+- Class `fn`: `/functions/v1/<slug>[/...]`, any method, to `/<slug>[/...]` of the runtime in
+  the project's entry. The slug is read once from the path as sent and must have the name
+  form unescaped; `%00` and `%25` below it are 404.
+- Order: a CORS preflight (OPTIONS with one Access-Control-Request-Method) of any well-formed
+  name that is not a listed verify_jwt-off function is answered by the gateway BEFORE the
+  authenticator (`class.preflight`): 204, any origin, no key, no token of the project's
+  bucket, nothing reached, the same answer for a name that does not exist. Then the
+  authenticator: no check for a listed verify_jwt-off function, the key rule for everything
+  else. Then bucket, member, `awakeFn` (404 for an unlisted name before anything starts; an
+  asleep member is woken), the caps, the forward. Nothing keyless may take a token of the
+  bucket except a request to a verify_jwt-off function.
+- Upstream: the client's `x-supapace-fn` is removed in every class and the gateway's set
+  (`svccfg.FnHeader(key, ref, route generation)`); verify_jwt on: `Authorization: Bearer
+  <accepted credential>`; off: the client's `Authorization` and `apikey` as sent;
+  X-Forwarded-For, -Host and -Proto are the gateway's. Without the key (`SetFunctionsKey`,
+  or the file of `SetFunctionsKeyFile`, read at a request while none is set) every function
+  request is 503.
+- Bounds on the runtime's answer: head 32 KiB and 30 s, body 64 MiB (the response ends
+  mid-way, never as complete), the sandbox headers whatever it sends. In flight per project:
+  the route's `in_flight` (429).
+- Sockets go through the relay with an allow-list of headers (credentials, the secret); cap =
+  `in_flight`, counted and paced together with the project's Realtime sockets. The relay asks
+  `keep` alone whether an entry still serves a socket: Realtime's says "has the member and
+  the project is not asleep", the functions' "the name is listed and the member not asleep".
+  A function request, plain or socket, never wakes or needs the project's REST service.
+- `ProjectAPI()`: the handler for the functions network's listener — the project API, no
+  studio host.
+- Idle: a member active, with no request in flight and no socket of the project, whose last
+  request or socket end is 400 s + 5 min back, is reported (`wakesock` `IdleFn`).
+
+Gateway container (cmd/gateway, internal/agent/platform.go)
+- `-edge ADDR`: a TLS listener on ADDR:443 serving `ProjectAPI()` under the projects'
+  certificate, behind the same connection limiter; connections made to ADDR on 8443 and 8080
+  are closed unanswered. A runtime is a public client there, with its own address as source.
+- The container is on the functions network at `GatewayEdge`, connected with
+  `--gw-priority -1`: without it Docker moves the default route to that bridge and replies to
+  public clients leave by it. 1 GiB; `net.ipv4.ip_unprivileged_port_start=443` in its own
+  namespace. `EnsureGateway` makes the functions network first: no network, no gateway.
+- `<platform>/gateway/fn/key`, 0400 at the gateway's uid, written by the first enable.
+
+Wake and idle stop (internal/wakesock, internal/saga/fnwake.go, cmd/supapaced/fnwake.go)
+- `POST /v1/wake-fn/<ref>`; the idle body gains `"fn"` (at most 1,024 refs). A handler
+  without `FnHandler` answers wake-fn 404.
+- Wake (`WakeFunctionsLocked`, under the REST wake's slots, lock and checks): render, start
+  behind the start gate, the main's health with the header secret, the fact awake, the route.
+  Any failure stops the runtime again and leaves the member asleep.
+- Idle stop (`SleepFunctionsLocked`, its own sleeper, same lock and checks): the fact asleep,
+  the route, the gateway's generation awaited, the runtime removed. A gateway that does not
+  follow leaves it running.
+
+The daemon's round (`daemon.roundFunctions` → `agent.RoundFunctions`; its own step after the
+platform's ensures, never while the node is not contained)
+- starts the runtime of every live project with functions that is neither stopped nor
+  asleep; an ended one after 10 s, doubling to 10 min; the third restart in a row is one
+  alert `fn-runtime-failing`;
+- removes every runtime of a project that is stopped, gone or has functions off: this is
+  also what removes a runtime nothing else owns;
+- NEVER touches the runtime of an asleep member: the round holds no project lock, a wake has
+  started its runtime before the fact says awake, and an idle stop says asleep before the
+  gateway has stopped sending;
+- holds (neither starts nor removes) the runtime of a project with an open operation — an
+  enable starts it before the settings say so, a disable or a stop removes it while they
+  still do — and of a project whose specification cannot be read. The operations are read
+  before the specification. Held projects are passed to the agent as asleep.
+- `svc-functions`: asleep is in order, with or without a container.
+
+Known limits
+- A request that arrives after the idle report and before the gateway reads the asleep route
+  is cut when the runtime is removed (502); one during the stop itself is 503.
+- A runtime left running by an idle stop that failed stays until the project's next request
+  and idle period.
+- An operation that opens between the round's read of the operations and its removal can
+  still lose its runtime to that round (milliseconds; the next round starts it again).
+- The restart record is dropped when a round finds the runtime running: one that ends less
+  often than the round runs is restarted every time, without back-off or alert.
+- An ended runtime answers 502 until the round starts it again (up to a minute, then the
+  back-off).
+- A project with 64 or more Realtime sockets open gets no function socket.
+- A verify_jwt-off function is public: anyone starts the runtime and spends the project's
+  request rate through it.
+- No runtime in `project logs`; `SUPABASE_DB_URL` is not set.
+- The idle stop after 700 s and the wake through the daemon are proven by unit tests and on
+  a bare node, not yet on a full node.
+
+Tests: `TestBundle_*`, `TestFunctions_VersionsCapListDelete`, `TestWriteBundle_*`,
+`TestDeploy_*`, `TestDeleteFunction_*`, `TestEnv_*`, `TestAPI_Functions`,
+`TestCLI_FunctionsRequests`, `TestFn_*` (gateway and saga), `TestProjectAPI_NoStudioHost`,
+`TestRun_EdgeListenerServesNoStudioHost`, `TestNotTo_*`, `TestServe_WakeFnAndIdleFn`,
+`TestIdleFn_Bounded`, `TestFnWake_SharesTheClaim`, `TestFnSleeper_*`, `TestFunctionsRound_*`,
+`TestEnsureActive_RoundsTheRuntimesOnlyWhileContained`, `TestRoundFunctions_*`,
+`TestFnRestarts_*`, `TestCheckFunctions_Rows`, `TestGatewayFnKeyFile_ForTheGatewayAlone`,
+`TestSettings_StopRemovesTheRuntime`. Node: `TestNode_FnInvoke` (bare node),
+`TestReach81_FunctionsOnDemand` (full node, through the gateway container).

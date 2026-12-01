@@ -71,7 +71,7 @@ func route(r *http.Request) (path string, graphql, ok bool) {
 func stripped(name string) bool {
 	switch n := strings.ToLower(name); {
 	case n == "authorization", n == "apikey", n == "x-connection-encrypted", n == "forwarded",
-		n == "x-pg-application-name", n == "x-real-ip", n == "true-client-ip", strings.HasPrefix(n, "x-forwarded-"):
+		n == "x-pg-application-name", n == "x-real-ip", n == "true-client-ip", n == "x-supapace-fn", strings.HasPrefix(n, "x-forwarded-"):
 		return true
 	}
 	return false
@@ -84,6 +84,7 @@ type upstream struct {
 	transport  *http.Transport
 	addr, host string
 	set        func(h http.Header, peer string)
+	maxResp    int64 // bytes of the response body; 0: no bound of its own
 }
 
 // forward proxies r to up. It uses Rewrite, not Director: the hop-by-hop
@@ -126,6 +127,9 @@ func (g *Gateway) forward(w http.ResponseWriter, r *http.Request, ref string, up
 			filterResponse(resp.Header)
 			sandbox(resp.Header)
 			resp.Body = &trailerFilter{resp.Body, resp}
+			if up.maxResp > 0 {
+				resp.Body = &capped{ReadCloser: resp.Body, left: up.maxResp}
+			}
 			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
@@ -275,4 +279,22 @@ func (b *body) Close() error { return nil }
 func sandbox(h http.Header) {
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("Content-Security-Policy", "sandbox")
+}
+
+// errResponseTooLarge ends a response whose body passed its upstream's bound.
+var errResponseTooLarge = errors.New("upstream response body over its bound")
+
+// capped fails a body once more than left bytes have been read: the proxy
+// then ends the response mid-way, never passing it off as complete.
+type capped struct {
+	io.ReadCloser
+	left int64
+}
+
+func (c *capped) Read(p []byte) (int, error) {
+	n, err := c.ReadCloser.Read(p)
+	if c.left -= int64(n); c.left < 0 {
+		return n + int(c.left), errResponseTooLarge
+	}
+	return n, err
 }

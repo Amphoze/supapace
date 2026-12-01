@@ -2,7 +2,7 @@
 # nothing else. Build from the repository root after `make build`.
 FROM scratch
 COPY bin/gateway /gateway
-# A soft heap limit under the container memory limit (768 MiB), so the GC
+# A soft heap limit under the container memory limit (1 GiB), so the GC
 # works harder before the kernel kills the process. The rest of the limit is
 # for socket buffers, kernel memory and the runtime's own overshoot. Socket
 # buffers are fixed per socket in the code: about 128 MiB when every client

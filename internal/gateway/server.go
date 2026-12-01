@@ -54,6 +54,7 @@ type Gateway struct {
 	rates      rates          // request buckets per ref
 	wake       waker          // wakes of asleep projects, idle reports
 	socks      sockets        // relayed sockets
+	fn         fnState        // the functions class
 
 	dash *Dashboard // nil without a studio domain
 }
