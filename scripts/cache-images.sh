@@ -75,8 +75,10 @@ name_archive() {
 		echo "cache-images: cannot name the image in $tar" >&2
 		exit 1
 	fi
+	# Owner 0/0, the time docker save gives (0) and name order: the archive holds
+	# nothing of this machine and the same image packs to the same bytes.
 	# shellcheck disable=SC2046 # docker save writes a few fixed top-level names
-	tar -cf "$tar.tmp" -C "$tmp" $(ls -A "$tmp")
+	tar --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0 -cf "$tar.tmp" -C "$tmp" $(ls -A "$tmp")
 	rm -r "$tmp"
 	tmp=''
 	mv "$tar.tmp" "$tar"

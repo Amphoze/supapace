@@ -15,7 +15,9 @@
 #
 # The arguments are passed to `supapaced init` (--no-systemd is refused: this
 # script exists to wire systemd). Binaries come from BIN_DIR (default bin/, as
-# built by `make build`). Before running it, mount the projects filesystem:
+# built by `make build`); run from an unpacked release (make dist), it takes
+# the release's binaries and images instead (docs/node-install.md). Before
+# running it, mount the projects filesystem:
 # XFS at /var/lib/supapace/projects with usrquota,prjquota; and the repository
 # filesystem: XFS at /var/lib/supapace/repo with usrquota,nosuid,nodev,noexec
 # (a file system of its own, so a full repository never fills the projects').
@@ -41,6 +43,20 @@ umask 022
 
 ROOT=${ROOT:-}
 BIN_DIR=${BIN_DIR:-bin}
+# Run from an unpacked release (make dist: SHA256SUMS at the top of the tree
+# that holds this script), the binaries are the release's own, the tree is
+# checked against SHA256SUMS before anything is changed, and after the host's
+# checks the release's image archives are loaded and the pinned images pulled.
+case $0 in
+*/*) here=${0%/*} ;;
+*) here=. ;;
+esac
+REL=$(cd "$here/.." && pwd)
+release=''
+if [ -f "$REL/SHA256SUMS" ]; then
+	release=1
+	BIN_DIR=$REL/bin
+fi
 PROJECTS=/var/lib/supapace/projects
 REPO=/var/lib/supapace/repo
 
@@ -106,6 +122,13 @@ modules='nf_conntrack_bridge nft_connlimit nft_reject_inet'
 [ -n "$ROOT" ] || [ "$(id -u)" = 0 ] || die "must run as root"
 [ -x "$BIN_DIR/supapaced" ] || die "$BIN_DIR/supapaced not found; run make build"
 [ -x "$BIN_DIR/supapace-arch" ] || die "$BIN_DIR/supapace-arch not found; run make build"
+if [ -n "$release" ]; then
+	# The release's own daemon checks the tree, once its own line matched.
+	(cd "$REL" && grep -E '^[0-9a-f]{64}  bin/supapaced$' SHA256SUMS | sha256sum -c >/dev/null 2>&1) ||
+		die "$REL/bin/supapaced does not match $REL/SHA256SUMS; unpack the release again into an empty directory"
+	"$BIN_DIR/supapaced" images verify "$REL" >&2 ||
+		die "the release at $REL is refused; unpack it again into an empty directory"
+fi
 command -v systemctl >/dev/null || die "systemd is required"
 command -v dockerd >/dev/null || die "Docker is not installed"
 # Docker's drop-in requires the tables unit, which runs nft: without it Docker
@@ -149,6 +172,25 @@ done
 mount_src() { awk -v m="$1" '$2 == m { s = $1 } END { print s }' "$ROOT/proc/mounts"; }
 [ "$(mount_src "$REPO")" != "$(mount_src "$PROJECTS")" ] ||
 	die "$REPO is on the projects filesystem; give the repositories a file system of their own"
+# A release's images: its archives loaded and named as the daemon runs them;
+# the pinned images of images.lock pulled by digest, the dashboard's and the
+# pooler's only for a node that has them (by the arguments or the node file).
+if [ -n "$release" ]; then
+	dash='' pool=''
+	for a in "$@"; do
+		case $a in
+		-studio-domain | --studio-domain | -studio-domain=* | --studio-domain=*) dash=1 ;;
+		-pooler-label | --pooler-label | -pooler-label=* | --pooler-label=*) pool=1 ;;
+		esac
+	done
+	if [ -f "$ROOT/etc/supapace/node.json" ]; then
+		if awk '/"studio_domain":/ { f = 1 } END { exit !f }' "$ROOT/etc/supapace/node.json"; then dash=1; fi
+		if awk '/"pooler_label":/ { f = 1 } END { exit !f }' "$ROOT/etc/supapace/node.json"; then pool=1; fi
+	fi
+	"$BIN_DIR/supapaced" images load "$REL" >&2
+	SP_DASH=$dash SP_POOLER=$pool bash "$REL/scripts/cache-images.sh" --pull-only >&2
+fi
+
 # root:root 0700: the script runs as root (only the tests' ROOT runs it as
 # another user, which then owns the scratch tree).
 chown "$(id -u):$(id -g)" "$ROOT/var/lib/supapace"

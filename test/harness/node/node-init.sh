@@ -10,6 +10,12 @@
 #   5  supervisor loop: supapaced serve, again after 1 s, never while
 #      /run/sp-hold exists (full)
 # SP_NODE_MODE=bare, or full without bin/supapaced, runs steps 0, 1 and 4 only.
+# SP_RELEASE=1 (make node-up RELEASE=DIR): the node is given an unpacked release at
+# /release and nothing else (no build directory, no image cache). Before any step
+# the release is checked as scripts/install-node.sh checks it (its daemon's own
+# line, then `supapaced images verify`); its binaries are installed; in step 4
+# its images are loaded (`supapaced images load`) and the pinned ones pulled
+# (its scripts/cache-images.sh --pull-only) instead of loading the cache's.
 #
 # node-init.sh declare-offsite (docker exec, after the harness has copied the
 # stand-in's files in) runs only the declaration of step 2.
@@ -20,6 +26,11 @@ BIN=/opt/supapace/bin
 # binaries are installed into $BIN, root-owned (the daemon's job launcher
 # mounts its own executable into job containers only when it is root's).
 BUILD=/opt/supapace/build
+# A release (SP_RELEASE=1): its bin/ is the build directory.
+REL=/release
+if [ "${SP_RELEASE:-}" = 1 ]; then
+	BUILD=$REL/bin
+fi
 STATE=/var/lib/sp
 PROJECTS=/var/lib/supapace/projects
 REPO=/var/lib/supapace/repo
@@ -91,6 +102,11 @@ install_bins() {
 if [ "${1:-}" = install-bins ]; then
 	install_bins
 	exit
+fi
+if [ "${SP_RELEASE:-}" = 1 ] && [ $# -eq 0 ]; then
+	(cd "$REL" && grep -E '^[0-9a-f]{64}  bin/supapaced$' SHA256SUMS | sha256sum -c >/dev/null 2>&1) ||
+		{ log "$REL/bin/supapaced does not match $REL/SHA256SUMS"; exit 1; }
+	"$REL/bin/supapaced" images verify "$REL" || { log "the release at $REL is refused"; exit 1; }
 fi
 install_bins || { log "installing the binaries from $BUILD failed"; exit 1; }
 
@@ -236,7 +252,13 @@ fi
 # after an unpack error, leaving a name that inspects but cannot run and that
 # every later boot would skip: an error in its output fails the boot too, after
 # removing that name.
+if [ "${SP_RELEASE:-}" = 1 ]; then
+	"$BIN/supapaced" images load "$REL" || { log "loading the release's images failed"; exit 1; }
+	SP_DASH=${studio:+1} SP_POOLER=$pooler bash "$REL/scripts/cache-images.sh" --pull-only ||
+		{ log "pulling the pinned images failed"; exit 1; }
+fi
 loaded=0 refs=
+# A release node has no image cache: the loop finds nothing there.
 for tar in /images/*.tar ${studio:+/images/dash/*.tar} ${pooler:+/images/pool/*.tar /images/dash/supapace-pgcap.tar} ${svc:+/images/svc/*.tar}; do
 	[ -e "$tar" ] || continue
 	# A Studio variant (supapace-studio-NAME.tar) is loaded only by the test that wants it.
@@ -261,7 +283,7 @@ for tar in /images/*.tar ${studio:+/images/dash/*.tar} ${pooler:+/images/pool/*.
 	fi
 	loaded=1
 done
-[ -n "$refs" ] || log "warning: /images holds no image archive; run make images"
+[ -n "$refs" ] || [ "${SP_RELEASE:-}" = 1 ] || log "warning: /images holds no image archive; run make images"
 for ref in $refs; do
 	docker image inspect "$ref" >/dev/null 2>&1 || {
 		log "$ref is not addressable after docker load; image store: $(docker info -f '{{.Driver}} {{.DriverStatus}}')"

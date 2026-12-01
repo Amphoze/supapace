@@ -4,7 +4,7 @@
 #   unit        gofmt, go vet (also with the reach tag), go test -race
 #   reach       the end-to-end suite in the test node container, as `make reach` locally,
 #               with the object-store stand-in beside the node; the object-store
-#               client's tests against the stand-in image
+#               client's tests against the stand-in image; the release (make dist) as an artefact
 #   reach-host  the suite on the runner VM itself, installed by scripts/install-node.sh
 #               (no stand-in)
 #   dash        the dashboard: the Studio image (cached), the browser harness's own
@@ -212,6 +212,14 @@ jobs:
           path: ~/.cache/supapace/images
           key: images-${{ runner.arch }}-${{ hashFiles('internal/nodecfg/images.lock') }}
       - run: make images
+      # A release of this commit (make dist), kept as the run's artefact; nothing is published.
+      - run: make dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ runner.arch }}
+          path: dist/*.tar
+          if-no-files-found: error
+          retention-days: 7
       # The stand-in image is pulled by make images; these tests start their own container.
       - run: make standin-test
       - run: make node-up

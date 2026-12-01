@@ -130,7 +130,14 @@ The node's firewall tables and checks assume nothing else runs on the host:
 
 ## Install
 
-As root, from a checkout with `bin/` built (`make build`):
+A node is installed from source (a checkout, built on the host) or from a release (built once
+on a build machine; the host builds nothing). The install script is the same.
+
+### From source
+
+As root, from a checkout with `bin/` built (`make build`) and the images in the host's Docker
+(`make images PULL_ONLY=1`: the pinned images pulled by digest, the gateway and worker images
+built):
 
 ```sh
 scripts/install-node.sh --domain example.test --tls-cert /path/cert.pem --tls-key /path/key.pem
@@ -165,6 +172,83 @@ The script, which is safe to rerun:
 until test -S /run/supapace/admin.sock; do sleep 1; done
 supapace node check          # exit 0, every row "ok": true
 ```
+
+### From a release
+
+A release is one tar file, `supapace-<version>-linux-<arch>.tar` (`-dash.tar` with the
+dashboard, `-pooler.tar` with the pooler alone), for the build machine's
+architecture. It holds the node's binaries (`bin/supapaced`, `bin/supapace`,
+`bin/supapace-arch`), the install script and the image-cache script it calls, `images.lock`,
+the archives of the images built from this repository (`images/`: the gateway, the backup
+worker, and for a dashboard the wire proxy and Studio), this page, the operations page, the
+licence, and `SHA256SUMS`, sha256sum's list of every other file. The upstream images are not in
+it: the host pulls them by the digests of `images.lock`, as a source install does.
+
+**On the build machine** (Linux, the architecture of the hosts, Docker with the containerd image
+store as `make images` requires; Go and make), from a clean checkout of the version to release:
+
+```sh
+make build images                  # a release without the dashboard
+make studio && make build images DASH=1   # or: with the dashboard (Studio: many minutes, 10 GiB)
+make dist                          # or: make dist DASH=1 (POOLER=1 for a pooler without it)
+```
+
+`make dist` builds nothing: it packs what those targets left and refuses, in one line naming
+each missing file, when one is not there, and refuses image archives that `make images` did
+not build from this version (it stamps the image cache with the version). The version is
+`git describe --tags --always --dirty`; a tree with uncommitted changes is refused unless
+`ALLOW_DIRTY=1`. The file is written to `dist/`; two runs over the same inputs give the same
+bytes (members in name order, owner 0/0, the last commit's time). Sizes, roughly: 50 MB
+without the dashboard (the binaries and the gateway and worker archives), 200 MB with it (the
+Studio archive alone is about 160 MB); on the host, add the pulled images (about 500 MB, more
+with a dashboard or a pooler).
+
+A release without the dashboard has no Studio and no wire-proxy archive: do not give a node
+installed from it `--studio-domain` (it has no `supapace-studio:local` to run), and give it
+`--pooler-label` only from a release made with `DASH=1` or `POOLER=1` (the wire proxy).
+
+**Copy** the file to the host by any means. `SHA256SUMS` is inside the file, so it detects
+damage, not substitution: get the release from a build machine you trust, over a channel you
+trust (compare the tar file's own `sha256sum` on both machines).
+
+**Unpack** it as root with plain `tar -xf` into a new, empty directory that only root can
+write, under a path that only root can write (such as `/root`): the check reads each file by
+its name, and the install then runs and copies the files by name, so anyone who could write in
+the tree could swap a file after it was checked:
+
+```sh
+mkdir -m 0700 /root/supapace-rel
+tar -xf supapace-<version>-linux-<arch>.tar -C /root/supapace-rel
+```
+
+GNU tar refuses members whose names hold `..` and strips a leading `/`; everything else is
+checked by the install. Until its checksum has matched, nothing in the tree is trusted.
+
+**Install**, as root, with the same arguments as from source:
+
+```sh
+/root/supapace-rel/scripts/install-node.sh --domain example.test --tls-cert /path/cert.pem \
+    --tls-key /path/key.pem
+```
+
+Run from a release (`SHA256SUMS` at the top of the tree that holds the script), the script:
+
+1. checks the release before it changes anything: the daemon binary against its own line of
+   `SHA256SUMS`, then the whole tree with that daemon (`supapaced images verify DIR`).
+   `SHA256SUMS` may name only plain relative paths (no `/` at the start, no `.` or `..`
+   segment, at most 128 bytes, at most 256 entries); the tree must hold exactly the files it
+   lists, each with its digest, as regular files: a missing, extra or altered file, a link, a
+   device or any other special file, or an empty directory is refused, by one line naming it;
+2. takes the binaries from the release's `bin/` (`BIN_DIR` is ignored);
+3. after the host checks of the source install, loads the release's image archives and gives
+   each image the name the daemon runs it by (`supapaced images load DIR`: the same check
+   again, then `docker load` and `docker tag`), and pulls the pinned images by digest
+   (`scripts/cache-images.sh --pull-only`; postgres-meta only with `--studio-domain`, the
+   pooler only with `--pooler-label`, or when the node file already names them);
+4. goes on as from source (step 3 of the list above onward).
+
+Docker must be running when the script starts on a release. Each `docker load` has 60 s; one
+that runs out (a slow disk) fails the install before it writes any file of the host: run it again.
 
 ### The units
 
@@ -316,3 +400,42 @@ container on the node (the daemon then starts the projects again). A daemon rest
 projects: running tenant containers are adopted. The daemon re-renders the ruleset at start
 and loads it when the installed file differs. An upgrade that changes a container's
 arguments, rendered files or seccomp profile restarts that container once, cleanly.
+
+### Upgrading from a release
+
+Unpack the new release into a new, empty directory as for an install (`/root/supapace-new`
+below), then, as root, stop the daemon, load the images, put the binaries in place and start it:
+
+```sh
+R=/root/supapace-new
+(cd $R && grep '  bin/supapaced$' SHA256SUMS | sha256sum -c)   # the new daemon, before it runs
+systemctl stop supapaced           # the containers keep running
+$R/bin/supapaced images load $R    # checks the whole tree, then loads and names the images
+SP_DASH=1 SP_POOLER=1 $R/scripts/cache-images.sh --pull-only   # see below
+install -m 0755 $R/bin/supapaced $R/bin/supapace $R/bin/supapace-arch /usr/local/bin/
+systemctl start supapaced
+```
+
+- `images load` refuses the release, and changes nothing, on any fault `SHA256SUMS` reveals
+  (the list of the install above); it loads the archives only once the whole tree has matched.
+  The images keep their names (`supapace-gateway:local` and the others): the name moves to the
+  new image, and the old one stays in Docker's store, unnamed, until it is removed.
+- The pinned images: run the image-cache script of the new release with `SP_DASH=1` on a
+  node with a studio domain and `SP_POOLER=1` on a node with a pooler label (leave out what
+  the node has not). It pulls by the digests of the new `images.lock`; layers already present
+  are not downloaded again.
+- Stop the daemon first: a running daemon checks its platform containers every 60 s and would
+  re-create them on the new images before its own binary is replaced. While it is stopped
+  the projects keep serving through the running gateway, but no `supapace` command answers
+  and nothing the daemon does on its rounds happens until it starts again.
+- At its start the daemon compares each platform container (the gateway, the control-plane
+  database, and on a node that has them Studio, postgres-meta, the wire proxy and the pooler)
+  with what it would create: the image's id (or, for a pinned image, its digest) is part of
+  that comparison, so a container whose image changed is re-created once (the daemon logs
+  that its configuration changed; in-flight requests through the gateway are cut). A backup
+  or replication job started after the upgrade runs the new worker image. Project containers
+  are treated as above.
+- Keep the release a node runs: its `images/supapace-worker.tar` is the archive that
+  `supapaced recover --worker-image-archive` needs when the escrow document records that
+  worker image.
+- `supapace-arch` is installed with the daemon: projects take it from beside the daemon.

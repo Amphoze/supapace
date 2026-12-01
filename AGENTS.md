@@ -9049,3 +9049,43 @@ Known limits
 - The admission figures come from dashcfg.Limits (ProxyProjects and each class's cancels).
 - No CPU bound on a shared container. The proxy's table is ensured once a round, by the
   platform ensures, on the same list the service round reads.
+
+### 2026-12-01 — Releases: make dist, supapaced images verify|load, install from a release
+- `make dist [DASH=1|POOLER=1]` (scripts/dist.sh) packs what `make build images` (and
+  `make studio`) left into dist/supapace-<git describe>-linux-<arch>[-dash|-pooler].tar: bin/
+  (supapaced, supapace, supapace-arch), images/ (gateway, worker; pgcap with DASH or POOLER;
+  studio with DASH), internal/nodecfg/images.lock, scripts/{cache-images,install-node}.sh,
+  docs/{node-install,operations}.md, LICENSE, SHA256SUMS (sha256sum lines over every other
+  file). GNU tar, name order, 0/0 with no names, the last commit's mtime, modes 0755/0644:
+  two runs give the same bytes. It builds nothing. Refusals, one line each: missing inputs
+  (named, with the make targets); a dirty tree unless ALLOW_DIRTY=1; image archives not of
+  this version. `make images` writes IMAGE_CACHE/supapace-images.version last ("<version>",
+  "<version> pgcap" when it built the wire proxy; not under PULL_ONLY); the Studio archive is
+  not stamped. The image cache is shared by all checkouts: never pack without make images.
+- cache-images.sh --save now packs archives 0/0, --sort=name, --mtime=@0.
+- internal/release: `Check(dir) ([]string, error)` verifies an unpacked release: SHA256SUMS
+  regular, <=64 KiB, <=256 lines "<64 lower hex>  <name>", names <=128 bytes of segments
+  [A-Za-z0-9][A-Za-z0-9._+-]*, no duplicates, not itself; the tree holds exactly the listed
+  regular files (links, devices, FIFOs, sockets, extra files or directories, missing files
+  refused, one error naming the file); structure before any digest; files opened
+  O_NOFOLLOW|O_NONBLOCK and re-checked regular once open. Errors are plain text ("release:
+  ..."), not matched by value. It reads by path: the tree must be writable by root only.
+- `supapaced images verify DIR` runs Check; `supapaced images load DIR` runs Check, then loads
+  images/supapace-{gateway,worker,pgcap,studio}.tar (gateway and worker required; any other
+  images/ file refused) and names each as nodecfg.GatewayImage, WorkerImage,
+  dashcfg.PgcapImage, StudioImage. The names come from code, never from the archive. A load
+  must report one image, either under that name or by ID (then tagged); any other name is
+  refused, after Docker has already applied it. Each docker call has dockerx's 60 s.
+- scripts/install-node.sh run from a release (SHA256SUMS in the parent of its directory):
+  checks bin/supapaced against its own line with sha256sum, then `images verify`, before any
+  change; BIN_DIR is the release's bin/; after the host checks, `images load` and
+  `cache-images.sh --pull-only` (SP_DASH/SP_POOLER from --studio-domain/--pooler-label or the
+  node file). Source mode is unchanged. Unpack as root into a root-only directory.
+- Upgrade from a release (docs/node-install.md): check the new daemon's line, stop supapaced
+  (containers keep serving), images load, pull, install the three binaries, start; the daemon
+  re-creates each platform container whose image changed.
+- Harness: `make node-up RELEASE=DIR` mounts only the release at /release (SP_RELEASE=1); the
+  node image now has bash (cache-images.sh needs it).
+- CI: the reach job runs make dist and uploads dist/*.tar as artefact release-<arch> (7 days).
+- Known limits: no signing (SHA256SUMS detects damage, not substitution); services' images
+  not pulled by a release install; no systemd install from a release is exercised in CI.

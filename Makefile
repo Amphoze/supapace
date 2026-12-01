@@ -165,7 +165,7 @@ load_browsers = { test -f "$(BROWSERS_TAR)" || { echo "$(BROWSERS_TAR) is missin
 	$(call load_tar,$(BROWSERS_TAR))
 
 .PHONY: setup build images unit gate-test node-up node-bare node-down reach reach-reboot reach-host measure public-check \
-	standin-test harness-test lab studio browsers reach-dash node-proof browser-test check-exp
+	standin-test harness-test lab studio browsers reach-dash node-proof browser-test check-exp dist
 
 setup:
 	git config core.hooksPath .githooks
@@ -203,6 +203,8 @@ images: build
 		{ echo "images: $(IMAGE_CACHE)/dash/supapace-studio.tar is missing: run make studio first" >&2; exit 1; })
 	$(if $(DASH)$(POOLER),docker build -t $(PGCAP_IMAGE) -f deploy/pgcap/Dockerfile .)
 	$(if $(DASH)$(POOLER),$(if $(PULL_ONLY),,mkdir -p "$(IMAGE_CACHE)/dash" && scripts/cache-images.sh --save $(PGCAP_IMAGE) supapace-pgcap:local "$(IMAGE_CACHE)/dash/supapace-pgcap.tar"))
+	@# The version these archives were built from, last: make dist packs only archives of its own.
+	$(if $(PULL_ONLY),,@echo "$$(git describe --tags --always --dirty)$(if $(DASH)$(POOLER), pgcap)" >"$(IMAGE_CACHE)/supapace-images.version")
 
 # The Studio image, its archive and its build record, into $(IMAGE_CACHE)/dash
 # (studio/build.sh image: many minutes, and 10 GiB available). Never part of
@@ -210,6 +212,13 @@ images: build
 studio:
 	@mkdir -p "$(IMAGE_CACHE)/dash"
 	IMAGE_CACHE="$(IMAGE_CACHE)/dash" studio/build.sh image
+
+# A release for a host that builds nothing (docs/node-install.md, "From a release"):
+# dist/supapace-<version>-linux-<arch>.tar from what make build and make images left (DASH=1:
+# also the Studio archive of make studio; POOLER=1: the wire proxy's). It builds nothing; it
+# refuses a dirty tree unless ALLOW_DIRTY=1.
+dist:
+	@IMAGE_CACHE="$(IMAGE_CACHE)" BIN="$(BIN)" GO="$(GO)" ALLOW_DIRTY="$(ALLOW_DIRTY)" scripts/dist.sh
 
 # The browser harness's image and its archive. Its build fetches packages, so it
 # runs where make images runs, never inside a node.
@@ -255,6 +264,9 @@ node-up: MODE := full
 node-bare: MODE := bare
 # Unless SP_OFFSITE=0, the object-store stand-in $(NODE)-s3 runs beside the node on two
 # lab networks (test/harness/s3/setup.sh) and the node resolves its name.
+# RELEASE=DIR (an absolute path): the node is given the unpacked release DIR (make dist) at
+# /release instead of $(BIN) and $(IMAGE_CACHE): it checks the release, installs its binaries,
+# loads its images and pulls the pinned ones (node-init.sh, SP_RELEASE).
 node-up node-bare:
 	@$(if $(filter full,$(MODE)),$(need_modules))
 	@avail=$$(awk '/^MemAvailable:/ {print int($$2 / 1048576)}' /proc/meminfo); \
@@ -265,7 +277,7 @@ node-up node-bare:
 		$(if $(filter 0,$(SP_OFFSITE)),,--add-host $(S3_NAME):$(S3_ADDR1)) \
 		$(builtin_mount) \
 		-v $(NODE)-docker:/var/lib/docker -v $(NODE)-state:/var/lib/sp \
-		-v "$(CURDIR)/$(BIN)":$(NODE_BUILD):ro -v "$(IMAGE_CACHE)":/images:ro $(NODE_IMAGE)
+		$(if $(RELEASE),-e SP_RELEASE=1 -v "$(RELEASE)":/release:ro,-v "$(CURDIR)/$(BIN)":$(NODE_BUILD):ro -v "$(IMAGE_CACHE)":/images:ro) $(NODE_IMAGE)
 	@for i in $$(seq 300); do \
 		docker exec $(NODE) sh -c 'test -e /run/sp-node-ready && docker info' >/dev/null 2>&1 && exit 0; \
 		if [ "$$(docker inspect -f '{{.State.Running}}' $(NODE))" != true ]; then \
@@ -274,7 +286,7 @@ node-up node-bare:
 		echo "node: docker did not come up" >&2; exit 1
 	@# Full mode: also wait until the daemon answers on its admin socket. A fresh node's
 	@# first start initialises the control-plane database and starts it twice.
-	@if [ $(MODE) = full ] && [ -x $(BIN)/supapaced ]; then \
+	@if [ $(MODE) = full ] && { [ -n "$(RELEASE)" ] || [ -x $(BIN)/supapaced ]; }; then \
 		for i in $$(seq 240); do \
 			docker exec $(NODE) $(NODE_BIN)/supapace node check 2>/dev/null | grep -q '"checks"' && exit 0; sleep 1; done; \
 		echo "node: the daemon did not answer node check within 240 s:" >&2; \
