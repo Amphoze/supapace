@@ -256,10 +256,10 @@ var (
 	// ERL_AFLAGS carries the distribution flags only; the heap cap is ERL_ZFLAGS.
 	RealtimeEnv = []string{"RELEASE_COOKIE", "ERL_EPMD_ADDRESS", "ERL_AFLAGS", "ERL_ZFLAGS", "GEN_RPC_SOCKET_IP", "BIND_IP",
 		"DB_HOST", "DB_PORT", "DB_USER", "DB_PASSWORD", "DB_NAME", "DB_ENC_KEY_GCM", "DB_ENC_WRITE_GCM",
-		"API_JWT_SECRET", "METRICS_JWT_SECRET", "SECRET_KEY_BASE", "SLOT_NAME_SUFFIX", "SEED_SELF_HOST"}
+		"API_JWT_SECRET", "METRICS_JWT_SECRET", "SECRET_KEY_BASE", "SLOT_NAME_SUFFIX", "SEED_SELF_HOST", "CLUSTER_STRATEGIES"}
 	// DB_ENC_KEY would let a registry value without the authenticated
 	// cipher's prefix be read under the unauthenticated one.
-	RealtimeEnvForbidden = []string{"DB_ENC_KEY", "CLUSTER_STRATEGIES", "DASHBOARD_USER", "DASHBOARD_PASSWORD"}
+	RealtimeEnvForbidden = []string{"DB_ENC_KEY", "DASHBOARD_USER", "DASHBOARD_PASSWORD"}
 )
 
 // RealtimeRefusedRoles are the token roles that are refused toward

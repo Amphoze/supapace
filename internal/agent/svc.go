@@ -65,7 +65,7 @@ func (a *Agent) ProbeService(ctx context.Context, ref, service, anonToken string
 	case "realtime":
 		url = base + "/realtime/v1/websocket?vsn=1.0.0&apikey=" + anonToken
 		h = http.Header{"Connection": {"Upgrade"}, "Upgrade": {"websocket"}, "Sec-Websocket-Version": {"13"},
-			"Sec-Websocket-Key": {"c3VwYXBhY2UtcHJvYmUtMDE="}}
+			"Sec-Websocket-Key": {probeWSKey}}
 		want = http.StatusSwitchingProtocols
 	case "functions":
 		return nil
@@ -128,3 +128,7 @@ func svcExpect(s Spec) bootstrap.SvcExpect {
 	return bootstrap.SvcExpect{Storage: s.Storage != nil, Realtime: s.Realtime != nil,
 		RealtimeServiceRole: s.Realtime != nil && s.Realtime.ServiceRole}
 }
+
+// probeWSKey is the Realtime probe's WebSocket key: 16 bytes in base64, as a
+// key must be (the gateway refuses any other length).
+const probeWSKey = "c3VwYXBhY2UtcHJvYmUtMQ=="

@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Amphoze/supapace/internal/dashcfg"
 	"github.com/Amphoze/supapace/internal/poolcfg"
@@ -32,6 +33,7 @@ func TestReach71_ServiceBridgeRows(t *testing.T) {
 	if containerPid(t, dashcfg.PgcapName); !ad.Pgcap.IsValid() {
 		t.Fatal("no wire proxy address")
 	}
+	freeServiceAddresses(t)
 	driftHold(t) // before the stand-ins exist, released after they are gone
 	rt := member(t, "sp-test-plumbing-rt", "platform", "--ip", sa.Realtime.String())
 	st := member(t, "sp-test-plumbing-st", "platform", "--ip", sa.Storage.String())
@@ -99,5 +101,29 @@ func wantNoReach(t testing.TB, what, container, dst string) {
 	got := probeVerdict(t, container, "tcp", dst)
 	if got != "timeout" && !strings.HasPrefix(got, "unreachable") {
 		t.Errorf("%s: tcp %s from %q: got %q, want timeout or unreachable", what, dst, container, got)
+	}
+}
+
+// freeServiceAddresses makes the services' and the platform database's
+// addresses free for the stand-ins after an earlier test used a service: it
+// waits (at most 3 minutes) until the service round has removed the shared
+// containers nobody uses, then removes sp-platform-db, which is derived
+// state the round makes again at the next service's use (its data stay). A
+// shared container still in use fails the test rather than being taken away.
+func freeServiceAddresses(t *testing.T) {
+	t.Helper()
+	gone := func(name string) bool {
+		r, err := run(cmdTimeout, nil, "docker", "container", "inspect", name)
+		return err == nil && r.code != 0
+	}
+	for end := time.Now().Add(3 * time.Minute); !gone(svccfg.RealtimeName) || !gone(svccfg.StorageName); time.Sleep(2 * time.Second) {
+		if time.Now().After(end) {
+			t.Fatalf("a shared service container is still in use: %s %v, %s %v", svccfg.RealtimeName, !gone(svccfg.RealtimeName),
+				svccfg.StorageName, !gone(svccfg.StorageName))
+		}
+	}
+	// On a node with a pooler label the platform database is the pooler's too: left.
+	if nodeConf(t).PoolerLabel == "" && !gone(poolcfg.PlatformDBName) {
+		docker(t, "rm", "-f", poolcfg.PlatformDBName)
 	}
 }

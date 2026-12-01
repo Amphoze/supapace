@@ -33,5 +33,8 @@ tl64              # a reach test's 64-bit timeline variable
 192.168.0.0       # private block (192.168.0.0/16) a cluster's outbound connections never enter (internal/nft)
 224.0.0.0         # multicast and everything above it (224.0.0.0/3), which a cluster's outbound connections never enter (internal/nft)
 s.IO              # a specification's IO limits member (internal/agent), a selector, not a host name
+api.logflare.app  # an upstream default in the pinned Realtime release's runtime configuration, carried verbatim by deploy/realtime/runtime.exs
+supabase.co       # the endpoint's URL host in the pinned Realtime release's runtime configuration, carried verbatim by deploy/realtime/runtime.exs
+Realtime.Repo.Replica.Local # an Elixir module name in the pinned Realtime release's runtime configuration (deploy/realtime/runtime.exs)
 1.1.1.1           # a default resolver of the function runtimes (nodecfg.DefaultFunctionsDNS), named in docs/node-install.md
 9.9.9.9           # a default resolver of the function runtimes (nodecfg.DefaultFunctionsDNS), named in docs/node-install.md

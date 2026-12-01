@@ -151,9 +151,10 @@ func TestPlatformDB_AccessFileExact(t *testing.T) {
 	etc := filepath.Join(pdbDirOf(a), "etc")
 	want := map[string]string{
 		"pg_hba.conf": "local all postgres peer map=agent\nlocal supavisor supavisor_meta peer map=agent\nhost supavisor supavisor_meta " + ad.Pooler.String() + "/32 scram-sha-256\n" +
+			"local realtime realtime_meta peer map=agent\n" +
 			"host realtime realtime_meta " + svccfg.Static(a.cfg).Realtime.String() + "/32 scram-sha-256\n" +
 			"host storage storage_meta " + svccfg.Static(a.cfg).Storage.String() + "/32 scram-sha-256\n",
-		"pg_ident.conf": "agent root postgres\nagent root supavisor_meta\n",
+		"pg_ident.conf": "agent root postgres\nagent root supavisor_meta\nagent root realtime_meta\n",
 	}
 	for name, content := range want {
 		p := filepath.Join(etc, name)

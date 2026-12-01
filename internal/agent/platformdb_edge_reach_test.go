@@ -52,6 +52,7 @@ func TestNode_PlatformDBAccessAsTheServerReadsIt(t *testing.T) {
 	}
 	want := []string{"local|all|postgres|||peer|map=agent|", "local|supavisor|supavisor_meta|||peer|map=agent|",
 		"host|supavisor|supavisor_meta|" + ad.Pooler.String() + "|255.255.255.255|scram-sha-256||",
+		"local|realtime|realtime_meta|||peer|map=agent|",
 		"host|realtime|realtime_meta|" + svccfg.Static(a.cfg).Realtime.String() + "|255.255.255.255|scram-sha-256||",
 		"host|storage|storage_meta|" + svccfg.Static(a.cfg).Storage.String() + "|255.255.255.255|scram-sha-256||"}
 	if !slices.Equal(rules, want) {
@@ -59,7 +60,7 @@ func TestNode_PlatformDBAccessAsTheServerReadsIt(t *testing.T) {
 	}
 	var maps string
 	if err := root.QueryRow(ctx, `select string_agg(map_name || ' ' || sys_name || ' ' || pg_username || ' ' || coalesce(error, ''), ';' order by line_number)
-		from pg_catalog.pg_ident_file_mappings`).Scan(&maps); err != nil || maps != "agent root postgres ;agent root supavisor_meta " {
+		from pg_catalog.pg_ident_file_mappings`).Scan(&maps); err != nil || maps != "agent root postgres ;agent root supavisor_meta ;agent root realtime_meta " {
 		t.Errorf("mappings as read: %q, %v", maps, err)
 	}
 

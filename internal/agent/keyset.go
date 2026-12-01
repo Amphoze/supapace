@@ -3,6 +3,7 @@ package agent
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"os"
@@ -43,6 +44,15 @@ type keyState struct {
 	source atomic.Pointer[keySource]
 	owed   map[string]bool
 	count  map[string]uint64
+
+	// rtMu orders the reads of the key source with the writes of a project's
+	// key set to Realtime; rtSeen is, per project, the digest of the key set
+	// last found in or written to Realtime's registry (syncRealtimeKeys).
+	// ponytail: one lock for every project — a Realtime that does not answer
+	// delays the others' writes by its call's bound; a lock per project if
+	// that ever matters.
+	rtMu   sync.Mutex
+	rtSeen map[string][sha256.Size]byte
 }
 
 // keyStates holds each Agent's keyState.
@@ -54,7 +64,7 @@ func (a *Agent) keys() *keyState {
 	if v, ok := keyStates.Load(a); ok {
 		return v.(*keyState)
 	}
-	v, _ := keyStates.LoadOrStore(a, &keyState{owed: map[string]bool{}, count: map[string]uint64{}})
+	v, _ := keyStates.LoadOrStore(a, &keyState{owed: map[string]bool{}, count: map[string]uint64{}, rtSeen: map[string][sha256.Size]byte{}})
 	return v.(*keyState)
 }
 
@@ -145,8 +155,20 @@ var containerStarted = func(ctx context.Context, id string) (time.Time, error) {
 // active and the container started at least keySignalAge ago; otherwise it
 // stays owed (KeySetOwed). Without a container nothing is rendered or sent
 // and nothing stays owed: its next start renders from the store. A failed
-// signal is an error and stays owed.
+// signal is an error and stays owed. The same call brings the key set of
+// ref's tenant row in the shared Realtime to the source's (syncRealtimeKeys):
+// a key the store no longer holds is refused there too; its failure is an
+// error beside the outcome.
 func (a *Agent) SyncKeySet(ctx context.Context, ref string) (KeySetOutcome, error) {
+	out, err := a.syncRESTKeySet(ctx, ref)
+	if rerr := a.syncRealtimeKeys(ctx, ref); rerr != nil {
+		return out, errors.Join(err, rerr)
+	}
+	return out, err
+}
+
+// syncRESTKeySet is SyncKeySet's part for the REST service.
+func (a *Agent) syncRESTKeySet(ctx context.Context, ref string) (KeySetOutcome, error) {
 	if err := checkRef(ref); err != nil {
 		return "", err
 	}

@@ -80,8 +80,9 @@ func TestPlatformDB_OnAServiceNode(t *testing.T) {
 	}
 }
 
-// Each service registry has exactly one access line: its role, to its
-// database alone, from its service's static address alone.
+// Each service registry has exactly one network access line: its role, to its
+// database alone, from its service's static address alone; Realtime's has one
+// more, over the socket for the agent alone (its registry read).
 func TestPDB_OneAccessLinePerRegistry(t *testing.T) {
 	a, _, _, ad := pdbNode(t)
 	if err := a.EnsurePlatformDB(context.Background()); err != nil {
@@ -100,7 +101,11 @@ func TestPDB_OneAccessLinePerRegistry(t *testing.T) {
 				mine = append(mine, l)
 			}
 		}
-		if want := "host " + w.db + " " + w.role + " " + w.addr + "/32 scram-sha-256"; !slices.Equal(mine, []string{want}) {
+		want := []string{"host " + w.db + " " + w.role + " " + w.addr + "/32 scram-sha-256"}
+		if w.db == "realtime" {
+			want = append([]string{"local realtime realtime_meta peer map=agent"}, want...)
+		}
+		if !slices.Equal(mine, want) {
 			t.Errorf("%s: lines %q, want only %q", w.role, mine, want)
 		}
 	}

@@ -27,6 +27,7 @@ type RealtimeSpec struct {
 	ServiceRole   bool
 	MaxSockets    int
 	LoginPassword string `json:"-"`
+	AnonToken     string `json:"-"` // the project's anon key: the enable's first socket
 }
 
 type FunctionsSpec struct {

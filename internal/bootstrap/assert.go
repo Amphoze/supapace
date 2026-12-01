@@ -98,6 +98,31 @@ var (
 	authFunctions = []string{"email", "jwt", "role", "uid"}
 )
 
+// What Realtime's schema and its enable leave on a cluster outside the
+// schema's own objects. Each is neither required nor reported here: the
+// svc-realtime check (AssertSvc) judges the memberships and the setting
+// against the project's settings, and all of it stays after a disable.
+// Everything else of the roles named is compared as before, and Realtime's
+// login is compared as a platform role: any other membership it holds, any
+// member it has and any setting of its own is a finding.
+var (
+	realtimeRoles = []string{"supapace_realtime"}
+	// realtimeMemberships: the admin role's of the two API roles and the
+	// login's of the admin role. The opt-in's is not one of them: a caller
+	// whose project has the opt-in expects it (WithRealtimeServiceRole).
+	realtimeMemberships = []Membership{
+		{Member: "supabase_realtime_admin", Role: "anon"},
+		{Member: "supabase_realtime_admin", Role: "authenticated"},
+		{Member: "supapace_realtime", Role: "supabase_realtime_admin"},
+	}
+	// realtimeAdminSettings is the admin role's one setting.
+	realtimeAdminSettings = []string{"search_path=public, extensions, realtime"}
+	// realtimeSchemaACL are the access entries the schema's load adds to schema
+	// realtime; the first stands in place of the baseline's entry of postgres.
+	realtimeSchemaACL = []string{"postgres=U*/supabase_admin", "anon=U/supabase_admin", "authenticated=U/supabase_admin",
+		"service_role=U/supabase_admin", "supabase_realtime_admin=UC/supabase_admin"}
+)
+
 const (
 	maxRows     = 256 // rows examined per query; the queries' LIMIT is one more
 	maxSettings = 1024
@@ -129,6 +154,14 @@ func deref[T any](p *T) (v T) {
 		v = *p
 	}
 	return v
+}
+
+// WithRealtimeServiceRole is bl for a project whose settings give service_role
+// to Realtime: the admin role's membership of service_role is expected, where
+// without it that membership is a finding.
+func (bl Baseline) WithRealtimeServiceRole() Baseline {
+	bl.Memberships = append(slices.Clone(bl.Memberships), Membership{Member: "supabase_realtime_admin", Role: "service_role"})
+	return bl
 }
 
 // Assert compares the cluster behind c with want and with renderedConf (the
@@ -277,7 +310,7 @@ func assertMemberships(ctx context.Context, c *pgx.Conn, want Baseline, r *repor
 	slices.SortFunc(expect, cmp)
 	var got []Membership
 	inherits := false
-	err := querySQL(ctx, c, sqlMembersFrom, []any{reservedMembers}, func(rows pgx.Rows) error {
+	err := querySQL(ctx, c, sqlMembersFrom, []any{slices.Concat(reservedMembers, realtimeRoles)}, func(rows pgx.Rows) error {
 		var m Membership
 		var inherit bool
 		if err := rows.Scan(&m.Member, &m.Role, &inherit); err != nil {
@@ -286,7 +319,9 @@ func assertMemberships(ctx context.Context, c *pgx.Conn, want Baseline, r *repor
 		if m == grantedMembership {
 			inherits = inherit
 		}
-		got = append(got, m)
+		if !slices.Contains(realtimeMemberships, m) {
+			got = append(got, m)
+		}
 		return nil
 	})
 	if err != nil {
@@ -320,7 +355,7 @@ func assertMemberships(ctx context.Context, c *pgx.Conn, want Baseline, r *repor
 		}
 	}
 	got = nil
-	if err := querySQL(ctx, c, sqlMembersOf, []any{dangerousRoles}, pairs(&got)); err != nil {
+	if err := querySQL(ctx, c, sqlMembersOf, []any{slices.Concat(dangerousRoles, realtimeRoles)}, pairs(&got)); err != nil {
 		return err
 	}
 	if len(got) > maxRows {
@@ -328,7 +363,7 @@ func assertMemberships(ctx context.Context, c *pgx.Conn, want Baseline, r *repor
 		got = got[:maxRows]
 	}
 	for _, g := range got {
-		if !slices.Contains(want.Memberships, g) {
+		if !slices.Contains(want.Memberships, g) && !slices.Contains(realtimeMemberships, g) {
 			r.add(checkMembershipsDanger, "%s is a member of %s; the platform did not grant it", q(g.Member), g.Role)
 		}
 	}
@@ -346,7 +381,7 @@ func assertRoleSettings(ctx context.Context, c *pgx.Conn, want Baseline, r *repo
 	}
 	seen := map[string]bool{}
 	n := 0
-	err := querySQL(ctx, c, sqlRoleSettings, []any{settingsRoles}, func(rows pgx.Rows) error {
+	err := querySQL(ctx, c, sqlRoleSettings, []any{slices.Concat(settingsRoles, realtimeRoles)}, func(rows pgx.Rows) error {
 		var role string
 		var all bool
 		var cfg []string
@@ -359,6 +394,8 @@ func assertRoleSettings(ctx context.Context, c *pgx.Conn, want Baseline, r *repo
 		switch {
 		case !all:
 			r.add(checkRoleSettings, "role %s has settings for one database", role)
+		case role == "supabase_realtime_admin" && slices.Equal(cfg, realtimeAdminSettings):
+			seen[role] = true
 		case !slices.Equal(slices.Sorted(slices.Values(cfg)), slices.Sorted(slices.Values(expect[role]))):
 			r.add(checkRoleSettings, "settings of role %s differ from the baseline", role)
 			seen[role] = true
@@ -426,7 +463,14 @@ func assertSchemas(ctx context.Context, c *pgx.Conn, want Baseline, r *report) e
 		if g.Owner != b.Owner {
 			r.add(checkSchemaACL, "schema %s is owned by %s, not %s", b.Name, q(g.Owner), b.Owner)
 		}
+		var loaded []string
+		if b.Name == "realtime" {
+			loaded = realtimeSchemaACL
+		}
 		for _, e := range b.ACL {
+			if e == "postgres=U/supabase_admin" && len(loaded) > 0 && slices.Contains(g.ACL, loaded[0]) {
+				continue
+			}
 			if !slices.Contains(g.ACL, e) {
 				r.add(checkSchemaACL, "schema %s: baseline access entry %s is missing or changed", b.Name, e)
 			}
@@ -435,7 +479,8 @@ func assertSchemas(ctx context.Context, c *pgx.Conn, want Baseline, r *report) e
 		// ordinary use; the baseline owner and the platform's roles grant
 		// nothing after the baseline.
 		for _, e := range g.ACL {
-			if gr := aclGrantor(e); !slices.Contains(b.ACL, e) && (gr == b.Owner || slices.Contains(reservedMembers, gr)) {
+			if gr := aclGrantor(e); !slices.Contains(b.ACL, e) && !slices.Contains(loaded, e) &&
+				(gr == b.Owner || slices.Contains(reservedMembers, gr)) {
 				r.add(checkSchemaACL, "schema %s: access entry %s granted by %s is not in the baseline", b.Name, q(e), gr)
 			}
 		}

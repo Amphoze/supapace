@@ -86,6 +86,9 @@ func svcStep(enable bool, f func(*job, context.Context, store.ServiceParams) err
 			}
 			return final("not_built", fmt.Errorf("%s is not built on this node: %w", p.Service, err))
 		}
+		if errors.Is(err, agent.ErrRealtimeRefused) {
+			return final("conflict", err) // the same answer at every retry
+		}
 		return err
 	}
 }
@@ -479,7 +482,7 @@ func (r *Runner) svcSpec(ctx context.Context, dek []byte, ref string, set store.
 	}
 	if s := set.Realtime; s != nil {
 		out.Realtime = &agent.RealtimeSpec{ServiceRole: s.ServiceRole, MaxSockets: cmp.Or(s.MaxSockets, store.DefaultMaxSockets),
-			LoginPassword: sec("pg.supapace_realtime.password")}
+			LoginPassword: sec("pg.supapace_realtime.password"), AnonToken: sec("token.anon")}
 	}
 	if s := set.Functions; s != nil {
 		out.Functions = &agent.FunctionsSpec{MemMB: cmp.Or(s.MemMB, svccfg.RuntimeMemMB), Asleep: st.FunctionsAsleep}

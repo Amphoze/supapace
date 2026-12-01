@@ -61,7 +61,7 @@ var verifierRE = regexp.MustCompile(`^SCRAM-SHA-256\$4096:[A-Za-z0-9+/=]+\$[A-Za
 // verifier with 4096 iterations and nothing else.
 func verifierStatement(prefix, v string) (string, error) {
 	switch prefix {
-	case sqlPasswordSupabaseAdmin, sqlPasswordPostgres, sqlPasswordAuthenticator, sqlPasswordReadOnly, sqlPasswordPooler:
+	case sqlPasswordSupabaseAdmin, sqlPasswordPostgres, sqlPasswordAuthenticator, sqlPasswordReadOnly, sqlPasswordPooler, sqlPasswordRealtime:
 	default:
 		return "", errors.New("bootstrap: not a password statement")
 	}

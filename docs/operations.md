@@ -600,3 +600,22 @@ The guide for developers is `docs/functions.md`. For the operator:
 - A purge whose task fails leaves the project's uid without quota limits until the purge
   completes (no tenant container exists by then); a completely full projects filesystem needs
   the operator to free space.
+- Realtime is one shared container for every project of a node that has it on. A process of
+  it is killed past a 64 MiB heap (that project's socket, channel or database connection,
+  not the others); the container's memory as a whole (2 GiB) and its CPU have no bound per
+  project: a project that drives Realtime at its limits slows or, past the container's
+  memory, restarts it for every project. Message payloads shared between processes do not
+  count against the heap cap.
+- A Realtime disable while `sp-realtime` is not running leaves the project's tenant row in
+  Realtime's registry (inert: the route and the login are gone); one while the project's
+  cluster is not running, or does not take the platform's session, leaves the cluster's
+  Realtime login able to log in until the next enable or disable (the project check's `svc-realtime` drift row names it). The database
+  address, port and password a tenant row names are written at the enable only.
+- A service-key rotation reaches Realtime with the REST key set: the same step writes the
+  project's key set to Realtime, which then closes the project's sockets (clients reconnect)
+  and refuses the old key; a write that fails makes the rotation answer "not in force" and
+  is repeated by the daemon's rounds. While `sp-realtime` is not running nothing is written:
+  the first round after it runs writes it.
+- Realtime's janitor drops the partitions of a project's `realtime.messages` older than 72
+  hours, about every four hours, for the projects connected since its last pass, each on its
+  own (a project whose database does not answer skips its own pass only).

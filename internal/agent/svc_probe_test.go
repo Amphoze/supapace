@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"net"
 	"net/http"
@@ -23,6 +24,11 @@ func TestProbeService_ThroughGatewayIngress(t *testing.T) {
 	var status atomic.Int64
 	var seen atomic.Value
 	prGateway(t, a, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if k := r.Header.Get("Sec-Websocket-Key"); k != "" {
+			if b, err := base64.StdEncoding.DecodeString(k); err != nil || len(b) != 16 || len(k) != 24 {
+				t.Errorf("the probe's WebSocket key %q is not 16 bytes in base64", k)
+			}
+		}
 		seen.Store(r.Method + " " + r.URL.Path + "?" + r.URL.RawQuery + " apikey=" + r.Header.Get("apikey") + " upgrade=" + r.Header.Get("Upgrade"))
 		if status.Load() == 101 {
 			c, buf, err := http.NewResponseController(w).Hijack()

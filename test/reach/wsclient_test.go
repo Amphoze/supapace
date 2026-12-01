@@ -27,8 +27,10 @@ type wsConn struct {
 func wsDial(t testing.TB, p Project, target string, h http.Header) (*http.Response, *wsConn) {
 	t.Helper()
 	conf, dst := gatewayTLS(t, p)
+	// No client timeout: a client with one wraps the body, which then is not
+	// writable; the transport's own bounds stand in for it.
 	tr := &http.Transport{TLSClientConfig: conf, DisableKeepAlives: true, DialContext: dialer(netip.Addr{}).DialContext,
-		TLSHandshakeTimeout: 10 * time.Second}
+		TLSHandshakeTimeout: 10 * time.Second, ResponseHeaderTimeout: httpTimeout}
 	defer tr.CloseIdleConnections()
 	key := make([]byte, 16)
 	rand.Read(key)
@@ -39,7 +41,7 @@ func wsDial(t testing.TB, p Project, target string, h http.Header) (*http.Respon
 	}
 	req := newRequest(t, conf.ServerName, "GET", target, hh, nil)
 	req.URL.Host = dst.String()
-	resp, err := (&http.Client{Transport: tr, Timeout: httpTimeout}).Do(req)
+	resp, err := tr.RoundTrip(req)
 	if err != nil {
 		t.Fatalf("upgrade %s on %s: %s", pathOnly(target), p.Ref, errText(err))
 	}

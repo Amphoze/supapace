@@ -40,7 +40,11 @@ func (f *fakeAgent) DisableStorage(ctx context.Context, s agent.Spec) error {
 	return f.svc(ctx, "DisableStorage", s)
 }
 func (f *fakeAgent) EnableRealtime(ctx context.Context, s agent.Spec) error {
-	return f.svc(ctx, "EnableRealtime", s)
+	c := sc("EnableRealtime", s)
+	if s.Realtime != nil {
+		c.Token = s.Realtime.AnonToken
+	}
+	return f.enter(ctx, c, &s)
 }
 func (f *fakeAgent) DisableRealtime(ctx context.Context, s agent.Spec) error {
 	return f.svc(ctx, "DisableRealtime", s)

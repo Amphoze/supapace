@@ -100,6 +100,9 @@ func clFakePG(t *testing.T, f *fakeHost) *clPG {
 			pg.assertNames = slices.Clone(names)
 			return slices.Clone(pg.findings), nil
 		}),
+		swap(&bootstrapAssertSvc, func(ctx context.Context, c *pgx.Conn, e bootstrap.SvcExpect) ([]nodecfg.CheckResult, error) {
+			return nil, nil
+		}),
 		swap(&bootstrapAssertHBA, func(ctx context.Context, c *pgx.Conn, hba []byte) ([]nodecfg.CheckResult, error) {
 			f.record("assert hba")
 			pg.mu.Lock()

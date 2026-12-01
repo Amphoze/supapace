@@ -9730,3 +9730,129 @@ Known limits (still)
   recorded session lists the routes the table editor asks, one more with one more table.
 - Open: a part of the page failing to load after the session ended is held by the hook's unit
   test only; the layout at 800 px wide is not tuned.
+
+### 2026-12-01 — The shared Realtime on the node
+
+One `sp-realtime` serves every project of a node that has Realtime on
+(`supapace service enable <ref> realtime [--service-role]`). Files: `internal/agent/realtime.go`,
+`internal/rtadmin/`, `internal/bootstrap/realtime.go`, `deploy/realtime/` (the overlay and the
+recorded hashes); the key-set sync is in `internal/agent/keyset.go`.
+
+Exported
+- `agent.(*Agent).EnableRealtime(ctx, Spec) error`, `DisableRealtime(ctx, Spec) error`: one
+  project's enable and disable; both idempotent, each step its own session or call.
+- `agent.ErrRealtimeRefused`: the project as it stands cannot have Realtime (match with
+  `errors.Is`; a retry gives the same answer; nothing outside the project was touched): no wire
+  proxy on the node, the cluster's extension file does not reserve `supapace_realtime`, a major
+  other than 17, a `realtime` schema that is neither empty nor at the pinned count (97), a dump
+  the cluster refuses. The service operation ends `conflict` and is not retried; its admission
+  stays until `service disable`.
+- `agent.RealtimeSpec.AnonToken` (`json:"-"`): the project's anon key; required by the enable.
+- `agent.(*Agent).SyncKeySet` also brings a project's key set in Realtime to the store's.
+- `bootstrap.RealtimeMigrations`, `EnableRealtime`, `DisableRealtime`, `RealtimePartitions`,
+  `RealtimeSessions`; `Baseline.WithRealtimeServiceRole()` (the cluster's drift check for a
+  project with the opt-in).
+- `rtadmin.New(dial, apiSecret)`, `Client.Health/Get/Put/PutKeys/Delete`, `Tenant`,
+  `Registered`, `Status(err)`, `ErrRefused` (a 4xx), `ErrUnavailable` (dial, deadline, 5xx,
+  malformed answer).
+- `realtime.RuntimeExs`, `RuntimeExsPath`, `ImageRuntimeExsSHA256`, `TenantDumpPath`,
+  `TenantDumpSHA256`, `ImageDigest`.
+
+The container (`realtimeContainer`, made by the shared containers' frame)
+- Pinned image, uid 65523, read-only root, no capability, 2 GiB, 512 pids, platform network only.
+- The HTTP listener binds Realtime's platform address through the overlay (upstream's
+  runtime configuration plus four lines, mounted read-only); every Erlang listener is on
+  loopback. No port mapper runs: the distribution listens on 127.0.0.1:4370 (`ERL_AFLAGS`).
+  `bin/realtime rpc` needs the same flags plus `-dist_listen false`.
+- `ERL_ZFLAGS=+hmax 8000000`: a 64 MiB heap cap a process, the process killed past it. It must be
+  `ERL_ZFLAGS`; the image's own arguments override `ERL_AFLAGS`.
+- `CLUSTER_STRATEGIES=NONE` (mandatory): no discovery of other nodes.
+- `RUN_JANITOR=true`, `JANITOR_CHUNK_SIZE=1`, `JANITOR_MAX_CHILDREN=4096`: about every four
+  hours Realtime drops, as the project's own login in the project's database, the partitions of
+  `realtime.messages` older than 72 hours and makes the coming ones, for each project connected
+  since its last pass — one project a task, so one project's failure is its own.
+- `DB_ENC_KEY` is never set (the frame refuses it): registry values are under the authenticated
+  cipher only. In clear in the registry: ref, public key set, limits. Encrypted: the database
+  address, port, name, user and password.
+- Secrets are derived per node and enter by the root-only env file. The cookie guards the
+  loopback distribution listener and nothing else.
+- At an image bump `TestOverlay_IsTheImagesFilePlusFourLines` fails until the overlay, both
+  hashes, both paths and `ImageDigest` are re-derived.
+
+The registry is a database of the platform database, owned by Realtime's own registry role. The
+daemon reads it as that role over the platform database's socket (one access line and one map
+line for it), at most 64 KiB of one row — never with more rights than the role has.
+
+Enable, in order (each refusal before any change)
+1. settings present (login password, anon key, socket cap), a wire proxy on the node;
+2. the cluster's rendered extension file reserves `supapace_realtime` — no session before this;
+3. major 17; with no `realtime.schema_migrations` rows the tenant schema's dump is read from the
+   image (refused unless its hash is the recorded one) and run as one query — it commits or
+   rolls back whole; the count must then be 97;
+4. the cluster's side (`bootstrap.EnableRealtime`, constants only): the dump's lines for the
+   admin role; the login `supapace_realtime` (replication, no inherit, connection limit 15) with
+   its three grants; row-level security forced on `realtime.messages` with two policies by which
+   Realtime's own login reads and writes messages only for itself; `service_role` granted to the
+   admin role with the opt-in and revoked without; then everything is read back;
+5. the tenant row: key set only (no shared secret), `max_concurrent_users` = the socket cap,
+   100 channels a socket, 3,000 KiB a message, the wire proxy's address and this project's port
+   of the proxy's Realtime class. A new row is judged by reading it back (a 401 from the
+   creation is expected); any other failure deletes it. A present row is written again only when
+   its key set or limits differ: writing a key set disconnects the project's sockets;
+6. unless the cluster already shows a partition of `realtime.messages` and a session of
+   Realtime's login: one public socket with the anon key from inside the container's namespace,
+   joined again every 5 s, until both are there (at most 60 s).
+
+Disable: the tenant row is deleted while `sp-realtime` runs, judged by reading it back (Realtime
+answers an error for a row it did delete when the project's database does not answer); then, on
+a cluster that is in phase B, runs and takes the platform's session, the login may no longer log
+in, its sessions are ended and the opt-in is revoked. The schema, its rows and the forced
+row-level security stay. A delete runs it before the cluster stops, a purge after.
+
+Keys: `SyncKeySet` (the rotation's last step and every round of the keys converger) compares
+the store's key set with the tenant row's and, when they differ, writes the key set alone and
+reads it back; Realtime then closes the project's sockets, so a rotated key stops being accepted
+inside a socket too. The registry is asked only after the store's set changed or an enable ran.
+
+Round and checks
+- Each service round asks `/healthcheck` from inside the container's namespace. A container that
+  answered once and then misses three rounds in a row is unpaused and restarted; a stopped one,
+  or any on a node whose containment failed, is never started here.
+- Project check row `svc-realtime`: the tenant row is there when on, absent when off.
+- Cluster drift: `AssertSvc` judges Realtime's objects against the settings (on: every attribute,
+  membership, grant and policy as made; off: a login that can log in, a left opt-in). The
+  cluster's own drift check expects what the schema leaves, watches the login as a platform role,
+  and reports the opt-in's membership unless the caller states it.
+
+The management client (`rtadmin`)
+- One connection a call, dialled by the caller; HS256 token whose only claim is `exp`, 60 s.
+- An answer is hostile input: at most 64 KiB of it is read, headers included; bounds 5 s (health),
+  15 s (read), 60 s (write), 30 s (delete) and the caller's deadline; nothing is followed or
+  decompressed. No error carries any part of an answer, the token, the secret or a password.
+- A ref that is not 20 lower-case letters and digits never reaches a path. `PutKeys` writes the
+  key set alone and only into a row that exists.
+
+Known limits (also in `docs/operations.md`)
+- The row's database address, port and password are written at creation only: a change of any
+  needs a disable and an enable.
+- A disable while `sp-realtime` is not running leaves the tenant row; one while the cluster is
+  not running or takes no session leaves the login as it is. Neither is reachable; the checks
+  name both.
+- While `sp-realtime` is not running no key set is written; the first round after it runs does.
+- Per project inside the shared VM: sockets, channels a socket, message size and the heap cap a
+  process hold; rates are the gateway's. Memory and CPU as a whole are the container's alone.
+- Projects at a major other than 17 are refused.
+- Node tests: `make node-proof PKG=internal/agent RUN=TestNode_Realtime`; reach tests 76 to 80.
+
+Rotation, as merged (master's rotation also writes the function files)
+- Order: the store, the gateway's route keys (waited for), `SyncKeySet` (the REST key set, then
+  Realtime's), the function files.
+- The rotation's answer has no member for Realtime: a failed write of Realtime's key set shows
+  as `"rest": "failed: … Realtime's key set …"`, the command answers `not_in_force`, and the
+  function files are owed to the next round.
+- Reach test 79: a rotation and an owner's removal end the sockets opened with the old key, the
+  old token is refused in a join, and a frozen `sp-realtime` gives `not_in_force` that a later
+  round makes up. Reach test 80: the registry is read once a project after a daemon start, then
+  not again.
+- `TestReach71` waits for the service round to remove the shared containers no project uses
+  before its stand-ins start, and leaves the platform database alone on a node with a pooler.

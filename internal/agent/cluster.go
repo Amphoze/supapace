@@ -37,6 +37,7 @@ var (
 	pgProcStart        = pgsock.ProcStart
 	bootstrapRun       = bootstrap.Run
 	bootstrapAssert    = bootstrap.AssertPins
+	bootstrapAssertSvc = bootstrap.AssertSvc
 	bootstrapAssertHBA = bootstrap.AssertHBA
 
 	bootstrapAssertReadOnlyVerifier = bootstrap.AssertReadOnlyVerifier
@@ -434,6 +435,9 @@ func (a *Agent) clusterAssert(ctx context.Context, conn *pgx.Conn, s Spec, hba b
 	if err != nil {
 		return nil, err
 	}
+	if s.Realtime != nil && s.Realtime.ServiceRole {
+		bl = bl.WithRealtimeServiceRole()
+	}
 	r := a.p.RenderDir(s.Ref)
 	var out []nodecfg.CheckResult
 	if hba {
@@ -507,7 +511,7 @@ func (a *Agent) CheckCluster(ctx context.Context, s Spec) ([]nodecfg.CheckResult
 	if err != nil {
 		return drift, fmt.Errorf("agent: %s: %w", s.Ref, err)
 	}
-	svc, err := bootstrap.AssertSvc(ctx, conn, svcExpect(s))
+	svc, err := bootstrapAssertSvc(ctx, conn, svcExpect(s))
 	if err != nil {
 		return drift, fmt.Errorf("agent: %s: %w", s.Ref, err)
 	}
