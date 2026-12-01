@@ -8,6 +8,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/Amphoze/supapace/internal/secrets"
 	"github.com/Amphoze/supapace/internal/svccfg"
 )
 
@@ -125,5 +126,42 @@ func TestWriteBundle_Refusals(t *testing.T) {
 	}
 	if err := a.RemoveBundles(s, ".."); err == nil {
 		t.Error("RemoveBundles took a dot segment")
+	}
+}
+
+// The rendered keys are current after a render, not after the service token
+// or a verification key changes, nor without the file; the generation and
+// the project's own variables do not count.
+func TestFunctionKeysCurrent(t *testing.T) {
+	a, _, s := fnAgent(t)
+	s.UID, s.GID = os.Getuid(), os.Getgid()
+	var key secrets.KEK
+	t.Cleanup(swap(&loadKEK, func(string) (secrets.KEK, error) { return key, nil }))
+	s.Keys = prKeys(t)
+	s.Functions.Env = map[string]string{"SUPABASE_ANON_KEY": "anon", "SUPABASE_SERVICE_ROLE_KEY": "old", "MY_VAR": "1"}
+	if cur, err := a.FunctionKeysCurrent(s); cur || err != nil {
+		t.Fatalf("no file: %v %v", cur, err)
+	}
+	if err := a.renderFunctions(s); err != nil {
+		t.Fatal(err)
+	}
+	if cur, err := a.FunctionKeysCurrent(s); !cur || err != nil {
+		t.Fatalf("after the render: %v %v", cur, err)
+	}
+	s2 := s
+	f := *s.Functions
+	f.EnvGen, f.Env = 9, map[string]string{"SUPABASE_ANON_KEY": "anon", "SUPABASE_SERVICE_ROLE_KEY": "old", "MY_VAR": "2"}
+	s2.Functions = &f
+	if cur, _ := a.FunctionKeysCurrent(s2); !cur {
+		t.Error("the generation or a variable counted")
+	}
+	f.Env = map[string]string{"SUPABASE_ANON_KEY": "anon", "SUPABASE_SERVICE_ROLE_KEY": "new"}
+	if cur, _ := a.FunctionKeysCurrent(s2); cur {
+		t.Error("a new service token is current")
+	}
+	f.Env = s.Functions.Env
+	s2.Keys = s.Keys[:len(s.Keys)-1]
+	if cur, _ := a.FunctionKeysCurrent(s2); cur {
+		t.Error("a changed key set is current")
 	}
 }

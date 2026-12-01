@@ -12,6 +12,7 @@ import (
 	"context"
 	"crypto/tls"
 	"flag"
+	"fmt"
 	"log"
 	"net"
 	"net/http"
@@ -46,16 +47,11 @@ func main() {
 	}
 	var edgeLns []net.Listener
 	if *edge != "" {
-		ip, err := netip.ParseAddr(*edge)
-		if err != nil || !ip.Is4() {
-			log.Fatalf("gateway: -edge %q is not an IPv4 address", *edge)
-		}
-		tlsLn, plainLn = notTo(tlsLn, ip), notTo(plainLn, ip)
-		ln, err := net.Listen("tcp", netip.AddrPortFrom(ip, 443).String())
-		if err != nil {
+		var ln net.Listener
+		if tlsLn, plainLn, ln, err = withEdge(lim, tlsLn, plainLn, *edge, 443); err != nil {
 			log.Fatalf("gateway: %v", err)
 		}
-		edgeLns = append(edgeLns, lim.Listen(ln))
+		edgeLns = append(edgeLns, ln)
 	}
 	if err := run(ctx, stop, 10*time.Second, g, c, tlsLn, plainLn, edgeLns...); err != nil {
 		log.Fatalf("gateway: %v", err)
@@ -138,6 +134,21 @@ func run(ctx context.Context, stop func(), grace time.Duration, h http.Handler, 
 		log.Printf("gateway: shutdown: %v", err)
 	}
 	return nil
+}
+
+// withEdge opens the functions network's listener on addr:port behind lim —
+// a runtime is one source among the others, under the same caps — and makes
+// both public listeners refuse the connections made to addr.
+func withEdge(lim *gateway.Limiter, tlsLn, plainLn net.Listener, addr string, port uint16) (tls, plain, edge net.Listener, err error) {
+	ip, perr := netip.ParseAddr(addr)
+	if perr != nil || !ip.Is4() {
+		return nil, nil, nil, fmt.Errorf("-edge %q is not an IPv4 address", addr)
+	}
+	ln, err := net.Listen("tcp", netip.AddrPortFrom(ip, port).String())
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return notTo(tlsLn, ip), notTo(plainLn, ip), lim.Listen(ln), nil
 }
 
 // notTo closes, unanswered, every connection ln accepts whose local address

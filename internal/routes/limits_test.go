@@ -134,3 +134,26 @@ func member(aud []string, r *Rate) string {
 	}
 	return `"aud":[` + strings.Join(q, ",") + `]`
 }
+
+// The runtimes' idle period in the route file has the bounds of the REST
+// one: a file outside them is refused whole, written or read. Control: the
+// bounds themselves pass and come back.
+func TestFnIdleStop_Bounds(t *testing.T) {
+	for v, ok := range map[int]bool{-1: false, 86401: false, 0: true, 15: true, 86400: true} {
+		f := sample()
+		f.FnIdleStopS = v
+		b, err := f.Marshal()
+		if (err == nil) != ok {
+			t.Errorf("%d: Marshal err %v, want ok %v", v, err, ok)
+		}
+		raw := strings.Replace(sampleBytes, `"generation":17`, `"generation":17,"fn_idle_stop_s":`+strconv.Itoa(v), 1)
+		if back, err := Parse([]byte(raw)); (err == nil) != ok || ok && back.FnIdleStopS != v {
+			t.Errorf("%d: Parse %v, read %d", v, err, back.FnIdleStopS)
+		}
+		if ok {
+			if back, err := Parse(b); err != nil || back.FnIdleStopS != v {
+				t.Errorf("%d: round trip %d, %v", v, back.FnIdleStopS, err)
+			}
+		}
+	}
+}

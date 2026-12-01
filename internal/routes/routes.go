@@ -20,6 +20,10 @@ type File struct {
 	Domain     string             `json:"domain"`
 	Projects   map[string]Project `json:"projects"`
 	IdleStopS  int                `json:"idle_stop_s,omitempty"` // 0: the gateway reports no idle project; at most 86400
+	// FnIdleStopS: a function runtime's idle period in seconds, written on a
+	// development node only; 0: the gateway's own (its workers' wall time
+	// and five minutes).
+	FnIdleStopS int `json:"fn_idle_stop_s,omitempty"`
 	// The node's service upstreams: "http://<ipv4>:5000" and "http://<ipv4>:4000";
 	// empty while no project has the service.
 	Storage  string `json:"storage,omitempty"`
@@ -127,6 +131,9 @@ func (f File) validate() error {
 	}
 	if f.IdleStopS < 0 || f.IdleStopS > 86400 {
 		return fmt.Errorf("routes: idle_stop_s %d is not 0-86400", f.IdleStopS)
+	}
+	if f.FnIdleStopS < 0 || f.FnIdleStopS > 86400 {
+		return fmt.Errorf("routes: fn_idle_stop_s %d is not 0-86400", f.FnIdleStopS)
 	}
 	for ref, p := range f.Projects {
 		if !refRE.MatchString(ref) {

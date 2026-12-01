@@ -174,7 +174,8 @@ Projects:
   project logs REF [--container C] [--tail N]
                            the newest N lines (1 to 1000, default 100) of
                            the project's own containers, oldest first; C is
-                           cluster or rest (default: both). Each line is
+                           cluster, rest or functions (its function
+                           runtime; default: all three). Each line is
                            marked with the container it came from, and what
                            a project wrote is shown without control
                            characters. At most 1 MiB of text and 16 KiB a

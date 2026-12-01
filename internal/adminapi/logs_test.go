@@ -268,7 +268,7 @@ func TestNodeLogs_RouteTakesTheClosedListOnly(t *testing.T) {
 		t.Fatalf("calls %q, want %q", got, want)
 	}
 	if !slices.Equal(NodeLogContainers, []string{"gateway", "pooler", "proxy", "platform-db"}) ||
-		!slices.Equal(ProjectLogContainers, []string{"cluster", "rest"}) {
+		!slices.Equal(ProjectLogContainers, []string{"cluster", "rest", "functions"}) {
 		t.Fatalf("the lists changed: %q %q", NodeLogContainers, ProjectLogContainers)
 	}
 }

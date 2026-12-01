@@ -40,7 +40,8 @@ type table struct {
 	generation int64
 	domain     string
 	projects   map[string]*project
-	idleStop   int // seconds; 0: no project is reported idle
+	idleStop   int           // seconds; 0: no project is reported idle
+	fnIdle     time.Duration // a function runtime's idle period; 0: fnIdleStop
 }
 
 // Table holds the route table read from the route file. Requests read one
@@ -130,7 +131,7 @@ func (t *Table) Watch(ctx context.Context, every time.Duration) {
 // build turns a parsed route file into a snapshot. Keys go through
 // jwtx.KeyFromJWK, so one key outside its bounds refuses the whole file.
 func build(f routes.File) (*table, error) {
-	tb := &table{generation: f.Generation, domain: f.Domain, idleStop: f.IdleStopS, projects: make(map[string]*project, len(f.Projects))}
+	tb := &table{generation: f.Generation, domain: f.Domain, idleStop: f.IdleStopS, fnIdle: time.Duration(f.FnIdleStopS) * time.Second, projects: make(map[string]*project, len(f.Projects))}
 	for ref, p := range f.Projects {
 		u, err := url.Parse(p.Rest)
 		if err != nil {

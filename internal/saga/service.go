@@ -136,10 +136,50 @@ func (x *job) svcNode(ctx context.Context, p store.ServiceParams) error {
 		return err
 	}
 	err = x.r.ag.EnsureServices(ctx, func(ctx context.Context) ([]agent.Spec, error) { return x.r.liveSpecs(ctx, own) })
-	if p.Service == "functions" && errors.Is(err, agent.ErrNotBuilt) {
-		return nil
+	if p.Service == "functions" {
+		return fnNodeErr(err)
 	}
 	return err
+}
+
+// fnNodeErr is what a functions step makes of the shared services' round:
+// nil when all it met is a stub (onlyNotBuilt); any other error without the
+// stub's mark, so the step fails as any step does and can be tried again —
+// functions are built, and "not built" would end their operation for good
+// and give their admission back.
+func fnNodeErr(err error) error {
+	switch {
+	case err == nil || onlyNotBuilt(err):
+		return nil
+	case errors.Is(err, agent.ErrNotBuilt):
+		return fmt.Errorf("the shared services' node side: %v", err) // %v: the text, not the mark
+	}
+	return err
+}
+
+// onlyNotBuilt reports whether err is not nil and every error in it, however
+// joined or wrapped, is agent.ErrNotBuilt: the stub of a shared service
+// another project's enable in flight has admitted. Any other error is never
+// dropped with it.
+func onlyNotBuilt(err error) bool {
+	switch x := err.(type) {
+	case nil:
+		return false
+	case interface{ Unwrap() []error }:
+		parts := 0
+		for _, e := range x.Unwrap() {
+			if e == nil {
+				continue
+			}
+			if parts++; !onlyNotBuilt(e) {
+				return false
+			}
+		}
+		return parts > 0
+	case interface{ Unwrap() error }:
+		return onlyNotBuilt(x.Unwrap())
+	}
+	return err == agent.ErrNotBuilt
 }
 
 // V3: the per-project secrets of the service, then the cluster side.

@@ -1105,32 +1105,42 @@ type link struct {
 // missing network fails the test by name.
 func assertTopology(t testing.TB, container string, want map[string]netip.Addr) []link {
 	t.Helper()
+	out, err := topologyOf(t, container, want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// topologyOf is assertTopology's check, its finding returned.
+func topologyOf(t testing.TB, container string, want map[string]netip.Addr) ([]link, error) {
+	t.Helper()
 	var nets map[string]struct {
 		IPAddress   string
 		IPPrefixLen int
 	}
 	if err := json.Unmarshal([]byte(docker(t, "inspect", "-f", "{{json .NetworkSettings.Networks}}", container)), &nets); err != nil {
-		t.Fatalf("inspect %s: %v", container, err)
+		return nil, fmt.Errorf("inspect %s: %v", container, err)
 	}
 	var out []link
 	for name, n := range nets {
 		w, ok := want[name]
 		if !ok {
-			t.Fatalf("%s is attached to network %s, which it must not be on (want only %v)", container, name, slices.Sorted(maps.Keys(want)))
+			return nil, fmt.Errorf("%s is attached to network %s, which it must not be on (want only %v)", container, name, slices.Sorted(maps.Keys(want)))
 		}
 		ip, err := netip.ParseAddr(n.IPAddress)
 		if err != nil || ip != w {
-			t.Fatalf("%s is on %s at %q, want %v", container, name, n.IPAddress, w)
+			return nil, fmt.Errorf("%s is on %s at %q, want %v", container, name, n.IPAddress, w)
 		}
 		out = append(out, link{name, bridgeOf(t, name), netip.PrefixFrom(ip, n.IPPrefixLen)})
 	}
 	for name := range want {
 		if _, ok := nets[name]; !ok {
-			t.Fatalf("%s is not attached to network %s", container, name)
+			return nil, fmt.Errorf("%s is not attached to network %s", container, name)
 		}
 	}
 	slices.SortFunc(out, func(a, b link) int { return strings.Compare(a.Network, b.Network) })
-	return out
+	return out, nil
 }
 
 // nsView is what a sweep's expectations are computed from: the asserted links,

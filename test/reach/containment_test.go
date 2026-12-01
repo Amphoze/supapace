@@ -26,6 +26,7 @@ import (
 	"github.com/Amphoze/supapace/internal/dashcfg"
 	"github.com/Amphoze/supapace/internal/nodecfg"
 	"github.com/Amphoze/supapace/internal/poolcfg"
+	"github.com/Amphoze/supapace/internal/svccfg"
 )
 
 const (
@@ -95,18 +96,27 @@ func placeProbe(t testing.TB, dir string) {
 	}
 }
 
-// topology asserts the network attachments of A's and B's containers and of
-// the gateway — each container on exactly its networks, at its addresses —
-// and returns them by container name. Sweep expectations come from these.
-func topology(t testing.TB, A, B Project) map[string][]link {
+// gatewayNets are the gateway's networks on every node, at its addresses:
+// ingress, platform, and the functions network at the address the start
+// gate and the node check judge it by (svccfg.Static's GatewayEdge).
+func gatewayNets(t testing.TB) map[string]netip.Addr {
 	t.Helper()
 	conf := nodeConf(t)
 	ingress, err := netip.ParseAddr(conf.GatewayIngressIP)
 	if err != nil {
 		t.Fatalf("node config: gateway_ingress_ip: %v", err)
 	}
+	return map[string]netip.Addr{"ingress": ingress, "platform": gatewayIP(t), svccfg.EdgeNetwork: svccfg.Static(conf).GatewayEdge}
+}
+
+// topology asserts the network attachments of A's and B's containers and of
+// the gateway — each container on exactly its networks, at its addresses —
+// and returns them by container name. Sweep expectations come from these.
+func topology(t testing.TB, A, B Project) map[string][]link {
+	t.Helper()
+	conf := nodeConf(t)
 	out := map[string][]link{
-		gatewayName: assertTopology(t, gatewayName, map[string]netip.Addr{"ingress": ingress, "platform": gatewayIP(t)}),
+		gatewayName: assertTopology(t, gatewayName, gatewayNets(t)),
 	}
 	for _, p := range []Project{A, B} {
 		out[pgName(p)] = assertTopology(t, pgName(p), map[string]netip.Addr{"proj-" + p.Ref: conf.ClusterAddr(p.SubnetIndex)})
@@ -611,6 +621,22 @@ func TestReach06_Container(t *testing.T) {
 	conf := nodeConf(t)
 	pgA, restA := pgName(A), restName(A)
 	topology(t, A, B)
+
+	t.Run("gateway_networks_control", func(t *testing.T) {
+		// The gateway's networks are checked as exactly ingress, platform and
+		// the functions network: a stranger network attached to it is found.
+		driftHold(t)
+		net := scratchNet(t, "sp-test-gwstranger", "--internal", "--ipv6=false")
+		docker(t, "network", "connect", net, gatewayName)
+		t.Cleanup(func() { run(cmdTimeout, nil, "docker", "network", "disconnect", "-f", net, gatewayName) })
+		if _, err := topologyOf(t, gatewayName, gatewayNets(t)); err == nil || !strings.Contains(err.Error(), net+", which it must not be on") {
+			t.Fatalf("a stranger network on the gateway: %v", err)
+		}
+		docker(t, "network", "disconnect", net, gatewayName)
+		if _, err := topologyOf(t, gatewayName, gatewayNets(t)); err != nil {
+			t.Fatalf("control, without it: %v", err)
+		}
+	})
 
 	t.Run("identity", func(t *testing.T) {
 		_, uidA, gidA := containerIdentity(t, pgA)

@@ -271,7 +271,8 @@ func memberNotes(verb, ref string) func(io.Writer, int, []byte) int {
 			StillValid *string `json:"still_valid"`
 			Jobs       *string `json:"jobs"`
 			Rotation   *struct {
-				Rest string `json:"rest"`
+				Rest      string `json:"rest"`
+				Functions string `json:"functions"`
 			} `json:"rotation"`
 			Members []struct {
 				Issuer  string `json:"issuer"`
@@ -311,6 +312,10 @@ func memberNotes(verb, ref string) func(io.Writer, int, []byte) int {
 				"('supapace project keys %s')", ref, ref)
 			if d.Rotation != nil && strings.HasPrefix(d.Rotation.Rest, "owed") {
 				say(w, "the gateway refuses the old key; the REST service reloads the new one in a later round of the daemon")
+			}
+			if d.Rotation != nil && strings.HasPrefix(d.Rotation.Functions, "owed") {
+				say(w, "the project's functions still hold the old key until a later round of the daemon: their own calls "+
+					"with it are refused, and a function that checks its callers against it still accepts it")
 			}
 		case "kept":
 			if d.StillValid != nil {

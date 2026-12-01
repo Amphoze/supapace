@@ -179,3 +179,28 @@ func TestFn_IdleReportedAfterTheWallTimeAndFiveMinutes(t *testing.T) {
 		t.Errorf("control: reported %v, want A and B", got)
 	}
 }
+
+// The route file's fn_idle_stop_s (a development node's) replaces the
+// built-in period; out of bounds it is refused with the whole file.
+func TestFn_IdlePeriodFromTheRouteFile(t *testing.T) {
+	keys()
+	s := &fnStandIn{}
+	f := fnStateFile(1, "active")
+	f.FnIdleStopS = 20
+	e, _ := fnWakeEnv(t, f, s)
+	c := newClock(e)
+	ctx := context.Background()
+	e.gw.reportIdle(ctx)
+	c.add(21 * time.Second)
+	e.gw.reportIdle(ctx)
+	s.mu.Lock()
+	n := len(s.fnIdles)
+	s.mu.Unlock()
+	if n != 1 {
+		t.Errorf("%d reports after the file's period, want 1", n)
+	}
+	f.FnIdleStopS = 86401
+	if _, err := f.Marshal(); err == nil {
+		t.Error("an idle period over a day encoded")
+	}
+}

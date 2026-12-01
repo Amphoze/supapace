@@ -38,7 +38,7 @@ const (
 
 var (
 	// ProjectLogContainers are a project's containers as the route names them.
-	ProjectLogContainers = []string{"cluster", "rest"}
+	ProjectLogContainers = []string{"cluster", "rest", "functions"}
 	// NodeLogContainers is the closed list of the node's shared containers.
 	NodeLogContainers = []string{"gateway", "pooler", "proxy", "platform-db"}
 )

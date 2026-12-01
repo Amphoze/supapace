@@ -80,6 +80,25 @@ shell's history unless you keep them out of it.
   every function of the project: requests answer 502 until the daemon starts it
   again, within about a minute (later after repeated ends: 10 s, doubling to
   10 min, between restarts).
+- A runtime that serves nothing for 400 s and five minutes (no request in
+  flight, no socket open) is stopped; the next request starts it again and waits
+  for the start, about 2 s. Requests that arrive together wait for one start. A
+  request without a valid key to a `verify_jwt` function, or to a name that is not
+  deployed, starts nothing.
+
+## Keys and rotation
+
+The platform gives every function `SUPABASE_ANON_KEY` and
+`SUPABASE_SERVICE_ROLE_KEY`. When the operator rotates the project's service key,
+the next request runs with the new `SUPABASE_SERVICE_ROLE_KEY` (no worker keeps
+the old one), and a `verify_jwt` function accepts the new key and refuses the old.
+A function that copied the old key into its own variable (`functions env set`)
+keeps that copy: read the platform's variable instead. Between the rotation and
+the moment the functions get the new key (at once as a rule; when the project is
+busy, the daemon's next round, and the operator's answer says `functions: owed`)
+they still hold the old one: their own calls with it are refused, and a function
+that checks its callers against its own `SUPABASE_SERVICE_ROLE_KEY` still
+accepts the old key.
 
 ## WebSockets
 

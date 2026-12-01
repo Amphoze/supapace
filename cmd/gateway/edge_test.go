@@ -9,6 +9,8 @@ import (
 	"slices"
 	"testing"
 	"time"
+
+	"github.com/Amphoze/supapace/internal/gateway"
 )
 
 // A listener wrapped by notTo closes, unanswered, a connection made to the
@@ -82,5 +84,79 @@ func TestRun_EdgeListenerServesNoStudioHost(t *testing.T) {
 	}
 	if code, names := get(tlsLn); code == 404 || !slices.Contains(names, tStudio) {
 		t.Errorf("control: studio host on the public listener: %d under the pair of %v", code, names)
+	}
+}
+
+// The functions network's listener takes its connections from the public
+// listeners' limiter (a runtime cannot hold more than any other source), and
+// both public listeners refuse what is sent to that address. Control: the
+// functions listener accepts within the cap; a public listener on another
+// address does too.
+func TestWithEdge_BehindTheLimiterAndRefusedOnThePublicListeners(t *testing.T) {
+	lim := gateway.NewLimiter(1, 1)
+	tlsLn, plainLn, err := listeners(lim, "127.0.0.1:0", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := withEdge(lim, tlsLn, plainLn, "::1", 0); err == nil {
+		t.Error("an address that is not IPv4 taken")
+	}
+	tlsLn, plainLn, edgeLn, err := withEdge(lim, tlsLn, plainLn, "127.0.0.1", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := listen(t) // not on the limiter, not the functions address's wrapper
+	accepted := map[net.Listener]chan net.Conn{}
+	for _, ln := range []net.Listener{tlsLn, plainLn, edgeLn, notTo(other, netip.MustParseAddr("127.0.0.2"))} {
+		ch := make(chan net.Conn, 4)
+		accepted[ln] = ch
+		t.Cleanup(func() { ln.Close() })
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				ch <- c
+			}
+		}()
+	}
+	// served dials ln; it waits long for a connection that should be accepted
+	// (a loaded machine) and briefly for one that should not.
+	served := func(ln net.Listener, want bool) net.Conn {
+		t.Helper()
+		wait := 300 * time.Millisecond
+		if want {
+			wait = 10 * time.Second
+		}
+		c, err := net.Dial("tcp", ln.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { c.Close() })
+		select {
+		case s := <-accepted[ln]:
+			return s
+		case <-time.After(wait):
+			return nil
+		}
+	}
+	held := served(edgeLn, true)
+	if held == nil {
+		t.Fatal("control: the functions listener refused within the cap")
+	}
+	if served(edgeLn, false) != nil {
+		t.Error("the functions listener accepted past the limiter's cap")
+	}
+	held.Close()
+	for name, ln := range map[string]net.Listener{"HTTPS": tlsLn, "plain": plainLn} {
+		if served(ln, false) != nil {
+			t.Errorf("the %s listener served a connection made to the functions address", name)
+		}
+	}
+	for ln := range accepted {
+		if ln != tlsLn && ln != plainLn && ln != edgeLn && served(ln, true) == nil {
+			t.Error("control: a listener wrapped for another address refused")
+		}
 	}
 }

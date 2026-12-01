@@ -54,6 +54,7 @@ type Config struct {
 	RestIdleStopS    int      `json:"rest_idle_stop_s,omitempty"` // 0: the REST service is never stopped for idleness
 	OffsiteWindowS   int      `json:"offsite_window_s,omitempty"` // development nodes only; 0: the built-in window
 	RekeySettleS     int      `json:"rekey_settle_s,omitempty"`   // development nodes only; 0: the built-in wait
+	FnIdleStopS      int      `json:"fn_idle_stop_s,omitempty"`   // development nodes only (the dev-mode marker); 0: the built-in idle period of a function runtime
 	EdgeSubnet       string   `json:"edge_subnet,omitempty"`      // the functions network; empty: defaultEdgeSubnet
 	StorageQuotaMB   int      `json:"storage_quota_mb,omitempty"` // every project's objects together; 0: defaultStorageQuotaMB
 	FunctionsDNS     []string `json:"functions_dns,omitempty"`    // the function runtimes' resolvers; empty: DefaultFunctionsDNS
@@ -594,6 +595,9 @@ func (c Config) validatePooler(nets []netip.Prefix, bad func(string, ...any)) {
 	}
 	if c.RestIdleStopS < 0 || c.RestIdleStopS > 86400 {
 		bad("rest_idle_stop_s: %d is not 0 to 86400", c.RestIdleStopS)
+	}
+	if c.FnIdleStopS < 0 || c.FnIdleStopS > 86400 {
+		bad("fn_idle_stop_s: %d is not 0 to 86400", c.FnIdleStopS)
 	}
 	for _, f := range []struct {
 		name string

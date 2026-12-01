@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os/exec"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -20,7 +21,8 @@ import (
 
 // The log reads behind the admin API's two log routes (projectLogs for
 // Logs, nodeLogs for NodeLogs). A project's containers are found by their
-// labels — the project's ref and the role cluster or postgrest — and read
+// labels — the project's ref and the role cluster, postgrest or fn (its function
+// runtime, whose name is never shown) — and read
 // by id; a name a caller gives is never used. The node's containers come
 // from nodeLogNames, a closed list. Each line is attributed to the container
 // it was read from; the admin API strips control characters and bounds the
@@ -54,13 +56,13 @@ var nodeLogNames = map[string]string{
 
 // projectLogRoles maps a project's containers, as the API names them, to
 // their supapace.role label.
-var projectLogRoles = [][2]string{{"cluster", "cluster"}, {"rest", "postgrest"}}
+var projectLogRoles = [][2]string{{"cluster", "cluster"}, {"rest", "postgrest"}, {"functions", "fn"}}
 
 var logRefRE = regexp.MustCompile(`^[a-z0-9]{20}$`)
 
 func projectLogs(ctx context.Context, ref, container string, tail int) (adminapi.Logs, error) {
 	out := adminapi.Logs{Lines: []adminapi.LogLine{}, Notes: []string{}}
-	if !logRefRE.MatchString(ref) || container != "" && container != "cluster" && container != "rest" ||
+	if !logRefRE.MatchString(ref) || container != "" && !slices.Contains(adminapi.ProjectLogContainers, container) ||
 		tail < 1 || tail > adminapi.LogsMaxTail {
 		return out, fmt.Errorf("project logs: ref %.32q, container %.32q, tail %d refused", ref, container, tail)
 	}
@@ -87,7 +89,11 @@ func projectLogs(ctx context.Context, ref, container string, tail int) (adminapi
 				return out, err
 			}
 		}
-		if !found {
+		switch {
+		case found:
+		case r[0] == "functions" && container == "functions":
+			out.Notes = append(out.Notes, "functions: no runtime runs (functions are off, or the runtime is stopped for idleness)")
+		case r[0] != "functions":
 			out.Notes = append(out.Notes, r[0]+": the project has no such container on this node")
 		}
 	}

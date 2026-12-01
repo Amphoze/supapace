@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -43,6 +44,20 @@ func TestCLI_FunctionsRequests(t *testing.T) {
 		f := newFake(t, reply{200, `{}` + "\n"})
 		if _, _, code := f.run(t, args...); code == 0 || len(f.requests()) != 0 {
 			t.Errorf("%v: exit %d, %d requests", args, code, len(f.requests()))
+		}
+	}
+}
+
+// A rotation whose functions step is owed says what that means; control: a
+// done one says nothing of the functions.
+func TestCLI_RotationSaysWhenTheFunctionsAreOwed(t *testing.T) {
+	ref := "abcdefghij0123456789"
+	for state, said := range map[string]bool{"owed": true, "owed: the project is busy": true, "done": false, "unchanged": false} {
+		body := `{"ref":"` + ref + `","service_key":"rotated","rotation":{"gateway":"done","rest":"done","functions":"` + state + `"}}` + "\n"
+		f := newFake(t, reply{200, body})
+		_, stderr, code := f.run(t, "project", "rotate-key", ref, "--service")
+		if code != 0 || strings.Contains(stderr, "functions still hold the old key") != said {
+			t.Errorf("functions %q: %d %q", state, code, stderr)
 		}
 	}
 }

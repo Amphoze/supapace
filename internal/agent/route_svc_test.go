@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -184,5 +185,41 @@ func TestSvcSecret_DerivedFromTheNodeKeyFile(t *testing.T) {
 	}
 	if key, err := a.fnKey(); err == nil || key != nil {
 		t.Errorf("without the key: a function key of %d bytes, %v", len(key), err)
+	}
+}
+
+// The function runtimes' idle period of the node file reaches the route
+// file only on a development node (the dev-mode marker): on any other the
+// gateway keeps its own. Control: the same write with the marker.
+func TestWriteRoutes_FnIdleStopOnlyOnADevelopmentNode(t *testing.T) {
+	a, f, s := newTestAgent(t)
+	healthy(a, f, s)
+	s.Keys = prKeys(t)
+	a.cfg.FnIdleStopS = 15
+	r := a.RouteFor(svcSpec(s), "active")
+	if _, err := a.SetRoute(context.Background(), s.Ref, &r); err != nil {
+		t.Fatal(err)
+	}
+	if got := readRouteFile(t, a).FnIdleStopS; got != 0 {
+		t.Errorf("written without the marker: %d", got)
+	}
+	if err := os.WriteFile(filepath.Join(filepath.Dir(a.p.NodeJSON()), "dev-mode"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.SetRoute(context.Background(), s.Ref, &r); err != nil {
+		t.Fatal(err)
+	}
+	if got := readRouteFile(t, a).FnIdleStopS; got != 15 {
+		t.Errorf("with the marker: %d, want 15", got)
+	}
+	// The marker gone: the next write takes the value out of the file again.
+	if err := os.Remove(filepath.Join(filepath.Dir(a.p.NodeJSON()), "dev-mode")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.SetRoute(context.Background(), s.Ref, &r); err != nil {
+		t.Fatal(err)
+	}
+	if got := readRouteFile(t, a).FnIdleStopS; got != 0 {
+		t.Errorf("after the marker was removed: %d", got)
 	}
 }

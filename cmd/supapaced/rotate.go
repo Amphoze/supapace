@@ -17,6 +17,7 @@ import (
 	"github.com/Amphoze/supapace/internal/adminapi"
 	"github.com/Amphoze/supapace/internal/agent"
 	"github.com/Amphoze/supapace/internal/jwtx"
+	"github.com/Amphoze/supapace/internal/saga"
 	"github.com/Amphoze/supapace/internal/store"
 )
 
@@ -67,8 +68,8 @@ func (d *daemon) routeKeys(ctx context.Context, ref string) ([]jwtx.Key, error) 
 	return kr.RouteKeys(ctx, ref)
 }
 
-// keysConverger brings every live project's gateway keys and REST key set to
-// the store's, and sends each owed reload signal the agent's rule allows. At
+// keysConverger brings every live project's gateway keys, REST key set and
+// function files to the store's, and sends each owed reload signal the agent's rule allows. At
 // the start every live project is owed one. It starts and stops nothing, so
 // it runs also while the node is not contained (the agent sends no signal
 // then).
@@ -93,6 +94,11 @@ func (d *daemon) keysConverger(ctx context.Context, first bool) error {
 		}
 		if _, err := ka.SyncKeySet(ctx, s.Ref); err != nil {
 			errs = append(errs, fmt.Errorf("%s: key set: %w", s.Ref, err))
+		}
+		if s.Functions != nil {
+			if _, err := d.refreshFunctions(ctx, s.Ref); err != nil {
+				errs = append(errs, fmt.Errorf("%s: function files: %w", s.Ref, err))
+			}
 		}
 	}
 	return errors.Join(errs...)
@@ -129,7 +135,7 @@ func (d *daemon) rotate(ctx context.Context, ref string, commit func(rotStore, s
 	if err := commit(st, r); err != nil {
 		return adminapi.RotationOutcome{}, err
 	}
-	return rotateSteps(ctx, ka, kr, ref), nil
+	return rotateSteps(ctx, ka, kr, ref, d.refreshFunctions), nil
 }
 
 // gatewayPoll is how often a rotation asks the gateway which route
@@ -156,7 +162,7 @@ func gatewayServes(ctx context.Context, ka keyAgent, gen int64) error {
 // serves it, the failpoint
 // rotate:after-swap, then the key set and its signal — abandoned at
 // rotateMax with the step that had not returned named.
-func rotateSteps(ctx context.Context, ka keyAgent, kr keyRunner, ref string) adminapi.RotationOutcome {
+func rotateSteps(ctx context.Context, ka keyAgent, kr keyRunner, ref string, fn func(context.Context, string) (string, error)) adminapi.RotationOutcome {
 	ctx, cancel := context.WithTimeout(ctx, rotateMax)
 	defer cancel()
 	var mu sync.Mutex
@@ -188,6 +194,16 @@ func rotateSteps(ctx context.Context, ka keyAgent, kr keyRunner, ref string) adm
 				o.Rest = string(ks)
 			}
 		})
+		if err != nil {
+			return
+		}
+		out, ferr := fn(ctx, ref)
+		set(func() {
+			if ferr != nil {
+				out = "owed: " + clean(ferr)
+			}
+			o.Functions = out
+		})
 	}()
 	select {
 	case <-done:
@@ -202,6 +218,9 @@ func rotateSteps(ctx context.Context, ka keyAgent, kr keyRunner, ref string) adm
 		out.Gateway, out.Rest, out.Err = "failed: "+late, "not done", errors.New("gateway route entry "+late)
 	case out.Rest == "":
 		out.Rest, out.Err = "failed: "+late, errors.New("key set "+late)
+	}
+	if out.Functions == "" && out.Err == nil {
+		out.Functions = saga.FnKeysOwed // the keys' converger renders them
 	}
 	return out
 }

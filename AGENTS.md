@@ -9241,8 +9241,8 @@ Known limits:
   stopped mid-rotation) PostgREST itself still accepts the old key. Only the gateway can open a
   connection to PostgREST's port; it refuses the old key. A new platform flow to port 3000 would
   void this.
-- A function runtime's own key check follows the round that renders its environment; a function
-  given the service token as a variable keeps the old token after a rotation.
+- (Superseded 2026-12-01: a rotation now renders the function files; see "Edge Functions:
+  rotation, the idle stop on a node, the runtime's logs".)
 - A member added back can use a session cookie kept from before the removal; `supapace dashboard
   revoke` ends it.
 - `--keep-service-key` leaves the removed owner's key valid; the answer says so (still_valid).
@@ -9312,9 +9312,8 @@ Calls (internal/saga/functions.go; all under the project's lock, tried, never wa
   The CLI takes them on its command line.
 - env.json also holds the two tokens and the project's verification keys, and only enable,
   deploy, delete, an environment change and the wake write it. Whatever changes a project's
-  keys or tokens later must render the function files and raise the generation. KNOWN GAP:
-  the service-key rotation does not do so yet, so after a rotation a running function keeps
-  the old service token (refused by the gateway) until its next deploy or environment change.
+  keys or tokens later must render the function files and raise the generation. The
+  service-key rotation does so since 2026-12-01 (see that entry).
 
 Admin API and CLI (internal/adminapi/functions.go, cmd/supapace/functions.go)
 - `PUT /v1/projects/{ref}/functions/{slug}?verify_jwt=true|false` (raw body, at most 20 MiB,
@@ -9404,9 +9403,7 @@ Known limits
 - A project with 64 or more Realtime sockets open gets no function socket.
 - A verify_jwt-off function is public: anyone starts the runtime and spends the project's
   request rate through it.
-- No runtime in `project logs`; `SUPABASE_DB_URL` is not set.
-- The idle stop after 700 s and the wake through the daemon are proven by unit tests and on
-  a bare node, not yet on a full node.
+- `SUPABASE_DB_URL` is not set.
 
 Tests: `TestBundle_*`, `TestFunctions_VersionsCapListDelete`, `TestWriteBundle_*`,
 `TestDeploy_*`, `TestDeleteFunction_*`, `TestEnv_*`, `TestAPI_Functions`,
@@ -9631,3 +9628,87 @@ Known limits.
   it names no script, connection or image source.
 - The router's error page is upstream's.
 - Text typed since a snippet's last save is lost when the session ends.
+
+### 2026-12-01 — Edge Functions: rotation, the idle stop on a node, the runtime's logs
+
+Supersedes, in the entry "Edge Functions: deploy, the gateway's class, environment, wake and
+idle stop": the sentence "KNOWN GAP: the service-key rotation does not do so yet, so after a
+rotation a running function keeps the old service token (refused by the gateway) until its
+next deploy or environment change", and the two known limits "No runtime in `project logs`"
+and "The idle stop after 700 s and the wake through the daemon are proven by unit tests and
+on a bare node, not yet on a full node". In the entry "Service-key rotation: immediate, with
+a key-set reload; membership changes" it supersedes the known limit "A function runtime's own
+key check follows the round that renders its environment; a function given the service token
+as a variable keeps the old token after a rotation" (see the last limit below for what stays).
+
+Rotation reaches the functions
+- A rotation's steps are now: commit, the gateway's route entry until the gateway serves it,
+  the REST key set, then the function files. The fourth runs only after the first three; a
+  failed gateway or key-set step answers "not in force" and says nothing of the functions.
+- `(*saga.Runner).RefreshFunctionKeys(ctx, files, ref)`: when the rendered env.json does not
+  carry the stored tokens and verification keys, the environment's generation is raised and
+  the files rendered, under the project's lock (the deploy's conditions). Nothing is started:
+  a sleeping runtime's wake starts it on these files. Outcomes `done`, `unchanged`,
+  `skipped: not enabled`, `owed` (lock held or an operation open: nil error; anything else:
+  `owed` with the error). The keys are looked at again under the lock.
+- `(*agent.Agent).FunctionKeysCurrent(spec)`: compares only the two tokens and the key set of
+  `<render>/fn/env.json` with what the spec would render; a file that cannot be read is "not
+  current". The file is the project uid's, in a root directory no tenant container mounts
+  writable; the comparison decides "render again" and nothing else — never trust it for more.
+- The answer's `rotation.functions` carries the outcome; a step still running at the
+  rotation's bound is `owed`. The CLI says what owed means.
+- The keys' converger runs the same step every round for every live project with functions:
+  one specification read, the node key file and one small file per project, no container
+  call. Nothing is remembered in memory: what is owed is read from the files, so a daemon
+  stopped between the key set and the render is caught up by its next round.
+- While `owed` (as a rule milliseconds; a busy project: the next round) the functions hold the
+  old key: the gateway and the REST service refuse it, a `verify_jwt` function never sees it,
+  but a function that checks its callers against its own `SUPABASE_SERVICE_ROLE_KEY` still
+  accepts it. After `done` no new request runs with the old key (new pool keys).
+
+The idle period on a development node
+- Node file `fn_idle_stop_s` (0 to 86400) reaches the route file's `fn_idle_stop_s` only while
+  the `dev-mode` marker is a regular file beside node.json; every write of the route file
+  sets it again, 0 without the marker. The gateway uses the route file's value when it is not
+  0, else its own 400 s + 5 min. The route file has one writer. On a real node the setting
+  does nothing; it exists for the tests.
+
+The runtime's logs
+- `supapace project logs REF [--container functions]`: the runtime is found among the
+  containers labelled with the ref, by the role label, read by id under the name "functions";
+  its container name is never shown or taken from a caller. Same slots and bounds as the other
+  log reads. Without a runtime there is a note only when it was asked for by name.
+
+Functions steps and the shared services' stubs (internal/saga/service.go)
+- A functions enable or disable calls the shared services' round like any service step. A
+  stub of a shared service another project's enable has just admitted answers "not built"
+  there: `fnNodeErr` passes an error ALL of whose parts, however joined or wrapped, are that
+  (`onlyNotBuilt`), and returns any other error without the stub's mark, so the step fails as
+  an ordinary one and can be retried. A functions step must never end as `not_built`: that
+  ends the operation for good and gives its admission back. Both go when the last stub does.
+
+Gateway command
+- `withEdge(lim, tlsLn, plainLn, addr, port)` opens the functions network's listener behind
+  the public listeners' limiter and wraps both public listeners to refuse `addr`; `main` only
+  calls it. Keep the wiring there: it is what the tests reach.
+
+Proven on a full node (`TestReach82_FunctionsIdleWakeRotation`, a development node with a
+short idle period): the idle stop and the wake through the daemon, thirty stops and wakes
+with the round on its timer, one start for six first requests, a socket while REST sleeps,
+deploy and environment change on a sleeping project, delete and redeploy under load, stop
+and start with an asleep runtime, the gateway's 8443 and 8080 closed from a runtime, the key
+file, the files' owner, a rotation reaching the functions.
+
+Known limits (still)
+- Not shown on a node, held by unit tests: preflights against a small request rate, an
+  enable while the round runs, a runtime out of memory three times in a row (the alert).
+- Owed before a release: the gateway's memory at its socket cap over TLS, measured.
+- A route write that fails right after a render (an environment change, a delete, a
+  rotation) leaves the files one generation ahead of the route until the next route write;
+  a runtime that restarts in between refuses the gateway's header (403) until then.
+- A function that copied the service token into a variable of its own keeps the copy.
+- The round and the keys' converger each read every project's whole specification a round.
+- The suite's containment tests expect the gateway on ingress, platform and the functions
+  network; the functions address is svccfg.Static(conf).GatewayEdge, the one the start gate
+  and the node check use. A bundle that changes a platform container's networks, addresses
+  or limits runs the whole `make reach` on a node before it merges.

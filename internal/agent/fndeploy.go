@@ -1,6 +1,8 @@
 package agent
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -129,4 +131,37 @@ func projectSubdir(dir string, s Spec) error {
 		return err
 	}
 	return chown(dir, s.UID, s.GID)
+}
+
+// FunctionKeysCurrent reports whether s's rendered environment carries the
+// tokens and verification keys s has: false after a key rotation until the
+// files are rendered again (at a new generation), and when the file cannot
+// be read. Only those two parts are compared, never the generation or the
+// project's own variables.
+func (a *Agent) FunctionKeysCurrent(s Spec) (bool, error) {
+	if err := a.fnSpec(s); err != nil {
+		return false, err
+	}
+	key, err := a.fnKey()
+	if err != nil {
+		return false, err
+	}
+	files, err := a.fnFiles(s, key)
+	if err != nil {
+		return false, err
+	}
+	var want, have fnEnv
+	if err := json.Unmarshal(files[0].data, &want); err != nil {
+		return false, err
+	}
+	b, err := os.ReadFile(filepath.Join(a.fnRenderDir(s.Ref), fnEnvFile))
+	if err != nil || json.Unmarshal(b, &have) != nil {
+		return false, nil
+	}
+	for _, k := range fnPlatformVars {
+		if have.Vars[k] != want.Vars[k] {
+			return false, nil
+		}
+	}
+	return bytes.Equal(have.JWKS, want.JWKS), nil
 }

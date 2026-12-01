@@ -30,7 +30,10 @@ async function attempt(f) {
   try { const v = await f(); return { ok: true, v: typeof v === "string" ? v.slice(0, 300) : v }; }
   catch (e) { return { ok: false, err: (e?.constructor?.name ?? "") + ": " + String(e?.message ?? e).slice(0, 200) }; }
 }
+const MARK = "__MARK__";
 const T = {
+  mark: () => MARK,
+  svc: async () => { const r = await fetch(Deno.env.get("SUPABASE_URL") + "/rest/v1/", { headers: { apikey: Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") }, signal: AbortSignal.timeout(8000) }); await r.body?.cancel(); return String(r.status); },
   env: () => ({ my: Deno.env.get("MY_VAR") ?? null, url: Deno.env.get("SUPABASE_URL") }),
   hdrs: (_u, req) => [...req.headers.keys()],
   fetch: async (u) => { const r = await fetch(u.searchParams.get("url"), { signal: AbortSignal.timeout(8000) }); await r.body?.cancel(); return String(r.status); },
@@ -51,7 +54,10 @@ Deno.serve(async (req) => {
 
 // fnBuildBundle bundles fnSource with the pinned runtime image, offline,
 // with module checksums.
-func fnBuildBundle(t *testing.T) string {
+func fnBuildBundle(t *testing.T) string { return fnBuildMarked(t, "first") }
+
+// fnBuildMarked is fnBuildBundle whose ?t=mark answers mark.
+func fnBuildMarked(t *testing.T, mark string) string {
 	t.Helper()
 	img, err := nodecfg.EdgeRuntimeImage()
 	if err != nil {
@@ -59,7 +65,7 @@ func fnBuildBundle(t *testing.T) string {
 	}
 	dir := t.TempDir()
 	os.Chmod(dir, 0o755)
-	if err := os.WriteFile(filepath.Join(dir, "index.ts"), []byte(fnSource), 0o444); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "index.ts"), []byte(strings.Replace(fnSource, "__MARK__", mark, 1)), 0o444); err != nil {
 		t.Fatal(err)
 	}
 	docker(t, "run", "--rm", "--pull", "never", "--label", "supapace.test=1", "--network", "none", "--read-only", "--tmpfs", "/tmp",

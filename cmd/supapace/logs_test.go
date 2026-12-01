@@ -39,7 +39,7 @@ func TestCLI_LogsRequests(t *testing.T) {
 		}
 	}
 	u := usageText()
-	for _, s := range []string{"\n  project logs REF", "\n  node logs --container", "gateway, pooler, proxy or platform-db", "cluster or rest"} {
+	for _, s := range []string{"\n  project logs REF", "\n  node logs --container", "gateway, pooler, proxy or platform-db", "cluster, rest or functions"} {
 		if !strings.Contains(u, s) {
 			t.Errorf("usage lacks %q", s)
 		}
@@ -85,6 +85,9 @@ func TestCLI_LogsNotAvailable(t *testing.T) {
 		{[]string{"project", "logs", logsRef, "--container", "rest", "--tail", "7"}, []string{"postgrest-" + logsRef}},
 		{[]string{"node", "logs", "--container", "proxy"}, []string{dashcfg.PgcapName}},
 		{[]string{"node", "logs", "--container", "gateway"}, []string{"sp-gateway"}},
+		// The runtime has no name to give: the hint finds it by its labels.
+		{[]string{"project", "logs", logsRef, "--container", "functions"},
+			[]string{"$(docker ps -aq --filter label=supapace.role=fn --filter label=supapace.ref=" + logsRef + ")"}},
 		// Only a ref in its valid form is repeated (the API refuses any other first).
 		{[]string{"project", "logs", "Bad';x", "--container", "cluster"}, []string{"pg-REF"}},
 	} {

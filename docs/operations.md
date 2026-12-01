@@ -536,6 +536,17 @@ The guide for developers is `docs/functions.md`. For the operator:
   key from `<platform>/gateway/fn/key`, which the first enable writes.
 - Deployed bundles live in the project's directory (in its disk quota): the current version of each function
   and the one before.
+- A service-key rotation (`supapace project rotate-key`, or a member change that rotates) brings the function
+  files to the new key after the REST key set: the environment's generation is raised, so the next request runs
+  with the new `SUPABASE_SERVICE_ROLE_KEY` and a `verify_jwt` function accepts the new key and refuses the old. A
+  sleeping runtime is not woken. The answer's `rotation.functions` says `done`, `unchanged`, `skipped: not
+  enabled` or `owed`; an owed one (the project busy, or the daemon stopped in between) is done by the next round,
+  which compares the rendered keys with the stored ones. While it is owed the functions hold the old key: the
+  gateway and the REST service refuse it, but a function that checks its callers against its own variable still
+  accepts it. A failed gateway or REST step is never reported as owed: the answer is then "not in force".
+- `supapace project logs REF --container functions` reads the runtime's log (found by its labels).
+- `fn_idle_stop_s` in the node file shortens the idle period, on a development node only (the `dev-mode`
+  marker beside node.json); on any other node it is ignored.
 
 ## Logs
 

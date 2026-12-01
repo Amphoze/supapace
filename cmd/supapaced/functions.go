@@ -167,3 +167,20 @@ func (d *daemon) roundFunctions(ctx context.Context) {
 		slog.Warn("functions round", "err", clean(e))
 	}
 }
+
+// fnKeyRunner is the worker's part of a rotation's functions step.
+type fnKeyRunner interface {
+	RefreshFunctionKeys(ctx context.Context, files saga.FnKeyFiles, ref string) (string, error)
+}
+
+// refreshFunctions is a rotation's functions step and the keys' converger's:
+// ref's function files brought to the stored keys (saga's outcomes); a
+// daemon without the capability has no function runtime to bring.
+func (d *daemon) refreshFunctions(ctx context.Context, ref string) (string, error) {
+	r, ok := d.rn.(fnKeyRunner)
+	files, ok2 := d.ag.(saga.FnKeyFiles)
+	if !ok || !ok2 {
+		return saga.FnKeysNotEnabled, nil
+	}
+	return r.RefreshFunctionKeys(ctx, files, ref)
+}

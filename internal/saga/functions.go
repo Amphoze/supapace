@@ -373,3 +373,61 @@ func (r *Runner) renderFunctions(ctx context.Context, files FnFiles, ref string)
 	}
 	return files.RenderFunctionFiles(s)
 }
+
+// FnKeyFiles is FnFiles with the check of the rendered keys.
+type FnKeyFiles interface {
+	FnFiles
+	FunctionKeysCurrent(agent.Spec) (bool, error)
+}
+
+// Outcomes of RefreshFunctionKeys.
+const (
+	FnKeysDone       = "done"
+	FnKeysUnchanged  = "unchanged"
+	FnKeysNotEnabled = "skipped: not enabled"
+	FnKeysOwed       = "owed"
+)
+
+// RefreshFunctionKeys brings ref's function files to the project's stored
+// keys after a service-key rotation: when the rendered tokens or
+// verification keys differ from the store's, the environment's generation
+// is raised (no pooled worker keeps the old token) and the files rendered,
+// under the project's lock (writeFunctions); a sleeping runtime is not
+// woken — its wake starts it on these files. Owed (with a nil error) when
+// the project's lock or an open operation is in the way: the keys'
+// converger tries again. The answer is derived from the files on disk, so a
+// daemon stopped between the swap and this step is caught up the same way.
+func (r *Runner) RefreshFunctionKeys(ctx context.Context, files FnKeyFiles, ref string) (string, error) {
+	s, err := r.FunctionsSpecFor(ctx, ref)
+	if err != nil {
+		return "", err
+	}
+	if s.Functions == nil {
+		return FnKeysNotEnabled, nil
+	}
+	if cur, err := files.FunctionKeysCurrent(s); err != nil || cur {
+		return FnKeysUnchanged, err
+	}
+	err = r.writeFunctions(ctx, ref, func(ctx context.Context, s agent.Spec) error {
+		if cur, err := files.FunctionKeysCurrent(s); err != nil || cur {
+			return err // rendered meanwhile, under the lock now held
+		}
+		if err := r.bumpFnEnv(ctx, ref, func(map[string]string) {}); err != nil {
+			return err
+		}
+		ns, err := r.FunctionsSpecFor(ctx, ref)
+		if err != nil {
+			return err
+		}
+		return files.RenderFunctionFiles(ns)
+	})
+	switch {
+	case errors.Is(err, ErrFnBusy):
+		return FnKeysOwed, nil
+	case errors.Is(err, ErrFunctionsOff):
+		return FnKeysNotEnabled, nil
+	case err != nil:
+		return FnKeysOwed, err
+	}
+	return FnKeysDone, nil
+}

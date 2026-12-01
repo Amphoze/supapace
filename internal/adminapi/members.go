@@ -32,6 +32,7 @@ import (
 // Err is set when a step failed after the commit.
 type RotationOutcome struct {
 	Gateway, Rest string
+	Functions     string // done, unchanged, skipped: not enabled, owed
 	Err           error
 }
 
@@ -70,8 +71,9 @@ const (
 )
 
 type rotationJSON struct {
-	Gateway string `json:"gateway"`
-	Rest    string `json:"rest"`
+	Gateway   string `json:"gateway"`
+	Rest      string `json:"rest"`
+	Functions string `json:"functions,omitempty"`
 }
 
 type memberJSON struct {
@@ -421,7 +423,7 @@ func (a *api) inForce(ctx context.Context, p dashboardPusher, doc *memberDocJSON
 		doc.Generation = &gen
 	}
 	if rot != nil {
-		doc.Rotation = &rotationJSON{pgsock.Sanitize(rot.Gateway, maxMessage), pgsock.Sanitize(rot.Rest, maxMessage)}
+		doc.Rotation = &rotationJSON{pgsock.Sanitize(rot.Gateway, maxMessage), pgsock.Sanitize(rot.Rest, maxMessage), pgsock.Sanitize(rot.Functions, maxMessage)}
 		if rot.Err != nil {
 			failed = append(failed, "service-key rotation: "+cause(rot.Err))
 		}
@@ -532,7 +534,7 @@ func (a *api) rotateKey(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	doc := rotateJSON{ref, "rotated", &rotationJSON{pgsock.Sanitize(o.Gateway, maxMessage), pgsock.Sanitize(o.Rest, maxMessage)}}
+	doc := rotateJSON{ref, "rotated", &rotationJSON{pgsock.Sanitize(o.Gateway, maxMessage), pgsock.Sanitize(o.Rest, maxMessage), pgsock.Sanitize(o.Functions, maxMessage)}}
 	if o.Err != nil {
 		return nil, notInForce("committed; not yet in force: service-key rotation: "+cause(o.Err), doc)
 	}

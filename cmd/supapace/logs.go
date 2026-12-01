@@ -77,7 +77,7 @@ func logsCall(verb string, fs *flag.FlagSet) func(pos []string, project string) 
 				ref = pos[0]
 			}
 			targets = map[string][]string{"": {"pg-" + ref, "postgrest-" + ref}, "cluster": {"pg-" + ref},
-				"rest": {"postgrest-" + ref}}[container]
+				"rest": {"postgrest-" + ref}, "functions": {"$(docker ps -aq --filter label=supapace.role=fn --filter label=supapace.ref=" + ref + ")"}}[container]
 		}
 		if len(q) > 0 {
 			path += "?" + q.Encode()

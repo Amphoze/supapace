@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"net"
@@ -243,7 +244,7 @@ func (g *Gateway) idleFunctions(tb *table, now time.Time) []string {
 		g.fn.mu.Lock()
 		busy := g.fn.byRef[ref]
 		g.fn.mu.Unlock()
-		if busy == 0 && g.socks.byRef[ref] == 0 && now.Sub(k.fnLast[ref]) >= fnIdleStop {
+		if busy == 0 && g.socks.byRef[ref] == 0 && now.Sub(k.fnLast[ref]) >= cmp.Or(tb.fnIdle, fnIdleStop) {
 			idle = append(idle, ref)
 		}
 	}

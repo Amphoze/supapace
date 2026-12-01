@@ -154,6 +154,8 @@ func TestValidate_PublicAddrsAndBounds(t *testing.T) {
 	for name, edit := range map[string]func(*Config){
 		"rest_idle_stop_s above a day": func(c *Config) { c.RestIdleStopS = 86401 },
 		"rest_idle_stop_s negative":    func(c *Config) { c.RestIdleStopS = -1 },
+		"fn_idle_stop_s above a day":   func(c *Config) { c.FnIdleStopS = 86401 },
+		"fn_idle_stop_s negative":      func(c *Config) { c.FnIdleStopS = -1 },
 		"proxy_max_conns negative":     func(c *Config) { c.ProxyMaxConns = -1 },
 		"offsite_window_s negative":    func(c *Config) { c.OffsiteWindowS = -1 },
 		"rekey_settle_s negative":      func(c *Config) { c.RekeySettleS = -1 },
@@ -165,7 +167,7 @@ func TestValidate_PublicAddrsAndBounds(t *testing.T) {
 		}
 	}
 	c := valid()
-	c.RestIdleStopS, c.ProxyMaxConns, c.OffsiteWindowS, c.RekeySettleS = 86400, 1, 1, 1
+	c.RestIdleStopS, c.ProxyMaxConns, c.OffsiteWindowS, c.RekeySettleS, c.FnIdleStopS = 86400, 1, 1, 1, 86400
 	if err := c.Validate(); err != nil {
 		t.Errorf("the bounds themselves refused: %v", err)
 	}

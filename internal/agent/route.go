@@ -341,7 +341,10 @@ func (a *Agent) writeRoutes(f routes.File) (int64, error) {
 		f.Generation = max(nowMilli(), lastGen)
 	}
 	f.Generation++
-	f.Domain, f.IdleStopS = a.cfg.Domain, a.cfg.RestIdleStopS
+	f.Domain, f.IdleStopS, f.FnIdleStopS = a.cfg.Domain, a.cfg.RestIdleStopS, 0
+	if isRegular(filepath.Join(filepath.Dir(a.p.NodeJSON()), "dev-mode")) { // a test's setting, never a real node's
+		f.FnIdleStopS = a.cfg.FnIdleStopS
+	}
 	a.svcUpstreams(&f)
 	b, err := f.Marshal()
 	if err != nil {
