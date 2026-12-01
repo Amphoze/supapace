@@ -27,10 +27,27 @@ type LimitSet struct {
 	StudioMemMB, PgMetaMemMB, PgcapMemMB                                           int // memory limits
 	SliceHoldSecs                                                                  int // how long a purged project's slice is held; not a member of StudioJSON
 	Proxy                                                                          ProxyLimits
+	// The service classes realtime and storage, and the number of placed
+	// projects the proxy's ceiling is sized for with them.
+	RealtimeProxy, StorageProxy SvcClassLimits
+	ProxyProjects               int
+}
+
+// SvcClassLimits is a service class of the proxy: each member is the
+// class-table member of the same name in snake case; StreamConns 0 is no
+// stream window. A service class has no per-peer cap and a response window.
+type SvcClassLimits struct {
+	CancelsPerProject, CancelMS, ConnsPerSecond, ConnsBurst, RefusalsMax, CopyBufBytes, SockBufBytes int
+	MessageBytes, WindowBytes                                                                        int64
+	StreamConns, StreamIntervalMS                                                                    int
+	StreamBytes                                                                                      int64
+	DialMS, AuthMS, ScramIter, ParamStatusMax, RowFieldsMax, NoticesMax                              int
 }
 
 // ProxyLimits is pgcap's class meta; each member is the class-table member of
 // the same name in snake case. ScramIter is both the floor and the cap.
+// MaxConns is meta's part of the node-wide ceiling; each service class adds
+// its own terms at ProxyProjects projects.
 type ProxyLimits struct {
 	MaxConns, RefusalsMax, PreambleMS, ConnsPerProject, ConnsPerPeer, CancelsPerProject, CancelsPerPeer, CancelMS int
 	ConnsPerSecond, ConnsBurst, CopyBufBytes, SockBufBytes, ScramIter, ParamStatusMax, RowFieldsMax               int
@@ -49,7 +66,7 @@ var Limits = LimitSet{
 	InstanceCalls: 4, ProjectCalls: 2, ProjectWaiting: 32, ParserSlots: 1,
 	ResolveMemorySecs: 60, ResolveDiskDays: 7,
 	SnippetBytes: 64 * mib, SnippetEntries: 2000, AuditFileBytes: 8 * mib, StudioVolumeMB: 4096,
-	StudioMemMB: 896, PgMetaMemMB: 768, PgcapMemMB: 64,
+	StudioMemMB: 896, PgMetaMemMB: 768, PgcapMemMB: 640,
 	SliceHoldSecs: 8 * 86400,
 	Proxy: ProxyLimits{
 		MaxConns: 80, RefusalsMax: 32, PreambleMS: 2000, ConnsPerProject: 5, ConnsPerPeer: 16,
@@ -57,6 +74,18 @@ var Limits = LimitSet{
 		ConnsPerSecond: 30, ConnsBurst: 60, CopyBufBytes: 64 * kib, SockBufBytes: 32 * kib,
 		ScramIter: 4096, ParamStatusMax: 64, RowFieldsMax: 1664,
 	},
+	// Provisional byte figures until measured: a broadcast payload is at most
+	// 3,000 KiB, and the response window is meta's. The stream rate keeps
+	// what the buffers between a walsender and Realtime hold far under half of
+	// wal_sender_timeout.
+	RealtimeProxy: SvcClassLimits{CancelsPerProject: 2, CancelMS: 2000, ConnsPerSecond: 30, ConnsBurst: 60, RefusalsMax: 16,
+		CopyBufBytes: 16 * kib, SockBufBytes: 16 * kib, MessageBytes: 4 * mib, WindowBytes: 12 * mib,
+		StreamConns: 1, StreamIntervalMS: 100, StreamBytes: 1 * mib,
+		DialMS: 3000, AuthMS: 10000, ScramIter: 4096, ParamStatusMax: 64, RowFieldsMax: 1664, NoticesMax: 1000},
+	StorageProxy: SvcClassLimits{CancelsPerProject: 2, CancelMS: 2000, ConnsPerSecond: 30, ConnsBurst: 60, RefusalsMax: 16,
+		CopyBufBytes: 16 * kib, SockBufBytes: 16 * kib, MessageBytes: 4 * mib, WindowBytes: 12 * mib,
+		DialMS: 3000, AuthMS: 10000, ScramIter: 4096, ParamStatusMax: 64, RowFieldsMax: 1664, NoticesMax: 1000},
+	ProxyProjects: 28,
 }
 
 // Check holds the nesting of the bounds, whatever the figures: each clock fires

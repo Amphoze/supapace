@@ -170,7 +170,8 @@ func TestServiceState_Writers(t *testing.T) {
 func TestAdmitService_ProxyCeilingRefusedAtAdmission(t *testing.T) {
 	s := newStore(t, testConfig())
 	ctx := context.Background()
-	limit := proxyProjects * (rtProxyUnit + stProxyUnit) / rtProxyUnit
+	projects, rtUnit, stUnit := proxyUnits()
+	limit := projects * (rtUnit + stUnit) / rtUnit
 	var refs []string
 	for i := range limit + 1 {
 		refs = append(refs, newActive(t, s, i+1))

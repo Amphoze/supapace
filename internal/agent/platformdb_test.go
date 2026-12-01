@@ -18,13 +18,16 @@ import (
 	"github.com/Amphoze/supapace/internal/nodecfg"
 	"github.com/Amphoze/supapace/internal/pgsock"
 	"github.com/Amphoze/supapace/internal/poolcfg"
+	"github.com/Amphoze/supapace/internal/secrets"
+	"github.com/Amphoze/supapace/internal/svccfg"
 )
 
 // pdbFake replaces the provisioning session over the platform database's
 // socket: each call is recorded in the fake host's log; err, when set, is
 // returned instead of success.
 type pdbFake struct {
-	verifiers []string
+	verifiers []string          // the pooler registry's verifier of each session
+	regs      [][]pdbRegistry   // every registry of each session
 	err       func(n int) error // the n-th call (from 1)
 }
 
@@ -54,9 +57,11 @@ func pdbNode(t *testing.T) (*Agent, *fakeHost, *pdbFake, poolcfg.Addrs) {
 	}
 	t.Cleanup(swap(&dockerRunOutput, func(context.Context, ...string) (string, string, error) { return "", "", nil }))
 	t.Cleanup(swap(&cpPoll, time.Millisecond))
-	t.Cleanup(swap(&pdbProvision, func(ctx context.Context, sock, verifier string) error {
+	t.Cleanup(swap(&loadKEK, func(string) (secrets.KEK, error) { return secrets.KEK{7}, nil }))
+	t.Cleanup(swap(&pdbProvision, func(ctx context.Context, sock string, regs []pdbRegistry) error {
 		f.record("provision " + sock)
-		pf.verifiers = append(pf.verifiers, verifier)
+		pf.verifiers = append(pf.verifiers, regs[0].verifier)
+		pf.regs = append(pf.regs, regs)
 		if pf.err != nil {
 			return pf.err(len(pf.verifiers))
 		}
@@ -145,7 +150,9 @@ func TestPlatformDB_AccessFileExact(t *testing.T) {
 	}
 	etc := filepath.Join(pdbDirOf(a), "etc")
 	want := map[string]string{
-		"pg_hba.conf":   "local all postgres peer map=agent\nlocal supavisor supavisor_meta peer map=agent\nhost supavisor supavisor_meta " + ad.Pooler.String() + "/32 scram-sha-256\n",
+		"pg_hba.conf": "local all postgres peer map=agent\nlocal supavisor supavisor_meta peer map=agent\nhost supavisor supavisor_meta " + ad.Pooler.String() + "/32 scram-sha-256\n" +
+			"host realtime realtime_meta " + svccfg.Static(a.cfg).Realtime.String() + "/32 scram-sha-256\n" +
+			"host storage storage_meta " + svccfg.Static(a.cfg).Storage.String() + "/32 scram-sha-256\n",
 		"pg_ident.conf": "agent root postgres\nagent root supavisor_meta\n",
 	}
 	for name, content := range want {
@@ -234,7 +241,7 @@ func TestPlatformDB_CreateArguments(t *testing.T) {
 		t.Errorf("options:\n got %q\nwant %q + the configuration label", opts, wantOpts)
 	}
 	wantCmd := []string{a.cfg.Images.ControlPlane, "postgres", "-c", "listen_addresses=" + ad.PlatformDB.String(),
-		"-c", "max_connections=40", "-c", "password_encryption=scram-sha-256",
+		"-c", "max_connections=64", "-c", "password_encryption=scram-sha-256",
 		"-c", "hba_file=/etc/sp/pg_hba.conf", "-c", "ident_file=/etc/sp/pg_ident.conf"}
 	if !slices.Equal(cmd, wantCmd) {
 		t.Errorf("command:\n got %q\nwant %q", cmd, wantCmd)
@@ -419,10 +426,10 @@ func TestPlatformDB_WaitsForTheServer(t *testing.T) {
 	}
 }
 
-// platform-members accepts sp-platform-db at its address with its role
-// label on a node with a pooler label only; on any other node, at another
-// address or without the label it is a stranger.
-func TestPlatformMembers_PlatformDBOnlyWithALabel(t *testing.T) {
+// platform-members accepts sp-platform-db at its static address with its
+// role label on every node (a service node has it without a pooler label);
+// at another address or without the label it is a stranger.
+func TestPlatformMembers_PlatformDBAtItsAddressOnEveryNode(t *testing.T) {
 	a, f := goodNode(t)
 	ad := poolcfg.Static(a.cfg)
 	c := f.ctr(fakeCtr{Name: poolcfg.PlatformDBName, Running: true, Restart: "unless-stopped", CapDrop: []string{"ALL"},
@@ -434,10 +441,11 @@ func TestPlatformMembers_PlatformDBOnlyWithALabel(t *testing.T) {
 			t.Errorf("%s: row %+v, want a blocking failure naming %s", what, r, poolcfg.PlatformDBName)
 		}
 	}
-	fails("no pooler label")
-	a.cfg.PoolerLabel = "db"
-	if r := rows(t, a)["platform-members"]; !r.OK {
-		t.Fatalf("with a label: %+v", r)
+	for _, label := range []string{"", "db"} {
+		a.cfg.PoolerLabel = label
+		if r := rows(t, a)["platform-members"]; !r.OK {
+			t.Fatalf("label %q: %+v", label, r)
+		}
 	}
 	c.Labels[labelRole] = "postgrest"
 	fails("another role label")
@@ -446,9 +454,6 @@ func TestPlatformMembers_PlatformDBOnlyWithALabel(t *testing.T) {
 	c.Labels[labelRole] = pdbRole
 	c.Nets["platform"] = ad.Pooler.String()
 	fails("at the pooler's address")
-	c.Nets["platform"] = ad.PlatformDB.String()
-	a.cfg.UIDBase, a.cfg.UIDCount = 65000, 700000
-	fails("a configuration poolcfg.For refuses")
 }
 
 // Only sp-platform-db may hold the platform database's address on
@@ -563,12 +568,12 @@ func TestPlatformDB_InitialisesOnceByTask(t *testing.T) {
 func TestPlatformDB_ProvisionRefusesAMalformedVerifier(t *testing.T) {
 	sock := t.TempDir() // nothing listens here
 	for _, v := range []string{"", "secret", "SCRAM-SHA-256$4096:c2FsdA==$a2V5:a2V5'x"} {
-		if err := provisionPlatformDB(context.Background(), sock, v); err == nil || errors.Is(err, errPDBNotUp) || !strings.Contains(err.Error(), "malformed verifier") {
+		if err := provisionPlatformDB(context.Background(), sock, []pdbRegistry{{"r", "d", v, 10}}); err == nil || errors.Is(err, errPDBNotUp) || !strings.Contains(err.Error(), "malformed verifier") {
 			t.Errorf("%q: %v, want malformed verifier before any connection", v, err)
 		}
 	}
 	// Control: a well-formed one goes on to the connection, which fails here.
-	if err := provisionPlatformDB(context.Background(), sock, "SCRAM-SHA-256$4096:c2FsdA==$a2V5:a2V5"); !errors.Is(err, errPDBNotUp) {
+	if err := provisionPlatformDB(context.Background(), sock, []pdbRegistry{{"r", "d", "SCRAM-SHA-256$4096:c2FsdA==$a2V5:a2V5", 10}}); !errors.Is(err, errPDBNotUp) {
 		t.Errorf("well-formed: %v, want the connection's failure", err)
 	}
 }

@@ -138,6 +138,7 @@ func (a *Agent) NodeCheck(ctx context.Context) []nodecfg.CheckResult {
 	rows = append(rows, a.CheckDashboard(ctx)...)
 	rows = append(rows, a.CheckPlatformDB(ctx)...)
 	rows = append(rows, a.CheckPooler(ctx)...)
+	rows = append(rows, a.CheckSvcContainers(ctx)...)
 	return rows
 }
 
@@ -168,7 +169,7 @@ func Blocking(r nodecfg.CheckResult) bool {
 }
 
 var notBlocking = []string{rowControlPlane, rowGateway, rowProxy, rowPlatformDB, rowPooler, rowProcessVisibility,
-	dashcfg.StudioName, dashcfg.PgMeta0Name, dashcfg.PgMeta1Name, rowDashConfig, rowDashFilesPresent}
+	dashcfg.StudioName, dashcfg.PgMeta0Name, dashcfg.PgMeta1Name, rowDashConfig, rowDashFilesPresent, rowSvcStorage, rowSvcRealtime}
 
 // checkPlatformContainer: name exists, runs, carries the configuration label
 // this daemon would create it with, and holds the given addresses.
@@ -715,8 +716,10 @@ func (a *Agent) checkKEK() error {
 // checkPlatformMembers: every container on platform is sp-gateway at the
 // gateway's address, the PostgREST of a project at PlatformAddr of its
 // project network's slice, on a node whose dashboard is configured one of
-// the dashboard's four (on a node with a pooler label alone, sp-pgcap only), or on a node with a pooler label sp-platform-db or
-// sp-pooler, each with its role label at its address; and none could hold a
+// the dashboard's four (on a node with a pooler label alone, sp-pgcap only), on
+// every node sp-platform-db, sp-storage or sp-realtime at its static address
+// (svcMembers), or on a node with a pooler label sp-pooler, each with its
+// role label at its address; and none could hold a
 // capability or has a process namespace that is not its own.
 func (a *Agent) checkPlatformMembers(ctx context.Context) error {
 	plat, err := dockerInspectNetwork(ctx, platformNet)
@@ -741,6 +744,7 @@ func (a *Agent) checkPlatformMembers(ctx context.Context) error {
 		dash = []dashMember{{dashcfg.PgcapName, "pgcap", ad.Pgcap.String()}} // Studio and postgres-meta stay foreign
 	}
 	pdb, pdbOK, _ := a.poolAddrs()
+	svc := svcMembers(a.cfg) // on every node: the start's node check runs before the store is open
 	for _, c := range confs {
 		if why := c.capViolation(); why != "" {
 			return fmt.Errorf("%s: %s", c.name(), why)
@@ -755,9 +759,9 @@ func (a *Agent) checkPlatformMembers(ctx context.Context) error {
 			}
 			continue
 		}
-		if pdbOK && c.name() == poolcfg.PlatformDBName {
-			if addr != pdb.PlatformDB.String() || c.Labels[labelRole] != pdbRole {
-				return fmt.Errorf("%s at %s: not at %s with the role label %s", c.name(), addr, pdb.PlatformDB, pdbRole)
+		if i := slices.IndexFunc(svc, func(m dashMember) bool { return m.name == c.name() }); i >= 0 {
+			if m := svc[i]; addr != m.addr || c.Labels[labelRole] != m.role {
+				return fmt.Errorf("%s at %s: not at %s with the role label %s", c.name(), addr, m.addr, m.role)
 			}
 			continue
 		}

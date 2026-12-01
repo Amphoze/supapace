@@ -16,10 +16,11 @@ import (
 	"github.com/Amphoze/supapace/internal/dashcfg"
 	"github.com/Amphoze/supapace/internal/nodecfg"
 	"github.com/Amphoze/supapace/internal/poolcfg"
+	"github.com/Amphoze/supapace/internal/svccfg"
 )
 
 // mainOrder is the label order of the main file on a default node.
-const mainOrder = "I1 I2 F1 F5 F7 F12 F8 F14 F15 F2 F3 F10 F13 F11 F6 F9 F16 F4 B1 B2 B3 B4 B11 B12 B13 B14 B15 B16 B8 B6 B10 B17 B18 B19 B27 B28 B29 B30 B9"
+const mainOrder = "I1 I2 F1 F5 F7 F12 F8 F14 F15 F2 F3 F10 F13 F11 F6 F9 F16 F4 B1 B2 B3 B4 B11 B12 B13 B14 B15 B16 B20 B21 B22 B23 B24 B25 B26 B8 B6 B10 B17 B18 B19 B27 B28 B29 B30 B9"
 
 func TestRender_LabelOrder(t *testing.T) {
 	if got := labelOrder(t, render(t, defaultConfig(t))); got != mainOrder {
@@ -153,13 +154,13 @@ var refusedNodes = []struct {
 	{"the pooler's platform address is a gateway's", func(c *nodecfg.Config) { c.GatewayIP = "10.212.0.8" }, []string{"B15", "B16"}},
 	{"the platform database's address is in the allocation range", func(c *nodecfg.Config) {
 		c.PlatformSubnet, c.PlatformIPRange, c.GatewayIP = "10.212.0.0/21", "10.212.0.7/32", "10.212.0.2"
-	}, []string{"B15"}},
+	}, []string{"B15", "B22", "B23"}},
 	{"the pooler's ingress address is outside its subnet", func(c *nodecfg.Config) {
 		c.IngressSubnet, c.GatewayIngressIP = "10.212.8.0/31", "10.212.8.1"
 	}, []string{"F10", "L1", "L2"}},
 	// The same slice count takes the dashboard's meta ports past 65535 and the
 	// PostgREST range out of the platform subnet: its two rules go as well.
-	{"the pool ports pass 65535", func(c *nodecfg.Config) { c.ProjectBlock, c.SlicePrefix = "10.213.0.0/16", 32 }, []string{"B16", "B11", "B14", "F14", "F15", "F16", "B27", "B28", "B29"}},
+	{"the pool ports pass 65535", func(c *nodecfg.Config) { c.ProjectBlock, c.SlicePrefix = "10.213.0.0/16", 32 }, []string{"B16", "B11", "B14", "F14", "F15", "F16", "B27", "B28", "B29", "B24", "B25"}},
 }
 
 func TestRender_UsesStaticAndCannotFailOnAPoolerSetting(t *testing.T) {
@@ -247,7 +248,7 @@ func TestRender_OmitsEveryRuleThatNamesAZeroMember(t *testing.T) {
 	gw, gwi := netip.MustParseAddr(c.GatewayIP), netip.MustParseAddr(c.GatewayIngressIP)
 	a := dashcfg.Static(c)
 	a.Pgcap = netip.Addr{}
-	b, err := renderAddrs(gw, gwi, a, poolcfg.Static(c), edgeAddrs(c), netip.MustParsePrefix(c.Egress()), notPublic(c), nil)
+	b, err := renderAddrs(gw, gwi, a, poolcfg.Static(c), svccfg.Static(c), edgeAddrs(c), netip.MustParsePrefix(c.Egress()), notPublic(c), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -256,7 +257,7 @@ func TestRender_OmitsEveryRuleThatNamesAZeroMember(t *testing.T) {
 	}
 	pa := poolcfg.Static(c)
 	pa.PoolPortLo, pa.PoolPortHi = 0, 0
-	if b, err = renderAddrs(gw, gwi, dashcfg.Static(c), pa, edgeAddrs(c), netip.MustParsePrefix(c.Egress()), notPublic(c), nil); err != nil {
+	if b, err = renderAddrs(gw, gwi, dashcfg.Static(c), pa, svccfg.Static(c), edgeAddrs(c), netip.MustParsePrefix(c.Egress()), notPublic(c), nil); err != nil {
 		t.Fatal(err)
 	}
 	if got, want := labelOrder(t, string(b)), strings.Replace(mainOrder, " B16", "", 1); got != want || strings.Contains(string(b), "POOL_PORTS") {
@@ -264,7 +265,7 @@ func TestRender_OmitsEveryRuleThatNamesAZeroMember(t *testing.T) {
 	}
 	pa = poolcfg.Static(c)
 	pa.PoolPortHi = pa.PoolPortLo // nft refuses a range of one
-	if b, err = renderAddrs(gw, gwi, dashcfg.Static(c), pa, edgeAddrs(c), netip.MustParsePrefix(c.Egress()), notPublic(c), nil); err != nil || !strings.Contains(string(b), fmt.Sprintf("\ndefine POOL_PORTS = %d\n", poolcfg.PoolPortBase)) {
+	if b, err = renderAddrs(gw, gwi, dashcfg.Static(c), pa, svccfg.Static(c), edgeAddrs(c), netip.MustParsePrefix(c.Egress()), notPublic(c), nil); err != nil || !strings.Contains(string(b), fmt.Sprintf("\ndefine POOL_PORTS = %d\n", poolcfg.PoolPortBase)) {
 		t.Errorf("a node of one slice: %v\n%s", err, b)
 	}
 	nftCheck(t, b)

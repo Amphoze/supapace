@@ -9,6 +9,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/Amphoze/supapace/internal/dashcfg"
 	"github.com/Amphoze/supapace/internal/svccfg"
 )
 
@@ -324,18 +325,14 @@ func printableText(s string, max int) bool {
 	return true
 }
 
-// The wire proxy's service classes, as its table is sized: each class
-// counts its allowance and its cancels for every project with the service,
-// and the table's ceiling holds proxyProjects projects of each class. These
-// are svccfg.RealtimeConns and svccfg.StorageConns with the classes' cancels
-// (dashcfg.Limits.RealtimeProxy.CancelsPerProject, …StorageProxy…) and
-// dashcfg.Limits.ProxyProjects of the node plumbing. TODO(join): written here
-// until those fields are on master; then use them and delete these three.
-const (
-	proxyProjects = 28
-	rtProxyUnit   = svccfg.RealtimeConns + 2
-	stProxyUnit   = svccfg.StorageConns + 2
-)
+// proxyUnits are the wire proxy's service classes as its table is sized
+// (agent.renderProxyTable): each class counts its allowance and its cancels
+// for every project with the service, and the table's ceiling holds
+// dashcfg.Limits.ProxyProjects projects of each class.
+func proxyUnits() (projects, rt, st int) {
+	l := dashcfg.Limits
+	return l.ProxyProjects, svccfg.RealtimeConns + l.RealtimeProxy.CancelsPerProject, svccfg.StorageConns + l.StorageProxy.CancelsPerProject
+}
 
 // proxyTerm refuses with ErrNodeFull when the projects admission counts
 // with Realtime and Storage would take more of the wire proxy's service
@@ -349,7 +346,8 @@ func proxyTerm(ctx context.Context, tx pgx.Tx, node, service string) error {
 		from project where node_id = $1 and uid is not null and state in `+countedStates, node).Scan(&rt, &st); err != nil {
 		return err
 	}
-	if rt*rtProxyUnit+st*stProxyUnit > proxyProjects*(rtProxyUnit+stProxyUnit) {
+	projects, rtUnit, stUnit := proxyUnits()
+	if rt*rtUnit+st*stUnit > projects*(rtUnit+stUnit) {
 		return fmt.Errorf("%w: the wire proxy's ceiling is reached: %d projects with Realtime and %d with Storage", ErrNodeFull, rt, st)
 	}
 	return nil

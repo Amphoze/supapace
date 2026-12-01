@@ -195,8 +195,7 @@ func (a *Agent) checkProject(ctx context.Context, s Spec) error {
 	}
 	addr := a.cfg.PlatformAddr(i).String()
 	pst := poolcfg.Static(a.cfg)
-	fixed := append(dashMembers(dashcfg.Static(a.cfg)), dashMember{poolcfg.PlatformDBName, pdbRole, pst.PlatformDB.String()},
-		dashMember{poolcfg.PoolerName, poolerRole, pst.Pooler.String()})
+	fixed := slices.Concat(dashMembers(dashcfg.Static(a.cfg)), svcMembers(a.cfg), []dashMember{{poolcfg.PoolerName, poolerRole, pst.Pooler.String()}})
 	for _, c := range confs {
 		// 6
 		if why := c.capViolation(); why != "" {
@@ -680,4 +679,21 @@ type dashMember struct{ name, role, addr string }
 func dashMembers(ad dashcfg.Addrs) []dashMember {
 	return []dashMember{{dashcfg.StudioName, "studio", ad.Studio.String()}, {dashcfg.PgMeta0Name, "pgmeta", ad.PgMeta0.String()},
 		{dashcfg.PgMeta1Name, "pgmeta", ad.PgMeta1.String()}, {dashcfg.PgcapName, "pgcap", ad.Pgcap.String()}}
+}
+
+// svcMembers are the platform database and the two shared service
+// containers at their static platform addresses, on every node; a member
+// whose address the configuration cannot state is left out.
+func svcMembers(c nodecfg.Config) []dashMember {
+	sa := svccfg.Static(c)
+	var out []dashMember
+	for _, m := range []struct {
+		name, role string
+		addr       netip.Addr
+	}{{poolcfg.PlatformDBName, pdbRole, poolcfg.Static(c).PlatformDB}, {svccfg.StorageName, "storage", sa.Storage}, {svccfg.RealtimeName, "realtime", sa.Realtime}} {
+		if m.addr.Is4() {
+			out = append(out, dashMember{m.name, m.role, m.addr.String()})
+		}
+	}
+	return out
 }

@@ -195,7 +195,12 @@ func (d *daemon) cleanupConverger(ctx context.Context, _ bool) error {
 }
 
 // live is every project that holds a slice and is not deleting or later,
-// read from the store's list alone (no secret): the wire proxy's projects.
+// read from the store (no secret), with the services the runner counts for
+// it (saga's LiveServices: the stored ones and those an enable in flight
+// has admitted, so the round never removes what an enable is making): the
+// wire proxy's projects and the service round's. Both read the same list,
+// so the proxy's ensure and the service round write the same allowances. A
+// stopped project uses no service: nothing is kept for it alone.
 // An error of the store is returned, never a shorter list. It takes no lock
 // of the daemon, of a project or of the agent: EnsureProxy calls it under the
 // proxy's lock, which a create's step 7a waits for while it holds its
@@ -207,6 +212,17 @@ func (d *daemon) live(ctx context.Context) ([]agent.Spec, error) {
 	if err != nil {
 		return nil, err
 	}
+	if d.rn == nil {
+		return nil, errors.New("the services' list is read through the operation runner, which is not open")
+	}
+	svcs, err := d.rn.LiveServices(ctx)
+	if err != nil {
+		return nil, err
+	}
+	svc := map[string]agent.SvcSpec{}
+	for _, s := range svcs {
+		svc[s.Ref] = s.SvcSpec
+	}
 	var out []agent.Spec
 	for _, p := range ps {
 		switch {
@@ -214,8 +230,18 @@ func (d *daemon) live(ctx context.Context) ([]agent.Spec, error) {
 		case p.State == "deleting", p.State == "deleted", p.State == "purged", p.State == "aborted":
 		default:
 			s := agent.Spec{Ref: p.Ref, SubnetIndex: *p.SubnetIndex}
+			if p.UID != nil {
+				s.UID, s.GID = *p.UID, *p.UID
+			}
 			if err := d.withPoolerAllowance(p, &s); err != nil {
 				return nil, err // the whole list, never a shorter one
+			}
+			set, err := d.st.GetSettings(ctx, p.Ref)
+			if err != nil {
+				return nil, err
+			}
+			if !set.Stopped {
+				s.SvcSpec = svc[p.Ref]
 			}
 			out = append(out, s)
 		}

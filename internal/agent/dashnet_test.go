@@ -232,13 +232,14 @@ func TestProxyArgs_Recorded(t *testing.T) {
 	args := x.create(t, dashcfg.PgcapName)
 	hardening(t, x.a, args)
 	for flag, want := range map[string]string{"--user": fmt.Sprintf("%d:%d", dashcfg.PgcapUID, dashcfg.PgcapUID),
-		"--ip": x.ad.Pgcap.String(), "--memory": "64m", "--memory-swap": "64m", "--pids-limit": "64"} {
+		"--ip": x.ad.Pgcap.String(), "--memory": "640m", "--memory-swap": "640m", "--pids-limit": "64"} {
 		if got := flagValues(args, flag); len(got) != 1 || got[0] != want {
 			t.Errorf("%s %q, want %s", flag, got, want)
 		}
 	}
-	// 2 × (32 connections + 16 cancels) + 32 refusals + 1,024 slices + 64.
-	if got := flagValues(args, "--ulimit"); !slices.Equal(got, []string{"core=0", "nofile=1216:1216"}) {
+	// 2 × the ceiling (924: the service classes have no per-peer caps) + 64
+	// refusals (32 + 16 + 16) + 3 × 1,024 slices + 64.
+	if got := flagValues(args, "--ulimit"); !slices.Equal(got, []string{"core=0", "nofile=5048:5048"}) {
 		t.Errorf("limits %q", got)
 	}
 	sysctls := flagValues(args, "--sysctl")
@@ -250,7 +251,7 @@ func TestProxyArgs_Recorded(t *testing.T) {
 	if len(sysctls) != 7 {
 		t.Errorf("settings %q, want the platform's two and the six against forwarding, one shared", sysctls)
 	}
-	if got := flagValues(args, "-e"); !slices.Equal(got, []string{"GOMEMLIMIT=32MiB"}) {
+	if got := flagValues(args, "-e"); !slices.Equal(got, []string{"GOMEMLIMIT=320MiB"}) {
 		t.Errorf("environment %q, want the heap limit at half the memory limit", got)
 	}
 	if got, want := mounts(args), map[string]string{"/etc/pgcap": x.d.ProxyConf() + " ro"}; len(got) != 1 || got["/etc/pgcap"] != want["/etc/pgcap"] {
@@ -283,7 +284,7 @@ func TestProxyArgs_Recorded(t *testing.T) {
 		t.Errorf("the container's label is not the one its configuration gives")
 	}
 	conf, opts := label(func() { x.a.cfg.SlicePrefix = 24 }) // 256 slices
-	if !slices.Contains(flagValues(opts, "--ulimit"), "nofile=448:448") || conf == base {
+	if !slices.Contains(flagValues(opts, "--ulimit"), "nofile=2744:2744") || conf == base {
 		t.Errorf("256 slices: limits %q, label changed %v", flagValues(opts, "--ulimit"), conf != base)
 	}
 	x.a.cfg.SlicePrefix = 26
@@ -291,17 +292,21 @@ func TestProxyArgs_Recorded(t *testing.T) {
 	if flagValue(opts, "--memory") != "96m" || flagValue(opts, "-e") != "GOMEMLIMIT=48MiB" || conf == base {
 		t.Errorf("96 MiB: memory %q, environment %q, label changed %v", flagValue(opts, "--memory"), flagValue(opts, "-e"), conf != base)
 	}
-	dashcfg.Limits.PgcapMemMB = 64
-	conf, opts = label(func() { dashcfg.Limits.Proxy.ConnsPerPeer = 8 }) // 2 × (16 + 16) + 32 + 1,024 + 64
-	if !slices.Contains(flagValues(opts, "--ulimit"), "nofile=1184:1184") || conf == base {
-		t.Errorf("a per-peer cap of 8: limits %q, label changed %v", flagValues(opts, "--ulimit"), conf != base)
+	dashcfg.Limits.PgcapMemMB = 640
+	// The service classes have no per-peer caps: they bound the connections
+	// by the ceiling alone (2 × 924), whatever meta's per-peer cap.
+	for _, perPeer := range []int{8, 0} {
+		conf, opts = label(func() { dashcfg.Limits.Proxy.ConnsPerPeer = perPeer })
+		if !slices.Contains(flagValues(opts, "--ulimit"), "nofile=5048:5048") || conf != base {
+			t.Errorf("meta's per-peer cap %d: limits %q, label changed %v", perPeer, flagValues(opts, "--ulimit"), conf != base)
+		}
 	}
-	// A class without per-peer caps is bounded by the ceiling alone: 2 x 80.
-	conf, opts = label(func() { dashcfg.Limits.Proxy.ConnsPerPeer = 0 })
-	if !slices.Contains(flagValues(opts, "--ulimit"), "nofile=1280:1280") || conf == base {
-		t.Errorf("no per-peer cap: limits %q, label changed %v", flagValues(opts, "--ulimit"), conf != base)
+	// A larger ceiling does change the limit and the label: 2 × 925 + 3,200.
+	conf, opts = label(func() { dashcfg.Limits.Proxy.ConnsPerPeer, dashcfg.Limits.Proxy.MaxConns = 16, 81 })
+	if !slices.Contains(flagValues(opts, "--ulimit"), "nofile=5050:5050") || conf == base {
+		t.Errorf("a ceiling of 925: limits %q, label changed %v", flagValues(opts, "--ulimit"), conf != base)
 	}
-	dashcfg.Limits.Proxy.ConnsPerPeer = 16
+	dashcfg.Limits.Proxy.MaxConns = 80
 	if conf, _ = label(func() {}); conf != base {
 		t.Error("the label is not stable")
 	}
@@ -403,13 +408,23 @@ func TestEnsureProxy_TableWrittenBeforeTheContainer(t *testing.T) {
 func TestProxyTable_ClassesFromLimits_SlicesFromLive(t *testing.T) {
 	x := newProxyFix(t, "studio.test")
 	x.ensure(t, x.projects(7, 3)...)
-	const want = `{"listen":"10.212.0.6","project_block":"10.213.0.0/16","slice_prefix":26,"max_conns":80,"preamble_ms":2000,` +
+	const want = `{"listen":"10.212.0.6","project_block":"10.213.0.0/16","slice_prefix":26,"max_conns":924,"preamble_ms":2000,` +
 		`"classes":[{"name":"meta","port_base":20000,"peers":["10.212.0.4","10.212.0.5"],` +
 		`"conns_per_peer":16,"cancels_per_project":2,"cancels_per_peer":8,"cancel_ms":2000,` +
 		`"conns_per_second":30,"conns_burst":60,"refusals_max":32,"copy_buf_bytes":65536,"sock_buf_bytes":32768,` +
 		`"message_bytes":0,"window":"connection","window_bytes":12582912,"stream":null,` +
 		`"dial_ms":3000,"auth_ms":10000,"wall_ms":55000,"scram_iter_min":4096,"scram_iter_max":4096,` +
-		`"param_status_max":64,"row_fields_max":1664,"notices_max":0,"drop_notices":true}],` +
+		`"param_status_max":64,"row_fields_max":1664,"notices_max":0,"drop_notices":true},` +
+		`{"name":"realtime","port_base":28192,"peers":["10.212.0.9"],"conns_per_peer":0,"cancels_per_project":2,"cancels_per_peer":0,` +
+		`"cancel_ms":2000,"conns_per_second":30,"conns_burst":60,"refusals_max":16,"copy_buf_bytes":16384,"sock_buf_bytes":16384,` +
+		`"message_bytes":4194304,"window":"response","window_bytes":12582912,"stream":{"conns_per_project":1,"bytes_per_interval":1048576,"interval_ms":100},` +
+		`"dial_ms":3000,"auth_ms":10000,"wall_ms":0,"scram_iter_min":4096,"scram_iter_max":4096,` +
+		`"param_status_max":64,"row_fields_max":1664,"notices_max":1000,"drop_notices":false},` +
+		`{"name":"storage","port_base":32288,"peers":["10.212.0.10"],"conns_per_peer":0,"cancels_per_project":2,"cancels_per_peer":0,` +
+		`"cancel_ms":2000,"conns_per_second":30,"conns_burst":60,"refusals_max":16,"copy_buf_bytes":16384,"sock_buf_bytes":16384,` +
+		`"message_bytes":4194304,"window":"response","window_bytes":12582912,"stream":null,` +
+		`"dial_ms":3000,"auth_ms":10000,"wall_ms":0,"scram_iter_min":4096,"scram_iter_max":4096,` +
+		`"param_status_max":64,"row_fields_max":1664,"notices_max":1000,"drop_notices":false}],` +
 		`"slices":{"3":{"meta":5},"7":{"meta":5}}}`
 	b, err := os.ReadFile(x.path)
 	if err != nil {
@@ -591,12 +606,14 @@ func TestProxyTable_WrittenByRename_CapChangeDoesNotRecreate(t *testing.T) {
 
 // TestProxyTable_RefusesTermsAboveTheCeiling: an allowance is a placement
 // resource. A class without a per-peer cap sums its projects' allowances;
-// against a ceiling of 80 the write that passes it is refused with the
-// reason and the file stays the last good one.
+// against a ceiling of 112 (meta's 80 and the service classes' pools of 16,
+// sized for no project) the write that passes it is refused with the reason
+// and the file stays the last good one.
 func TestProxyTable_RefusesTermsAboveTheCeiling(t *testing.T) {
 	x := newProxyFix(t, "studio.test")
 	ctx := context.Background()
 	dashcfg.Limits.Proxy.ConnsPerPeer = 0
+	dashcfg.Limits.ProxyProjects = 0
 	if dashcfg.Limits.Proxy.MaxConns != 80 || dashcfg.Limits.Proxy.ConnsPerProject != 5 {
 		t.Fatalf("the figures of this test changed: %+v", dashcfg.Limits.Proxy)
 	}
@@ -607,8 +624,8 @@ func TestProxyTable_RefusesTermsAboveTheCeiling(t *testing.T) {
 	x.ensure(t, all[:3]...)
 	good, _ := os.ReadFile(x.path)
 	x.f.resetLog()
-	err := x.a.EnsureProxy(ctx, listed(all)) // 140 connections, 16 cancels, 32 refusals
-	if err == nil || !strings.Contains(err.Error(), "max_conns 80 below the terms' sum 188") {
+	err := x.a.EnsureProxy(ctx, listed(all)) // 140 connections, 16 cancels, 64 refusals
+	if err == nil || !strings.Contains(err.Error(), "max_conns 112 below the terms' sum 220") {
 		t.Fatalf("28 slices of allowance 5: %v, want the refusal with its reason", err)
 	}
 	if ev := x.events(); len(ev) != 0 {
@@ -617,8 +634,8 @@ func TestProxyTable_RefusesTermsAboveTheCeiling(t *testing.T) {
 	if b, _ := os.ReadFile(x.path); string(b) != string(good) {
 		t.Errorf("the file after the refusal:\n%s\nwant the last good one:\n%s", b, good)
 	}
-	// One slice at a time: the sixth is the last the ceiling holds (30 + 12 + 32),
-	// the seventh (35 + 14 + 32) is refused and leaves the six.
+	// One slice at a time: the sixth is the last the ceiling holds (30 + 12 + 64),
+	// the seventh (35 + 14 + 64) is refused and leaves the six.
 	x.ensure(t, all[:3]...)
 	for i := 3; i < 6; i++ {
 		if err := x.a.AttachProxy(ctx, all[i]); err != nil {
@@ -627,7 +644,7 @@ func TestProxyTable_RefusesTermsAboveTheCeiling(t *testing.T) {
 	}
 	good, _ = os.ReadFile(x.path)
 	x.f.resetLog()
-	if err := x.a.AttachProxy(ctx, all[6]); err == nil || !strings.Contains(err.Error(), "below the terms' sum 81") {
+	if err := x.a.AttachProxy(ctx, all[6]); err == nil || !strings.Contains(err.Error(), "below the terms' sum 113") {
 		t.Fatalf("the seventh slice: %v", err)
 	}
 	if ev := x.events(); len(ev) != 0 {
@@ -650,27 +667,28 @@ func TestProxyTable_RefusesTermsAboveTheCeiling(t *testing.T) {
 func TestProxyMemoryRule(t *testing.T) {
 	x := newProxyFix(t, "studio.test")
 	ctx := context.Background()
+	dashcfg.Limits.PgcapMemMB = 64 // 51.2 MiB allowed
 	var all []Spec
 	for i := range 28 {
 		all = append(all, x.project(i))
 	}
 	x.ensure(t, all...)
 	tb := x.table(t)
-	// 32 connections and 16 cancels at 384 KiB, 32 refusals at 192 KiB: 24 MiB,
-	// plus 16 MiB.
+	// 32 connections and 16 cancels at 384 KiB, 64 refusals (meta's 32, 16 in
+	// each service class) at 192 KiB: 30 MiB, plus 16 MiB.
 	if c := tb.Classes[0]; c.ConnBytes() != 384<<10 {
 		t.Fatalf("a connection of the class costs %d bytes", c.ConnBytes())
 	}
-	if got, want := proxyMemory(tb), int64(32*384+16*384+32*192)<<10+16<<20; got != want || want != 40<<20 {
-		t.Errorf("this table needs %d bytes, want %d (40 MiB)", got, want)
+	if got, want := proxyMemory(tb), int64(32*384+16*384+64*192)<<10+16<<20; got != want || want != 46<<20 {
+		t.Errorf("this table needs %d bytes, want %d (46 MiB)", got, want)
 	}
 	if limit := int64(dashcfg.Limits.PgcapMemMB) << 20 * 8 / 10; proxyMemory(tb) > limit || dashcfg.Limits.PgcapMemMB != 64 {
-		t.Errorf("40 MiB is not within 80 %% of %d MiB", dashcfg.Limits.PgcapMemMB)
+		t.Errorf("46 MiB is not within 80 %% of %d MiB", dashcfg.Limits.PgcapMemMB)
 	}
 	// Fewer placed projects, smaller terms: two slices hold 10 connections and 4 cancels.
 	two := tb
 	two.Slices = map[string]map[string]int{"0": {proxyClass: 5}, "1": {proxyClass: 5}}
-	if got, want := proxyMemory(two), int64(14*384+32*192)<<10+16<<20; got != want {
+	if got, want := proxyMemory(two), int64(14*384+64*192)<<10+16<<20; got != want {
 		t.Errorf("two slices need %d bytes, want %d", got, want)
 	}
 	good, _ := os.ReadFile(x.path)
@@ -678,9 +696,9 @@ func TestProxyMemoryRule(t *testing.T) {
 		name string
 		edit func()
 	}{
-		// 640 KiB a connection: 48 × 640 + 32 × 320 KiB = 40 MiB, plus 16.
+		// 640 KiB a connection: 48 × 640 + 64 × 320 KiB = 50 MiB, plus 16.
 		{"larger buffers", func() { dashcfg.Limits.Proxy.SockBufBytes = 64 << 10 }},
-		// 64 connections, 16 cancels, 64 refusals: 42 MiB, plus 16.
+		// 64 connections, 16 cancels, 96 refusals: 48 MiB, plus 16.
 		{"a larger ceiling", func() {
 			dashcfg.Limits.Proxy.ConnsPerPeer, dashcfg.Limits.Proxy.RefusalsMax, dashcfg.Limits.Proxy.MaxConns = 32, 64, 144
 		}},
@@ -1108,7 +1126,7 @@ func TestAttachProxy_CreatesTheContainerWhenAbsent(t *testing.T) {
 	}
 	x.f.resetLog()
 	x.ensure(t, s)
-	if ev := x.events(); len(ev) < 4 || !slices.Equal(ev[:4], []string{"table {}", "rm", "create", "start"}) || x.table(t).MaxConns != 80 {
+	if ev := x.events(); len(ev) < 4 || !slices.Equal(ev[:4], []string{"table {}", "rm", "create", "start"}) || x.table(t).MaxConns != 924 {
 		t.Errorf("the ensure after a table of another shape: %q, ceiling %d", ev, x.table(t).MaxConns)
 	}
 }
@@ -1218,7 +1236,7 @@ func TestProxyDSN_NoTLSRequest(t *testing.T) {
 	x := newProxyFix(t, "studio.test")
 	x.ensure(t, x.projects(0, 3, 7, 1023)...)
 	tb := x.table(t)
-	if len(tb.Slices) != 4 || len(tb.Classes) != 1 {
+	if len(tb.Slices) != 4 || len(tb.Classes) != 3 || tb.Classes[0].Name != proxyClass {
 		t.Fatalf("table %+v", tb)
 	}
 	for k := range tb.Slices {
@@ -1408,10 +1426,10 @@ func TestNodeCheck_Proxy_PortNotOpened(t *testing.T) {
 			t.Errorf("%s: %v does not name the slice", c.name, err)
 		}
 	}
-	// What is read: timestamps, and the last 5 × (slices × classes + 2) lines.
+	// What is read: timestamps, and the last 5 × (members of the slice table + 2) lines.
 	x.pmu.Lock()
 	if n := len(x.tails); n == 0 || x.tails[n-1] != "20" {
-		t.Errorf("the log read asked for the last %q lines, want 20 for two slices of one class", x.tails)
+		t.Errorf("the log read asked for the last %q lines, want 20 for two slices of meta alone", x.tails)
 	}
 	x.pmu.Unlock()
 

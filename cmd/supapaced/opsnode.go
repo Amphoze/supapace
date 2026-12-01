@@ -56,7 +56,6 @@ type (
 // the pooler has been ensured once since this start.
 type opsState struct {
 	mu        sync.Mutex
-	pdbMu     sync.Mutex // one EnsurePlatformDB at a time, whoever calls it
 	pdbEnsure bool
 	asked     bool
 }
@@ -127,16 +126,14 @@ func (d *daemon) raise(ctx context.Context, code string) {
 	}
 }
 
-// ensurePlatformDB is the one way to EnsurePlatformDB: one call at a time,
-// and a success remembered (the pooler waits for one). Nil where the agent has
+// ensurePlatformDB is the daemon's way to EnsurePlatformDB (one call at a
+// time: the agent holds the one lock, inside the ensure), and a success remembered (the pooler waits for one). Nil where the agent has
 // no platform database.
 func (d *daemon) ensurePlatformDB(ctx context.Context) error {
 	p, ok := d.ag.(platformDBEnsurer)
 	if !ok {
 		return nil
 	}
-	d.on.pdbMu.Lock()
-	defer d.on.pdbMu.Unlock()
 	err := p.EnsurePlatformDB(ctx)
 	if err == nil {
 		d.on.mu.Lock()

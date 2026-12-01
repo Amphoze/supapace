@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/Amphoze/supapace/internal/poolcfg"
+	"github.com/Amphoze/supapace/internal/svccfg"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -50,7 +51,9 @@ func TestNode_PlatformDBAccessAsTheServerReadsIt(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []string{"local|all|postgres|||peer|map=agent|", "local|supavisor|supavisor_meta|||peer|map=agent|",
-		"host|supavisor|supavisor_meta|" + ad.Pooler.String() + "|255.255.255.255|scram-sha-256||"}
+		"host|supavisor|supavisor_meta|" + ad.Pooler.String() + "|255.255.255.255|scram-sha-256||",
+		"host|realtime|realtime_meta|" + svccfg.Static(a.cfg).Realtime.String() + "|255.255.255.255|scram-sha-256||",
+		"host|storage|storage_meta|" + svccfg.Static(a.cfg).Storage.String() + "|255.255.255.255|scram-sha-256||"}
 	if !slices.Equal(rules, want) {
 		t.Errorf("rules as read:\n got %q\nwant %q", rules, want)
 	}

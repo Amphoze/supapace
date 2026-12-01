@@ -9,6 +9,7 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"net/netip"
@@ -96,9 +97,12 @@ type fakeAgent struct {
 	repoSize        int64 // MiB
 	repoFree        int64
 
-	mu     sync.Mutex
-	routes map[string]string // ref → state
-	up     map[string]bool   // container name → running, as the ensures and the stop leave it
+	mu       sync.Mutex
+	routes   map[string]string // ref → state
+	up       map[string]bool   // container name → running, as the ensures and the stop leave it
+	svcLive  [][]agent.Spec    // what each service round's list returned
+	svcErr   error             // the list's error, as each service round saw it
+	rewriter func(context.Context, string) (bool, error)
 }
 
 func newFakeAgent(c *calls) *fakeAgent {
@@ -235,6 +239,20 @@ func (a *fakeAgent) SetRoute(_ context.Context, ref string, r *routes.Project) (
 	return 2, nil
 }
 
+func (a *fakeAgent) EnsureServices(ctx context.Context, live func(context.Context) ([]agent.Spec, error)) error {
+	a.c.add("EnsureServices")
+	specs, err := live(ctx)
+	a.mu.Lock()
+	a.svcLive, a.svcErr = append(a.svcLive, specs), err
+	a.mu.Unlock()
+	return err
+}
+func (a *fakeAgent) SetRouteRewriter(f func(context.Context, string) (bool, error)) {
+	a.c.add("SetRouteRewriter")
+	a.mu.Lock()
+	a.rewriter = f
+	a.mu.Unlock()
+}
 func (a *fakeAgent) EnsureBackupNetwork(context.Context) error {
 	a.c.add("EnsureBackupNetwork")
 	if a.backupNet != nil {
@@ -301,6 +319,8 @@ type fakeStore struct {
 	quotaSum    int64
 	quotaMax    int
 	archiveRead atomic.Int32
+	settings    map[string]store.ProjectSettings
+	settingsErr error
 }
 
 func newFakeStore(c *calls) *fakeStore {
@@ -329,6 +349,11 @@ func (s *fakeStore) ListProjects(context.Context) ([]store.Project, error) {
 		out = append(out, p)
 	}
 	return out, nil
+}
+func (s *fakeStore) GetSettings(_ context.Context, ref string) (store.ProjectSettings, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.settings[ref], s.settingsErr
 }
 func (s *fakeStore) GetProject(_ context.Context, ref string) (store.Project, error) {
 	s.mu.Lock()
@@ -457,9 +482,25 @@ type fakeRunner struct {
 	st      refStore
 	running atomic.Bool
 	submit  func(kind string) error // nil: every submission is accepted
+	// LiveServices: the services of each ref (as saga counts them: the stored
+	// ones and those an enable in flight has admitted), and its error.
+	svcs    map[string]agent.SvcSpec
+	svcsErr error
+}
+
+func (r *fakeRunner) LiveServices(context.Context) ([]agent.Spec, error) {
+	var out []agent.Spec
+	for ref, s := range r.svcs {
+		out = append(out, agent.Spec{Ref: ref, SvcSpec: s})
+	}
+	return out, r.svcsErr
 }
 
 func (r *fakeRunner) ResumeAll(context.Context) error { r.c.add("ResumeAll"); return nil }
+func (r *fakeRunner) RewriteRoute(_ context.Context, ref string) (bool, error) {
+	r.c.add("RewriteRoute:" + ref)
+	return true, nil
+}
 func (r *fakeRunner) Run(ctx context.Context) {
 	r.c.add("Run")
 	r.running.Store(true)
@@ -1573,7 +1614,7 @@ func TestBoot_RefillFailureRefusesOpsUntilListed(t *testing.T) {
 	w := newWorld(t)
 	w.st.add(refN(1), "active")
 	fs := &flakyStore{fakeStore: w.st}
-	fs.listFail.Store(1)
+	fs.listFail.Store(2) // the services' round's listing, then the refill's
 	w.d.st, w.d.rn = fs, w.rn
 	w.d.markRefill()
 	if _, err := (ops{w.d}).Submit(context.Background(), "delete", refN(2), nil); !errors.Is(err, store.ErrConflict) {
@@ -1659,6 +1700,102 @@ func TestServe_ShutdownCutsStalledRequests(t *testing.T) {
 	case <-cut:
 	case <-time.After(5 * time.Second):
 		t.Fatal("a stalled request outlived the shutdown")
+	}
+}
+
+// The service round is given the placed projects that are not deleting or
+// later, each with the services the runner counts for it — stored or
+// admitted by an enable in flight —; a stopped project carries none. A
+// failing list, settings read or runner reaches the round as its error.
+func TestEnsureServices_LiveProjectsWithTheirServices(t *testing.T) {
+	w := newWorld(t)
+	place := func(ref, state string, idx int) {
+		w.st.add(ref, state)
+		w.st.mu.Lock()
+		p := w.st.projects[ref]
+		p.SubnetIndex = &idx
+		w.st.projects[ref] = p
+		w.st.mu.Unlock()
+	}
+	for i, st := range []string{"provisioning", "active", "restarting", "restoring", "deleting", "deleted", "purged", "aborted"} {
+		place(refN(i+1), st, i)
+	}
+	w.st.add(refN(9), "active") // not placed
+	w.st.settings = map[string]store.ProjectSettings{refN(4): {Stopped: true}}
+	w.rn.svcs = map[string]agent.SvcSpec{
+		refN(2): {Storage: &agent.StorageSpec{QuotaMB: 7}, Realtime: &agent.RealtimeSpec{MaxSockets: 3}}, // stored, or an enable in flight
+		refN(3): {Functions: &agent.FunctionsSpec{MemMB: 256}},
+		refN(4): {Storage: &agent.StorageSpec{}, Realtime: &agent.RealtimeSpec{}},
+		refN(5): {Realtime: &agent.RealtimeSpec{}},
+	}
+	w.d.ensureServices(context.Background())
+	if len(w.ag.svcLive) != 1 || w.ag.svcErr != nil {
+		t.Fatalf("rounds %d, err %v", len(w.ag.svcLive), w.ag.svcErr)
+	}
+	got := map[string]agent.Spec{}
+	for _, s := range w.ag.svcLive[0] {
+		got[s.Ref] = s
+	}
+	if len(got) != 4 || got[refN(1)].Ref == "" || got[refN(4)].Ref == "" || got[refN(5)].Ref != "" || got[refN(9)].Ref != "" {
+		t.Fatalf("live %v", slices.Sorted(maps.Keys(got)))
+	}
+	a, b := got[refN(2)], got[refN(3)]
+	if a.SubnetIndex != 1 || a.UID == 0 || a.Storage == nil || a.Storage.QuotaMB != 7 || a.Realtime == nil || a.Realtime.MaxSockets != 3 || a.Functions != nil {
+		t.Errorf("%s: %+v %+v %+v", a.Ref, a.Storage, a.Realtime, a.Functions)
+	}
+	if b.Functions == nil || b.Functions.MemMB != 256 || b.Storage != nil || b.Realtime != nil || got[refN(1)].Realtime != nil {
+		t.Errorf("%s: %+v", b.Ref, b.Functions)
+	}
+	// A stopped project is still the proxy's (its slice stays) but uses no
+	// service: nothing is kept for it alone.
+	if s := got[refN(4)]; s.Storage != nil || s.Realtime != nil {
+		t.Errorf("a stopped project carries services: %+v %+v", s.Storage, s.Realtime)
+	}
+	w.st.settingsErr = errors.New("settings unreadable")
+	w.d.ensureServices(context.Background())
+	if w.ag.svcErr == nil || !strings.Contains(w.ag.svcErr.Error(), "settings unreadable") {
+		t.Errorf("a failing settings read: %v", w.ag.svcErr)
+	}
+	w.st.settingsErr = nil
+	w.rn.svcsErr = errors.New("runner list failed")
+	w.d.ensureServices(context.Background())
+	if w.ag.svcErr == nil || !strings.Contains(w.ag.svcErr.Error(), "runner list failed") {
+		t.Errorf("a failing runner list: %v", w.ag.svcErr)
+	}
+}
+
+// The daemon hands the runner's route writer to the agent before anything
+// can write a route outside an operation.
+func TestServe_RouteWriterGivenToTheAgent(t *testing.T) {
+	w := newWorld(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan int)
+	go func() { done <- w.d.serve(ctx) }()
+	deadline := time.Now().Add(20 * time.Second)
+	for w.c.index("ResumeAll") < 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	<-done
+	i, j := w.c.index("SetRouteRewriter"), w.c.index("ResumeAll")
+	if i < 0 || j < 0 || i > j {
+		t.Fatalf("the route writer is not given before operations resume: %q", w.c.all())
+	}
+	w.ag.mu.Lock()
+	f := w.ag.rewriter
+	w.ag.mu.Unlock()
+	if ok, err := f(context.Background(), refN(1)); !ok || err != nil || w.c.index("RewriteRoute:"+refN(1)) < 0 {
+		t.Errorf("the writer given is not the runner's: %t %v", ok, err)
+	}
+}
+
+// Every round of the ensure loop ends with the service round.
+func TestBoot_ServiceRoundInEveryRound(t *testing.T) {
+	w := newWorld(t)
+	w.d.ensureActive(context.Background())
+	w.d.ensureActive(context.Background())
+	if n := w.c.count("EnsureServices"); n != 2 {
+		t.Errorf("two rounds made %d service rounds: %q", n, w.c.all())
 	}
 }
 

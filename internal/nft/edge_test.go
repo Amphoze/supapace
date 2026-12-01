@@ -9,6 +9,7 @@ import (
 	"github.com/Amphoze/supapace/internal/dashcfg"
 	"github.com/Amphoze/supapace/internal/nodecfg"
 	"github.com/Amphoze/supapace/internal/poolcfg"
+	"github.com/Amphoze/supapace/internal/svccfg"
 )
 
 // edgeRows are the functions bridge's rows of a default node, in the order
@@ -102,7 +103,7 @@ func TestRuleset_EdgeRowsOfAZeroMember(t *testing.T) {
 	} {
 		e := edgeAddrs(c)
 		tc.edit(&e)
-		b, err := renderAddrs(gw, gwi, dashcfg.Static(c), poolcfg.Static(c), e, netip.MustParsePrefix(c.Egress()), notPublic(c), nil)
+		b, err := renderAddrs(gw, gwi, dashcfg.Static(c), poolcfg.Static(c), svccfg.Static(c), e, netip.MustParsePrefix(c.Egress()), notPublic(c), nil)
 		if err != nil {
 			t.Fatal(err)
 		}

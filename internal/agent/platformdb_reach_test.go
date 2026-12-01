@@ -26,6 +26,7 @@ import (
 	"github.com/Amphoze/supapace/internal/nsdial"
 	"github.com/Amphoze/supapace/internal/pgsock"
 	"github.com/Amphoze/supapace/internal/poolcfg"
+	"github.com/Amphoze/supapace/internal/secrets"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 )
@@ -38,6 +39,9 @@ func pdbOnNode(t *testing.T) (*Agent, poolcfg.Addrs) {
 	t.Helper()
 	a := nodeAgent(t)
 	a.cfg.PoolerLabel = "db"
+	// A bare node has had no init, which writes the node key the service
+	// registries' passwords derive from.
+	t.Cleanup(swap(&loadKEK, func(string) (secrets.KEK, error) { return secrets.KEK{9, 9, 9}, nil }))
 	ad, err := poolcfg.For(a.cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -260,7 +264,7 @@ func TestPlatformDB_RegistryRoleAndRevokes(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !login || super || createdb || createrole || repl || limit != 30 || !strings.HasPrefix(verifier, "SCRAM-SHA-256$4096:") ||
-		owner != "supavisor_meta" || hbaFile != "/etc/sp/pg_hba.conf" || rules != 3 || badRules != 0 {
+		owner != "supavisor_meta" || hbaFile != "/etc/sp/pg_hba.conf" || rules != 5 || badRules != 0 {
 		t.Fatalf("role %v %v %v %v %v %d %q, owner %q, hba %q %d %d", login, super, createdb, createrole, repl, limit,
 			verifier[:min(len(verifier), 20)], owner, hbaFile, rules, badRules)
 	}

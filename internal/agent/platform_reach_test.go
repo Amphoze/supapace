@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/Amphoze/supapace/internal/nodecfg"
+	"github.com/Amphoze/supapace/internal/secrets"
 	"github.com/Amphoze/supapace/internal/testdocker"
 )
 
@@ -33,6 +34,9 @@ func nodeAgent(t *testing.T) *Agent {
 	if err := c.Validate(); err != nil {
 		t.Fatal(err)
 	}
+	// A bare node has had no init, which writes the node key; the derived
+	// service secrets (registry passwords) come from a fixed test key.
+	t.Cleanup(swap(&loadKEK, func(string) (secrets.KEK, error) { return secrets.KEK{9, 9, 9}, nil }))
 	return New(c, nodecfg.Paths{})
 }
 

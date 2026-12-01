@@ -20,6 +20,7 @@ import (
 	"github.com/Amphoze/supapace/internal/dashcfg"
 	"github.com/Amphoze/supapace/internal/nodecfg"
 	"github.com/Amphoze/supapace/internal/poolcfg"
+	"github.com/Amphoze/supapace/internal/svccfg"
 )
 
 // goldenRuleset is the rendered default ruleset, byte for byte.
@@ -55,6 +56,10 @@ define POOLER_ING_IP = 10.212.8.3
 define POOLER_IP = 10.212.0.8
 define PLATDB_IP = 10.212.0.7
 define POOL_PORTS = 24096-25119
+define ST_IP = 10.212.0.10
+define RT_IP = 10.212.0.9
+define ST_PORTS = 32288-33311
+define RT_PORTS = 28192-29215
 # every IPv4 address that is not a public one: the special-purpose blocks and
 # the node's own networks
 define NOT_PUBLIC4 = { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 }
@@ -132,8 +137,10 @@ table bridge supapace {
 		# platform bridge: ARP, then a closed list of new connections (the gateway
 		# to a PostgREST's and to Studio's port, Studio to postgres-meta,
 		# postgres-meta to the proxy's meta ports, the pooler to the platform
-		# database and to the proxy's pool ports); every other new connection is
-		# dropped, whatever its source
+		# database and to the proxy's pool ports, the gateway to Storage's and
+		# Realtime's ports, each of the two to the platform database and to its
+		# class's proxy ports, Studio to the gateway's platform listener); every
+		# other new connection is dropped, whatever its source
 		meta ibrname "spl0" ether type arp accept comment "B4"
 		meta ibrname "spl0" ether type ip ip saddr $GATEWAY_IP ip daddr $REST_ADDRS tcp dport 3000 ct state new accept comment "B11"
 		meta ibrname "spl0" ether type ip ip saddr $GATEWAY_IP ip daddr $STUDIO_IP tcp dport 3000 ct state new accept comment "B12"
@@ -141,6 +148,13 @@ table bridge supapace {
 		meta ibrname "spl0" ether type ip ip saddr $PGMETA_IPS ip daddr $PGCAP_IP tcp dport $META_PORTS ct state new accept comment "B14"
 		meta ibrname "spl0" ether type ip ip saddr $POOLER_IP ip daddr $PLATDB_IP tcp dport 5432 ct state new accept comment "B15"
 		meta ibrname "spl0" ether type ip ip saddr $POOLER_IP ip daddr $PGCAP_IP tcp dport $POOL_PORTS ct state new accept comment "B16"
+		meta ibrname "spl0" ether type ip ip saddr $GATEWAY_IP ip daddr $ST_IP tcp dport 5000 ct state new accept comment "B20"
+		meta ibrname "spl0" ether type ip ip saddr $GATEWAY_IP ip daddr $RT_IP tcp dport 4000 ct state new accept comment "B21"
+		meta ibrname "spl0" ether type ip ip saddr $ST_IP ip daddr $PLATDB_IP tcp dport 5432 ct state new accept comment "B22"
+		meta ibrname "spl0" ether type ip ip saddr $RT_IP ip daddr $PLATDB_IP tcp dport 5432 ct state new accept comment "B23"
+		meta ibrname "spl0" ether type ip ip saddr $ST_IP ip daddr $PGCAP_IP tcp dport $ST_PORTS ct state new accept comment "B24"
+		meta ibrname "spl0" ether type ip ip saddr $RT_IP ip daddr $PGCAP_IP tcp dport $RT_PORTS ct state new accept comment "B25"
+		meta ibrname "spl0" ether type ip ip saddr $STUDIO_IP ip daddr $GATEWAY_IP tcp dport 8443 ct state new accept comment "B26"
 		meta ibrname "spl0" ether type ip ct state != { established, related } drop comment "B8"
 		meta ibrname "spl0" ether type ip accept comment "B6"
 		# backup bridge: replication jobs never reach each other
@@ -202,8 +216,8 @@ func TestRender_Golden(t *testing.T) {
 		t.Fatal("two renderings of one configuration differ")
 	}
 	c := defaultConfig(t)
-	c.GatewayIP = "10.212.0.9"
-	if other := render(t, c); other != strings.Replace(goldenRuleset, "GATEWAY_IP = 10.212.0.2\n", "GATEWAY_IP = 10.212.0.9\n", 1) {
+	c.GatewayIP = "10.212.0.11"
+	if other := render(t, c); other != strings.Replace(goldenRuleset, "GATEWAY_IP = 10.212.0.2\n", "GATEWAY_IP = 10.212.0.11\n", 1) {
 		t.Fatal("the gateway address is not the only input of the rendering")
 	}
 }
@@ -241,14 +255,15 @@ func TestRender_NoProjectIndexNoContainerAddress(t *testing.T) {
 	rest = egressRE.ReplaceAllString(rest, "")
 	// The node's static addresses, each once: the gateway, the two ends of the
 	// PostgREST range, Studio, the two postgres-meta instances, the proxy; the
-	// gateway's ingress address, the pooler's two and the platform database's.
+	// gateway's ingress address, the pooler's two and the platform database's;
+	// Storage's and Realtime's.
 	quads := quadRE.FindAllString(rest, -1)
 	pa := poolcfg.Static(defaultConfig(t))
 	if pa.PoolerIngress.String() != "10.212.8.3" || pa.Pooler.String() != "10.212.0.8" || pa.PlatformDB.String() != "10.212.0.7" {
 		t.Errorf("the pooler's static addresses are %v", pa)
 	}
 	want := []string{"10.212.0.2", "10.212.0.16", "10.212.4.15", "10.212.0.3", "10.212.0.4", "10.212.0.5", "10.212.0.6",
-		"10.212.8.2", "10.212.8.3", "10.212.0.8", "10.212.0.7", "10.212.16.16", "10.212.20.15", "10.212.16.2", "10.212.16.3"}
+		"10.212.8.2", "10.212.8.3", "10.212.0.8", "10.212.0.7", "10.212.0.10", "10.212.0.9", "10.212.16.16", "10.212.20.15", "10.212.16.2", "10.212.16.3"}
 	if !slices.Equal(quads, want) {
 		t.Errorf("addresses in the ruleset: %q, want the static platform addresses %q, each once", quads, want)
 	}
@@ -379,7 +394,7 @@ func TestRender_EveryRuleHasUniqueComment(t *testing.T) {
 		"F8": "inet supapace/forward", "F9": "inet supapace/forward", "F10": "inet supapace/forward", "F11": "inet supapace/forward", "F12": "inet supapace/forward", "F13": "inet supapace/forward",
 		"F14": "inet supapace/forward", "F15": "inet supapace/forward", "F16": "inet supapace/forward",
 	}
-	for _, l := range []string{"B1", "B2", "B3", "B4", "B11", "B12", "B13", "B14", "B15", "B16", "B17", "B18", "B19", "B27", "B28", "B29", "B30", "B6", "B8", "B9", "B10"} {
+	for _, l := range []string{"B1", "B2", "B3", "B4", "B11", "B12", "B13", "B14", "B15", "B16", "B17", "B20", "B21", "B22", "B23", "B24", "B25", "B26", "B18", "B19", "B27", "B28", "B29", "B30", "B6", "B8", "B9", "B10"} {
 		want[l] = "bridge supapace/forward"
 	}
 	seen := map[string]bool{}
@@ -432,7 +447,7 @@ func TestRender_B8MatchesNotEstablishedOrRelated(t *testing.T) {
 }
 
 // closedListOrder is the label order of the whole ruleset.
-const closedListOrder = "I1 I2 F1 F5 F7 F12 F8 F14 F15 F2 F3 F10 F13 F11 F6 F9 F16 F4 B1 B2 B3 B4 B11 B12 B13 B14 B15 B16 B8 B6 B10 B17 B18 B19 B27 B28 B29 B30 B9"
+const closedListOrder = "I1 I2 F1 F5 F7 F12 F8 F14 F15 F2 F3 F10 F13 F11 F6 F9 F16 F4 B1 B2 B3 B4 B11 B12 B13 B14 B15 B16 B20 B21 B22 B23 B24 B25 B26 B8 B6 B10 B17 B18 B19 B27 B28 B29 B30 B9"
 
 // closedListRecorded are the defines and the four flow rules of the default node.
 var closedListRecorded = []string{
@@ -525,7 +540,7 @@ func TestRender_B8MatchesEverySource(t *testing.T) {
 			}
 		}
 	}
-	if got := strings.Join(spl0, " "); got != "B4 B11 B12 B13 B14 B15 B16 B8 B6" {
+	if got := strings.Join(spl0, " "); got != "B4 B11 B12 B13 B14 B15 B16 B20 B21 B22 B23 B24 B25 B26 B8 B6" {
 		t.Errorf("platform bridge rules %q, want B4, the list, B8, B6", got)
 	}
 }
@@ -541,18 +556,18 @@ type zeroCase struct {
 }
 
 var zeroCases = []zeroCase{
-	{"studio", func(a *dashcfg.Addrs) { a.Studio = netip.Addr{} }, []string{"B12", "B13"}, []string{"STUDIO_IP"}, nil},
+	{"studio", func(a *dashcfg.Addrs) { a.Studio = netip.Addr{} }, []string{"B12", "B13", "B26"}, []string{"STUDIO_IP"}, nil},
 	{"postgres-meta 0", func(a *dashcfg.Addrs) { a.PgMeta0 = netip.Addr{} }, nil, nil, map[string]string{"PGMETA_IPS": "{ 10.212.0.5 }"}},
 	{"postgres-meta 1", func(a *dashcfg.Addrs) { a.PgMeta1 = netip.Addr{} }, nil, nil, map[string]string{"PGMETA_IPS": "{ 10.212.0.4 }"}},
 	{"both postgres-meta", func(a *dashcfg.Addrs) { a.PgMeta0, a.PgMeta1 = netip.Addr{}, netip.Addr{} }, []string{"B13", "B14"}, []string{"PGMETA_IPS"}, nil},
-	{"proxy", func(a *dashcfg.Addrs) { a.Pgcap = netip.Addr{} }, []string{"B14", "B16"}, []string{"PGCAP_IP"}, nil},
+	{"proxy", func(a *dashcfg.Addrs) { a.Pgcap = netip.Addr{} }, []string{"B14", "B16", "B24", "B25"}, []string{"PGCAP_IP"}, nil},
 	{"meta ports", func(a *dashcfg.Addrs) { a.MetaPortLo, a.MetaPortHi = 0, 0 }, []string{"B14"}, []string{"META_PORTS"}, nil},
 	{"postgrest range", func(a *dashcfg.Addrs) { a.RestLo, a.RestHi = netip.Addr{}, netip.Addr{} }, []string{"B11"}, []string{"REST_ADDRS"}, nil},
 	{"postgrest range end", func(a *dashcfg.Addrs) { a.RestHi = netip.Addr{} }, []string{"B11"}, []string{"REST_ADDRS"}, nil},
 	{"postgrest range start", func(a *dashcfg.Addrs) { a.RestLo = netip.Addr{} }, []string{"B11"}, []string{"REST_ADDRS"}, nil},
 	{"studio and both postgres-meta", func(a *dashcfg.Addrs) { a.Studio, a.PgMeta0, a.PgMeta1 = netip.Addr{}, netip.Addr{}, netip.Addr{} },
-		[]string{"B12", "B13", "B14"}, []string{"STUDIO_IP", "PGMETA_IPS"}, nil},
-	{"every input", func(a *dashcfg.Addrs) { *a = dashcfg.Addrs{} }, []string{"B11", "B12", "B13", "B14", "B16"},
+		[]string{"B12", "B13", "B14", "B26"}, []string{"STUDIO_IP", "PGMETA_IPS"}, nil},
+	{"every input", func(a *dashcfg.Addrs) { *a = dashcfg.Addrs{} }, []string{"B11", "B12", "B13", "B14", "B16", "B24", "B25", "B26"},
 		[]string{"REST_ADDRS", "STUDIO_IP", "PGMETA_IPS", "PGCAP_IP", "META_PORTS"}, nil},
 	{"one slice", func(a *dashcfg.Addrs) { a.RestHi, a.MetaPortHi = a.RestLo, a.MetaPortLo }, nil, nil,
 		map[string]string{"REST_ADDRS": "10.212.0.16", "META_PORTS": "20000"}},
@@ -564,7 +579,7 @@ func zeroRender(t testing.TB, zc zeroCase) []byte {
 	c := nodecfg.Default("sp.test")
 	a := dashcfg.Static(c)
 	zc.zero(&a)
-	b, err := renderAddrs(netip.MustParseAddr(c.GatewayIP), netip.MustParseAddr(c.GatewayIngressIP), a, poolcfg.Static(c), edgeAddrs(c), netip.MustParsePrefix(c.Egress()), notPublic(c), nil)
+	b, err := renderAddrs(netip.MustParseAddr(c.GatewayIP), netip.MustParseAddr(c.GatewayIngressIP), a, poolcfg.Static(c), svccfg.Static(c), edgeAddrs(c), netip.MustParsePrefix(c.Egress()), notPublic(c), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1100,5 +1115,72 @@ func TestRender_MetaPortsAlwaysAValidRange(t *testing.T) {
 				t.Errorf("block /%d slices /%d: rendered %d-%d, Static %d-%d", bits, prefix, lo, hi, a.MetaPortLo, a.MetaPortHi)
 			}
 		}
+	}
+}
+
+// The platform bridge's service rows, each one flow from a fixed address to a
+// fixed address and port, sit in the closed list before B8 (which drops
+// every other new connection); a service whose address the configuration
+// cannot state leaves out its rows and its defines, and the rest is as on
+// the default node.
+func TestRuleset_ServiceRowsBeforeTheDrop(t *testing.T) {
+	c := defaultConfig(t)
+	got := render(t, c)
+	sa, pa, ad := svccfg.Static(c), poolcfg.Static(c), dashcfg.Static(c)
+	want := map[string]string{
+		"B20": "ip saddr $GATEWAY_IP ip daddr $ST_IP tcp dport 5000 ",
+		"B21": "ip saddr $GATEWAY_IP ip daddr $RT_IP tcp dport 4000 ",
+		"B22": "ip saddr $ST_IP ip daddr $PLATDB_IP tcp dport 5432 ",
+		"B23": "ip saddr $RT_IP ip daddr $PLATDB_IP tcp dport 5432 ",
+		"B24": "ip saddr $ST_IP ip daddr $PGCAP_IP tcp dport $ST_PORTS ",
+		"B25": "ip saddr $RT_IP ip daddr $PGCAP_IP tcp dport $RT_PORTS ",
+		"B26": "ip saddr $STUDIO_IP ip daddr $GATEWAY_IP tcp dport 8443 ",
+	}
+	pos := map[string]int{}
+	for i, r := range rules(t, got) {
+		pos[r.label] = i
+		if w, ok := want[r.label]; ok && r.text != `meta ibrname "spl0" ether type ip `+w+`ct state new accept comment "`+r.label+`"` {
+			t.Errorf("%s = %q", r.label, r.text)
+		}
+	}
+	for l := range want {
+		if p, ok := pos[l]; !ok || p >= pos["B8"] || p <= pos["B4"] {
+			t.Errorf("%s at %d (present %v), want between B4 (%d) and B8 (%d)", l, p, ok, pos["B4"], pos["B8"])
+		}
+	}
+	for _, d := range []string{"ST_IP = " + sa.Storage.String(), "RT_IP = " + sa.Realtime.String(),
+		fmt.Sprintf("ST_PORTS = %d-%d", sa.StPortLo, sa.StPortHi), fmt.Sprintf("RT_PORTS = %d-%d", sa.RtPortLo, sa.RtPortHi),
+		"PLATDB_IP = " + pa.PlatformDB.String(), "PGCAP_IP = " + ad.Pgcap.String()} {
+		if !strings.Contains(got, "\ndefine "+d+"\n") {
+			t.Errorf("no define %s", d)
+		}
+	}
+	// Realtime's address cannot be stated: its rows and defines go, Storage's stay.
+	rt := sa
+	rt.Realtime, rt.RtPortLo, rt.RtPortHi = netip.Addr{}, 0, 0
+	b, err := renderAddrs(netip.MustParseAddr(c.GatewayIP), netip.MustParseAddr(c.GatewayIngressIP), ad, pa, rt, edgeAddrs(c), netip.MustParsePrefix(c.Egress()), notPublic(c), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	left := map[string]bool{}
+	for _, r := range rules(t, string(b)) {
+		left[r.label] = true
+	}
+	for l := range want {
+		if gone := l == "B21" || l == "B23" || l == "B25"; left[l] == gone {
+			t.Errorf("without Realtime's address: %s present %v", l, left[l])
+		}
+	}
+	if strings.Contains(string(b), "RT_IP") || strings.Contains(string(b), "RT_PORTS") {
+		t.Error("without Realtime's address: RT_IP or RT_PORTS still defined or named")
+	}
+	nftCheck(t, b)
+	// The address alone cannot be stated: every row naming it goes still.
+	rt.RtPortLo, rt.RtPortHi = sa.RtPortLo, sa.RtPortHi
+	if b, err = renderAddrs(netip.MustParseAddr(c.GatewayIP), netip.MustParseAddr(c.GatewayIngressIP), ad, pa, rt, edgeAddrs(c), netip.MustParsePrefix(c.Egress()), notPublic(c), nil); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), "$RT_IP") {
+		t.Error("without Realtime's address but with its ports: a rule still names RT_IP")
 	}
 }

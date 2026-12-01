@@ -279,7 +279,7 @@ func invWrite(t *testing.T, path string, b []byte) {
 	}
 }
 
-// invTable is the agent's proxy table with a second class "pooler" and the
+// invTable is the agent's proxy table with a further class "pooler" and the
 // slices given.
 func invTable(t *testing.T, a *Agent, slices map[string]map[string]int) []byte {
 	t.Helper()
@@ -445,15 +445,15 @@ func TestInventory_AbsentFilesAreEmptyAndBrokenFilesAnError(t *testing.T) {
 	}
 }
 
-func TestInventory_ProxySlicesBothClasses(t *testing.T) {
+func TestInventory_ProxySlicesEveryClass(t *testing.T) {
 	a, _, _ := newTestAgent(t)
 	invWrite(t, a.proxyTablePath(), invTable(t, a, map[string]map[string]int{
-		"3": {"meta": 5, proxyPoolerClass: 70}, "7": {"meta": 5}, "9": {proxyPoolerClass: 120}, "11": {}}))
+		"3": {"meta": 5, proxyPoolerClass: 70}, "7": {"meta": 5, proxyRealtimeClass: 15}, "9": {proxyPoolerClass: 120, proxyStorageClass: 10}, "11": {}}))
 	inv, err := a.Inventory(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := map[int]ProxySlice{3: {Meta: 5, Pooler: 70}, 7: {Meta: 5}, 9: {Pooler: 120}, 11: {}}
+	want := map[int]ProxySlice{3: {Meta: 5, Pooler: 70}, 7: {Meta: 5, Realtime: 15}, 9: {Pooler: 120, Storage: 10}, 11: {}}
 	if !reflect.DeepEqual(inv.ProxySlices, want) {
 		t.Errorf("slices: %v, want %v", inv.ProxySlices, want)
 	}

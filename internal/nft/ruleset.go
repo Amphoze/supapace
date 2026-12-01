@@ -8,7 +8,7 @@
 // third, "inet supapace_limit", in a file of its own: it holds the counts of
 // connections per source, so a reload of the first two never replaces it.
 // Every rule carries a comment with its label (I1–I2, F1–F16, B1–B4, B6,
-// B8–B19, B27–B30, L1–L6), unique within its chain, so a rule can be found
+// B8–B30, L1–L6), unique within its chain, so a rule can be found
 // by comment.
 //
 // The bridge chain drops every frame no rule accepts, on every bridge in the
@@ -59,7 +59,7 @@ func RenderWith(c nodecfg.Config, offsite []netip.AddrPort) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return renderAddrs(gw, gwi, dashcfg.Static(c), poolcfg.Static(c), edgeAddrs(c), egress, notPublic(c), offsite)
+	return renderAddrs(gw, gwi, dashcfg.Static(c), poolcfg.Static(c), svccfg.Static(c), edgeAddrs(c), egress, notPublic(c), offsite)
 }
 
 // nodeNetworks returns the outbound network, or an error naming a network of
@@ -81,7 +81,7 @@ func nodeNetworks(c nodecfg.Config) (egress netip.Prefix, err error) {
 // renderAddrs renders the ruleset with the platform bridge's closed list from a
 // and pa. A zero member of either is rendered nowhere: its define and every
 // rule naming it are left out, and a set keeps only its valid members.
-func renderAddrs(gw, gwi netip.Addr, a dashcfg.Addrs, pa poolcfg.Addrs, ea edge, egress netip.Prefix, notPublic []netip.Prefix, offsite []netip.AddrPort) ([]byte, error) {
+func renderAddrs(gw, gwi netip.Addr, a dashcfg.Addrs, pa poolcfg.Addrs, sa svccfg.Addrs, ea edge, egress netip.Prefix, notPublic []netip.Prefix, offsite []netip.AddrPort) ([]byte, error) {
 	set, err := normalize(offsite)
 	if err != nil {
 		return nil, err
@@ -105,6 +105,7 @@ func renderAddrs(gw, gwi netip.Addr, a dashcfg.Addrs, pa poolcfg.Addrs, ea edge,
 	if err := rulesetTmpl.Execute(&b, struct {
 		GatewayIP, RestAddrs, StudioIP, PgcapIP, MetaPorts               string
 		GatewayIngressIP, PoolerIngressIP, PoolerIP, PlatDBIP, PoolPorts string
+		StorageIP, RealtimeIP, StoragePorts, RealtimePorts               string
 		RuntimeAddrs, GatewayEdgeIP, PoolerEdgeIP                        string
 		PgMetaIPs                                                        []netip.Addr
 		EgressNet                                                        netip.Prefix
@@ -112,6 +113,7 @@ func renderAddrs(gw, gwi netip.Addr, a dashcfg.Addrs, pa poolcfg.Addrs, ea edge,
 		Offsite                                                          []netip.AddrPort
 	}{gw.String(), rest, addr4(a.Studio), addr4(a.Pgcap), metaPorts,
 		gwi.String(), addr4(pa.PoolerIngress), addr4(pa.Pooler), addr4(pa.PlatformDB), ports(pa.PoolPortLo, pa.PoolPortHi),
+		addr4(sa.Storage), addr4(sa.Realtime), ports(sa.StPortLo, sa.StPortHi), ports(sa.RtPortLo, sa.RtPortHi),
 		ea.runtimes, addr4(ea.gateway), addr4(ea.pooler),
 		pgmeta, egress, notPublic, set}); err != nil {
 		return nil, fmt.Errorf("nft: render: %w", err)

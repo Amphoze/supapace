@@ -56,6 +56,8 @@ type nodeAgent interface {
 	CheckServices(context.Context, agent.Spec) []nodecfg.CheckResult // project check: svc-storage, svc-realtime, svc-functions
 	RouteFor(agent.Spec, string) routes.Project
 	SetRoute(context.Context, string, *routes.Project) (int64, error)
+	EnsureServices(context.Context, func(context.Context) ([]agent.Spec, error)) error
+	SetRouteRewriter(func(context.Context, string) (bool, error))
 
 	EnsureBackupNetwork(context.Context) error
 	ArchiveFailing(context.Context, agent.Spec) (bool, error)
@@ -72,6 +74,7 @@ type refStore interface {
 	GetProject(context.Context, string) (store.Project, error)
 	ListOperations(context.Context, string) ([]store.Operation, error)
 	TryLockRefChecked(context.Context, string) (unlock func(), held func(context.Context) error, ok bool, err error)
+	GetSettings(context.Context, string) (store.ProjectSettings, error)
 
 	EnsureBackupState(context.Context, string) error
 	GetBackupState(context.Context, string) (store.BackupState, error)
@@ -90,6 +93,8 @@ type runner interface {
 	ResumeAll(context.Context) error
 	Run(context.Context)
 	SpecFor(context.Context, string) (agent.Spec, error)
+	RewriteRoute(context.Context, string) (bool, error)
+	LiveServices(context.Context) ([]agent.Spec, error)
 	Submit(ctx context.Context, kind, ref string, params json.RawMessage) (int64, error)
 	Abort(ctx context.Context, ref string) (int64, error)
 	SetJobs(saga.Jobs)
@@ -369,6 +374,9 @@ func (d *daemon) serve(ctx context.Context) int {
 			slog.Error("serve: the control plane's stanza; tried again by the backup round", "err", clean(err))
 		}
 	}
+	// A writer of the agent outside an operation writes a route only through
+	// the runner's lock-and-state rule.
+	d.ag.SetRouteRewriter(d.rn.RewriteRoute)
 	d.serveWake(ctx)
 	// The dashboard file before the gateway that reads it: its files are in
 	// place since boot, so the gateway is made once, with its dashboard class.
@@ -559,3 +567,14 @@ func runningTenants(ctx context.Context) ([]string, error) {
 // clean is an error's text as it may be logged: control characters removed,
 // at most 1 KiB (it can carry Docker's or a cluster's words).
 func clean(err error) string { return pgsock.Sanitize(err.Error(), 1024) }
+
+// ensureServices is the service round (agent.EnsureServices), in every
+// round of the ensure loop, the first at the start included, within the
+// round's budget; a failure is logged and tried again at the next round.
+func (d *daemon) ensureServices(ctx context.Context) {
+	sctx, cancel := context.WithTimeout(ctx, d.budget)
+	defer cancel()
+	if err := d.ag.EnsureServices(sctx, d.live); err != nil {
+		slog.Warn("repair: the services' round; retried at the next round", "err", clean(err))
+	}
+}

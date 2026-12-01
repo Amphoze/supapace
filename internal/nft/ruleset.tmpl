@@ -48,6 +48,18 @@ define PLATDB_IP = {{.PlatDBIP}}
 {{- if .PoolPorts}}
 define POOL_PORTS = {{.PoolPorts}}
 {{- end}}
+{{- if .StorageIP}}
+define ST_IP = {{.StorageIP}}
+{{- end}}
+{{- if .RealtimeIP}}
+define RT_IP = {{.RealtimeIP}}
+{{- end}}
+{{- if .StoragePorts}}
+define ST_PORTS = {{.StoragePorts}}
+{{- end}}
+{{- if .RealtimePorts}}
+define RT_PORTS = {{.RealtimePorts}}
+{{- end}}
 # every IPv4 address that is not a public one: the special-purpose blocks and
 # the node's own networks
 define NOT_PUBLIC4 = { {{range $i, $e := .NotPublic}}{{if $i}}, {{end}}{{$e}}{{end}} }
@@ -140,8 +152,10 @@ table bridge supapace {
 		# platform bridge: ARP, then a closed list of new connections (the gateway
 		# to a PostgREST's and to Studio's port, Studio to postgres-meta,
 		# postgres-meta to the proxy's meta ports, the pooler to the platform
-		# database and to the proxy's pool ports); every other new connection is
-		# dropped, whatever its source
+		# database and to the proxy's pool ports, the gateway to Storage's and
+		# Realtime's ports, each of the two to the platform database and to its
+		# class's proxy ports, Studio to the gateway's platform listener); every
+		# other new connection is dropped, whatever its source
 		meta ibrname "spl0" ether type arp accept comment "B4"
 {{- if .RestAddrs}}
 		meta ibrname "spl0" ether type ip ip saddr $GATEWAY_IP ip daddr $REST_ADDRS tcp dport 3000 ct state new accept comment "B11"
@@ -160,6 +174,27 @@ table bridge supapace {
 {{- end}}
 {{- if and .PoolerIP .PgcapIP .PoolPorts}}
 		meta ibrname "spl0" ether type ip ip saddr $POOLER_IP ip daddr $PGCAP_IP tcp dport $POOL_PORTS ct state new accept comment "B16"
+{{- end}}
+{{- if .StorageIP}}
+		meta ibrname "spl0" ether type ip ip saddr $GATEWAY_IP ip daddr $ST_IP tcp dport 5000 ct state new accept comment "B20"
+{{- end}}
+{{- if .RealtimeIP}}
+		meta ibrname "spl0" ether type ip ip saddr $GATEWAY_IP ip daddr $RT_IP tcp dport 4000 ct state new accept comment "B21"
+{{- end}}
+{{- if and .StorageIP .PlatDBIP}}
+		meta ibrname "spl0" ether type ip ip saddr $ST_IP ip daddr $PLATDB_IP tcp dport 5432 ct state new accept comment "B22"
+{{- end}}
+{{- if and .RealtimeIP .PlatDBIP}}
+		meta ibrname "spl0" ether type ip ip saddr $RT_IP ip daddr $PLATDB_IP tcp dport 5432 ct state new accept comment "B23"
+{{- end}}
+{{- if and .StorageIP .PgcapIP .StoragePorts}}
+		meta ibrname "spl0" ether type ip ip saddr $ST_IP ip daddr $PGCAP_IP tcp dport $ST_PORTS ct state new accept comment "B24"
+{{- end}}
+{{- if and .RealtimeIP .PgcapIP .RealtimePorts}}
+		meta ibrname "spl0" ether type ip ip saddr $RT_IP ip daddr $PGCAP_IP tcp dport $RT_PORTS ct state new accept comment "B25"
+{{- end}}
+{{- if .StudioIP}}
+		meta ibrname "spl0" ether type ip ip saddr $STUDIO_IP ip daddr $GATEWAY_IP tcp dport 8443 ct state new accept comment "B26"
 {{- end}}
 		meta ibrname "spl0" ether type ip ct state != { established, related } drop comment "B8"
 		meta ibrname "spl0" ether type ip accept comment "B6"

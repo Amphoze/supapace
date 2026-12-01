@@ -435,6 +435,8 @@ func (d *daemon) ensurePlatform(ctx context.Context, running map[string]bool) {
 		}
 	}
 	d.ensureOps(ctx)
+	// The services' round, after the platform database and the proxy.
+	d.ensureServices(ctx)
 }
 
 // repairs lists, in ref order, the active projects outside the pending set

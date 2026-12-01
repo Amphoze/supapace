@@ -7,17 +7,20 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/Amphoze/supapace/internal/nodecfg"
 	"github.com/Amphoze/supapace/internal/pgsock"
 	"github.com/Amphoze/supapace/internal/poolcfg"
+	"github.com/Amphoze/supapace/internal/svccfg"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -55,13 +58,39 @@ func (a *Agent) poolAddrs() (ad poolcfg.Addrs, ok bool, err error) {
 
 func (a *Agent) pdbDir() string { return filepath.Join(a.p.PlatformDir(), "pdb") }
 
-// EnsurePlatformDB runs sp-platform-db on a node with a pooler label and
-// makes, over its socket, the registry role (a SCRAM verifier of the node's
-// meta.password, never the password) and its database. Without a label it
-// does nothing; when poolcfg.For refuses the node's configuration it does
-// nothing and returns the refusal. Idempotent.
+// pdbAddrs is the node's pooler addresses when sp-platform-db is wanted: on
+// a node with a pooler label, and while a shared service is in use (svc).
+// err: poolcfg.For refuses the configuration.
+func (a *Agent) pdbAddrs(svc bool) (ad poolcfg.Addrs, ok bool, err error) {
+	if a.cfg.PoolerLabel == "" && !svc {
+		return poolcfg.Addrs{}, false, nil
+	}
+	ad, err = poolcfg.For(a.cfg)
+	return ad, err == nil, err
+}
+
+// EnsurePlatformDB runs sp-platform-db on a node with a pooler label or
+// whose service round has a shared service in use (svcInUse), and makes,
+// over its socket, its registries: the pooler's (a SCRAM verifier of the
+// node's meta.password, never the password) and Realtime's and Storage's
+// (verifiers of the derived secrets registry.realtime and registry.storage),
+// each a role and its database. Otherwise it does nothing; when poolcfg.For
+// refuses the node's configuration it does nothing and returns the refusal.
+// Idempotent.
 func (a *Agent) EnsurePlatformDB(ctx context.Context) error {
-	ad, ok, err := a.poolAddrs()
+	return a.ensurePlatformDB(ctx, a.svcInUse())
+}
+
+// ensurePlatformDB is EnsurePlatformDB with svc saying whether a shared
+// service is in use: the service round knows it from its list.
+// pdbMu: the platform database is ensured by one caller at a time,
+// whichever caller (the service round, the pooler's).
+var pdbMu sync.Mutex
+
+func (a *Agent) ensurePlatformDB(ctx context.Context, svc bool) error {
+	pdbMu.Lock()
+	defer pdbMu.Unlock()
+	ad, ok, err := a.pdbAddrs(svc)
 	if !ok {
 		if err != nil {
 			return fmt.Errorf("agent: platform database: %w", err)
@@ -155,13 +184,22 @@ func (a *Agent) EnsurePlatformDB(ctx context.Context) error {
 			return err
 		}
 	}
-	salt := make([]byte, 16)
-	if _, err := rand.Read(salt); err != nil {
-		return err
+	regs := []pdbRegistry{{poolcfg.RegistryRole, poolcfg.RegistryDB, pw, poolerRegistryLimit}}
+	for _, r := range svcRegistries(a.cfg) {
+		secret, err := a.svcSecret(r.secret)
+		if err != nil {
+			return err
+		}
+		regs = append(regs, pdbRegistry{r.role, r.db, secret, svcRegistryLimit})
 	}
-	v, err := pgsock.ScramVerifier(pw, salt)
-	if err != nil {
-		return err
+	for i := range regs {
+		salt := make([]byte, 16)
+		if _, err := rand.Read(salt); err != nil {
+			return err
+		}
+		if regs[i].verifier, err = pgsock.ScramVerifier(regs[i].verifier, salt); err != nil {
+			return err
+		}
 	}
 	// A container this call made or started may still be starting; one found
 	// running is asked briefly: a crash loop must not hold the caller's round.
@@ -169,12 +207,58 @@ func (a *Agent) EnsurePlatformDB(ctx context.Context) error {
 	if made || started {
 		wait = pdbAnswerWait
 	}
-	return a.provisionPDB(ctx, v, wait)
+	return a.provisionPDB(ctx, regs, wait)
+}
+
+// The registries' connection limits: the pooler's, and each service's.
+const poolerRegistryLimit, svcRegistryLimit = 30, 10
+
+// pdbRegistry is one registry: its role, its database, the role's SCRAM
+// verifier (its secret until ensurePlatformDB derives the verifier) and its
+// connection limit.
+type pdbRegistry struct {
+	role, db, verifier string
+	limit              int
+}
+
+// svcRegistry is a shared service's registry: its role and database, the
+// derived secret of its password, and the one address it is reached from.
+type svcRegistry struct {
+	role, db, secret string
+	addr             netip.Addr
+}
+
+// svcRegistries are Realtime's and Storage's registries at their services'
+// static addresses; one whose address the configuration cannot state is
+// left out.
+func svcRegistries(c nodecfg.Config) []svcRegistry {
+	sa := svccfg.Static(c)
+	var out []svcRegistry
+	for _, r := range []svcRegistry{
+		{svccfg.RegistryRealtime + "_meta", svccfg.RegistryRealtime, "registry." + svccfg.RegistryRealtime, sa.Realtime},
+		{svccfg.RegistryStorage + "_meta", svccfg.RegistryStorage, "registry." + svccfg.RegistryStorage, sa.Storage},
+	} {
+		if r.addr.Is4() {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// svcInUse: the service round has a shared service's env file on disk,
+// which it writes while a project uses the service.
+func (a *Agent) svcInUse() bool {
+	for _, v := range sharedSvcs {
+		if ok, _ := present(a.svcEnvFile(v.name)); ok {
+			return true
+		}
+	}
+	return false
 }
 
 // provisionPDB runs pdbProvision until the server answers, while
 // sp-platform-db runs, within wait.
-func (a *Agent) provisionPDB(ctx context.Context, verifier string, wait time.Duration) error {
+func (a *Agent) provisionPDB(ctx context.Context, regs []pdbRegistry, wait time.Duration) error {
 	ctx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
 	sock := filepath.Join(a.pdbDir(), "sock")
@@ -186,7 +270,7 @@ func (a *Agent) provisionPDB(ctx context.Context, verifier string, wait time.Dur
 		case c == nil || !c.Running:
 			return fmt.Errorf("agent: %s stopped before it answered", poolcfg.PlatformDBName)
 		}
-		err = pdbProvision(ctx, sock, verifier)
+		err = pdbProvision(ctx, sock, regs)
 		if !errors.Is(err, errPDBNotUp) {
 			return err
 		}
@@ -254,7 +338,8 @@ func makeSecret(dir, p string) error {
 // (PlatformDBUID, 0700) and etc (root 0755) holding the two access files
 // (root 0444): peer for root as postgres over the socket, and as the
 // registry role to its database alone (the registry read); SCRAM for the
-// registry role from the pooler's address, to its database alone. rewrote:
+// registry role from the pooler's address, and for each service registry's
+// role from its service's address, each to its database alone. rewrote:
 // an access file was on disk with other content (a server may have read it).
 func (a *Agent) ensurePDBDirs(ad poolcfg.Addrs) (rewrote bool, err error) {
 	if err := a.ensurePlatformDir(); err != nil {
@@ -280,6 +365,9 @@ func (a *Agent) ensurePDBDirs(ad poolcfg.Addrs) (rewrote bool, err error) {
 	hba := "local all postgres peer map=agent\n" +
 		"local " + poolcfg.RegistryDB + " " + poolcfg.RegistryRole + " peer map=agent\n" +
 		"host " + poolcfg.RegistryDB + " " + poolcfg.RegistryRole + " " + ad.Pooler.String() + "/32 scram-sha-256\n"
+	for _, r := range svcRegistries(a.cfg) {
+		hba += "host " + r.db + " " + r.role + " " + r.addr.String() + "/32 scram-sha-256\n"
+	}
 	for _, f := range []struct{ name, content string }{{"pg_hba.conf", hba}, {"pg_ident.conf", "agent root postgres\nagent root " + poolcfg.RegistryRole + "\n"}} {
 		if old, err := os.ReadFile(filepath.Join(etc, f.name)); err == nil && string(old) != f.content {
 			rewrote = true
@@ -306,7 +394,7 @@ func (a *Agent) pdbConfig(ad poolcfg.Addrs) (opts, cmd []string, conf string, er
 		"-v", filepath.Join(pd, "data") + ":/var/lib/postgresql/data", "-v", filepath.Join(pd, "sock") + ":/var/run/postgresql",
 		"-v", filepath.Join(pd, "etc") + ":/etc/sp:ro"}
 	cmd = []string{a.cfg.Images.ControlPlane, "postgres", "-c", "listen_addresses=" + ad.PlatformDB.String(),
-		"-c", "max_connections=40", "-c", "password_encryption=scram-sha-256",
+		"-c", "max_connections=64", "-c", "password_encryption=scram-sha-256",
 		"-c", "hba_file=/etc/sp/pg_hba.conf", "-c", "ident_file=/etc/sp/pg_ident.conf"}
 	etc := filepath.Join(pd, "etc")
 	extra, err := fileDigests(a.seccompFile(), filepath.Join(etc, "pg_hba.conf"), filepath.Join(etc, "pg_ident.conf"))
@@ -319,9 +407,9 @@ func (a *Agent) pdbConfig(ad poolcfg.Addrs) (opts, cmd []string, conf string, er
 // CheckPlatformDB is the row platform-db (not blocking): sp-platform-db
 // runs with this daemon's configuration at its platform address and is not
 // caught by the restart rule (dashRestarting). No row on a node without a
-// pooler label.
+// pooler label and without a shared service in use.
 func (a *Agent) CheckPlatformDB(ctx context.Context) []nodecfg.CheckResult {
-	ad, ok, err := a.poolAddrs()
+	ad, ok, err := a.pdbAddrs(a.svcInUse())
 	if !ok && err == nil {
 		return nil
 	}
@@ -343,13 +431,16 @@ func (a *Agent) CheckPlatformDB(ctx context.Context) []nodecfg.CheckResult {
 }
 
 // provisionPlatformDB opens one session over the socket in sock as postgres
-// (peer authentication: root maps to it) and, idempotently: the registry
-// role with its attributes, connection limit and verifier; its database,
-// owned by it; CONNECT revoked from PUBLIC on that database and on postgres.
+// (peer authentication: root maps to it) and, idempotently, for each of
+// regs: the role with its attributes, connection limit and verifier; its
+// database, owned by it; CONNECT revoked from PUBLIC on that database; and
+// CONNECT revoked from PUBLIC on postgres.
 // A failed connection wraps errPDBNotUp.
-func provisionPlatformDB(ctx context.Context, sock, verifier string) error {
-	if !verifierRE.MatchString(verifier) {
-		return errors.New("agent: malformed verifier")
+func provisionPlatformDB(ctx context.Context, sock string, regs []pdbRegistry) error {
+	for _, r := range regs {
+		if !verifierRE.MatchString(r.verifier) {
+			return errors.New("agent: malformed verifier")
+		}
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -364,24 +455,28 @@ func provisionPlatformDB(ctx context.Context, sock, verifier string) error {
 		return fmt.Errorf("%w: %w", errPDBNotUp, pgsock.Clean(err))
 	}
 	defer conn.Close(context.WithoutCancel(ctx))
-	role, db := pgx.Identifier{poolcfg.RegistryRole}.Sanitize(), pgx.Identifier{poolcfg.RegistryDB}.Sanitize()
-	var hasRole, hasDB bool
-	if err := conn.QueryRow(ctx, "select exists(select from pg_catalog.pg_roles where rolname = $1), "+
-		"exists(select from pg_catalog.pg_database where datname = $2)", poolcfg.RegistryRole, poolcfg.RegistryDB).Scan(&hasRole, &hasDB); err != nil {
-		return fmt.Errorf("agent: platform database: %w", pgsock.Clean(err))
-	}
 	var stmts []string
-	if !hasRole {
-		stmts = append(stmts, "create role "+role)
+	for _, r := range regs {
+		role, db := pgx.Identifier{r.role}.Sanitize(), pgx.Identifier{r.db}.Sanitize()
+		var hasRole, hasDB bool
+		if err := conn.QueryRow(ctx, "select exists(select from pg_catalog.pg_roles where rolname = $1), "+
+			"exists(select from pg_catalog.pg_database where datname = $2)", r.role, r.db).Scan(&hasRole, &hasDB); err != nil {
+			return fmt.Errorf("agent: platform database: %w", pgsock.Clean(err))
+		}
+		if !hasRole {
+			stmts = append(stmts, "create role "+role)
+		}
+		// The verifier matched verifierRE above: no quote can be in it.
+		stmts = append(stmts, "alter role "+role+" login nosuperuser nocreatedb nocreaterole noreplication connection limit "+
+			strconv.Itoa(r.limit)+" password '"+r.verifier+"'")
+		if hasDB {
+			stmts = append(stmts, "alter database "+db+" owner to "+role)
+		} else {
+			stmts = append(stmts, "create database "+db+" owner "+role)
+		}
+		stmts = append(stmts, "revoke connect on database "+db+" from public")
 	}
-	// The verifier matched verifierRE above: no quote can be in it.
-	stmts = append(stmts, "alter role "+role+" login nosuperuser nocreatedb nocreaterole noreplication connection limit 30 password '"+verifier+"'")
-	if hasDB {
-		stmts = append(stmts, "alter database "+db+" owner to "+role)
-	} else {
-		stmts = append(stmts, "create database "+db+" owner "+role)
-	}
-	stmts = append(stmts, "revoke connect on database "+db+" from public", "revoke connect on database postgres from public")
+	stmts = append(stmts, "revoke connect on database postgres from public")
 	for i, s := range stmts {
 		if _, err := conn.Exec(ctx, s); err != nil {
 			return fmt.Errorf("agent: platform database: statement %d of %d: %w", i+1, len(stmts), pgsock.Clean(err))

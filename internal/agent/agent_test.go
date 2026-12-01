@@ -25,6 +25,7 @@ import (
 	"github.com/Amphoze/supapace/internal/nft"
 	"github.com/Amphoze/supapace/internal/nodecfg"
 	"github.com/Amphoze/supapace/internal/nodefs"
+	"github.com/Amphoze/supapace/internal/secrets"
 )
 
 // TestMain runs the package's tests under the daemon's umask (0077), so a
@@ -2373,7 +2374,8 @@ func TestNodeCheck_PlatformServiceRows(t *testing.T) {
 	if err := a.EnsureGateway(ctx); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(swap(&pdbProvision, func(context.Context, string, string) error { return nil }))
+	t.Cleanup(swap(&pdbProvision, func(context.Context, string, []pdbRegistry) error { return nil }))
+	t.Cleanup(swap(&loadKEK, func(string) (secrets.KEK, error) { return secrets.KEK{7}, nil }))
 	mkdirs(t, filepath.Join(a.p.PlatformDir(), "pdb", "data")) // initialised before
 	os.WriteFile(filepath.Join(a.p.PlatformDir(), "pdb", "data", "PG_VERSION"), []byte("17\n"), 0o600)
 	os.WriteFile(filepath.Join(a.p.PlatformDir(), "pdb", "initialised"), nil, 0o444)

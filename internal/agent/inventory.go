@@ -31,7 +31,7 @@ type InvContainer struct {
 }
 
 // ProxySlice is one slice's allowances; 0: the slice has no entry of the class.
-type ProxySlice struct{ Meta, Pooler int }
+type ProxySlice struct{ Meta, Pooler, Realtime, Storage int }
 
 // proxyPoolerClass is the proxy's class of the pooler's connections.
 const proxyPoolerClass = "pooler"
@@ -90,7 +90,8 @@ func (a *Agent) Inventory(ctx context.Context) (Inventory, error) {
 		inv.ProxySlices = map[int]ProxySlice{}
 		for k, m := range t.Slices {
 			i, _ := strconv.Atoi(k) // ParseTable admits decimal indexes only
-			inv.ProxySlices[i] = ProxySlice{Meta: m[proxyClass], Pooler: m[proxyPoolerClass]}
+			inv.ProxySlices[i] = ProxySlice{Meta: m[proxyClass], Pooler: m[proxyPoolerClass],
+				Realtime: m[proxyRealtimeClass], Storage: m[proxyStorageClass]}
 		}
 	}
 	return inv, nil

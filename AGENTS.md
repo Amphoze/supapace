@@ -8933,3 +8933,119 @@ Known limits
   passphrase, is replayed without a flag; the second line is all that says so.
 - An altered history is refused by the restore job before the server sees it; the server's
   own refusal is covered by a unit test only.
+
+### 2026-11-30 — Services on the node: proxy classes, service round, frame, rows, registries
+
+Files: internal/agent (svcnode.go, svc_check.go, dashnet.go, platformdb.go, gate.go,
+nodecheck.go), internal/nft (ruleset.tmpl, ruleset.go), internal/dashcfg, cmd/supapaced.
+
+The wire proxy's table
+- Every table holds three classes: meta, realtime, storage. A service class has ONE peer, its
+  service's static platform address (svccfg.Static), its own port range
+  (svccfg.RealtimePortBase, StoragePortBase + slice index), a response window (12 MiB), a
+  message cap (4 MiB), 16 KiB buffers, 2 cancels a project, a pool of 16 refusals, no per-peer
+  cap, no wall clock, the platform's SCRAM count as floor and cap. realtime also has a stream
+  window: one connection a project, 1 MiB per 100 ms. The byte figures are provisional.
+- A slice gets a service class's allowance (realtime 15, storage 10) only while its project
+  has that service enabled AND the table holds the class. The proxy opens a listening socket
+  per (slice, class) with an allowance: a project without Realtime has no socket on Realtime's
+  port, whatever a registry says.
+- Enabling or disabling rewrites the table file only. The container's label covers the
+  table's shape (classes, ports, peers, pools, buffers, ceiling); it is made again once, when
+  a node moves to this build, never by a project's switch.
+- Ceiling: meta's 80, plus for each service class
+  dashcfg.Limits.ProxyProjects x (allowance + cancels) + pool = 924 on a default node (28
+  projects). A table whose terms pass it is refused WHOLE, so admission must hold
+  17 x (projects with Realtime) + 12 x (projects with Storage) <= 28 x 29. Memory limit 640 MiB.
+- Notices are relayed, at most 1,000 per window (a response; an idle session's window never
+  ends). One more cuts that one connection. Neither service listens on a project database at
+  the pinned versions; a class that needs an idle LISTEN needs another figure.
+
+The service round
+- (*Agent).EnsureServices(ctx, live): one lock (svcMu); live is read once; then the platform
+  database (wanted while a listed project has Storage or Realtime, or on a pooler label),
+  then per shared service:
+  while a listed project uses it, its container (ensureSvcContainer) and its round; otherwise
+  its container and env file are removed. The runtimes' round runs only while a project has
+  functions.
+- A failed list changes nothing. Every other part is tried; the errors are joined.
+- On a node that is not contained the round is refused whole (errors.Is ErrContainment), and
+  the frame refuses by itself: no shared container is made or started there. One that already
+  runs when containment fails is left running; StopAllTenants stops tenants only.
+- live must return promptly, must not wait for a project's lock, and carries no secret.
+- The daemon gives the round and the proxy's ensure the SAME list (its live: every project
+  with a slice that is not deleting or later, with the services (*Runner).LiveServices gives:
+  the stored ones and those an open enable was admitted for; a stopped project has none), at
+  the end of every ensure round, within the round's budget. A slow round delays the next
+  repair round by at most that budget: a service's round must bound its work per project.
+
+The frame (ensureSvcContainer)
+- svcContainer{Name, Role, Image, UID, Addr, MemMB, Pids, Env, Mandatory, Mounts, Cmd}. Name,
+  role, image, IPv4 address, uid > 0 and both limits are required.
+- Created with the platform containers' hardening (no capability, no-new-privileges, the
+  seccomp profile, read-only root, private IPC, restart unless-stopped), a 64 MiB tmpfs at
+  /tmp, memory = swap, a pids limit, on platform alone at its address, nothing published.
+- Values go in by <platform dir>/svc/<name>.env only (root 0600, directory 0700). The label
+  covers options, command, image id, the seccomp and mounted files' digests and the env NAMES.
+  A changed value: the container is removed first, then the file is written, then the
+  container is made again. A missing file beside a container does the same.
+- Refused before anything is written: a mandatory name missing or empty (svccfg's list for
+  the container's name and the description's own), a name of svccfg's forbidden list, a name
+  that is not upper-case, a value with a control character.
+- Mounts are passed as given: each description answers for its own list.
+- A container of a service's name without its role label is never removed; it is an error.
+- A description is read by the node check at a start, before the store is open: it must need
+  nothing from the store.
+
+Firewall rows (bridge table, the platform bridge's closed list, before its drop B8)
+- B20 gateway to Storage :5000; B21 gateway to Realtime :4000; B22, B23 Storage, Realtime to
+  the platform database's address :5432; B24, B25 Storage, Realtime to the proxy's address on
+  their own class's ports; B26 Studio to the gateway :8443. Defines ST_IP, RT_IP, ST_PORTS,
+  RT_PORTS. Rendered on every node from static addresses; a member whose address cannot be
+  stated loses its define and every row naming it; a row for an absent container matches
+  nothing.
+- Nothing else reaches a service or leaves one: no row for Storage's admin port, Realtime's
+  distribution ports, service to service, or a service to any other member.
+
+The platform database and the registries
+- sp-platform-db runs on a node with a pooler label or while a service is in use. It has a
+  lock of its own (pdbMu): any caller may ensure it. max_connections 64.
+- Beside the pooler's registry: database realtime with role realtime_meta, database storage
+  with role storage_meta; connection limit 10 each; passwords are the derived secrets
+  registry.realtime and registry.storage (verifiers only in the server); CONNECT revoked from
+  PUBLIC on each; one access line per registry: its role, its database, its service's /32.
+  All of it is rendered whenever the server exists: one re-creation when a node moves to this
+  build, none at an enable.
+- On a node without a pooler label the server stays after the last service is disabled, and
+  the row platform-db is then absent.
+
+Members, gate, node check
+- sp-platform-db, sp-storage and sp-realtime are accepted on the platform network on every
+  node by name, static address and role label (svcMembers); at another address or with another
+  label each fails the blocking row platform-members. On a project network a shared container
+  fails the blocking member rows.
+- The start gate refuses a project's start while another container holds one of the three
+  addresses.
+- Rows svc-storage and svc-realtime (CheckSvcContainers): one for each shared container that
+  is wanted (its env file exists) or present; a wanted one fails when absent, stopped,
+  restarting, of another configuration or at another address; a present one nobody uses fails
+  until the next round removes it. They never block: a service that is down is an outage.
+
+Other
+- (*Agent).SetRouteRewriter(f) / rewriteRoute(ctx, ref): the daemon's route writer for a
+  writer outside an operation; set before operations resume; an error while unset; written =
+  false means the writer left the route (lock held, open operation, project not active).
+- Inventory: ProxySlice has Realtime and Storage beside Meta and Pooler.
+
+Known limits
+- The two service containers are not described yet (their functions return ErrNotBuilt): a
+  round with a service in use makes the platform database and the allowances and fails at
+  that service's container.
+- On a node with a studio domain and a pooler label the proxy's ceiling is the node file's
+  plus the service classes' terms; the services' share is not reserved, so admission must
+  count it.
+- A node without a studio domain has no wire proxy, so no service can work there; the
+  proxy's wanted-rule does not yet count a service slice.
+- The admission figures come from dashcfg.Limits (ProxyProjects and each class's cancels).
+- No CPU bound on a shared container. The proxy's table is ensured once a round, by the
+  platform ensures, on the same list the service round reads.

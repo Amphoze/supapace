@@ -57,7 +57,7 @@ func TestClosedList_Flows(t *testing.T) {
 			targets = append(targets, target{x.owner, a})
 		}
 	}
-	// The four flows of the list, by the rule that accepts each.
+	// The flows of the list among these members, by the rule that accepts each.
 	flows := map[string]string{}
 	for _, f := range []struct{ rule, from, to string }{
 		{"B11", "gw", "rest-lo:3000"}, {"B11", "gw", "rest-hi:3000"},
@@ -65,6 +65,8 @@ func TestClosedList_Flows(t *testing.T) {
 		{"B13", "studio", "pgmeta-0:8080"}, {"B13", "studio", "pgmeta-1:8080"},
 		{"B14", "pgmeta-0", "pgcap:20000"}, {"B14", "pgmeta-0", "pgcap:21023"},
 		{"B14", "pgmeta-1", "pgcap:20000"}, {"B14", "pgmeta-1", "pgcap:21023"},
+		// Studio to the gateway's platform listener (the dashboard's server door).
+		{"B26", "studio", "gw:8443"},
 	} {
 		owner, port, _ := strings.Cut(f.to, ":")
 		flows[f.from+">"+ip(owner)+":"+port] = f.rule
@@ -88,7 +90,7 @@ func TestClosedList_Flows(t *testing.T) {
 	withDeleted(t, p, []ruleRef{B8}, func() {
 		sweep("with B8 deleted", func(string) string { return "connected" })
 	})
-	for _, del := range []string{"B11", "B12", "B13", "B14"} {
+	for _, del := range []string{"B11", "B12", "B13", "B14", "B26"} {
 		withDeleted(t, p, ruleRefs(del), func() {
 			for k, rule := range flows {
 				from, to, _ := strings.Cut(k, ">")
@@ -120,7 +122,7 @@ func TestClosedList_ZeroInputLoads(t *testing.T) {
 			t.Errorf("%s: Check: %v", zc.name, err)
 		}
 		hs := labels(t, "bridge", "forward")
-		for _, l := range []string{"B11", "B12", "B13", "B14", "B16"} {
+		for _, l := range []string{"B11", "B12", "B13", "B14", "B16", "B24", "B25", "B26"} {
 			gone := slices.Contains(zc.gone, l)
 			if (len(hs[l]) == 0) != gone {
 				t.Errorf("%s: %s installed %d times, left out %v", zc.name, l, len(hs[l]), gone)

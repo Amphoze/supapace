@@ -28,8 +28,10 @@ import (
 
 	"github.com/Amphoze/supapace/internal/dashcfg"
 	"github.com/Amphoze/supapace/internal/dockerx"
+	"github.com/Amphoze/supapace/internal/nodecfg"
 	"github.com/Amphoze/supapace/internal/pgcap"
 	"github.com/Amphoze/supapace/internal/poolcfg"
+	"github.com/Amphoze/supapace/internal/svccfg"
 )
 
 const (
@@ -41,6 +43,8 @@ const (
 	proxyTableName = "pgcap.json"
 	proxyConfMount = "/etc/pgcap"
 	proxyClass     = "meta" // postgres-meta's connections, on a node with a studio domain
+	// The service classes: Realtime's sessions and walsender, Storage's sessions.
+	proxyRealtimeClass, proxyStorageClass = "realtime", "storage"
 
 	// proxyOverhead is the fixed part of the memory rule: the runtime and the
 	// idle listening sockets.
@@ -103,7 +107,7 @@ func (a *Agent) EnsureProxy(ctx context.Context, list func(context.Context) ([]S
 	full := t
 	full.Slices = map[string]map[string]int{}
 	for _, s := range live {
-		full.Slices[strconv.Itoa(s.SubnetIndex)] = a.proxyAllowance(s)
+		full.Slices[strconv.Itoa(s.SubnetIndex)] = a.proxyAllowance(t, s)
 	}
 	if _, err := a.proxyTableBytes(full); err != nil {
 		return err
@@ -153,7 +157,7 @@ func (a *Agent) EnsureProxy(ctx context.Context, list func(context.Context) ([]S
 			attached = on && at == dashcfg.ProxyAddr(a.cfg, s.SubnetIndex).String()
 		}
 		if attached {
-			t.Slices[strconv.Itoa(s.SubnetIndex)] = a.proxyAllowance(s)
+			t.Slices[strconv.Itoa(s.SubnetIndex)] = a.proxyAllowance(t, s)
 			keep[name] = true
 		}
 	}
@@ -196,7 +200,7 @@ func (a *Agent) AttachProxy(ctx context.Context, s Spec) error {
 	}
 	with := t
 	with.Slices = cloneSlices(t.Slices)
-	with.Slices[strconv.Itoa(s.SubnetIndex)] = a.proxyAllowance(s)
+	with.Slices[strconv.Itoa(s.SubnetIndex)] = a.proxyAllowance(t, s)
 	if _, err := a.proxyTableBytes(with); err != nil {
 		return err
 	}
@@ -402,11 +406,25 @@ func (a *Agent) proxyWanted() bool {
 	return ok
 }
 
-// proxyAllowance is a slice's entries: the class meta's figure where the
-// node has a studio domain, the class pooler's — the specification's
-// allowance — where it has a pooler label.
-func (a *Agent) proxyAllowance(s Spec) map[string]int {
+// proxyAllowance is a slice's entries in table t: the class meta's figure
+// where the node has a studio domain, the class pooler's — the
+// specification's allowance — where it has a pooler label, and each service
+// class's while s has that service enabled and t holds the class. Enabling or
+// disabling a service changes the slice only, never the table's shape. A
+// slice never names a class t does not hold (a table on disk that an earlier
+// build wrote, a node on which a service's address cannot be stated): the
+// whole table would be refused for it, and with it every project's change.
+func (a *Agent) proxyAllowance(t pgcap.Table, s Spec) map[string]int {
+	has := func(class string) bool {
+		return slices.ContainsFunc(t.Classes, func(c pgcap.Class) bool { return c.Name == class })
+	}
 	m := map[string]int{}
+	if s.Realtime != nil && has(proxyRealtimeClass) {
+		m[proxyRealtimeClass] = svccfg.RealtimeConns
+	}
+	if s.Storage != nil && has(proxyStorageClass) {
+		m[proxyStorageClass] = svccfg.StorageConns
+	}
 	if a.cfg.StudioDomain != "" {
 		m[proxyClass] = dashcfg.Limits.Proxy.ConnsPerProject
 	}
@@ -435,8 +453,12 @@ func cloneSlices(m map[string]map[string]int) map[string]map[string]int {
 
 // renderProxyTable is this daemon's table without slices: the node's
 // addresses, the class meta from the bounds table, which must pass its own
-// check, where the node has a studio domain, and the class pooler where it has
-// a pooler label. With a label the ceiling is the node file's.
+// check, where the node has a studio domain, with the service classes there
+// (svcClasses), and the class pooler where it has a pooler label. Without a
+// label the ceiling is meta's part plus each service class's terms at
+// dashcfg.Limits.ProxyProjects projects (its allowance and its cancels a
+// project, and its pool); with a label it is the node file's plus those
+// service terms where the service classes are rendered.
 func (a *Agent) renderProxyTable(ad dashcfg.Addrs) (pgcap.Table, error) {
 	l := dashcfg.Limits
 	if err := l.Check(); err != nil {
@@ -452,6 +474,7 @@ func (a *Agent) renderProxyTable(ad dashcfg.Addrs) (pgcap.Table, error) {
 		MaxConns: p.MaxConns, PreambleMS: p.PreambleMS,
 		Slices: map[string]map[string]int{},
 	}
+	svcTerms := 0 // the service classes' terms, added to either ceiling
 	if a.cfg.StudioDomain != "" {
 		t.Classes = append(t.Classes, pgcap.Class{
 			Name: proxyClass, PortBase: ad.MetaPortLo, Peers: []netip.Addr{ad.PgMeta0, ad.PgMeta1},
@@ -463,6 +486,10 @@ func (a *Agent) renderProxyTable(ad dashcfg.Addrs) (pgcap.Table, error) {
 			ScramIterMin: p.ScramIter, ScramIterMax: p.ScramIter,
 			ParamStatusMax: p.ParamStatusMax, RowFieldsMax: p.RowFieldsMax, DropNotices: true,
 		})
+		for _, c := range svcClasses(a.cfg) {
+			t.Classes = append(t.Classes, c.Class)
+			svcTerms += l.ProxyProjects*(c.allowance+c.CancelsPerProject) + c.RefusalsMax
+		}
 	}
 	if a.cfg.PoolerLabel != "" {
 		pooler := poolcfg.Static(a.cfg).Pooler
@@ -485,7 +512,53 @@ func (a *Agent) renderProxyTable(ad dashcfg.Addrs) (pgcap.Table, error) {
 			ParamStatusMax: v.ParamStatusMax, RowFieldsMax: v.RowFieldsMax, NoticesMax: v.NoticesMax,
 		})
 	}
+	t.MaxConns += svcTerms
 	return t, nil
+}
+
+// svcClass is a service class with the allowance a slice gets while its
+// project has the service enabled.
+type svcClass struct {
+	pgcap.Class
+	allowance int
+}
+
+// svcClasses are the classes realtime and storage, each with its service's
+// static address as its one peer and its port range: a response window, a
+// message cap, no per-peer cap, no wall clock, notices relayed; realtime
+// also a stream window. A class whose address or ports svccfg cannot state
+// on this configuration is left out (the refusal is svccfg.For's to report).
+func svcClasses(c nodecfg.Config) []svcClass {
+	sa := svccfg.Static(c)
+	var out []svcClass
+	for _, k := range []struct {
+		name      string
+		peer      netip.Addr
+		base      int
+		allowance int
+		l         dashcfg.SvcClassLimits
+	}{
+		{proxyRealtimeClass, sa.Realtime, sa.RtPortLo, svccfg.RealtimeConns, dashcfg.Limits.RealtimeProxy},
+		{proxyStorageClass, sa.Storage, sa.StPortLo, svccfg.StorageConns, dashcfg.Limits.StorageProxy},
+	} {
+		if !k.peer.Is4() || k.base < 1 {
+			continue
+		}
+		l := k.l
+		cl := pgcap.Class{
+			Name: k.name, PortBase: k.base, Peers: []netip.Addr{k.peer},
+			CancelsPerProject: l.CancelsPerProject, CancelMS: l.CancelMS, ConnsPerSecond: l.ConnsPerSecond, ConnsBurst: l.ConnsBurst,
+			RefusalsMax: l.RefusalsMax, CopyBufBytes: l.CopyBufBytes, SockBufBytes: l.SockBufBytes,
+			MessageBytes: l.MessageBytes, Window: pgcap.WindowResponse, WindowBytes: l.WindowBytes,
+			DialMS: l.DialMS, AuthMS: l.AuthMS, ScramIterMin: l.ScramIter, ScramIterMax: l.ScramIter,
+			ParamStatusMax: l.ParamStatusMax, RowFieldsMax: l.RowFieldsMax, NoticesMax: l.NoticesMax,
+		}
+		if l.StreamConns > 0 {
+			cl.Stream = &pgcap.Stream{ConnsPerProject: l.StreamConns, BytesPerInterval: l.StreamBytes, IntervalMS: l.StreamIntervalMS}
+		}
+		out = append(out, svcClass{cl, k.allowance})
+	}
+	return out
 }
 
 // proxyMemory is what the memory rule charges a table: each class's
@@ -815,14 +888,19 @@ func (a *Agent) projectSlice(ctx context.Context, name string) (i int, ok bool, 
 // proxyUnopened fails while the proxy's log of the last proxyLogWindow, by
 // the runtime's timestamps, holds a "listen: …" line for a slice and class
 // of t: the proxy logs one at every look at its table, once a second, for a
-// port it could not open, and nothing when the port opens. Each slice and
-// class logs at most one line a second, so the last 5 × (slices × classes +
-// 2) lines hold the window whatever the other slices log. The runtime is
+// port it could not open, and nothing when the port opens. Each member of
+// the slice table (a slice and a class it has an allowance of) logs at most
+// one line a second, so the last 5 × (members + 2) lines hold the window
+// whatever the other members log. The runtime is
 // asked for that window only (--since), and the lines' own timestamps
 // decide; of a read larger than one call returns, what came back is judged.
 func proxyUnopened(ctx context.Context, t pgcap.Table) error {
 	name := dashcfg.PgcapName
-	tail := 5 * (len(t.Slices)*len(t.Classes) + 2)
+	members := 0
+	for _, m := range t.Slices {
+		members += len(m)
+	}
+	tail := 5 * (members + 2)
 	since := strconv.Itoa(int(proxyLogWindow/time.Second)) + "s"
 	so, se, err := dockerRunOutput(ctx, "logs", "--timestamps", "--since", since, "--tail", strconv.Itoa(tail), "--", name)
 	if err != nil {

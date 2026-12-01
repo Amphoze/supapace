@@ -94,7 +94,7 @@ func TestTable_PoolerRowLoadsInTheProxysParser(t *testing.T) {
 	if err != nil {
 		t.Fatalf("the proxy's parser refuses the table: %v", err)
 	}
-	if back.Slices["0"][proxyPoolerClass] != 70 || back.Slices["0"][proxyClass] != 5 || len(back.Classes) != 2 {
+	if back.Slices["0"][proxyPoolerClass] != 70 || back.Slices["0"][proxyClass] != 5 || len(back.Classes) != 4 { // meta, pooler and the two service classes
 		t.Errorf("read back %+v", back)
 	}
 	// Control: the floor the row is written with is the parser's least.
@@ -116,15 +116,16 @@ func TestTable_PoolerPoolOfRefusals(t *testing.T) {
 	if p, m := classOf(t, tb, proxyPoolerClass).RefusalsMax, classOf(t, tb, proxyClass).RefusalsMax; p != 48 || m != 32 {
 		t.Errorf("pools: pooler %d, meta %d; want 48 and 32", p, m)
 	}
-	if _, _, r := tb.Terms(); r != 80 {
-		t.Errorf("the pools' term %d, want 80", r)
+	// 32 + 48, and 16 for each service class.
+	if _, _, r := tb.Terms(); r != 112 {
+		t.Errorf("the pools' term %d, want 112", r)
 	}
 }
 
 func TestTable_NoPoolerClassWithoutLabel(t *testing.T) {
 	x := newProxyFix(t, "studio.test")
 	tb := renderedTable(t, x)
-	if len(tb.Classes) != 1 || tb.Classes[0].Name != proxyClass || tb.MaxConns != dashcfg.Limits.Proxy.MaxConns {
+	if slices.ContainsFunc(tb.Classes, func(c pgcap.Class) bool { return c.Name == proxyPoolerClass }) || tb.Classes[0].Name != proxyClass {
 		t.Errorf("a dashboard node's table: %+v", tb)
 	}
 	s := x.poolProject(3)
@@ -227,14 +228,17 @@ func TestTable_CeilingMemoryAndOpenFilesFollowTheNodeFile(t *testing.T) {
 func TestTable_TwentyEightDefaultProjectsFitANodeWithBothLabels(t *testing.T) {
 	ctx := context.Background()
 	x := poolerFix(t, "studio.test")
+	// The pooler's placement alone: the service classes sized for no project
+	// (their pools, 32, join the ceiling and the terms alike).
+	dashcfg.Limits.ProxyProjects = 0
 	var all []Spec
 	for i := range 29 {
 		all = append(all, x.poolProject(i))
 	}
 	x.ensure(t, all[:28]...)
 	tb := x.table(t)
-	if c, k, r := tb.Terms(); c+k+r != 2144 || tb.MaxConns != 2144 {
-		t.Errorf("terms %d+%d+%d against %d, want 2,144 at the default ceiling", c, k, r, tb.MaxConns)
+	if c, k, r := tb.Terms(); c+k+r != 2176 || tb.MaxConns != 2176 {
+		t.Errorf("terms %d+%d+%d against %d, want 2,176 at the default ceiling and the service pools", c, k, r, tb.MaxConns)
 	}
 	if err := x.a.AttachProxy(ctx, all[28]); err == nil || !strings.Contains(err.Error(), "max_conns") {
 		t.Errorf("a 29th: %v, want the ceiling's refusal", err)
@@ -379,11 +383,11 @@ func TestProxyLabel_UnchangedWithoutPoolerLabel(t *testing.T) {
 	c := x.ctr()
 	conf := c.Labels[labelConfig]
 	args := x.create(t, dashcfg.PgcapName)
-	if flagValue(args, "--memory") != "64m" || !slices.Contains(flagValues(args, "--ulimit"), "nofile=1216:1216") {
+	if flagValue(args, "--memory") != "640m" || !slices.Contains(flagValues(args, "--ulimit"), "nofile=5048:5048") {
 		t.Errorf("a dashboard node's proxy: memory %q, limits %q", flagValue(args, "--memory"), flagValues(args, "--ulimit"))
 	}
-	if got := proxyShape(mustTable(t, x)); got != `listen=`+x.ad.Pgcap.String()+` block=10.213.0.0/16 slice_prefix=26 max_conns=80 class="meta" port_base=`+
-		strconv.Itoa(x.ad.MetaPortLo)+` peers=[`+x.ad.PgMeta0.String()+` `+x.ad.PgMeta1.String()+`] refusals_max=32 copy_buf=65536 sock_buf=32768` {
+	if got := proxyShape(mustTable(t, x)); got != `listen=`+x.ad.Pgcap.String()+` block=10.213.0.0/16 slice_prefix=26 max_conns=924 class="meta" port_base=`+
+		strconv.Itoa(x.ad.MetaPortLo)+` peers=[`+x.ad.PgMeta0.String()+` `+x.ad.PgMeta1.String()+`] refusals_max=32 copy_buf=65536 sock_buf=32768 class="realtime" port_base=28192 peers=[10.212.0.9] refusals_max=16 copy_buf=16384 sock_buf=16384 class="storage" port_base=32288 peers=[10.212.0.10] refusals_max=16 copy_buf=16384 sock_buf=16384` {
 		t.Errorf("shape %s", got)
 	}
 	x.f.resetLog()
