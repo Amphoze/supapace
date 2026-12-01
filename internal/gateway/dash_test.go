@@ -350,15 +350,29 @@ func TestDashHostClasses(t *testing.T) {
 	}
 	e.dexpect(t, "studio domain", rawReq("GET", studioDom, "/"), 302, "")
 
+	// The studio domain is one zone: a request on a connection made for another
+	// host of it (a browser's coalesced connection) is judged by its Host.
 	r := e.as(t, rawReq("GET", dhostA, "/"), refA, subOwnerA)
 	r.TLS = &tls.ConnectionState{ServerName: dhostB}
-	e.dexpect(t, "wrong server name", r, 421, "misdirected")
+	if dr := e.passes(t, "server name of another project host", r); dr.Ref != refA || dr.Role != "owner" {
+		t.Errorf("on B's connection, A's request was judged as %s %s", dr.Ref, dr.Role)
+	}
 	r = rawReq("GET", studioDom, "/")
 	r.TLS = &tls.ConnectionState{ServerName: dhostA}
-	e.dexpect(t, "wrong server name, studio domain", r, 421, "misdirected")
+	e.dexpect(t, "server name of a project host, studio domain", r, 302, "")
 	r = rawReq("GET", signInH, "/")
 	r.TLS = &tls.ConnectionState{ServerName: studioDom}
-	e.dexpect(t, "wrong server name, sign-in host", r, 421, "misdirected")
+	if w := e.do(r); w.Code != 200 {
+		t.Errorf("server name of the studio domain, sign-in host: %d", w.Code)
+	}
+	// A server name outside the zone is still 421: another domain, the
+	// projects' API domain, a name two labels down, which the certificate
+	// does not cover.
+	for _, sn := range []string{"other.test", hostA, "x." + dhostB, "studio.test.other.test", "xstudio.test"} {
+		r = e.as(t, rawReq("GET", dhostA, "/"), refA, subOwnerA)
+		r.TLS = &tls.ConnectionState{ServerName: sn}
+		e.dexpect(t, "server name "+sn, r, 421, "misdirected")
+	}
 	r = e.as(t, rawReq("GET", dhostA, "/"), refA, subOwnerA)
 	r.TLS = &tls.ConnectionState{ServerName: strings.ToUpper(dhostA)}
 	e.passes(t, "server name in capitals", r)
@@ -494,7 +508,7 @@ func TestDashAnswers_CarryTheDashboardHeaders_NeverSandbox(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := rawReq("GET", dhostA, "/")
-	r.TLS = &tls.ConnectionState{ServerName: studioDom}
+	r.TLS = &tls.ConnectionState{ServerName: hostA} // outside the studio zone
 	e.dexpect(t, "421", r, 421, "misdirected")
 	e.dexpect(t, "404 label", rawReq("GET", "cccccccccccccccccccc."+studioDom, "/"), 404, "not_found")
 	e.dexpect(t, "400 rule 0", rawReq("GET", dhostA, "/a//b"), 400, "bad_request")
@@ -905,10 +919,10 @@ func TestDashHostClasses_SignInHostAndStudioDomain(t *testing.T) {
 		}
 	}
 
-	// A wrong server name is 421 on both.
+	// A server name outside the studio zone is 421 on both.
 	for _, h := range []string{studioDom, signInH} {
 		r := rawReq("GET", h, "/")
-		r.TLS = &tls.ConnectionState{ServerName: dhostA}
+		r.TLS = &tls.ConnectionState{ServerName: "x." + dhostA}
 		e.dexpect(t, "wrong server name, "+h, r, 421, "misdirected")
 	}
 	r := rawReq("GET", signInH, "/")
@@ -966,12 +980,12 @@ func TestDashHeaders_TransportSecurityOnEveryStudioHost(t *testing.T) {
 	}
 	check("studio domain 302", rawReq("HEAD", studioDom, "/"), 302)
 	check("studio domain 404", rawReq("GET", studioDom, "/x"), 404)
-	check("studio domain 421", sni(rawReq("GET", studioDom, "/"), signInH), 421)
+	check("studio domain 421", sni(rawReq("GET", studioDom, "/"), hostA), 421)
 	check("sign-in host 400", rawReq("GET", signInH, "/a//b"), 400)
-	check("sign-in host 421", sni(rawReq("GET", signInH, "/"), studioDom), 421)
+	check("sign-in host 421", sni(rawReq("GET", signInH, "/"), "other.test"), 421)
 	check("dashboard host 404 label", rawReq("GET", "cccccccccccccccccccc."+studioDom, "/"), 404)
 	check("dashboard host 400", owner("GET", "/a//b"), 400)
-	check("dashboard host 421", sni(owner("GET", "/"), dhostB), 421)
+	check("dashboard host 421", sni(owner("GET", "/"), "x."+dhostB), 421)
 	check("dashboard host 404 rule 2", owner("GET", "/x/"+refB), 404)
 	check("dashboard host 404 rule 3", owner("GET", "/api/mcp"), 404)
 	nav := rawReq("GET", dhostA, "/x")

@@ -10061,3 +10061,59 @@ Suite
   until the daemon serves a project's logs.
 - A suite that removes a member on a node with both a dashboard and a pooler changes that
   project's postgres password: fixtures must read it again or pass `--keep-db-password`.
+
+### 2026-12-01 — Gateway: one connection may carry all of a browser's studio hosts
+
+internal/gateway (dash.go, dashpages.go). A browser reuses one HTTP/2 connection for every
+host a certificate covers when they resolve to one address. The studio certificate names the
+studio domain and one label under it, so a request for one studio host can arrive on the
+connection made for another. Firefox showed the gateway's 421 for it instead of trying
+again; a log-out through three projects failed that way.
+
+The rule:
+- Dashboard.inZone(r): a request to a host of the studio domain is taken when the
+  connection's TLS server name, in any letter case, is the studio domain or exactly one
+  label under it - a project's host, the sign-in host, or a label nothing answers to: the
+  label itself is not read. A request on a connection without a server name is judged by its
+  Host, as it always was (such a client was handed the first certificate, the projects').
+- Any other server name is 421 misdirected: a name that only ends like the studio domain, an
+  empty label, two labels down, a port or a trailing dot in the name, an address, a name of
+  the projects' API domain. A browser's navigation gets the refusal page, with the sign-in
+  host's Log out; anything else the error body.
+- The projects' API domain keeps its rule: the server name is the Host (sniAgrees), on the
+  main listener and on the edge listeners. A project's API host on a studio connection is
+  421, and a studio host is never served on an edge listener (404).
+- The certificate choice (Gateway.Certificate) reads the server name the same way and hands
+  the studio pair to every name under the studio domain, at any depth; a name two labels
+  down gets that certificate, which does not cover it, and 421.
+
+What a request is judged by, after the check - the Host alone:
+- the host's class (the studio domain, the sign-in host, a project's host), the ref, the
+  unknown-host answer, the rule counts and the sign-in counts, the access line;
+- the session: a session names its host, and the gateway compares it with the request's
+  (Dashboard.session, s.Ref != ref). A's session cookie sent to B is no session of B,
+  whatever the connection; the cookie is host-only, so a browser does not send it either;
+- membership, the role, the dashboard slots of a ref, the log-out hops, Clear-Site-Data
+  (a browser applies it to the answer's origin).
+Nothing after the check reads the server name. What stays per connection:
+- the peer address: the per-source connection cap, X-Forwarded-For;
+- the HTTP/2 stream cap and windows and the server's timeouts: one connection now carries
+  the requests of all of a browser's projects, so they share its cap of 8 streams at a time
+  (maxH2Streams) where each host had its own connection, and its own 8, before. Eight slow
+  requests of one project hold back that browser's other projects and its Log out until
+  one ends.
+The dashboard class takes no upgrade (400), and the relay is the projects' API's: neither
+is reached by a studio host. A later limit, TLS setting or log field for a studio host must
+key on the Host, never on the server name.
+
+Tests: TestDashZone_OneConnectionManyHosts (B on A's connection: A's session is none of B's,
+B's session is served as B; the picker and the studio domain; 421 as a page and as the
+error body; a project's API host on A's connection), TestDashZone_ServerNameForms (the forms
+in and outside the zone; no server name; the page's Log out), TestDashHostClasses and
+TestDashHostClasses_PerRequestOnOneConnection (HTTP/1.1 and HTTP/2 on one real connection),
+TestResolve_SNIMismatch421 (the projects' API domain, unchanged).
+
+Known limits:
+- A server name is lower-cased as text, not as a domain name: a few characters outside
+  ASCII lower-case into letters. Being in the zone grants nothing, so it is left so.
+- The 421 that remains is a refusal a browser may show without trying again.

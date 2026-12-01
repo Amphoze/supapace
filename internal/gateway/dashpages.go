@@ -145,6 +145,7 @@ var refusedText = map[string]string{
 	"read_only":            "Your role on this project lets you read, not change.",
 	"unavailable":          "The dashboard is not available at the moment. Try again shortly.",
 	"too_many_requests":    "Too many requests at once. Try again shortly.",
+	"misdirected":          "This address cannot be opened on this connection. Open it again from your projects.",
 	"upstream_unavailable": "This project's dashboard is not answering. Try again shortly.",
 	"upstream_timeout":     "This project's dashboard is not answering. Try again shortly.",
 }

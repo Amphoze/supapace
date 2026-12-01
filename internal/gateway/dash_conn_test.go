@@ -28,6 +28,9 @@ func TestDashPath_FragmentRefused(t *testing.T) {
 // TestDashHostClasses_PerRequestOnOneConnection: the class and the server
 // name check are decided for every request, on a kept-alive HTTP/1.1
 // connection and on an HTTP/2 connection a client reuses for another host.
+// A's connection serves B by B's rules (A's session cookie is no session of
+// B: 401) and the studio domain its redirect; a host outside the studio zone
+// (the projects' API domain) is 421.
 func TestDashHostClasses_PerRequestOnOneConnection(t *testing.T) {
 	e := newDashEnv(t, active(), true)
 	dir := t.TempDir()
@@ -57,7 +60,7 @@ func TestDashHostClasses_PerRequestOnOneConnection(t *testing.T) {
 	for _, x := range []struct {
 		host string
 		want int
-	}{{dhostA, 200}, {dhostB, 421}, {studioDom, 421}, {hostA, 421}, {dhostA, 200}} {
+	}{{dhostA, 200}, {dhostB, 401}, {studioDom, 302}, {hostA, 421}, {dhostA, 200}} {
 		io.WriteString(c, "GET / HTTP/1.1\r\nHost: "+x.host+"\r\nCookie: "+cookie+"\r\n\r\n")
 		resp, err := http.ReadResponse(br, nil)
 		if err != nil {
@@ -75,7 +78,7 @@ func TestDashHostClasses_PerRequestOnOneConnection(t *testing.T) {
 	for _, x := range []struct {
 		host string
 		want int
-	}{{dhostA, 200}, {dhostB, 421}, {studioDom, 421}, {strings.ToUpper(dhostA), 404}} {
+	}{{dhostA, 200}, {dhostB, 401}, {studioDom, 302}, {hostA, 421}, {strings.ToUpper(dhostA), 404}} {
 		r, _ := http.NewRequest("GET", "https://"+ln.Addr().String()+"/", nil)
 		r.Host = x.host
 		r.Header.Set("Cookie", cookie)

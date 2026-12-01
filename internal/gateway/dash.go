@@ -351,8 +351,8 @@ func (g *Gateway) serveDash(w http.ResponseWriter, r *http.Request, name, label 
 	if label == dashcfg.SignInLabel {
 		w.Header().Set("Origin-Agent-Cluster", "?1") // every answer of the sign-in host, the refusals below too
 	}
-	if !sniAgrees(r, name) {
-		writeDash(w, http.StatusMisdirectedRequest, "misdirected")
+	if !d.inZone(r) {
+		d.refuse(w, r, http.StatusMisdirectedRequest, "misdirected", false)
 		return
 	}
 	if label == "" {
@@ -446,4 +446,25 @@ func (g *Gateway) dashSlots(w http.ResponseWriter, r *http.Request, dr *dashRequ
 		return nil, false
 	}
 	return func() { <-g.inflight; <-d.slots; d.release(ref) }, true
+}
+
+// inZone reports whether a request to a studio host came on a connection
+// whose TLS server name is a host of the studio domain too: the studio domain
+// itself or one label under it, the names the one studio certificate covers.
+// A browser reuses one HTTP/2 connection for every such host (connection
+// coalescing), so a project host, the sign-in host and the studio domain are
+// one zone for this check; everything after it — class, session, cookies,
+// membership, limits — keys on the request's Host alone. No server name (a
+// client that sent none got the first certificate) is judged by Host as
+// before. Any other server name is answered 421.
+func (d *Dashboard) inZone(r *http.Request) bool {
+	if r.TLS == nil || r.TLS.ServerName == "" {
+		return true
+	}
+	n := strings.ToLower(r.TLS.ServerName)
+	if n == d.domain {
+		return true
+	}
+	label, ok := strings.CutSuffix(n, "."+d.domain)
+	return ok && label != "" && !strings.Contains(label, ".")
 }
