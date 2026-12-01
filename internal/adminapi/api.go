@@ -184,6 +184,7 @@ func New(st *store.Store, kek secrets.KEK, ops Ops, domain string, p nodecfg.Pat
 	m.HandleFunc("GET /v1/projects/{ref}/logs", read(a.projectLogs))
 	m.HandleFunc("GET /v1/node/logs", read(a.nodeLogs))
 	a.settingsRoutes(m)
+	a.credentialRoutes(m)
 	// The dashboard's authorization table: writes answer 200 once in force.
 	m.HandleFunc("GET /v1/projects/{ref}/members", read(a.listMembers))
 	m.HandleFunc("POST /v1/projects/{ref}/members", read(a.addMember))

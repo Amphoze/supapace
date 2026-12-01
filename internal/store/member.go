@@ -190,13 +190,39 @@ func changeMemberTx(ctx context.Context, tx pgx.Tx, ref, issuer, subject, fromRo
 // oweReadOnlyCleanupTx records, inside tx, that the project's read-only role
 // is owed a clean-up whose last run starts at or after now + the delay: the
 // later due is kept, and the rest starts over — not fixed, no failures, the
-// next attempt now. It is the only statement that writes a record or moves
-// its due.
+// next attempt now. It owes a member's change, with its delay; the other
+// statement that writes the table is oweReadOnlyCleanupOnceTx's, without one.
 func oweReadOnlyCleanupTx(ctx context.Context, tx pgx.Tx, ref string) error {
 	_, err := tx.Exec(ctx, `insert into readonly_cleanup (ref, due) values ($1, now() + $2 * interval '1 microsecond')
 		on conflict (ref) do update set due = greatest(readonly_cleanup.due, excluded.due),
 			due_fixed = false, failures = 0, next_try = now()`, ref, time.Duration(cleanupDelay.Load()).Microseconds())
 	return err
+}
+
+// oweReadOnlyCleanupOnceTx owes one run of the clean-up that starts after
+// now, and no delayed run after it: without a record it writes one due now
+// and already fixed; a record that exists keeps what it has and only has
+// its due raised to now, so that a run which started before is not its last.
+// It never shortens a record.
+func oweReadOnlyCleanupOnceTx(ctx context.Context, tx pgx.Tx, ref string) error {
+	_, err := tx.Exec(ctx, `insert into readonly_cleanup (ref, due, due_fixed) values ($1, now(), true)
+		on conflict (ref) do update set due = greatest(readonly_cleanup.due, now())`, ref)
+	return err
+}
+
+// OweReadOnlyCleanupOnce is oweReadOnlyCleanupOnceTx in a transaction of its
+// own: what a re-key's second termination owes the read-only login.
+func (s *Store) OweReadOnlyCleanupOnce(ctx context.Context, ref string) error {
+	return s.tx(ctx, func(tx pgx.Tx) error { return oweReadOnlyCleanupOnceTx(ctx, tx, ref) })
+}
+
+// RequeueReadOnlyCleanup sets the record's next attempt to now and writes
+// nothing else: a run cut at its deadline after it deleted rows made
+// progress, and goes again behind every record already due, no failure
+// counted.
+func (s *Store) RequeueReadOnlyCleanup(ctx context.Context, ref string) error {
+	_, err := s.pool.Exec(ctx, "update readonly_cleanup set next_try = now() where ref = $1", ref)
+	return wrap(err)
 }
 
 // ListMembers returns a project's members by issuer and subject; no project

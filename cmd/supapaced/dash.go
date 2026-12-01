@@ -18,6 +18,7 @@ import (
 
 	"github.com/Amphoze/supapace/internal/adminapi"
 	"github.com/Amphoze/supapace/internal/agent"
+	"github.com/Amphoze/supapace/internal/bootstrap"
 	"github.com/Amphoze/supapace/internal/dashcfg"
 	"github.com/Amphoze/supapace/internal/dashsock"
 	"github.com/Amphoze/supapace/internal/dashtok"
@@ -179,6 +180,14 @@ func (d *daemon) cleanupConverger(ctx context.Context, _ bool) error {
 		spec, err := d.rn.SpecFor(ctx, r.Ref)
 		if err == nil {
 			err = dropper.DropReadOnlyJobs(ctx, spec)
+		}
+		// A run cut after it deleted rows made progress: due again at once,
+		// behind the records already due, no failure counted.
+		if rq, ok := d.st.(cleanupRequeuer); ok && errors.Is(err, bootstrap.ErrCleanupProgress) {
+			if qerr := rq.RequeueReadOnlyCleanup(ctx, r.Ref); qerr != nil {
+				errs = append(errs, fmt.Errorf("%s: requeueing the clean-up: %w", r.Ref, qerr))
+			}
+			continue
 		}
 		if err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", r.Ref, err))

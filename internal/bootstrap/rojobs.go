@@ -23,14 +23,21 @@ import (
 // second ending would otherwise list the first's backends again), the role's
 // backends ended again, commit. Ending a backend is not undone by a rollback.
 const (
-	sqlBegin              = "begin"
-	sqlEndReadOnly        = "select backend_type, pg_catalog.pg_terminate_backend(pid) from pg_catalog.pg_stat_activity where usename = 'supabase_read_only_user'"
-	sqlLockJobs           = "lock table cron.job in exclusive mode"
-	sqlDeleteReadOnlyJobs = "delete from cron.job where username = 'supabase_read_only_user'"
-	sqlClearActivity      = "select pg_catalog.pg_stat_clear_snapshot()"
-	sqlCommit             = "commit"
-	sqlRollback           = "rollback"
-	sqlReadOnlyJobsPass   = sqlBegin + ";\n" + sqlEndReadOnly + ";\n" + sqlLockJobs + ";\n" + sqlDeleteReadOnlyJobs + ";\n" +
+	sqlBegin       = "begin"
+	sqlEndReadOnly = "select backend_type, pg_catalog.pg_terminate_backend(pid) from pg_catalog.pg_stat_activity where usename = 'supabase_read_only_user'"
+	sqlLockJobs    = "lock table cron.job in exclusive mode"
+	// The delete takes the rows of the login and of the predefined roles the
+	// baseline makes it a member of, directly or through them (a session that
+	// changed its current role schedules under that role's name): one fixed
+	// list, never read from the catalogue. At most 100,000 rows a pass (a
+	// labelled default, not measured): every committed pass makes progress.
+	sqlDeleteReadOnlyJobs = "delete from cron.job where jobid in (select jobid from cron.job where username in (" +
+		"'supabase_read_only_user', 'pg_monitor', 'pg_read_all_data', 'pg_read_all_settings', 'pg_read_all_stats', " +
+		"'pg_stat_scan_tables') limit 100000)"
+	sqlClearActivity    = "select pg_catalog.pg_stat_clear_snapshot()"
+	sqlCommit           = "commit"
+	sqlRollback         = "rollback"
+	sqlReadOnlyJobsPass = sqlBegin + ";\n" + sqlEndReadOnly + ";\n" + sqlLockJobs + ";\n" + sqlDeleteReadOnlyJobs + ";\n" +
 		sqlClearActivity + ";\n" + sqlEndReadOnly + ";\n" + sqlCommit
 
 	// The read-only login's stored verifier, at most 512 characters of it.
@@ -45,9 +52,10 @@ const (
 	// launched from its old list is listed under the role once its start-up has
 	// finished: one loop plus the launch, with about 2 s of margin.
 	workerQuiet = 3 * time.Second
-	passAnswers = 7 // the statements of a pass
-	lockAnswer  = 2 // the lock's place among them
-	endAnswer2  = 5 // the second ending's
+	passAnswers = 7      // the statements of a pass
+	jobsBound   = 100000 // the delete's limit: a pass that deleted this many made progress
+	lockAnswer  = 2      // the lock's place among them
+	endAnswer2  = 5      // the second ending's
 )
 
 // The reasons a pass was not clean.
@@ -75,6 +83,13 @@ const (
 func DeleteReadOnlyJobs(ctx context.Context, c *pgx.Conn) error {
 	var lastFound time.Time // when the answers of the last pass that ended a worker or deleted a row were read
 	reason := "none answered"
+	deleted := false // a committed pass of this run deleted its full bound
+	cut := func(err error) error {
+		if deleted {
+			return fmt.Errorf("%w: last pass: %s: %w", ErrCleanupProgress, reason, err)
+		}
+		return fmt.Errorf("bootstrap: read-only jobs: last pass: %s: %w", reason, err)
+	}
 	for {
 		start := time.Now()
 		ans, status, err := pipeSQL(ctx, c, sqlReadOnlyJobsPass)
@@ -83,7 +98,7 @@ func DeleteReadOnlyJobs(ctx context.Context, c *pgx.Conn) error {
 		}
 		if err != nil {
 			if ctx.Err() != nil {
-				return fmt.Errorf("bootstrap: read-only jobs: last pass: %s: %w", reason, ctx.Err())
+				return cut(ctx.Err())
 			}
 			return fmt.Errorf("bootstrap: read-only jobs: %w", err)
 		}
@@ -97,6 +112,7 @@ func DeleteReadOnlyJobs(ctx context.Context, c *pgx.Conn) error {
 		if worker || r == reasonDeleted {
 			lastFound = time.Now()
 		}
+		deleted = deleted || len(ans) == passAnswers && pgconn.NewCommandTag(ans[3].tag).RowsAffected() == jobsBound
 		if r == "" && !lastFound.IsZero() && start.Sub(lastFound) < workerQuiet {
 			r = reasonQuiet
 		}
@@ -105,10 +121,16 @@ func DeleteReadOnlyJobs(ctx context.Context, c *pgx.Conn) error {
 		}
 		reason = r
 		if err := sleep(ctx, passEvery); err != nil {
-			return fmt.Errorf("bootstrap: read-only jobs: last pass: %s: %w", reason, err)
+			return cut(err)
 		}
 	}
 }
+
+// ErrCleanupProgress wraps the error of a run cut at its deadline after a
+// committed pass deleted its full bound: progress, not failure — the next run
+// goes on from there. A run that deleted fewer is a failure, backed off as any:
+// rows that keep arriving one by one never earn a run every round.
+var ErrCleanupProgress = errors.New("bootstrap: read-only jobs: rows were deleted before the run was cut")
 
 var errNoTable = errors.New("no job table")
 

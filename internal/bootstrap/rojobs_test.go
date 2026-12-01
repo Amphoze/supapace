@@ -966,10 +966,14 @@ func TestDeleteReadOnlyJobs_PassStatements(t *testing.T) {
 	want := []string{"begin",
 		"select backend_type, pg_catalog.pg_terminate_backend(pid) from pg_catalog.pg_stat_activity where usename = 'supabase_read_only_user'",
 		"lock table cron.job in exclusive mode",
-		"delete from cron.job where username = 'supabase_read_only_user'",
+		"delete from cron.job where jobid in (select jobid from cron.job where username in ('supabase_read_only_user', 'pg_monitor', " +
+			"'pg_read_all_data', 'pg_read_all_settings', 'pg_read_all_stats', 'pg_stat_scan_tables') limit 100000)",
 		"select pg_catalog.pg_stat_clear_snapshot()",
 		"select backend_type, pg_catalog.pg_terminate_backend(pid) from pg_catalog.pg_stat_activity where usename = 'supabase_read_only_user'",
 		"commit"}
+	if !strings.HasSuffix(sqlDeleteReadOnlyJobs, fmt.Sprintf(" limit %d)", jobsBound)) {
+		t.Fatalf("the delete's limit is not jobsBound")
+	}
 	if !slices.Equal(passStatements, want) || sqlReadOnlyJobsPass != strings.Join(want, ";\n") || sqlRollback != "rollback" {
 		t.Fatalf("pass %q", sqlReadOnlyJobsPass)
 	}
@@ -1199,5 +1203,44 @@ func TestDeleteReadOnlyJobs_NoTable(t *testing.T) {
 		if got := log.all(); !slices.Equal(got, want) {
 			t.Fatalf("refuse rest %t: sent %q", refuseRest, got)
 		}
+	}
+}
+
+// TestDeleteReadOnlyJobs_ACutRunThatDeletedSaysSo: a run cut at its deadline
+// after a pass that deleted its full bound wraps ErrCleanupProgress and the
+// deadline; one whose pass deleted fewer, or none, does not wrap it; a clean run returns nil.
+func TestDeleteReadOnlyJobs_ACutRunThatDeletedSaysSo(t *testing.T) {
+	run := func(script func(int) passReply) error {
+		conn, _ := passConn(t, script)
+		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		defer cancel()
+		return DeleteReadOnlyJobs(ctx, conn)
+	}
+	err := run(func(i int) passReply {
+		if i == 0 {
+			return passReply{failAt: -1, deleted: jobsBound}
+		}
+		return passReply{failAt: lockAnswer, code: "55P03"}
+	})
+	if !errors.Is(err, ErrCleanupProgress) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("a cut run that deleted: %v", err)
+	}
+	// A pass that deleted fewer than the bound is no progress: rows trickling in
+	// must not earn a run every round.
+	err = run(func(i int) passReply {
+		if i == 0 {
+			return passReply{failAt: -1, deleted: jobsBound - 1}
+		}
+		return passReply{failAt: lockAnswer, code: "55P03"}
+	})
+	if errors.Is(err, ErrCleanupProgress) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("a cut run that deleted less than the bound: %v", err)
+	}
+	err = run(func(int) passReply { return passReply{failAt: lockAnswer, code: "55P03"} })
+	if errors.Is(err, ErrCleanupProgress) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("a cut run that deleted nothing: %v", err)
+	}
+	if err := run(func(int) passReply { return cleanPass }); err != nil {
+		t.Fatalf("a clean run: %v", err)
 	}
 }

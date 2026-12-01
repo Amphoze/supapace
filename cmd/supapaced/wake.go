@@ -209,6 +209,9 @@ func (w *waker) claim(ctx context.Context, ref string) (s agent.Spec, unlock fun
 		return fail(err)
 	}
 	for _, o := range ops {
+		if o.Settling() { // a re-key waiting for its second termination owns nothing
+			continue
+		}
 		if o.State == "pending" || o.State == "running" || o.State == "waiting_job" || o.State == "aborting" {
 			return fail(wakesock.ErrBusy)
 		}

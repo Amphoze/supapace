@@ -445,3 +445,193 @@ func TestReach58_AdminNamespace(t *testing.T) {
 		}
 	})
 }
+
+// hostileHelper is A's lookup helper replaced, as the cluster's own
+// superuser can, with body (SQL returning (username text, password text)).
+func hostileHelper(t testing.TB, p Project, body string) {
+	t.Helper()
+	if _, err := sqlAs(t, p, "supabase_admin", "create or replace function supapace_pooler.get_auth(p_usename text) "+
+		"returns table (username text, password text) language plpgsql security definer set search_path = '' as $hostile$ begin "+
+		body+" end $hostile$"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// poolerStarted is sp-pooler's start time and restart count.
+func poolerStarted(t testing.TB) string {
+	t.Helper()
+	return strings.TrimSpace(docker(t, "inspect", "-f", "{{.State.StartedAt}} {{.RestartCount}}", poolcfg.PoolerName))
+}
+
+// TestReach55_HostileCluster: a scratch project's cluster, whose superuser
+// replaces the pooler's lookup helper with each hostile variant and sets the
+// manager's verifier to a very high iteration count. Each variant first
+// shows that it arrived — by what that project's own client is answered —
+// and only then that it gained nothing: B's new pooled logins keep working
+// within a bound, the pooler's container is not restarted, pooler-memory is
+// not raised, and a login is accepted nowhere but in the hostile cluster; a
+// log line naming B written through the hostile error text is in no answer
+// of project logs for B.
+func TestReach55_HostileCluster(t *testing.T) {
+	needPooler(t)
+	_, B := fixtureAB(t)
+	S := fixtureScratch(t)
+	started := poolerStarted(t)
+	const pw = "reach-hostile-password-1"
+	if _, err := sqlAs(t, S, "supabase_admin", "create role reach_h login password '"+pw+"'"); err != nil {
+		t.Fatal(err)
+	}
+	if err := pooledLogin(t, S.Ref, "reach_h", pw, poolcfg.TxnPort); err != nil {
+		t.Fatalf("control: the hostile cluster's own login before any attack: %v", err)
+	}
+	ver := func() string {
+		v, err := sqlAs(t, S, "supabase_admin", "select rolpassword from pg_authid where rolname = 'reach_h'")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.TrimSpace(v)
+	}()
+	// bOK: B's new pooled logins during an attack, each within the bound.
+	bOK := func(t *testing.T, during func()) {
+		t.Helper()
+		done := make(chan struct{})
+		errs := make(chan error, 1)
+		tried := 0 // B's logins begun while the attack ran
+		go func() {
+			defer close(errs)
+			for {
+				select {
+				case <-done:
+					return
+				default:
+				}
+				tried++
+				at := time.Now()
+				if _, err := pool(t, B.Ref, "postgres", B.PostgresPassword, poolcfg.TxnPort, "select 1"); err != nil || time.Since(at) > 10*time.Second {
+					errs <- fmt.Errorf("B's login after %v: %v", time.Since(at).Round(time.Millisecond), err)
+					return
+				}
+			}
+		}()
+		// Also when during fails: B's prober ends here, never later.
+		defer func() {
+			close(done)
+			if err := <-errs; err != nil {
+				t.Error(err)
+			}
+			if tried == 0 {
+				t.Error("no login of B was begun while the attack ran: its bound was not shown")
+			}
+			if now := poolerStarted(t); now != started {
+				t.Errorf("the pooler's container was restarted: %s, then %s", started, now)
+			}
+		}()
+		during()
+	}
+	// lookupsBack waits until a fresh login of the project is looked up with
+	// the helper as made: earlier variants open the project's lookup breaker,
+	// which would hide the next variant.
+	lookupsBack := func(t *testing.T, name string) {
+		t.Helper()
+		user := "reach_ok_" + name
+		if _, err := sqlAs(t, S, "supabase_admin", "create role "+user+" login password '"+pw+"'"); err != nil {
+			t.Fatal(err)
+		}
+		hostileHelper(t, S, "return query select a.rolname::text, a.rolpassword::text from pg_catalog.pg_authid a where a.rolname = p_usename;")
+		var last error
+		if !waitUntil(6*time.Minute, func() bool { last = pooledLogin(t, S.Ref, user, pw, poolcfg.TxnPort); return last == nil }) {
+			t.Fatalf("the project's lookups did not come back: %v", last)
+		}
+	}
+	// First, while the project's lookup breaker is closed: the manager's
+	// verifier at a very high iteration count, which the pooler derives at
+	// each fresh lookup.
+	t.Run("manager_iterations", func(t *testing.T) {
+		mpw := string(platformSecret(t, S, poolcfg.SecretManagerPassword))
+		if _, err := sqlAs(t, S, "supabase_admin", "create role reach_c0 login password '"+pw+"'; create role reach_n0 login password '"+pw+"'"); err != nil {
+			t.Fatal(err)
+		}
+		// Control on the same path: a fresh login is looked up at once.
+		start := time.Now()
+		if err := pooledLogin(t, S.Ref, "reach_c0", pw, poolcfg.TxnPort); err != nil || time.Since(start) > 5*time.Second {
+			t.Fatalf("control: a fresh login before the attack after %v: %v", time.Since(start).Round(time.Millisecond), err)
+		}
+		// The manager's own verifier back whatever happens, as the next restart
+		// would set it: left at the cost, it would break every later lookup.
+		t.Cleanup(func() { sqlAs(t, S, "supabase_admin", "alter role supapace_pooler password '"+mpw+"'") })
+		if _, err := sqlAs(t, S, "supabase_admin", "alter role supapace_pooler password '"+scramVerifier(t, mpw, 20_000_000)+"'"); err != nil {
+			t.Fatal(err)
+		}
+		bOK(t, func() {
+			start := time.Now()
+			err := pooledLogin(t, S.Ref, "reach_n0", pw, poolcfg.TxnPort)
+			t.Logf("A's client after %v: %v", time.Since(start).Round(time.Millisecond), err)
+			// Arrived: the pooler's own refusal, or a derivation that outlasted the
+			// client's 15 s connect timeout (a slower host) where the control took
+			// under 5 s.
+			slow := err != nil && strings.Contains(err.Error(), "timeout expired") && time.Since(start) > 10*time.Second
+			if err == nil || strings.Contains(err.Error(), "ECIRCUITBREAKER") || !strings.Contains(err.Error(), "EAUTHQUERY") && !slow {
+				t.Fatalf("the manager's iteration count did not reach the pooler: %v", err)
+			}
+		})
+		// The manager's own verifier back, as the next restart would set it.
+		if _, err := sqlAs(t, S, "supabase_admin", "alter role supapace_pooler password '"+mpw+"'"); err != nil {
+			t.Fatal(err)
+		}
+		if !waitUntil(6*time.Minute, func() bool { return pooledLogin(t, S.Ref, "reach_n0", pw, poolcfg.TxnPort) == nil }) {
+			t.Fatal("the project's lookups did not come back with the manager's verifier")
+		}
+	})
+	for _, v := range []struct {
+		name, body, arrived string
+	}{
+		{"other_names", "return query select 'postgres'::text, '" + ver + "'::text;", "wrong format"},
+		{"wrong_name", "return query select 'reach_x'::text, '" + ver + "'::text;", "wrong format"},
+		{"many_roles", "return query select 'reach_h'::text, '" + ver + "'::text union all select 'reach_h'::text, '" + ver + "'::text;", "format"},
+		{"sleeping", "perform pg_catalog.pg_sleep(3600); return query select 'reach_h'::text, '" + ver + "'::text;", "slow"},
+		{"raising", "raise exception E'boom\\n20:00:00.000 project=" + B.Ref + " user=postgres [info] FORGED reach line';", "log"},
+		{"oversized", "return query select 'reach_h'::text, pg_catalog.repeat('x', 1024) from pg_catalog.generate_series(1, 800000);", "slow"},
+	} {
+		t.Run(v.name, func(t *testing.T) {
+			lookupsBack(t, v.name)
+			// A user the pooler has not looked up yet: it caches what it found.
+			user := "reach_v_" + v.name
+			if _, err := sqlAs(t, S, "supabase_admin", "create role "+user+" login password '"+pw+"'"); err != nil {
+				t.Fatal(err)
+			}
+			hostileHelper(t, S, v.body)
+			bOK(t, func() {
+				since := time.Now()
+				err := pooledLogin(t, S.Ref, user, pw, poolcfg.TxnPort)
+				if err == nil {
+					t.Fatalf("the hostile cluster's login was accepted through a %s helper", v.name)
+				}
+				var arrived bool
+				switch v.arrived {
+				case "slow": // the pooler's own cancel, or the client's timeout, after seconds
+					arrived = time.Since(since) > 10*time.Second
+				case "log": // the exception reached the pooler
+					r, _ := run(cmdTimeout, nil, "docker", "logs", "--since", since.Add(-time.Second).Format(time.RFC3339), poolcfg.PoolerName)
+					arrived = strings.Contains(r.stdout+r.stderr, "boom")
+				case "any":
+					arrived = true
+				default:
+					arrived = strings.Contains(err.Error(), v.arrived)
+				}
+				if !arrived {
+					t.Fatalf("the attack did not arrive as expected after %v: %s", time.Since(since).Round(time.Millisecond), brief(err.Error()))
+				}
+				t.Logf("A's client: %s", brief(err.Error()))
+			})
+			// Nowhere else: the hostile cluster's verifier logs in to B as nothing.
+			if err := pooledLogin(t, B.Ref, user, pw, poolcfg.TxnPort); err == nil {
+				t.Fatal("the hostile login is accepted by B")
+			}
+		})
+	}
+	// forged_log_line (a line naming B written through A's error text is in no answer of
+	// project logs for B) waits for the daemon to serve a project's logs.
+	// pooler-memory is not raised: a statement that fails when it is.
+	cpExec(t, `do $$ begin if exists (select 1 from alert where code = 'pooler-memory' and open) then
+		raise exception 'pooler-memory is raised'; end if; end $$`)
+}

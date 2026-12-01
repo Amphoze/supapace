@@ -171,6 +171,17 @@ Projects:
                            TLS with verify-full against the project's pooler
                            name; ca_cert is the CA that signed its
                            certificate, or null. Each issuance is recorded
+  project reset-password REF --login LOGIN
+                           a new password for the login postgres or
+                           supabase_read_only_user, made and stored by the
+                           platform (project connection issues it): new
+                           logins with the old one are refused within
+                           seconds; the login's sessions are ended then and
+                           again about ten minutes later (op show gives the
+                           time), pooled clients reconnect
+  project pooler-unban REF clear every ban the pooler holds against the
+                           project's clients (a ban also ends by itself 120 s
+                           after the failed logins stop)
   project logs REF [--container C] [--tail N]
                            the newest N lines (1 to 1000, default 100) of
                            the project's own containers, oldest first; C is
@@ -202,12 +213,13 @@ Dashboard members (a node with a studio domain):
       the dashboard issuer and rotations are served.
   member set-role REF --subject SUB --role ROLE [--issuer ISS]
                   [--keep-service-key | --rotate-service-key]
+                  [--keep-db-password]
       What a role change that ends an owner's or a read_only membership
       does is what a removal does: see 'supapace member remove --help'.
       Raising a role is refused while the node's containment is not
       verified; lowering one is served (see 'supapace member add --help').
   member remove REF --subject SUB [--issuer ISS]
-                [--keep-service-key | --rotate-service-key]
+                [--keep-service-key | --rotate-service-key] [--keep-db-password]
       The gateway refuses the member's requests from its next reading of
       the dashboard file, which the command writes before it answers.
       An answer not_in_force (exit 1) means the change is stored but the
@@ -227,6 +239,13 @@ Dashboard members (a node with a studio domain):
       the command answers (while the node's containment is not verified,
       only once it is) and once more shortly after; a session can outlive
       the first run. Nothing skips it.
+      A removal or a lowered role changes the database password of the
+      login the former role used (postgres for an owner or a developer, the
+      read-only login for read_only): new logins with the old one are
+      refused within seconds, and its sessions are ended then and again
+      about ten minutes later. --keep-db-password changes nothing: the
+      member's database password stays valid, and a read_only member keeps
+      the means to schedule jobs.
       A developer's removal rotates nothing by default
       (--rotate-service-key does). A removal ends dashboard access only: a
       statement the member already started runs to its end, and what an
@@ -425,6 +444,7 @@ var arity = map[string][2]int{
 	"project logs": {1, 1}, "node logs": {0, 0},
 	"service show": {1, 1}, "service enable": {2, 2}, "service disable": {2, 2},
 	"project settings": {1, 1}, "project stop": {1, 1}, "project start": {1, 1}, "project connection": {1, 1},
+	"project reset-password": {1, 1}, "project pooler-unban": {1, 1},
 	"functions deploy": {2, 2}, "functions list": {1, 1}, "functions delete": {2, 2},
 	"functions env set": {2, 257}, "functions env unset": {2, 257}, "functions env list": {1, 1},
 }
@@ -691,7 +711,7 @@ func parse(args []string) (c call, err error) {
 		}
 		return call{method: "GET", path: "/v1/operations?" + url.Values{"ref": {pos[0]}}.Encode()}, nil
 	case "op show":
-		return call{method: "GET", path: "/v1/operations/" + arg}, nil
+		return call{method: "GET", path: "/v1/operations/" + arg, notes: opNotes}, nil
 	case "op retry":
 		return call{method: "POST", path: "/v1/operations/" + arg + "/retry", wait: wait("done")}, nil
 	}

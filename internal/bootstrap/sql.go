@@ -132,9 +132,10 @@ const (
 // The pooler's manager role and its lookup helper. The manager's password
 // statement sets every attribute of the role each time it is sent. The
 // helper returns the SCRAM verifier of a login role for the pooler's lookup:
-// never of a superuser, of one of the excluded names, of a pg_ role or of an
-// expired role; the manager's own row is returned (the pooler reads it when a
-// project is registered). It is security definer with an empty search_path,
+// never of a superuser, of one of the excluded names, of a pg_ role, of a
+// platform login but the manager's (every one is named supapace_*: the rule
+// needs no second list) or of an expired role; the manager's own row is
+// returned (the pooler reads it when a project is registered). It is security definer with an empty search_path,
 // and every name in its body is qualified.
 const (
 	sqlPasswordPooler = "alter role supapace_pooler with login noinherit nosuperuser nocreatedb nocreaterole " +
@@ -158,7 +159,8 @@ const (
     and a.rolname not in ('supabase_admin','supabase_auth_admin','supabase_storage_admin',
       'supabase_realtime_admin','supabase_replication_admin','supabase_etl_admin','supabase_privileged_role',
       'dashboard_user','pgbouncer','authenticator','supapace_backup','anon','authenticated','service_role')
-    and a.rolname !~ '^pg_' `
+    and a.rolname !~ '^pg_' 
+    and (a.rolname !~ '^supapace_' or a.rolname = 'supapace_pooler') `
 	// poolerHelperConfig is the helper's only SET clause as the catalog holds it.
 	poolerHelperConfig = `search_path=""`
 	// poolerHelperGrantees are the roles that may execute the helper.

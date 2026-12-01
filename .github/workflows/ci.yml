@@ -470,7 +470,7 @@ jobs:
           make reach NODE=sp-lab POOLER=1 SP_OFFSITE=0 REACH_ARGS="-test.run 'TestReach(03|52|54)'" 2>&1 | tee pooler-suite.log
           # A project through the pooler: its tenant, admission, the auth helper, TLS,
           # the proxy's pooler class and the admin namespace.
-          make reach NODE=sp-lab POOLER=1 SP_OFFSITE=0 REACH_ARGS="-test.run 'TestReach(40|43|46|50|53|57|58)'" 2>&1 | tee pooler-tenant.log
+          make reach NODE=sp-lab POOLER=1 SP_OFFSITE=0 REACH_ARGS="-test.run 'TestReach(40|43|46|50|53|55|57|58)|TestPool_' -test.timeout 90m" 2>&1 | tee pooler-tenant.log
           make reach-reboot NODE=sp-lab POOLER=1 SP_OFFSITE=0 2>&1 | tee -a pooler-suite.log
           # After the reboot nothing but the daemon's round starts the wire proxy, the
           # platform database and the pooler: their three rows clean again, then the
@@ -488,7 +488,7 @@ jobs:
           for t in TestReach03_ClusterEgress TestReach52_PoolerListeners TestReach54_ClientFlood TestReach05_AfterReboot; do
             grep -q -- "--- PASS: $t " pooler-suite.log || { echo "$t did not pass"; exit 1; }
           done
-          for t in TestReach40_ConnectionsAndAdmission TestReach43_AuthQueryHelper TestReach46_PoolerTLS TestReach50_SettingsAndRestrictions TestReach53_PoolerTenant TestReach57_ProxyPoolerClass TestReach58_AdminNamespace; do
+          for t in TestReach40_ConnectionsAndAdmission TestReach43_AuthQueryHelper TestReach46_PoolerTLS TestReach50_SettingsAndRestrictions TestReach53_PoolerTenant TestReach55_HostileCluster TestReach57_ProxyPoolerClass TestReach58_AdminNamespace TestPool_ResetPasswordCutsTheOldOneOnBothPorts TestPool_UnbanClearsABan; do
             grep -q -- "--- PASS: $t " pooler-tenant.log || { echo "$t did not pass"; exit 1; }
           done
           for t in TestReach52_PoolerListeners TestReach54_ClientFlood; do

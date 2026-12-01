@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Amphoze/supapace/internal/dashcfg"
 	"github.com/Amphoze/supapace/internal/dashfile"
 	"github.com/Amphoze/supapace/internal/jwtx"
 	"github.com/Amphoze/supapace/internal/pgsock"
@@ -94,6 +95,10 @@ type memberDocJSON struct {
 	StillValid   *string       `json:"still_valid"`
 	Jobs         *string       `json:"jobs"`
 	Generation   *int64        `json:"dashboard_generation"`
+	// DBPassword is the re-key of the login the former role used: submitted,
+	// queued, or kept as the request asked; absent when the change owes none
+	// (a raised role, no capability).
+	DBPassword *rekeyJSON `json:"db_password,omitempty"`
 }
 
 type issuerJSON struct {
@@ -175,6 +180,9 @@ func roleOK(r string) bool { return r == "owner" || r == "developer" || r == "re
 
 // rank orders the roles by what they grant; a removal ("") grants nothing.
 var rank = map[string]int{"read_only": 1, "developer": 2, "owner": 3}
+
+// roleLogin is the database login each role uses.
+var roleLogin = map[string]string{"owner": "postgres", "developer": "postgres", "read_only": dashcfg.LoginRO}
 
 // grant refuses a change that widens access (an add, a raised role) while the
 // node's containment is not verified; a change that narrows it is a cut-off
@@ -304,8 +312,9 @@ func (a *api) setRole(r *http.Request) (any, error) {
 		Subject    string  `json:"subject"`
 		Role       string  `json:"role"`
 		ServiceKey string  `json:"service_key"`
+		KeepDB     bool    `json:"keep_db_password"`
 	}
-	return a.changeMember(r, &req, &req.Issuer, &req.Subject, &req.Role, &req.ServiceKey)
+	return a.changeMember(r, &req, &req.Issuer, &req.Subject, &req.Role, &req.ServiceKey, &req.KeepDB)
 }
 
 func (a *api) removeMember(r *http.Request) (any, error) {
@@ -313,8 +322,9 @@ func (a *api) removeMember(r *http.Request) (any, error) {
 		Issuer     *string `json:"issuer"`
 		Subject    string  `json:"subject"`
 		ServiceKey string  `json:"service_key"`
+		KeepDB     bool    `json:"keep_db_password"`
 	}
-	return a.changeMember(r, &req, &req.Issuer, &req.Subject, nil, &req.ServiceKey)
+	return a.changeMember(r, &req, &req.Issuer, &req.Subject, nil, &req.ServiceKey, &req.KeepDB)
 }
 
 // changeMember changes a member's role (to "" removes it). An owner whose
@@ -322,7 +332,7 @@ func (a *api) removeMember(r *http.Request) (any, error) {
 // keeps it; any change rotates it when the request asks, but an owner who
 // stays an owner never does. A read_only membership that ends cleans the
 // read-only role once the change is in force.
-func (a *api) changeMember(r *http.Request, req any, issuer **string, subject, to, serviceKey *string) (any, error) {
+func (a *api) changeMember(r *http.Request, req any, issuer **string, subject, to, serviceKey *string, keepDB *bool) (any, error) {
 	p, err := a.writer()
 	if err != nil {
 		return nil, err
@@ -384,6 +394,26 @@ func (a *api) changeMember(r *http.Request, req any, issuer **string, subject, t
 	if to != nil {
 		doc.Role = &toRole
 	}
+	// A removal or a lowered role re-keys the login the former role used,
+	// unless kept: submitted before the change, so that no committed change
+	// is left without its re-key. Without the capability, and on a node
+	// without a pooler label, it is as before: no password of that login
+	// was issued there.
+	// A password kept is said in the answer and in the change's log line.
+	dbPassword := "unchanged"
+	if _, ok := a.ops.(credentialOps); ok && rank[toRole] < rank[from] && a.issues() {
+		rk := rekeyJSON{Ref: ref, Login: roleLogin[from], Kept: true}
+		dbPassword = "kept"
+		if !*keepDB {
+			if rk, err = a.submitRekey(ctx, ref, roleLogin[from]); err != nil {
+				return nil, err
+			}
+			if dbPassword = "submitted"; rk.Queued {
+				dbPassword = "queued"
+			}
+		}
+		doc.DBPassword = &rk
+	}
 	var outcome *RotationOutcome
 	if rotate {
 		o, err := rot.ChangeMemberRotating(ctx, ref, iss, *subject, from, toRole)
@@ -407,9 +437,10 @@ func (a *api) changeMember(r *http.Request, req any, issuer **string, subject, t
 			doc.ServiceKey, doc.StillValid = "kept", &sv
 		}
 	}
-	// The one record of who changed whose role, and of a service key kept.
+	// The one record of who changed whose role, and of a service key or a
+	// database password kept.
 	slog.Info("admin API: member changed", "ref", ref, "issuer", iss, "subject", *subject,
-		"from", from, "to", toRole, "service_key", doc.ServiceKey)
+		"from", from, "to", toRole, "service_key", doc.ServiceKey, "db_password", dbPassword)
 	return a.inForce(ctx, p, &doc, outcome, jobs)
 }
 

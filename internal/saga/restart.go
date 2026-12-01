@@ -559,6 +559,11 @@ func (x *job) readOnlyLogin(ctx context.Context) error {
 	if _, _, err := x.r.st.GetSecret(ctx, x.op.Ref, dashcfg.SecretROPassword); !errors.Is(err, store.ErrNotFound) {
 		return err
 	}
+	// A re-key of the login is under way (it failed between its verifier and
+	// its secret): its retry sets both together, so nothing is set here.
+	if _, _, err := x.r.st.GetSecret(ctx, x.op.Ref, dashcfg.SecretROPassword+".next"); !errors.Is(err, store.ErrNotFound) {
+		return err
+	}
 	s, err := x.current(ctx)
 	if err != nil {
 		return err

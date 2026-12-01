@@ -1100,7 +1100,8 @@ func TestStepIDs_Fixed(t *testing.T) {
 	wantSeq(t, ids(tables["restore"]), restoreIDs)
 	wantSeq(t, ids(tables["service"]), []string{"V1", "V2", "V3", "V4", "V5", "W1", "W2", "W3", "W4"})
 	wantSeq(t, ids(tables["settings"]), []string{"G1", "G2", "G3", "G4"})
-	if len(tables) != 7 {
+	wantSeq(t, ids(tables["rekey-login"]), []string{"L1", "L2", "L3", "L4", "L5"})
+	if len(tables) != 8 {
 		t.Fatalf("tables %v", tables)
 	}
 }

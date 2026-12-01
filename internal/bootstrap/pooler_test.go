@@ -67,7 +67,8 @@ const recordedPoolerHelper = `create or replace function supapace_pooler.get_aut
     and a.rolname not in ('supabase_admin','supabase_auth_admin','supabase_storage_admin',
       'supabase_realtime_admin','supabase_replication_admin','supabase_etl_admin','supabase_privileged_role',
       'dashboard_user','pgbouncer','authenticator','supapace_backup','anon','authenticated','service_role')
-    and a.rolname !~ '^pg_' $f$`
+    and a.rolname !~ '^pg_' 
+    and (a.rolname !~ '^supapace_' or a.rolname = 'supapace_pooler') $f$`
 
 func TestPoolerHelper_TextIsTheRecordedDefinition(t *testing.T) {
 	if sqlCreatePoolerHelper != recordedPoolerHelper {

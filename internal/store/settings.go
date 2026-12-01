@@ -207,7 +207,7 @@ func (s *Store) SubmitSettings(ctx context.Context, ref string, base, target Pro
 			Scan(&state, &gen, &same); err != nil {
 			return err
 		}
-		if err := openOperation(ctx, tx, ref, 0); err != nil {
+		if err := openOperation(ctx, tx, ref, 0, "settings"); err != nil {
 			return err
 		}
 		if state != "active" {
@@ -250,7 +250,7 @@ func (s *Store) SubmitRekey(ctx context.Context, ref, login string) (opID int64,
 			from project where ref = $1 for update`, ref, login).Scan(&state, &gen, &pending, &has); err != nil {
 			return err
 		}
-		open := openOperation(ctx, tx, ref, 0)
+		open := openOperation(ctx, tx, ref, 0, "rekey-login")
 		if open != nil && !errors.Is(open, ErrConflict) {
 			return open
 		}
@@ -294,6 +294,16 @@ func (s *Store) FailedRekeys(ctx context.Context) ([]PendingRekey, error) {
 			select distinct on (ref, params->>'login') ref, params->>'login' as login, state, updated_at
 			from operation where kind = 'rekey-login' order by ref, params->>'login', id desc) n
 		where state = 'failed' order by ref, login`))
+}
+
+// OverdueRekeys lists each project and login with an open rekey-login
+// operation whose second termination (settle_after) is more than after past;
+// Since is settle_after.
+func (s *Store) OverdueRekeys(ctx context.Context, after time.Duration) ([]PendingRekey, error) {
+	return collectRekeys(s.pool.Query(ctx, `select ref, params->>'login', (params->>'settle_after')::timestamptz from operation
+		where kind = 'rekey-login' and state in `+openStates+` and params ? 'settle_after'
+			and (params->>'settle_after')::timestamptz < now() - $1 * interval '1 microsecond'
+		order by ref, id`, after.Microseconds()))
 }
 
 // PromoteNextSecret replaces the secret name with name + ".next", removes the

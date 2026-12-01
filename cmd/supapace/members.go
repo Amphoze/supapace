@@ -34,7 +34,7 @@ func say(w io.Writer, format string, args ...any) {
 func dashCall(verb string, fs *flag.FlagSet) func(pos []string, project string) (call, error) {
 	var subject, role string
 	var issuer *string
-	var keep, rotate bool
+	var keep, rotate, keepDB bool
 	nonEmpty := func(name string, p *string) {
 		fs.Func(name, "", func(s string) error {
 			if s == "" {
@@ -57,6 +57,7 @@ func dashCall(verb string, fs *flag.FlagSet) func(pos []string, project string) 
 	serviceKey := func() {
 		fs.BoolVar(&keep, "keep-service-key", false, "")
 		fs.BoolVar(&rotate, "rotate-service-key", false, "")
+		fs.BoolVar(&keepDB, "keep-db-password", false, "")
 	}
 	// sk is the request's service_key; "" is the default.
 	sk := func() (string, error) {
@@ -75,6 +76,7 @@ func dashCall(verb string, fs *flag.FlagSet) func(pos []string, project string) 
 		Subject    string  `json:"subject"`
 		Role       string  `json:"role,omitempty"`
 		ServiceKey string  `json:"service_key,omitempty"`
+		KeepDB     bool    `json:"keep_db_password,omitempty"`
 	}
 	switch verb {
 	case "member add":
@@ -108,7 +110,7 @@ func dashCall(verb string, fs *flag.FlagSet) func(pos []string, project string) 
 			if verb == "member set-role" {
 				path = project + "/members/role"
 			}
-			return call{method: "POST", path: path, body: memberBody{Issuer: issuer, Subject: subject, Role: role, ServiceKey: s},
+			return call{method: "POST", path: path, body: memberBody{Issuer: issuer, Subject: subject, Role: role, ServiceKey: s, KeepDB: keepDB},
 				look: "'supapace member list " + pos[0] + "' and 'supapace dashboard show'", before: endingNote(verb, s), notes: memberNotes(verb, pos[0])}, nil
 		}
 	case "member list":
@@ -266,14 +268,15 @@ func exit(status int) int {
 func memberNotes(verb, ref string) func(io.Writer, int, []byte) int {
 	return func(w io.Writer, status int, body []byte) int {
 		var d struct {
-			Code       string  `json:"code"`
-			Message    string  `json:"message"`
-			Ref        string  `json:"ref"`
-			Role       *string `json:"role"`
-			Previous   string  `json:"previous_role"`
-			ServiceKey string  `json:"service_key"`
-			StillValid *string `json:"still_valid"`
-			Jobs       *string `json:"jobs"`
+			Code       string   `json:"code"`
+			Message    string   `json:"message"`
+			Ref        string   `json:"ref"`
+			Role       *string  `json:"role"`
+			Previous   string   `json:"previous_role"`
+			ServiceKey string   `json:"service_key"`
+			StillValid *string  `json:"still_valid"`
+			Jobs       *string  `json:"jobs"`
+			DBPassword *rekeyed `json:"db_password"`
 			Rotation   *struct {
 				Rest      string `json:"rest"`
 				Functions string `json:"functions"`
@@ -309,6 +312,9 @@ func memberNotes(verb, ref string) func(io.Writer, int, []byte) int {
 			if d.Code == "" {
 				say(w, "the read-only role's sessions were ended and its scheduled jobs deleted")
 			}
+		}
+		if d.DBPassword != nil {
+			sayRekey(w, *d.DBPassword)
 		}
 		switch d.ServiceKey {
 		case "rotated":

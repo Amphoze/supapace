@@ -81,6 +81,8 @@ type Agent interface {
 	RemovePoolerTenant(context.Context, string) error       // delete D1p, abort C1p, restart R7
 	SetPoolerLogin(context.Context, agent.Spec) error       // restart R7, restore T11
 
+	RekeyLogin(ctx context.Context, s agent.Spec, role, password string) (bootstrap.RekeyResult, error) // rekey-login L2, L5
+
 	// The services (service V2-V4, W1-W3; delete and purge run every Disable).
 	EnsureServices(ctx context.Context, live func(context.Context) ([]agent.Spec, error)) error
 	EnableStorage(context.Context, agent.Spec) error

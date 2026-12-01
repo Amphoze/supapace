@@ -18,8 +18,10 @@ import (
 )
 
 // nodeFile writes the env's node file, with the pooler label given.
+// It gives the env's Ops the credentials capability.
 func (e *env) nodeFile(t *testing.T, label string) {
 	t.Helper()
+	e.withCreds(nil)
 	c := nodecfg.Default("sp.test")
 	c.MemAllocMB, c.PidsAlloc, c.Uplinks = 1<<20, 1<<20, nil
 	c.PoolerLabel = label
@@ -31,12 +33,7 @@ func (e *env) nodeFile(t *testing.T, label string) {
 
 // withStudio gives the env's Ops the studio domain's capability (domain may be
 // empty).
-func (e *env) withStudio(domain string) {
-	e.h = New(e.st, e.kek, struct {
-		*fakeOps
-		domainCap
-	}{e.ops, domainCap{&dash{domain: domain}}}, "sp.test", e.p)
-}
+func (e *env) withStudio(domain string) { e.withCreds(&domain) }
 
 // seedSecrets seals the named secrets of ref under a fresh data key.
 func (e *env) seedSecrets(t *testing.T, ref string, kv map[string]string) {

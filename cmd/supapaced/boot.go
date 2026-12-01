@@ -118,6 +118,7 @@ func (d *daemon) boot(ctx context.Context) (nftOK, ok bool) {
 	// launcher refuses those jobs; the round tries again.
 	d.ensureBackupNetwork(ctx)
 	d.startOps(ctx)
+	d.startCreds()
 
 	// 4. Every route draining before any tenant container is touched.
 	if _, err := d.ag.DrainAllRoutes(ctx); err != nil {
@@ -583,6 +584,10 @@ func (d *daemon) adoptOne(ctx context.Context, ref string, repair bool) {
 			continue
 		}
 		// The open states: an operation parked on a job owns its project too.
+		// A re-key waiting for its second termination owns nothing.
+		if o.Settling() {
+			continue
+		}
 		if o.State == "pending" || o.State == "running" || o.State == "waiting_job" || o.State == "aborting" {
 			slog.Info("adoption deferred: an open operation owns the project", "ref", ref, "op", o.ID, "kind", o.Kind)
 			return

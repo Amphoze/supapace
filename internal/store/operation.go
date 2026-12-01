@@ -14,7 +14,8 @@ const opCols = `id, ref, kind, state, step, attempts, params, epoch, generation,
 	created_at, updated_at, result`
 
 // openStates own their ref: while one of its operations is in them, nothing
-// else of the ref is submitted, retried, picked or adopted. readyStates are
+// else of the ref is submitted, retried, picked or adopted. A settling re-key
+// (settling) is open and owns nothing. readyStates are
 // the open states the worker picks; an operation waiting for its job is open
 // but not ready.
 const (
@@ -38,20 +39,63 @@ func orEmpty(params json.RawMessage) json.RawMessage {
 	return params
 }
 
+// settling is the store's clause for a settling re-key, on the operation
+// row aliased a: a rekey-login waiting in L5 for its second termination —
+// pending, L4 its last completed step, settle_after in its parameters. It is
+// open and owns nothing: a restart, a delete and a settings operation are
+// admitted beside it, and it is picked only when its project has no other
+// open operation. Operation.Settling is the same rule on a row already read.
+func settling(a string) string {
+	return "(" + a + ".kind = 'rekey-login' and " + a + ".state = 'pending' and " + a + ".step = 'L4' and " + a + ".params ? 'settle_after')"
+}
+
+// Settling reports whether o is a settling re-key (the clause settling).
+func (o Operation) Settling() bool {
+	if o.Kind != "rekey-login" || o.State != "pending" || o.Step != "L4" {
+		return false
+	}
+	var p map[string]json.RawMessage
+	if json.Unmarshal(o.Params, &p) != nil {
+		return false
+	}
+	_, ok := p["settle_after"]
+	return ok
+}
+
+// besideSettling are the kinds admitted beside a settling re-key.
+var besideSettling = map[string]bool{"restart": true, "delete": true, "settings": true}
+
 // openOperation refuses with ErrConflict, naming the operation, when ref has
-// an open operation other than except.
-func openOperation(ctx context.Context, tx pgx.Tx, ref string, except int64) error {
+// an open operation other than except; for a kind admitted beside a settling
+// re-key it passes over that re-key. A refusal that names a settling re-key
+// says until when it waits and since when the old password is refused.
+func openOperation(ctx context.Context, tx pgx.Tx, ref string, except int64, kind string) error {
+	q := "select o.id, o.kind, o.state, " + settling("o") + ", coalesce(o.params->>'settle_after', '')" +
+		" from operation o where o.ref = $1 and o.id <> $2 and o.state in " + openStates
+	if besideSettling[kind] {
+		q += " and not " + settling("o")
+	}
 	var id int64
-	var kind, state string
-	err := tx.QueryRow(ctx, "select id, kind, state from operation where ref = $1 and id <> $2 and state in "+openStates+
-		" order by id limit 1", ref, except).Scan(&id, &kind, &state)
+	var okind, state, until, since string
+	var waits bool
+	err := tx.QueryRow(ctx, q+" order by o.id limit 1", ref, except).Scan(&id, &okind, &state, &waits, &until)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
 		return nil
 	case err != nil:
 		return err
+	case waits:
+		if err := tx.QueryRow(ctx, "select coalesce(result->>'rekeyed_at', '') from operation where id = $1", id).Scan(&since); err != nil {
+			return err
+		}
+		then := "wait for it to end"
+		if kind == "restore" {
+			then = "a restore is accepted after it ends"
+		}
+		return fmt.Errorf("%w: operation %d (rekey-login) waits for its second termination until %.40s; the old password is refused since %.40s; %s",
+			ErrConflict, id, until, since, then)
 	}
-	return fmt.Errorf("%w: operation %d (%s) of the project is %s; wait for it to end", ErrConflict, id, kind, state)
+	return fmt.Errorf("%w: operation %d (%s) of the project is %s; wait for it to end", ErrConflict, id, okind, state)
 }
 
 // submitRule says, for each kind a caller may submit, which projects take it.
@@ -98,7 +142,7 @@ func admitSubmit(ctx context.Context, tx pgx.Tx, ref, kind string) (gen, superse
 		kind == "delete" && state == "restoring" && failedRestore:
 		return gen, lastID, nil
 	}
-	if err := openOperation(ctx, tx, ref, 0); err != nil {
+	if err := openOperation(ctx, tx, ref, 0, kind); err != nil {
 		return 0, 0, err
 	}
 	hint := ""
@@ -145,7 +189,7 @@ func (s *Store) SubmitOperation(ctx context.Context, ref, kind string, params js
 			return fmt.Errorf("%w: the project is at generation %d, not %d; read it again", ErrConflict, gen, base)
 		}
 		// Two open restarts would both target generation + 1.
-		if err := openOperation(ctx, tx, ref, 0); err != nil {
+		if err := openOperation(ctx, tx, ref, 0, kind); err != nil {
 			return err
 		}
 		if sup != 0 {
@@ -172,7 +216,7 @@ func (s *Store) SubmitRestore(ctx context.Context, ref string, params json.RawMe
 		if err != nil {
 			return err
 		}
-		if err := openOperation(ctx, tx, ref, 0); err != nil {
+		if err := openOperation(ctx, tx, ref, 0, "restore"); err != nil {
 			return err
 		}
 		if sup != 0 {
@@ -192,14 +236,17 @@ func (s *Store) SubmitRestore(ctx context.Context, ref string, params json.RawMe
 }
 
 // NextOperation returns the open operation that is due, is the oldest open
-// operation of its ref, and whose ref lock nobody holds — of those, the one
+// operation of its ref (a settling re-key apart: it holds nothing back, and is
+// taken only when its ref has no other open operation), and whose ref lock
+// nobody holds — of those, the one
 // least recently written (every attempt and every FailAttempt refreshes
 // updated_at), so the project least recently run goes first and a backed-off
 // operation never pre-empts another project's ready one.
 func (s *Store) NextOperation(ctx context.Context) (op Operation, ok bool, err error) {
 	err = s.tx(ctx, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, "select "+opCols+" from operation o where state in "+readyStates+` and not_before <= now()
-			and not exists (select 1 from operation p where p.ref = o.ref and p.id < o.id and p.state in `+openStates+`)
+			and not exists (select 1 from operation p where p.ref = o.ref and p.id < o.id and p.state in `+openStates+` and not `+settling("p")+`)
+			and not (`+settling("o")+` and exists (select 1 from operation p where p.ref = o.ref and p.id <> o.id and p.state in `+openStates+`))
 			order by updated_at, id`)
 		if err != nil {
 			return err
@@ -302,8 +349,8 @@ func (s *Store) FinishOperation(ctx context.Context, id int64, state, lastError 
 // to the highest job id, so the retried steps never take an earlier pass's job.
 func (s *Store) RetryOperation(ctx context.Context, id int64) error {
 	return s.tx(ctx, func(tx pgx.Tx) error {
-		var ref, state string
-		if err := tx.QueryRow(ctx, "select ref, state from operation where id = $1", id).Scan(&ref, &state); err != nil {
+		var ref, state, kind string
+		if err := tx.QueryRow(ctx, "select ref, state, kind from operation where id = $1", id).Scan(&ref, &state, &kind); err != nil {
 			return err
 		}
 		// The project row lock serialises this against SubmitOperation.
@@ -316,17 +363,16 @@ func (s *Store) RetryOperation(ctx context.Context, id int64) error {
 		if state != "failed" {
 			return fmt.Errorf("%w: operation is %s; only a failed operation can be retried", ErrConflict, state)
 		}
-		if err := openOperation(ctx, tx, ref, id); err != nil {
+		if err := openOperation(ctx, tx, ref, id, kind); err != nil {
 			return err
 		}
 		// A restore's set and target were chosen at its submit; an operation
 		// accepted after it may have restored, restarted or let the tenant
 		// write since, and restores keep the generation, so no later check
 		// would see it.
-		var kind string
 		var newer int64
-		if err := tx.QueryRow(ctx, "select kind, coalesce((select max(id) from operation where ref = $2 and id > $1), 0) from operation where id = $1",
-			id, ref).Scan(&kind, &newer); err != nil {
+		if err := tx.QueryRow(ctx, "select coalesce((select max(id) from operation where ref = $2 and id > $1), 0)",
+			id, ref).Scan(&newer); err != nil {
 			return err
 		}
 		if kind == "restore" && newer != 0 {

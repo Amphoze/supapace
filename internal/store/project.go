@@ -142,6 +142,16 @@ func (s *Store) MarkDeleted(ctx context.Context, ref string, retention time.Dura
 		default:
 			return fmt.Errorf("%w: project is %s", ErrConflict, state)
 		}
+		// Nothing is left to terminate: the project's re-keys, settling or
+		// failed, end superseded, and its queued logins are dropped.
+		if _, err := tx.Exec(ctx, `update operation set state = 'superseded', updated_at = now(),
+				result = coalesce(result, '{}'::jsonb) || '{"second_termination":"superseded"}'
+			where ref = $1 and kind = 'rekey-login' and state in ('pending', 'failed')`, ref); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, "update project set rekey_pending = '[]' where ref = $1", ref); err != nil {
+			return err
+		}
 		return tx.QueryRow(ctx, `with p as (
 				update project set state = 'deleted', deleted_at = now(),
 					purge_after = now() + $2 * interval '1 microsecond'

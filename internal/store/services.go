@@ -113,7 +113,7 @@ func (s *Store) SubmitService(ctx context.Context, ref, service string, base, ta
 			Scan(&state, &gen, &same); err != nil {
 			return err
 		}
-		if err := openOperation(ctx, tx, ref, 0); err != nil {
+		if err := openOperation(ctx, tx, ref, 0, "service"); err != nil {
 			return err
 		}
 		if state != "active" {

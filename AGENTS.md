@@ -9954,3 +9954,110 @@ Known limits:
   asked to authenticate: keep one sign-in per log-out, or let more than two seconds pass.
 - The sign-in model (cmd/sp-dashstub/flow.go) has no marker.
 - An unknown host answers 404 and a project's host 302 or 403: that a ref exists is visible.
+
+### 2026-12-01 — Database credentials: password reset, re-key at a member's removal, pooler bans
+
+What an operator can do
+- `supapace project reset-password REF --login postgres|supabase_read_only_user`: the platform
+  makes and stores a new password (none is typed or printed); `project connection` issues it.
+  Answer 202 `{ref, login, operation_id}` or `{ref, login, queued:true}`.
+- `supapace project pooler-unban REF`: clears every ban the pooler holds for the project. 204.
+- `member remove` and a lowered role (`member set-role`) change the password of the login the
+  former role used (owner, developer: postgres; read_only: the read-only login) unless
+  `--keep-db-password`. The answer's `db_password` is `{operation_id}`, `{queued:true}` or
+  `{kept:true}`; the log line "admin API: member changed" carries
+  `db_password=submitted|queued|kept|unchanged`.
+- No password is changed at a member change on a node without a pooler label (no connection
+  string is issued there), for a raised or unchanged role, or by a daemon without the
+  credentials capability.
+
+The operation `rekey-login` (internal/saga/rekey.go; parameters `{"login"}`)
+- L1 a new password stored under `<secret name>.next`, sealed under the secret's own name
+  (L3 moves the row as it is; nothing reads a `.next` row but L1, L2 and restart's R6).
+- L2 the role's SCRAM verifier set (computed in the daemon: 4096 iterations, the role's salt of
+  the project; the clear password is in no statement, log, error or result), then every session
+  of the role terminated; for the read-only login its large objects removed. The result gains
+  the counts and `rekeyed_at`.
+- L3 `store.PromoteNextSecret`: secret replaced, login out of `rekey_pending`, and for the
+  read-only login the clean-up owed again — one transaction.
+- L4 the project's pooler tenant terminated (every role's pooled sessions reconnect).
+- L5 the second termination, `saga.RekeySettle` (615 s: the server's largest authentication
+  timeout, 600 s, and a margin) after L5's first entry: a login already in its authentication
+  exchange at L2 completes with the old password and is ended only here. Its first entry
+  writes `settle_generation` (the project's desired generation), then `settle_after`; entered
+  before that time it waits again. When the applied generation is above `settle_generation` a
+  restart stopped the cluster after L2 and stands in (`second_termination: "restart"`);
+  otherwise the same call is made again with the stored password (`"done"`). For the
+  read-only login `store.OweReadOnlyCleanupOnce` follows in both cases.
+- While it waits the row is a settling re-key (`store.Operation.Settling`: pending, step L4,
+  `settle_after` in the parameters): restart, delete and settings operations are accepted
+  beside it and run first; it is picked only when it is the project's one open operation; wake
+  and adoption pass over it; a delete that ends done ends it `superseded`. A restore, a service
+  change and another re-key are not accepted beside it (409 naming it; a re-key is queued).
+- A stopped or sleeping project is re-keyed like any other: its cluster runs; nothing is woken.
+- `(*Runner).SetRekeySettle(d)` shortens the wait on a development node only (a regular file
+  `dev-mode` beside the node file; node file member `rekey_settle_s`); call it before Run.
+
+When the old password stops working
+- New direct logins: from L2's statement. Through both pooler ports: from L4 at the latest
+  (seconds). No session begun with it outlives L5. `op show` prints the waiting line.
+- If the operation fails before L2 took effect the old password stays valid; after it, the
+  cluster has the new one and `project connection` still issues the old until `op retry`.
+- These are statements about what the platform sent. Nothing is read back from the cluster,
+  and no answer of a cluster could prove it: whoever held the project's postgres password may
+  have left a role, a job or a setting of their own behind. The re-key ends the platform's
+  login for that member; it does not undo what an owner or developer did in the database.
+
+Known limits
+- A re-key asked for while another operation of the project is open (a second removal within
+  the 615 s of the first is one) is only recorded (`project.rekey_pending`): the old password
+  STAYS VALID. Nothing submits it by itself yet; the command's answer says so and names
+  `project reset-password`, which submits it once the project has no open operation.
+  `store.PendingRekeys`, `FailedRekeys` and `OverdueRekeys(ctx, after)` list what a later pass
+  must submit and report; until then a failed re-key is seen only in `op show` / `op list`.
+- `--keep-db-password`: the member's database password stays valid, and a read_only member
+  keeps the means to schedule jobs.
+- `project keys` shows the operator the postgres password on every node, unrecorded; after a
+  re-key it shows the new one.
+- `POST /v1/projects/{ref}/password` is refused while the node's containment is not verified
+  (as every mutation); a member's removal still submits its re-key then.
+- A re-key that failed between L2 and L3, followed by a restore before its retry: the restore
+  sets the stored (old) password again; the retried re-key's L5 sets the new one.
+
+Admin API (internal/adminapi/connection.go)
+- `credentialOps{PoolerUnban(ctx, ref) error}`: asserted before a connection string is
+  issued, a password reset or a ban cleared; without it 409 "database credentials are not
+  available in this daemon; nothing was changed", before anything is recorded.
+- `pooler-unban`: 409 "the project has no pooler tenant" for a project that is stopped or not
+  active (no call); 409 for the pooler's refusal (`pooler.ErrRefused`) and for a ban list over
+  the read bound (`pooler.ErrTooLarge`), matched with errors.Is; never a 5xx for those.
+  The pooler bans a source address for a project after repeated failed logins, for 120 s;
+  clients behind one address share its ban. The command clears; it does not prevent.
+
+The pooler's lookup helper (internal/bootstrap/sql.go)
+- Returns nothing for a login named `supapace_*` except `supapace_pooler`. Every login the
+  platform makes for itself must be named so or be in the helper's list
+  (TestPoolerHelper_PlatformLoginsAreNamedByTheRule fails otherwise).
+- A project's own role named `supapace_*` cannot log in through the pooler.
+- A project placed before this change keeps the old helper until its next restart; the check
+  `service-logins` reports it until then. Restart each pooled project once.
+
+The read-only clean-up (internal/bootstrap/rojobs.go)
+- A pass deletes the scheduled-job rows whose user is the read-only login or one of the five
+  predefined roles it belongs to — whoever scheduled them — at most 100,000 rows a pass
+  (a default, not measured). A run cut at its deadline after a committed pass deleted the
+  full 100,000 returns `bootstrap.ErrCleanupProgress`; the daemon requeues it (`store.
+  RequeueReadOnlyCleanup`) behind the records already due, with no failure counted. A cut
+  run that deleted fewer is a failure and backs off as before, up to an hour.
+- `store.OweReadOnlyCleanupOnce(ctx, ref)`: one run that starts after the call and no delayed
+  run after it; an existing record keeps what it has, its due raised to now.
+
+Suite
+- `TestReach55_HostileCluster` (a scratch project's cluster with a hostile helper and a
+  costly manager verifier), `TestPool_ResetPasswordCutsTheOldOneOnBothPorts` (waits the full
+  615 s), `TestPool_UnbanClearsABan`: pooler node only; CI runs them in the pooler tenant run
+  with `-test.timeout 90m`. Open: a check that a line written into the pooler's log through
+  a hostile project's error text never reaches another project's `project logs`; it waits
+  until the daemon serves a project's logs.
+- A suite that removes a member on a node with both a dashboard and a pooler changes that
+  project's postgres password: fixtures must read it again or pass `--keep-db-password`.

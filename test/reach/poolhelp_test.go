@@ -19,6 +19,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -125,7 +126,14 @@ func poolArgv(c nodecfg.Config, p nodecfg.Paths, ref, login string, port int, sq
 // transaction) and returns its output.
 func pool(t testing.TB, ref, login, password string, port int, sql string) (string, error) {
 	t.Helper()
-	r, err := run(cmdTimeout, []string{"PGPASSWORD=" + password}, poolArgv(nodeConf(t), paths, ref, login, port, sql)...)
+	// Named, and removed whatever happened: a client cut at its timeout leaves
+	// its container running otherwise, and the node's containment check then
+	// fails every test after it.
+	argv := poolArgv(nodeConf(t), paths, ref, login, port, sql)
+	name := "sp-test-pool-" + newUUID()[:8]
+	argv = slices.Concat(argv[:3], []string{"--name", name}, argv[3:])
+	defer run(cmdTimeout, nil, "docker", "rm", "-f", name)
+	r, err := run(cmdTimeout, []string{"PGPASSWORD=" + password}, argv...)
 	if err == nil && r.code != 0 {
 		err = errors.New(brief(r.stderr))
 	}
