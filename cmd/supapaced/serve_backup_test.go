@@ -1773,7 +1773,7 @@ func TestBoot_NewEpochRebuildsBeforeUpload(t *testing.T) {
 		t.Fatalf("control: in the epoch its record was rebuilt in, the replication is %q, want a copy", mode)
 	}
 	stop()
-	if _, err := st.EnterNewEpoch(ctx, 0); err != nil {
+	if _, err := st.EnterNewEpoch(ctx, 0, 1); err != nil {
 		t.Fatal(err)
 	}
 	stop = start()

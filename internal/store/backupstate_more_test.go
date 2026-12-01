@@ -181,7 +181,7 @@ func TestEnterNewEpoch_RestartsAnyRebuildFromTheFirstPage(t *testing.T) {
 	// statement leaves the markers as they were.
 	sqlExec(t, s, `create function sp_fail() returns trigger language plpgsql as $$ begin raise exception 'forced'; end $$`)
 	sqlExec(t, s, "create trigger sp_fail before update of slot_op on project for each statement execute function sp_fail()")
-	if _, err := s.EnterNewEpoch(ctx, 0); err == nil {
+	if _, err := s.EnterNewEpoch(ctx, 0, 1); err == nil {
 		t.Fatal("the forced failure did not fail the call")
 	}
 	if b := bsState(t, s, r1); b.RebuildKeyMarker == "" || b.RebuildVersionMarker != "v7" || b.RebuildPages != 3 {
@@ -189,7 +189,7 @@ func TestEnterNewEpoch_RestartsAnyRebuildFromTheFirstPage(t *testing.T) {
 	}
 	sqlExec(t, s, "drop trigger sp_fail on project")
 
-	epoch, err := s.EnterNewEpoch(ctx, 0)
+	epoch, err := s.EnterNewEpoch(ctx, 0, 1)
 	must(t, err)
 	for _, subject := range []string{r1, "cp"} {
 		b := bsState(t, s, subject)

@@ -6152,9 +6152,7 @@ recover --escrow F [--escrow F2] [--worker-image-archive F] [--accept-shortfall]
   FinishControlPlaneRestore; the report.
 - The restore job runs in mode standby with a target timeline: the highest fetched history
   that is not above the newest fetched segment's timeline, else 1.
-- A fetched history of the timeline just above the newest fetched segment's stops the run
-  before the seed; no flag passes it. A node lost after its promotion's history was uploaded
-  and before a segment of that timeline leaves this state, and is refused like any other.
+- (Superseded 2026-12-01: a history left without segments is followed; see that entry.)
 - After promotion the newest history in the data directory (that of the new timeline N) must
   name the timelines 1 to N-1, each once, in order, spelled as numbers; otherwise the run
   stops as a denial. This is what judges which histories replay followed: the names the store
@@ -6224,7 +6222,7 @@ Tests
 Known limits
 - The check of the promoted history assumes this database's timelines arise one per recovery,
   at the end of its archive. A tool that restores it to an earlier point must restate it.
-- The new epoch is the restored epoch plus one.
+- The new epoch: see the 2026-12-01 entry (the promoted timeline is its floor).
 - Agent.RunJob carries a launch through when its context ends during it, then stops and
   removes the job.
 - recover killed outright (SIGKILL) leaves the recovery start and the serve job running; the
@@ -8842,3 +8840,96 @@ control on the same path; names and reverse lookups), `TestLimit_RuntimeFlowsCou
 (`internal/nft`; needs the limit table's modules), and
 `TestNode_RuntimeStartsServesAndHoldsItsGuards`, which loads the main tables alone through a
 scratch node file with `no_flow_limits`.
+
+### 2026-12-01 — supapaced recover: a history left without segments is followed; the epoch's floor
+
+Supersedes, in the entry of 2026-11-27 "supapaced recover, escrow show|ack, offsite check,
+offsite rebuild-continue": the bullet "A fetched history of the timeline just above the newest
+fetched segment's stops the run before the seed …" (that stop is gone); the bullet on the
+restore job's target timeline (it now climbs, below); the report line "recovered point: set L,
+reached segment S, new epoch N" (below); "Migrate, ListProjects, EnterNewEpoch once" (the
+restored epoch is read between the last two); and the known limit "The new epoch is the
+restored epoch plus one."
+
+cmd/supapaced/recovercmd.go
+- restoreTimeline(newest, histories) int: the highest fetched history not above the newest
+  fetched segment's timeline, else 1, then upward through each next timeline whose history
+  was fetched; a gap ends the climb, and so does the highest number there is. One step a name.
+  A node lost after its promotion's history reached the store and before a segment of that
+  timeline did leaves such a history: it is followed, and the run needs no flag.
+- fetchedHistories(stanza) (timelines, segs, err): also the timelines with a segment
+  directory among the fetched names (a directory; a file or a link at such a name is none).
+- replayEnd() (reached, own, switches, err): own is the promoted timeline N, switches[i] the
+  switch point of timeline i+1. The check that the promoted history names 1 to N-1, once and
+  in order, is unchanged and is what judges a followed history: a copy of an older history
+  under a later name leaves a number out — a denial, which no flag passes.
+- What a store can make of the next names, without the stanza's passphrase: a copy of an
+  older history — denial after promotion; bytes the archive tool cannot read, or a history
+  altered within a block — the restore job's denial (it reads the target's history first);
+  a history the tool accepts and the server refuses — "exited before it promoted"; a copied
+  segment beyond a followed history's fork — replay ends at the fork: a shortfall.
+- Lines after the promotion and before the report, for each timeline K below N of which the
+  fetch took no segment directory:
+    timeline K: a node recovered from this store onto it, and nothing that node did
+    afterwards is in the store; this recovery takes timeline N
+  and, where the promoted history has K end later than it began:
+    timeline K: replay went on past its fork in the older timeline's WAL, to segment S; that
+    WAL was written by a second writer and is now part of the recovered state
+  S is a 16-digit segment number, clamped to where this run's replay ended. With one writer
+  per store the second line never appears.
+- A reached segment on a timeline without a segment directory is printed as its 16-digit
+  number followed by "(timeline K, which has no segment in the store)" — in the promotion
+  line, the shortfall and the report; otherwise by its 24-digit name.
+- The new epoch is the greater of the restored epoch plus one and N. Report line:
+  "recovered point: set L, reached segment S, new epoch E", followed where E is more than one
+  above the restored epoch by " (epoch A was passed over: a recovery from this store that did
+  not reach it took it)" or " (epochs A to B were passed over: recoveries from this store that
+  did not reach it took them)".
+- The command's store seam (recoveredStore) gains Epoch(ctx).
+
+internal/store
+- EnterNewEpoch(ctx, uidFloor int, epochFloor int64) (epoch int64, err error): the epoch
+  becomes greatest(epoch + 1, epochFloor) in the same one transaction; a floor below 1 is
+  refused before anything is written. Its one caller outside tests is recover, with N.
+
+Tests
+- Unit: TestRecover_TheRestoreTargetClimbsThroughEachNextHistoryFetched,
+  TestRecover_ALongRunOfNextHistoriesIsClimbedInOnePass,
+  TestRecover_TheHonestWindowRecoversWithoutAFlag,
+  TestRecover_TheNewEpochIsThePromotedTimelinesNumber,
+  TestRecover_ACopiedSegmentBeyondAForkIsAShortfallNotAnExtension,
+  TestRecover_AnAlteredHistoryTheServerAcceptsIsADenialThroughTheGap,
+  TestRecover_AHistoryTheServerRefusesIsADenialBeforePromotion,
+  TestRecover_SaysWhenReplayWentBeyondAFork,
+  TestRecover_OneLineForEachTimelineFollowedWithoutASegment,
+  TestRecover_TwoRecoveriesFromOneStoreStateTakeTheSameEpoch,
+  TestEnterNewEpoch_TakesTheGreaterOfTheNextEpochAndTheFloor.
+  TestRecover_AHistoryOfTheNextTimelineStopsBeforeAnythingIsRestored is removed with its rule.
+- Node (cmd/supapaced/recover_reach_test.go, TestNode_Recover_*): a full node with the
+  object-store stand-in, a fresh node for each of two invocations:
+    make node-proof PKG=cmd/supapaced \
+      RUN='^TestNode_Recover_(TheWindow|OwnLater|OlderWAL|TwoRecoveries)'
+    make node-proof PKG=cmd/supapaced \
+      RUN='^TestNode_Recover_(ACopiedHistory|UnreadableObjects)'
+  Each took under 25 minutes on a loaded machine. They REMOVE every container, network and
+  volume of the Docker they run in and empty the node's state; they skip without the test
+  node's ready marker.
+- The wiped-node drill gains a stage (a promotion's history uploaded alone, the node wiped
+  again, the second recovery, a create completed). It has not run yet.
+
+Known limits
+- Two recoveries run from one state of the store promote to the same timeline and take the
+  same epoch. recover holds the read-only credential and can leave no mark in the store: only
+  the procedure keeps them apart — fleet recovery is run once from a given state, on one node.
+- The epoch taken is a number no earlier recovery of this database took because the restored
+  epoch never exceeds the timeline replay ended on (both start at 1 and rise by the same
+  promotions). A restart of timeline numbering would break that.
+- One segment-named object below a followed timeline's directory makes that timeline count as
+  having segments: neither line is printed for it. The lines are information; the shortfall
+  and the order check do not depend on them.
+- The first line is printed again at every later recovery for a timeline that never got a
+  segment.
+- Genuine WAL of an older timeline beyond a fork, written by a second holder of the stanza's
+  passphrase, is replayed without a flag; the second line is all that says so.
+- An altered history is refused by the restore job before the server sees it; the server's
+  own refusal is covered by a unit test only.

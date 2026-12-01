@@ -440,7 +440,10 @@ func wnSecretKey(t testing.TB, role string) needle {
 // that still has its database; if the recovered store leaves an operation
 // open (but the purge), keeps the create held at the wipe, or loses the purge
 // obligation; if a job creates a project's path before the store is declared;
-// or if A, the finished create and B cannot be restored from the object store.
+// if A, the finished create and B cannot be restored from the object store;
+// or if a second recovery, after a node lost with only its promotion's
+// history off-site, does not follow that history, take the promoted
+// timeline's number as its epoch and let a later create complete.
 //
 // It runs last and alone (see the file's head): every later test of the same
 // invocation would find a recovered node, or a broken one.
@@ -782,9 +785,10 @@ func TestReach27_WipedNode(t *testing.T) {
 	// Far above every real timeline: recovery never asks for it (it probes
 	// timelines upward to the first gap), it cannot empty the newest-segment
 	// figure, and the restore follows the highest history not above the newest
-	// fetched segment's timeline, so its timeline lookup never opens it. A
-	// history at the very next timeline — which stops recover with a message
-	// of its own — is the recovery commands' unit test, not this drill's.
+	// fetched segment's timeline and climbs only through next timelines, so
+	// its timeline lookup never opens it. A
+	// history at the very next timeline is followed: the drill's second
+	// recovery, below.
 	historyRel := fmt.Sprintf("archive/%s/%s/%08X.history", stanza, aid, realMax+0x10000)
 	// The unusable object is a valid object of the stanza — the uploaded
 	// segment newestUp's: the archive tool serves it, and the server rejects
@@ -997,15 +1001,85 @@ func TestReach27_WipedNode(t *testing.T) {
 	if d := os.Getenv("SP_STUDIO_DOMAIN"); d != "" { // a dashboard node, as its boot runs init
 		initArgs = append(initArgs, "--studio-domain", d)
 	}
-	r = wnDaemon(t, cmdTimeout, initArgs...)
+	initStart := func(release func()) {
+		t.Helper()
+		r := wnDaemon(t, cmdTimeout, initArgs...)
+		if r.code != 0 {
+			t.Fatalf("init after recover: exit %d", r.code) // its output shows the key escrow: never logged
+		}
+		if r := wnDaemon(t, cmdTimeout, "nft", "load"); r.code != 0 {
+			t.Fatalf("supapaced nft load: exit %d: %s", r.code, brief(r.stderr))
+		}
+		release()
+		step = wnStep(t, "init and the daemon's start", step)
+	}
+	initStart(release)
+
+	// ── a node lost in the window: its promotion's history off-site, no segment of it ──
+	// On the partial declaration the daemon pushes into its repository and
+	// uploads nothing. The test uploads the promotion's history as the
+	// replicator would first — the repository's own file — and nothing else
+	// of that timeline; then this node is lost too.
+	p1 := realMax + 1
+	p1Rel := fmt.Sprintf("archive/%s/%s/%08X.history", stanza, aid, p1)
+	var p1Body []byte
+	for deadline := time.Now().Add(10 * time.Minute); p1Body == nil; time.Sleep(2 * time.Second) {
+		if b, err := os.ReadFile(filepath.Join(repoDir("cp"), p1Rel)); err == nil {
+			p1Body = b
+		} else if time.Now().After(deadline) {
+			t.Fatalf("the history of timeline %d was not pushed into the repository within 10 minutes: %v", p1, err)
+		}
+	}
+	wnPut(t, cpW, "cp/"+p1Rel, p1Body)
+	for _, o := range wnVersions(t, cpR, "cp/archive/"+stanza+"/") {
+		if k, tl, _, ok := walname.RepoPath(stanza, strings.TrimPrefix(o.Key, "cp/")); ok && k == walname.Segment && tl >= p1 {
+			t.Fatalf("a segment of timeline %d reached the store: %s", tl, o.Key)
+		}
+	}
+	release = holdDaemon(t)
+	wnWipe(t)
+	step = wnStep(t, "a promotion's history uploaded alone, the node wiped again", step)
+
+	// recover follows that history and says so; the planted copy, now beyond
+	// its fork, ends replay at the fork: a shortfall that names both positions
+	// — the reached one by number, on a timeline the store holds no segment of.
+	p2 := p1 + 1
+	followed := fmt.Sprintf("timeline %d: a node recovered from this store onto it, and nothing that node did afterwards is in the store; this recovery takes timeline %d", p1, p2)
+	reached2 := fmt.Sprintf("%s (timeline %d, which has no segment in the store)", wnSegName(p1, wnSegNo(planted)-1)[8:], p1)
+	r = wnDaemon(t, recoverWait, "recover", "--escrow", kekFile, "--escrow", restFile)
+	text = r.stdout + r.stderr
+	switch {
+	case r.code != 1:
+		t.Fatalf("recover after a promotion's history alone, past the planted segment: exit %d, want a stop: %s", r.code, wnScrub(text, secretNeedles))
+	case !strings.Contains(r.stderr, "shortfall:") || !strings.Contains(r.stderr, planted) || !strings.Contains(r.stderr, reached2):
+		t.Fatalf("the shortfall names neither or not both of %s (fetched) and %s (reached): %s", planted, reached2, wnScrub(text, secretNeedles))
+	case !strings.Contains(r.stdout, followed):
+		t.Fatalf("recover does not say that it followed timeline %d: %s", p1, wnScrub(text, secretNeedles))
+	case strings.Contains(text, "past its fork"):
+		t.Errorf("recover says that replay went beyond the fork of timeline %d", p1)
+	}
+	wnNoSecret(t, "recover after a promotion's history alone", text, secretNeedles)
+	r = wnDaemon(t, recoverWait, "recover", "--escrow", kekFile, "--escrow", restFile, "--accept-shortfall")
+	text = r.stdout + r.stderr
 	if r.code != 0 {
-		t.Fatalf("init after recover: exit %d", r.code) // its output shows the key escrow: never logged
+		t.Fatalf("recover --accept-shortfall after a promotion's history alone: exit %d: %s", r.code, wnScrub(r.stderr, secretNeedles))
 	}
-	if r := wnDaemon(t, cmdTimeout, "nft", "load"); r.code != 0 {
-		t.Fatalf("supapaced nft load: exit %d: %s", r.code, brief(r.stderr))
+	wnNoSecret(t, "recover after a promotion's history alone", text, secretNeedles)
+	// The promoted timeline is two above the newest segment's, and the new
+	// epoch is its number; the report names the epochs passed over.
+	newEpoch := max(epoch+1, int64(p2))
+	switch {
+	case !strings.Contains(text, followed):
+		t.Errorf("recover --accept-shortfall does not say that it followed timeline %d", p1)
+	case len(wnHistoriesAbove(t, filepath.Join(cpData, "pg_wal"), p1)) == 0:
+		t.Errorf("the recovered database shows no promotion above timeline %d", p1)
+	case !strings.Contains(text, fmt.Sprintf("new epoch %d\n", newEpoch)) && !strings.Contains(text, fmt.Sprintf("new epoch %d (", newEpoch)):
+		t.Errorf("the report does not name epoch %d (restored %d, promoted timeline %d): %s", newEpoch, epoch, p2, wnScrub(text, secretNeedles))
+	case newEpoch > epoch+1 && !strings.Contains(text, "passed over"):
+		t.Errorf("the report does not name the epochs passed over: %s", wnScrub(text, secretNeedles))
 	}
-	release()
-	step = wnStep(t, "init and the daemon's start", step)
+	step = wnStep(t, "recover after a promotion's history alone", step)
+	initStart(release)
 
 	// Before offsite set: creates are refused, and no job makes a project's
 	// path although the store lists A as active.
@@ -1042,8 +1116,8 @@ func TestReach27_WipedNode(t *testing.T) {
 		t.Fatalf("offsite set: exit %d: %s", r.code, brief(r.stderr))
 	}
 	st = wnStore(t)
-	if e, err := st.Epoch(wnCtx(t, 30*time.Second)); err != nil || e != epoch+1 {
-		t.Errorf("the store is at epoch %d (%v) after three runs of recover, want %d: one new epoch", e, err, epoch+1)
+	if e, err := st.Epoch(wnCtx(t, 30*time.Second)); err != nil || e != newEpoch {
+		t.Errorf("the store is at epoch %d (%v) after the runs of recover, want %d: the promoted timeline's number, or the restored epoch plus one", e, err, newEpoch)
 	}
 	// Operations carry no code: an open one ends failed — aborted for the
 	// create of a provisioning project — with last_error "recovered: …".
@@ -1097,7 +1171,7 @@ func TestReach27_WipedNode(t *testing.T) {
 	if rr.From != "offsite" {
 		t.Errorf("A's restore came from %q", rr.From)
 	}
-	wnRebuilt(t, st, A.Ref, epoch+1, recordedA+5000) // more than one page of listed versions holds
+	wnRebuilt(t, st, A.Ref, newEpoch, recordedA+5000) // more than one page of listed versions holds
 	step = wnStep(t, "A restored from the object store to a time", step)
 	if got := mustSQL(t, A, "postgres", "select count(*) from public.reach_recovery where tag in ('before-"+tag+"')"); got != "1" {
 		t.Errorf("A after the restore: the marker before the target is missing")
@@ -1113,16 +1187,28 @@ func TestReach27_WipedNode(t *testing.T) {
 	if rr := wnRestore(t, C1.Ref, 45*time.Minute, "--to", "latest", "--from", "offsite"); rr.From != "offsite" {
 		t.Errorf("C1's restore came from %q", rr.From)
 	}
-	wnRebuilt(t, st, C1.Ref, epoch+1, 1)
+	wnRebuilt(t, st, C1.Ref, newEpoch, 1)
 	if got := mustSQL(t, C1, "postgres", "select count(*) from public.reach_recovery where tag = 'c1'"); got != "1" {
 		t.Errorf("the project whose create finished lost its row in the restore")
 	}
 	step = wnStep(t, "the finished create restored", step)
 
 	wnRestore(t, B.Ref, 45*time.Minute, "--to", "latest", "--from", "offsite")
-	wnRebuilt(t, st, B.Ref, epoch+1, 1)
+	wnRebuilt(t, st, B.Ref, newEpoch, 1)
 	waitServed(t, B)
-	wnStep(t, "B restored", step)
+	step = wnStep(t, "B restored", step)
+
+	// The control plane's own history is uploaded beside the one it followed,
+	// and a create — which waits for the control plane's replication — completes.
+	p2Key := fmt.Sprintf("cp/archive/%s/%s/%08X.history", stanza, aid, p2)
+	for deadline := time.Now().Add(15 * time.Minute); !slices.ContainsFunc(wnVersions(t, cpR, "cp/archive/"+stanza+"/"+aid+"/"),
+		func(o s3x.Object) bool { return o.Key == p2Key && !o.DeleteMarker }); time.Sleep(5 * time.Second) {
+		if time.Now().After(deadline) {
+			t.Fatalf("the history of timeline %d was not uploaded within 15 minutes", p2)
+		}
+	}
+	wnCreate(t, true)
+	wnStep(t, "the control plane's history uploaded and a create completed", step)
 	wnStep(t, "the whole drill", start)
 }
 

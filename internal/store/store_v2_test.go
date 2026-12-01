@@ -912,7 +912,7 @@ func TestEnterNewEpoch_AllEffects(t *testing.T) {
 	before := map[int64]Operation{running: opState(t, s, running), parked: opState(t, s, parked)}
 
 	floor := nextUID(t, s) + 100
-	epoch, err := s.EnterNewEpoch(ctx, floor)
+	epoch, err := s.EnterNewEpoch(ctx, floor, 1)
 	must(t, err)
 	if e, _ := s.Epoch(ctx); epoch != 2 || e != 2 {
 		t.Fatalf("epoch %d, stored %d", epoch, e)
@@ -944,13 +944,13 @@ func TestEnterNewEpoch_AllEffects(t *testing.T) {
 		wantState(t, s, r, st)
 	}
 	// The counter is never lowered, and rises above every recorded uid.
-	epoch, err = s.EnterNewEpoch(ctx, 0)
+	epoch, err = s.EnterNewEpoch(ctx, 0, 1)
 	must(t, err)
 	if n := nextUID(t, s); epoch != 3 || n != floor {
 		t.Fatalf("epoch %d, next_uid %d after a lower floor", epoch, n)
 	}
 	sqlExec(t, s, "update node set next_uid = 0")
-	_, err = s.EnterNewEpoch(ctx, 0)
+	_, err = s.EnterNewEpoch(ctx, 0, 1)
 	must(t, err)
 	if n, max := nextUID(t, s), count(t, s, "select max(uid) from project"); n != max+1 {
 		t.Fatalf("next_uid %d, highest uid %d", n, max)
@@ -968,7 +968,7 @@ func TestEnterNewEpoch_ProvisioningAborted_SliceReleased_PrefixObligation(t *tes
 	sqlExec(t, s, "update operation set state = 'aborting' where ref = $1", ref(2))
 	sqlExec(t, s, "update operation set state = 'failed' where ref = $1", ref(3)) // not open: left as it is
 	uid := wantState(t, s, ref(1), "provisioning").UID
-	_, err := s.EnterNewEpoch(ctx, 0)
+	_, err := s.EnterNewEpoch(ctx, 0, 1)
 	must(t, err)
 	for i := 1; i <= 3; i++ {
 		p := wantState(t, s, ref(i), "aborted")
@@ -1014,7 +1014,7 @@ func TestEnterNewEpoch_PurgesStayQueued(t *testing.T) {
 	running := markDeleted(t, s, r2)
 	must(t, s.StartOperation(ctx, running))
 	nb := opState(t, s, pending).NotBefore
-	_, err = s.EnterNewEpoch(ctx, 0)
+	_, err = s.EnterNewEpoch(ctx, 0, 1)
 	must(t, err)
 	if op := wantOpState(t, s, pending, "pending"); !op.NotBefore.Equal(nb) || op.LastError != "" {
 		t.Fatalf("pending purge: %+v", op)
@@ -1041,18 +1041,70 @@ func TestEnterNewEpoch_OneTransaction(t *testing.T) {
 	// The last statement clears the slots: make it fail.
 	sqlExec(t, s, `create function sp_fail() returns trigger language plpgsql as $$ begin raise exception 'forced'; end $$`)
 	sqlExec(t, s, "create trigger sp_fail before update of slot_op on project for each statement execute function sp_fail()")
-	if _, err := s.EnterNewEpoch(ctx, 1<<20); err == nil || !strings.Contains(err.Error(), "forced") {
+	if _, err := s.EnterNewEpoch(ctx, 1<<20, 1); err == nil || !strings.Contains(err.Error(), "forced") {
 		t.Fatalf("EnterNewEpoch with its last statement failing: %v", err)
 	}
 	if after := snapshot(t, s); after != before {
 		t.Fatalf("rows changed:\nbefore %s\nafter  %s", before, after)
 	}
 	sqlExec(t, s, "drop trigger sp_fail on project")
-	_, err = s.EnterNewEpoch(ctx, 0)
+	_, err = s.EnterNewEpoch(ctx, 0, 1)
 	must(t, err)
 	if snapshot(t, s) == before {
 		t.Fatal("control: nothing changed")
 	}
+}
+
+// The epoch taken is the greater of the next one and the floor; a floor below
+// 1 is refused before anything is written, and a raised epoch is still part
+// of the one transaction.
+func TestEnterNewEpoch_TakesTheGreaterOfTheNextEpochAndTheFloor(t *testing.T) {
+	s := newStore(t, testConfig())
+	ctx := context.Background()
+	for _, tc := range []struct {
+		floor, want int64
+	}{
+		{1, 2},   // below the next: the next
+		{3, 3},   // equal to the next
+		{7, 7},   // above the next: the floor
+		{2, 8},   // below again: one more, never lowered
+		{9, 9},   // equal again
+		{12, 12}, // above again
+	} {
+		epoch, err := s.EnterNewEpoch(ctx, 0, tc.floor)
+		must(t, err)
+		if e, _ := s.Epoch(ctx); epoch != tc.want || e != tc.want {
+			t.Fatalf("floor %d: epoch %d, stored %d, want %d", tc.floor, epoch, e, tc.want)
+		}
+	}
+	r := newActive(t, s, 1)
+	id, err := s.SubmitOperation(ctx, r, "restart", nil, 1, time.Now())
+	must(t, err)
+	before := snapshot(t, s)
+	for _, floor := range []int64{0, -1, -1 << 62} {
+		if _, err := s.EnterNewEpoch(ctx, 0, floor); err == nil {
+			t.Fatalf("a floor of %d was taken", floor)
+		}
+		if after := snapshot(t, s); after != before {
+			t.Fatalf("a floor of %d changed rows:\nbefore %s\nafter  %s", floor, before, after)
+		}
+	}
+	// One transaction: with its last statement failing, a floor above the
+	// next epoch leaves the epoch as it was, and the operation open.
+	sqlExec(t, s, `create function sp_fail() returns trigger language plpgsql as $$ begin raise exception 'forced'; end $$`)
+	sqlExec(t, s, "create trigger sp_fail before update of slot_op on project for each statement execute function sp_fail()")
+	if _, err := s.EnterNewEpoch(ctx, 0, 40); err == nil || !strings.Contains(err.Error(), "forced") {
+		t.Fatalf("EnterNewEpoch with its last statement failing: %v", err)
+	}
+	if after := snapshot(t, s); after != before {
+		t.Fatalf("rows changed:\nbefore %s\nafter  %s", before, after)
+	}
+	sqlExec(t, s, "drop trigger sp_fail on project")
+	// Control: the same call without the failure takes the floor and ends the operation.
+	if epoch, err := s.EnterNewEpoch(ctx, 0, 40); err != nil || epoch != 40 {
+		t.Fatalf("control: epoch %d, %v", epoch, err)
+	}
+	wantOpState(t, s, id, "failed")
 }
 
 // --- admission, pool, WAL, configuration ---

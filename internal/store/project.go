@@ -437,8 +437,9 @@ func (s *Store) ClearSlot(ctx context.Context, ref string, opID int64) error {
 const recoveredError = "recovered: the node was recovered while this operation was open"
 
 // EnterNewEpoch is the first write to a recovered control-plane database, in
-// one transaction: the epoch + 1; the uid counter raised above every recorded
-// uid and to at least uidFloor, never lowered; every queued or running job
+// one transaction: the epoch the greater of the epoch + 1 and epochFloor (a
+// floor below 1 is refused before anything is written); the uid counter
+// raised above every recorded uid and to at least uidFloor, never lowered; every queued or running job
 // failed (code recovered); every open operation but a purge failed — the
 // create of a provisioning project aborted — with recoveredError; a running
 // purge back to pending, every other purge as it is (destroying a deleted
@@ -446,9 +447,12 @@ const recoveredError = "recovered: the node was recovered while this operation w
 // with its slice released and its off-site prefix marked for purging; every
 // subject's rebuild markers emptied and its page count set to 0; every slot
 // freed. It returns the new epoch.
-func (s *Store) EnterNewEpoch(ctx context.Context, uidFloor int) (epoch int64, err error) {
+func (s *Store) EnterNewEpoch(ctx context.Context, uidFloor int, epochFloor int64) (epoch int64, err error) {
+	if epochFloor < 1 {
+		return 0, fmt.Errorf("the epoch's floor %d is below 1", epochFloor)
+	}
 	err = s.tx(ctx, func(tx pgx.Tx) error {
-		if err := tx.QueryRow(ctx, "update cp_meta set epoch = epoch + 1 returning epoch").Scan(&epoch); err != nil {
+		if err := tx.QueryRow(ctx, "update cp_meta set epoch = greatest(epoch + 1, $1) returning epoch", epochFloor).Scan(&epoch); err != nil {
 			return err
 		}
 		for _, st := range []struct {

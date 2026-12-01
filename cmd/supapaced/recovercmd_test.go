@@ -181,6 +181,7 @@ type fakeRecovered struct {
 	projects []store.Project
 	epoch    int64
 	floors   []int
+	epochs   []int64 // the epoch floors handed over
 	fail     map[string]error
 }
 
@@ -192,13 +193,17 @@ func (f *fakeRecovered) ListProjects(context.Context) ([]store.Project, error) {
 	f.log("store-list")
 	return f.projects, f.fail["list"]
 }
-func (f *fakeRecovered) EnterNewEpoch(_ context.Context, floor int) (int64, error) {
+func (f *fakeRecovered) Epoch(context.Context) (int64, error) {
+	f.log("store-epoch")
+	return f.epoch, f.fail["read-epoch"]
+}
+func (f *fakeRecovered) EnterNewEpoch(_ context.Context, floor int, epochFloor int64) (int64, error) {
 	f.log("store-new-epoch")
 	if err := f.fail["epoch"]; err != nil {
 		return 0, err
 	}
-	f.floors = append(f.floors, floor)
-	f.epoch++
+	f.floors, f.epochs = append(f.floors, floor), append(f.epochs, epochFloor)
+	f.epoch = max(f.epoch+1, epochFloor)
 	return f.epoch, nil
 }
 func (f *fakeRecovered) Close() { f.log("store-close") }
@@ -234,6 +239,7 @@ type recNode struct {
 	installed  [][]netip.AddrPort
 	resolvedAt []string
 	opens      int
+	segTLs     []int // timelines with a segment directory in the fetch, beside the newest segment's
 }
 
 func randPass() string {
@@ -355,6 +361,13 @@ func (r *recNode) fetch(res jobio.FetchResult, histories ...any) {
 			if err := os.WriteFile(filepath.Join(dir, name), []byte(histories[i+1].(string)), 0o640); err != nil {
 				return agent.JobResult{}, err
 			}
+		}
+		// The directories segments lie in: the newest segment's, and those named.
+		if segmentRE.MatchString(res.NewestSegment) {
+			os.MkdirAll(filepath.Join(dir, res.NewestSegment[:16]), 0o750)
+		}
+		for _, tli := range r.segTLs {
+			os.MkdirAll(filepath.Join(dir, fmt.Sprintf("%08X%08X", tli, 0)), 0o750)
 		}
 		return agent.JobResult{Result: line}, nil
 	}
@@ -810,7 +823,7 @@ func TestRecover_StepOrder(t *testing.T) {
 		"job serve/cp",
 		"recovery-state",
 		// the two checks, then the restored database
-		"store-open", "store-migrate", "store-list", "store-new-epoch", "store-close",
+		"store-open", "store-migrate", "store-list", "store-epoch", "store-new-epoch", "store-close",
 		"kill-jobs cp",
 		"finish",
 	}
@@ -940,6 +953,7 @@ func TestRecover_ShortfallStopsBeforeTheNewEpoch(t *testing.T) {
 	// By segment number, whatever the timeline: replay that ended on timeline
 	// 2 in number 5 is below number 9 of timeline 1, though its name sorts above.
 	r.replayed(2, 5)
+	r.segTLs = []int{2}
 	if errs := r.stopped("a shortfall on a later timeline"); !strings.Contains(errs, "4 segments") || !strings.Contains(errs, segName(2, 5)) {
 		t.Fatalf("stderr %q", errs)
 	}
@@ -1011,6 +1025,7 @@ func TestRecover_ReachedIsTheEndOfReplayNotTheLastSegmentServed(t *testing.T) {
 	}
 	// A history that inherits its parents' lines: the last switch is this timeline's.
 	r = newRecNode(t)
+	r.segTLs = []int{2, 3}
 	r.ag.endTLI, r.ag.history = 3, "1\t0/3000028\tno recovery target specified\n\n# a comment\n2\t0/5000000\tno recovery target specified\n3\t0/A000000\tno recovery target specified\n"
 	if out := r.mustRecover(); !strings.Contains(out, "reached segment "+segName(3, 9)) {
 		t.Fatalf("output %s", out)
@@ -1097,6 +1112,9 @@ func TestRecover_AHistoryAboveTheNewestSegmentsTimelineNeverReachesTheRestore(t 
 			os.WriteFile(filepath.Join(dir, "17-1", "x00000002.history"), nil, 0o640)
 			os.WriteFile(filepath.Join(dir, "00000002.history"), nil, 0o640) // not inside an archive id
 			os.Symlink(elsewhere, filepath.Join(dir, "18-1"))
+			// Nor is a file or a link at a segment directory's name one.
+			os.WriteFile(filepath.Join(dir, "17-1", "0000000200000000"), nil, 0o640)
+			os.Symlink(elsewhere, filepath.Join(dir, "17-1", "0000000200000001"))
 			more(dir)
 			return res, err
 		}
@@ -1104,54 +1122,20 @@ func TestRecover_AHistoryAboveTheNewestSegmentsTimelineNeverReachesTheRestore(t 
 	r := newRecNode(t)
 	plant(r, func(string) {})
 	r.mustRecover()
-	// Control: the same name inside a second archive id is one.
+	if in := r.input("restore"); in.TargetTimeline != 1 {
+		t.Fatalf("the restore job was told timeline %d", in.TargetTimeline)
+	}
+	// Control: the same name inside a second archive id is one, and timeline 2
+	// is then followed without a segment of it.
 	r = newRecNode(t)
 	plant(r, func(dir string) {
 		os.MkdirAll(filepath.Join(dir, "16-1"), 0o750)
 		os.WriteFile(filepath.Join(dir, "16-1", "00000002.history"), nil, 0o640)
 	})
-	if code, _, errs := r.recover(); code != 1 || !strings.Contains(errs, "history of timeline 2") {
-		t.Fatalf("control: exit %d, %q", code, errs)
+	r.ag.endTLI, r.ag.endLSN = 2, 10<<24
+	if out := r.mustRecover(); r.input("restore").TargetTimeline != 2 || !strings.Contains(out, "timeline 2: a node recovered from this store onto it") {
+		t.Fatalf("control: the restore job was told timeline %d: %s", r.input("restore").TargetTimeline, out)
 	}
-}
-
-// A history of the very next timeline stops the run before anything is
-// restored, readable or not, and accepting a shortfall does not pass it.
-func TestRecover_AHistoryOfTheNextTimelineStopsBeforeAnythingIsRestored(t *testing.T) {
-	for what, content := range map[string]string{
-		"readable, of another promotion": "1\t0/9000000\tno recovery target specified\n",
-		"unreadable":                     "\x00\x01not something the archive tool can decrypt",
-	} {
-		for _, args := range [][]string{nil, {"--accept-shortfall"}} {
-			r := newRecNode(t)
-			r.fetch(jobio.FetchResult{OK: true, Files: 13, Bytes: 3500, NewestSegment: segName(1, 9), NewestSet: recSet}, 2, content)
-			code, _, errs := r.recover(args...)
-			if code != 1 || strings.Count(errs, "\n") != 1 || !strings.Contains(errs, "the store holds a history of timeline 2 and no segment of that timeline") ||
-				!strings.Contains(errs, "the newest fetched segment is on timeline 1") || !strings.Contains(errs, "is refused") || strings.Contains(errs, "the store denies") || !strings.Contains(errs, "--accept-shortfall does not pass it") ||
-				strings.Contains(errs, "shortfall:") {
-				t.Fatalf("%s %v: exit %d, %q", what, args, code, errs)
-			}
-			for _, later := range []string{"job seed", "job restore", "recovery-start", "store-", "finish"} {
-				if r.ag.has(later) {
-					t.Fatalf("%s %v: %q ran: %v", what, args, later, r.ag.calls)
-				}
-			}
-			if r.opens != 0 || !exists(r.p.CPRestoring()) {
-				t.Fatalf("%s %v: the restored database was opened, or the marker removed", what, args)
-			}
-		}
-	}
-	// On a later timeline too: the one above the newest segment's.
-	r := newRecNode(t)
-	r.fetch(jobio.FetchResult{OK: true, Files: 13, Bytes: 3500, NewestSegment: segName(2, 9), NewestSet: recSet}, 2, "x", 3, "y")
-	if code, _, errs := r.recover(); code != 1 || !strings.Contains(errs, "history of timeline 3") {
-		t.Fatalf("timeline 3 above 2: exit %d, %q", code, errs)
-	}
-	// Control: the same history with a segment on its timeline is the archive's own.
-	r = newRecNode(t)
-	r.fetch(jobio.FetchResult{OK: true, Files: 13, Bytes: 3500, NewestSegment: segName(2, 9), NewestSet: recSet}, 2, "1\t0/9000000\tx\n")
-	r.replayed(2, 9)
-	r.mustRecover()
 }
 
 // What the archive tool cannot read is a denial: the run stops, names what
@@ -1787,8 +1771,10 @@ func TestRecover_ReadsTheProvisioningRefsBeforeTheNewEpoch(t *testing.T) {
 func TestRecover_CallsEnterNewEpochOnce(t *testing.T) {
 	r := newRecNode(t)
 	out := r.mustRecover()
-	if len(r.db.floors) != 1 || r.db.epoch != 5 || !strings.Contains(out, "new epoch 5") {
-		t.Fatalf("epoch %d after %d calls: %s", r.db.epoch, len(r.db.floors), out)
+	// The floor handed over is the promoted timeline's number: replay ended
+	// on timeline 1, the promotion took 2.
+	if len(r.db.floors) != 1 || r.db.epoch != 5 || !strings.Contains(out, "new epoch 5") || fmt.Sprint(r.db.epochs) != "[2]" {
+		t.Fatalf("epoch %d after %d calls, floors %v: %s", r.db.epoch, len(r.db.floors), r.db.epochs, out)
 	}
 	// A run that entered the new epoch and then did not finish is run again:
 	// it restores again, so the database is at the lost node's epoch again,

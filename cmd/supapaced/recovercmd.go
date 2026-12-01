@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"net/netip"
 	"os"
 	"os/signal"
@@ -52,7 +53,8 @@ type recoverAgent interface {
 type recoveredStore interface {
 	Migrate(context.Context) error
 	ListProjects(context.Context) ([]store.Project, error)
-	EnterNewEpoch(context.Context, int) (int64, error)
+	Epoch(context.Context) (int64, error)
+	EnterNewEpoch(context.Context, int, int64) (int64, error)
 	Close()
 }
 
@@ -146,6 +148,10 @@ type recovery struct {
 	// that of a node.json left on the node.
 	uidBase, uidCount int
 	keepDeclaration   bool // the node holds its own full declaration of the document's location
+	// What the run found: the timelines the fetch took a segment directory
+	// of, and the timeline the recovery start promoted to.
+	segs     map[uint32]bool
+	promoted int64
 }
 
 // scrub replaces every form of a secret of the escrow document in a text the
@@ -254,7 +260,7 @@ func recoverNode(ctx context.Context, escrow []string, archive string, accept bo
 	if err := r.shortfall(fetched.NewestSegment, reached, served, accept); err != nil {
 		return err
 	}
-	epoch, undone, err := r.newEpoch(ctx)
+	restored, epoch, undone, err := r.newEpoch(ctx)
 	if err != nil {
 		return err
 	}
@@ -266,12 +272,21 @@ func recoverNode(ctx context.Context, escrow []string, archive string, accept bo
 	}
 	finished = true // the recovery start is stopped and removed
 
-	r.say("recovered point: set %s, reached segment %s, new epoch %d", fetched.NewestSet, reached, epoch)
+	// Epochs between the restored one and the one taken were taken by
+	// recoveries whose timelines never reached the store.
+	passed := ""
+	switch {
+	case epoch == restored+2:
+		passed = fmt.Sprintf(" (epoch %d was passed over: a recovery from this store that did not reach it took it)", restored+1)
+	case epoch > restored+2:
+		passed = fmt.Sprintf(" (epochs %d to %d were passed over: recoveries from this store that did not reach it took them)", restored+1, epoch-1)
+	}
+	r.say("recovered point: set %s, reached segment %s, new epoch %d%s", fetched.NewestSet, r.segWords(reached), epoch, passed)
 	// The dashboard's authorisation is the recovered point's too. The run knows that
 	// point by its set and the segment replay reached, not by a time.
 	r.say("dashboard: memberships, session revocations and service keys are as of the recovered point (set %s, reached segment %s); "+
 		"a member removed or a key rotated after it is in force again: review 'supapace member list' for each project and rotate where needed",
-		fetched.NewestSet, reached)
+		fetched.NewestSet, r.segWords(reached))
 	for _, ref := range undone {
 		// The document carries the control-plane bucket's location only: the
 		// place is named relative to the projects bucket's own prefix.
@@ -531,36 +546,43 @@ func (r *recovery) job(ctx context.Context, id int64, kind string, in jobio.Inpu
 // or withholds: it is no shortfall, and accepting one does not pass it.
 const denied = "the store denies this recovery: this is not a shortfall, and --accept-shortfall does not pass it; nothing was written to the restored database"
 
-var historyRE = regexp.MustCompile(`^([0-9A-F]{8})\.history$`)
+var (
+	historyRE = regexp.MustCompile(`^([0-9A-F]{8})\.history$`)
+	segDirRE  = regexp.MustCompile(`^([0-9A-F]{8})[0-9A-F]{8}$`)
+)
 
-// fetchedHistories lists the timelines whose history file the fetch took:
+// fetchedHistories lists the timelines whose history file the fetch took,
+// and the timelines with a directory of segments among the fetched names:
 // the names in fetch/archive/<stanza>/<archive id>/, two listings deep, no
 // file opened and no link followed. The fetch job wrote them, each name
 // checked against the stanza's layout; their content is whatever the store
 // held under those names.
-func fetchedHistories(stanza string) ([]uint32, error) {
+func fetchedHistories(stanza string) (tls []uint32, segs map[uint32]bool, err error) {
 	dir := filepath.Join(paths.RepoDir(nodecfg.ControlPlaneSubject), "fetch", "archive", stanza)
 	ids, err := os.ReadDir(dir)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return nil, err
+		return nil, nil, err
 	}
-	var tls []uint32
+	segs = map[uint32]bool{}
 	for _, id := range ids {
 		if !id.IsDir() {
 			continue
 		}
 		ents, err := os.ReadDir(filepath.Join(dir, id.Name()))
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		for _, e := range ents {
 			if m := historyRE.FindStringSubmatch(e.Name()); m != nil {
 				t, _ := strconv.ParseUint(m[1], 16, 32)
 				tls = append(tls, uint32(t))
+			} else if m := segDirRE.FindStringSubmatch(e.Name()); m != nil && e.IsDir() {
+				t, _ := strconv.ParseUint(m[1], 16, 32)
+				segs[uint32(t)] = true
 			}
 		}
 	}
-	return tls, nil
+	return tls, segs, nil
 }
 
 // restoreTimeline is the timeline the restore job is told to follow, from
@@ -575,27 +597,29 @@ func fetchedHistories(stanza string) ([]uint32, error) {
 // replicator never wrote; what was followed is therefore judged afterwards,
 // from the history the promotion writes (replayEnd).
 //
-// A history of the very next timeline, with no segment of that timeline, is
-// refused. The recovery start would ask for it: one the archive tool can
-// read is followed, and the promotion takes the timeline after it; one it
-// cannot read is never answered, and the server stops. A node lost after
-// its promotion's history was uploaded and before the first segment of that
-// timeline leaves the same names, so the refusal says what was found, not
-// who put it there.
-func restoreTimeline(newest string, histories []uint32) (int, error) {
+// The target then climbs through each next timeline whose history was
+// fetched, a gap ending the climb: a node lost after its promotion's history
+// was uploaded and before the first segment of that timeline leaves such a
+// history, and the recovery start would follow it all the same. A history
+// that is not the replicator's ends as a denial — the archive tool or the
+// server cannot read it, or the promoted history leaves a timeline out — and
+// one far above is never opened.
+func restoreTimeline(newest string, histories []uint32) int {
 	t, _ := strconv.ParseUint(newest[:8], 16, 32)
-	target := 1
+	target := uint64(1)
+	// The store names the histories, as many as its listing holds: looked up
+	// in a set, so that the climb is one step a name.
+	fetched := make(map[uint32]bool, len(histories))
 	for _, h := range histories {
-		switch {
-		case uint64(h) == t+1:
-			return 0, fmt.Errorf("the store holds a history of timeline %d and no segment of that timeline (the newest fetched segment is on timeline %d): "+
-				"a store that holds a promotion's history without a segment of it is refused, whether a node lost right after a recovery left it or it was put there; "+
-				"this release has no way past it, --accept-shortfall does not pass it, and nothing was restored or changed in the store", h, t)
-		case uint64(h) <= t && int(h) > target:
-			target = int(h)
+		fetched[h] = true
+		if uint64(h) <= t && uint64(h) > target {
+			target = uint64(h)
 		}
 	}
-	return target, nil
+	for target < math.MaxUint32 && fetched[uint32(target+1)] {
+		target++
+	}
+	return int(target)
 }
 
 // restore fetches the escrowed stanza's two trees, seeds the repository,
@@ -617,14 +641,12 @@ func (r *recovery) restore(ctx context.Context) (fetched jobio.FetchResult, reac
 		return fetched, "", false, fmt.Errorf("the fetch took no segment of the archive, or named one that is no segment: a set cannot be recovered without its segments; %s", denied)
 	}
 	r.say("fetched %d files, %d bytes: newest set %s, newest segment %s", fetched.Files, fetched.Bytes, fetched.NewestSet, fetched.NewestSegment)
-	histories, err := fetchedHistories(r.e.ControlPlane.Stanza)
+	histories, segs, err := fetchedHistories(r.e.ControlPlane.Stanza)
+	r.segs = segs
 	if err != nil {
 		return fetched, "", false, err
 	}
-	timeline, err := restoreTimeline(fetched.NewestSegment, histories)
-	if err != nil {
-		return fetched, "", false, err
-	}
+	timeline := restoreTimeline(fetched.NewestSegment, histories)
 	if _, err := r.job(ctx, 2, "seed", jobio.Input{}); err != nil {
 		return fetched, "", false, err
 	}
@@ -674,11 +696,46 @@ func (r *recovery) restore(ctx context.Context) (fetched jobio.FetchResult, reac
 		return fetched, "", false, fmt.Errorf("the restored database has system identifier %s, the escrow document names %s: the bucket gave another database; nothing was written to it",
 			pgsock.Sanitize(systemID, 32), r.e.ControlPlane.Incarnation)
 	}
-	if reached, err = replayEnd(); err != nil {
+	reached, own, switches, err := replayEnd()
+	if err != nil {
 		return fetched, "", false, err
 	}
-	r.say("recovery promoted; replay ended in segment %s", reached)
+	r.promoted = int64(own)
+	r.say("recovery promoted; replay ended in segment %s", r.segWords(reached))
+	r.forks(own, switches)
 	return fetched, reached, sv != nil, nil
+}
+
+// forks says what the recovery followed that the store holds no segment of:
+// each timeline K below the promoted one N with no segment directory among
+// the fetched names. Only the promoted history and those names are read: K
+// began at the switch point of the line of K-1 and ended at that of its own
+// line; ended later than it began, WAL was replayed above K's fork although
+// the store holds none of K — the older timeline's —, up to the segment that
+// holds the byte before that end or this run's, whichever is lower.
+func (r *recovery) forks(own uint32, switches []uint64) {
+	last := switches[len(switches)-1]
+	for k := uint32(2); k < own; k++ {
+		if r.segs[k] {
+			continue
+		}
+		r.say("timeline %d: a node recovered from this store onto it, and nothing that node did afterwards is in the store; this recovery takes timeline %d", k, own)
+		if began, ended := switches[k-2], switches[k-1]; ended > began {
+			end := min(ended, last) - 1
+			r.say("timeline %d: replay went on past its fork in the older timeline's WAL, to segment %08X%08X; "+
+				"that WAL was written by a second writer and is now part of the recovered state", k, end>>32, (end&0xFFFFFFFF)>>walSegmentBits)
+		}
+	}
+}
+
+// segWords is how a segment replay ended in is named: by its name, or —
+// where its timeline is one the store holds no segment of — by its number,
+// the timeline named apart.
+func (r *recovery) segWords(seg string) string {
+	if t, _ := strconv.ParseUint(seg[:8], 16, 32); !r.segs[uint32(t)] {
+		return fmt.Sprintf("%s (timeline %d, which has no segment in the store)", seg[8:], t)
+	}
+	return seg
 }
 
 var errNotPromoted = errors.New("the recovery start exited before it promoted")
@@ -722,12 +779,14 @@ var switchRE = regexp.MustCompile(`^([0-9]{1,10})\s+([0-9A-Fa-f]{1,8})/([0-9A-Fa
 // on and the position the new timeline forks at; the segment holding the
 // byte before that position is the last one replayed. A segment the serve
 // job handed over and the server did not use is not counted: only this is.
-// The same history shows which timelines replay went through.
-func replayEnd() (string, error) {
+// The same history shows which timelines replay went through: it returns
+// the new timeline's number and the switch point of each timeline below it,
+// that of timeline 1 first.
+func replayEnd() (reached string, own uint32, switches []uint64, err error) {
 	dir := filepath.Join(paths.CPProjectDir(), "data", "pg_wal")
 	ents, err := os.ReadDir(dir)
 	if err != nil {
-		return "", err
+		return "", 0, nil, err
 	}
 	name := ""
 	for _, e := range ents {
@@ -736,28 +795,29 @@ func replayEnd() (string, error) {
 		}
 	}
 	if name == "" {
-		return "", errors.New("the promoted database has no history of a new timeline: where replay ended is not known")
+		return "", 0, nil, errors.New("the promoted database has no history of a new timeline: where replay ended is not known")
 	}
 	f, err := os.OpenFile(filepath.Join(dir, name), os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		return "", err
+		return "", 0, nil, err
 	}
 	defer f.Close()
 	b, err := io.ReadAll(io.LimitReader(f, 1<<20))
 	if err != nil {
-		return "", err
+		return "", 0, nil, err
 	}
-	var m []string
 	inOrder, lines := true, uint64(0)
 	for _, line := range strings.Split(string(b), "\n") {
 		if s := switchRE.FindStringSubmatch(strings.TrimSpace(line)); s != nil {
-			m = s // the last line that is a switch: this timeline's own
 			lines++
 			inOrder = inOrder && s[1] == strconv.FormatUint(lines, 10)
+			hi, _ := strconv.ParseUint(s[2], 16, 32)
+			lo, _ := strconv.ParseUint(s[3], 16, 32)
+			switches = append(switches, hi<<32|lo)
 		}
 	}
-	if m == nil {
-		return "", fmt.Errorf("the history %s names no switch point: where replay ended is not known", name)
+	if lines == 0 {
+		return "", 0, nil, fmt.Errorf("the history %s names no switch point: where replay ended is not known", name)
 	}
 	// The control plane's timelines arise one after the other, each at the
 	// end of the one before: the history of timeline N names 1 to N-1, once
@@ -766,19 +826,18 @@ func replayEnd() (string, error) {
 	// later name than the one it was written for — and so never read that
 	// timeline. What it restored is no end of the archive, however far its
 	// segments are numbered.
-	if own, _ := strconv.ParseUint(name[:8], 16, 32); !inOrder || lines != own-1 {
-		return "", fmt.Errorf("the history the promotion wrote (%s) does not name every timeline below its own, once and in order: "+
+	n, _ := strconv.ParseUint(name[:8], 16, 32)
+	if !inOrder || lines != n-1 {
+		return "", 0, nil, fmt.Errorf("the history the promotion wrote (%s) does not name every timeline below its own, once and in order: "+
 			"replay followed a history that leaves out a timeline of the archive; %s", name, denied)
 	}
-	tli, _ := strconv.ParseUint(m[1], 10, 32)
-	hi, _ := strconv.ParseUint(m[2], 16, 32)
-	lo, _ := strconv.ParseUint(m[3], 16, 32)
-	lsn := hi<<32 | lo
-	if tli == 0 || lsn == 0 {
-		return "", fmt.Errorf("the history %s names no usable switch point: where replay ended is not known", name)
+	// The last line is this timeline's own: replay ended on timeline N-1.
+	lsn := switches[len(switches)-1]
+	if lsn == 0 {
+		return "", 0, nil, fmt.Errorf("the history %s names no usable switch point: where replay ended is not known", name)
 	}
 	lsn-- // a fork at a segment's first byte: replay ended in the segment before
-	return fmt.Sprintf("%08X%08X%08X", tli, lsn>>32, (lsn&0xFFFFFFFF)>>walSegmentBits), nil
+	return fmt.Sprintf("%08X%08X%08X", lines, lsn>>32, (lsn&0xFFFFFFFF)>>walSegmentBits), uint32(n), switches, nil
 }
 
 // segNum is a segment's number, whatever its timeline: of its last 16 hex
@@ -800,9 +859,9 @@ func (r *recovery) shortfall(newest, reached string, served, accept bool) error 
 	var what string
 	switch {
 	case segNum(reached) < segNum(newest):
-		what = fmt.Sprintf("replay ended in segment %s, the fetch took segments through %s: %d segments were not replayed", reached, newest, segNum(newest)-segNum(reached))
+		what = fmt.Sprintf("replay ended in segment %s, the fetch took segments through %s: %d segments were not replayed", r.segWords(reached), newest, segNum(newest)-segNum(reached))
 	case !served:
-		what = fmt.Sprintf("the serve job left no result, so what recovery asked for and was not given is not known; replay ended in segment %s, the fetch took segments through %s", reached, newest)
+		what = fmt.Sprintf("the serve job left no result, so what recovery asked for and was not given is not known; replay ended in segment %s, the fetch took segments through %s", r.segWords(reached), newest)
 	default:
 		return nil
 	}
@@ -815,36 +874,42 @@ func (r *recovery) shortfall(newest, reached string, served, accept bool) error 
 }
 
 // newEpoch is the one transaction that makes the restored database this
-// node's: a new epoch, the uid counter above every owner left on disk, the
-// lost node's jobs and open operations ended. The creates it aborts are read
-// first — the transaction leaves no trace of which they were: the projects
-// still being provisioned whose layout has an off-site prefix.
-func (r *recovery) newEpoch(ctx context.Context) (epoch int64, undone []string, err error) {
+// node's: a new epoch — the greater of the restored one plus one and the
+// promoted timeline's number, so that a lost node's epoch taken on a
+// timeline that never reached the store is not taken again —, the uid
+// counter above every owner left on disk, the lost node's jobs and open
+// operations ended. The creates it aborts are read first — the transaction
+// leaves no trace of which they were: the projects still being provisioned
+// whose layout has an off-site prefix — and so is the restored epoch.
+func (r *recovery) newEpoch(ctx context.Context) (restored, epoch int64, undone []string, err error) {
 	st, err := openRecovered(ctx)
 	if err != nil {
-		return 0, nil, err
+		return 0, 0, nil, err
 	}
 	defer st.Close()
 	// A database of an older build is brought to this build's schema, which
 	// the transaction is written for.
 	if err := st.Migrate(ctx); err != nil {
-		return 0, nil, err
+		return 0, 0, nil, err
 	}
 	ps, err := st.ListProjects(ctx)
 	if err != nil {
-		return 0, nil, err
+		return 0, 0, nil, err
 	}
 	for _, p := range ps {
 		if p.State == "provisioning" && p.Config.Layout == 2 {
 			undone = append(undone, p.Ref)
 		}
 	}
+	if restored, err = st.Epoch(ctx); err != nil {
+		return 0, 0, nil, err
+	}
 	floor, err := uidFloor(r.uidBase, r.uidCount)
 	if err != nil {
-		return 0, nil, err
+		return 0, 0, nil, err
 	}
-	epoch, err = st.EnterNewEpoch(ctx, floor)
-	return epoch, undone, err
+	epoch, err = st.EnterNewEpoch(ctx, floor, r.promoted)
+	return restored, epoch, undone, err
 }
 
 // uidFloor is one above the highest project uid that owns an entry of the

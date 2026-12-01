@@ -86,7 +86,7 @@ func TestEnterNewEpoch_RestartsAnyRebuildFromTheFirstPage(t *testing.T) {
 	if in := e.lastInput(); in.Repl == nil || in.Repl.KeyMarker == "" || in.Repl.VersionMarker != "v9" {
 		t.Fatalf("control: input %+v", in.Repl)
 	}
-	if _, err := e.st.EnterNewEpoch(context.Background(), 0); err != nil {
+	if _, err := e.st.EnterNewEpoch(context.Background(), 0, 1); err != nil {
 		t.Fatal(err)
 	}
 	if bs := e.state(ref); bs.RebuildKeyMarker != "" || bs.RebuildVersionMarker != "" || bs.RebuildPages != 0 {
