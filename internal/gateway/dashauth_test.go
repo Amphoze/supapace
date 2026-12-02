@@ -1246,6 +1246,14 @@ func TestSession_NotPresented_RefusalPage(t *testing.T) {
 	if textUnpresented == textNoCookie || textUnpresented == textFailed || !strings.Contains(textUnpresented, "session cookie") {
 		t.Errorf("the page's own words: %q", textUnpresented)
 	}
+	// Back after a log-out looks the same: the page is true for a member who has just logged
+	// out too, and its link is a sign-in, not a cookie setting.
+	if !strings.Contains(textUnpresented, "If you have just logged out") || !strings.HasPrefix(textUnpresented, "You are not signed in") {
+		t.Errorf("the page does not tell a member who logged out what happened: %q", textUnpresented)
+	}
+	if !strings.Contains(w.Body.String(), ">Sign in again</a>") || strings.Contains(w.Body.String(), "Start again") {
+		t.Errorf("the page's link is not a sign-in: %s", w.Body.String())
+	}
 	// It reads and clears no cookie, and shows nothing of the request but
 	// the path and query in its link.
 	hostile := nav(dhostA, "/project/x?y=<script>alert(1)</script>", mark(dhostA), "Cookie",

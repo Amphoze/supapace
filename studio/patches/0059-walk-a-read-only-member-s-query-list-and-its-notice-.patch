@@ -1,0 +1,155 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Amphoze <184834775+Amphoze@users.noreply.github.com>
+Date: Thu, 19 Nov 2026 00:00:00 +0000
+Subject: [PATCH 59/63] walk: a read-only member's query list and its notice
+ once a page load
+
+---
+ .../PrivateSqlSnippetEmpty.test.tsx           | 25 +++++++++++++++++++
+ .../PrivateSqlSnippetEmpty.tsx                | 22 +++++++++++++++-
+ .../state/sql-editor/read-only-notice.test.ts | 22 ++++++++++++++++
+ .../state/sql-editor/read-only-notice.ts      | 12 +++++++++
+ .../sql-editor-save-coordinator.tsx           |  5 ++--
+ 5 files changed, 83 insertions(+), 3 deletions(-)
+ create mode 100644 apps/studio/components/layouts/SQLEditorLayout/PrivateSqlSnippetEmpty.test.tsx
+ create mode 100644 apps/studio/state/sql-editor/read-only-notice.test.ts
+ create mode 100644 apps/studio/state/sql-editor/read-only-notice.ts
+
+diff --git a/apps/studio/components/layouts/SQLEditorLayout/PrivateSqlSnippetEmpty.test.tsx b/apps/studio/components/layouts/SQLEditorLayout/PrivateSqlSnippetEmpty.test.tsx
+new file mode 100644
+index 00000000..9cb63a74
+--- /dev/null
++++ b/apps/studio/components/layouts/SQLEditorLayout/PrivateSqlSnippetEmpty.test.tsx
+@@ -0,0 +1,25 @@
++// SPDX-License-Identifier: Apache-2.0
++// The empty private list: a read_only member's queries are never saved, and it says so.
++import { render, screen } from '@testing-library/react'
++import { describe, expect, it, vi } from 'vitest'
++
++const member = vi.hoisted(() => ({ isReadOnly: true }))
++vi.mock('@/lib/member-role', () => ({ useIsReadOnlyMember: () => member.isReadOnly }))
++
++import { EmptyPrivateQueriesPanel } from './PrivateSqlSnippetEmpty'
++
++describe('EmptyPrivateQueriesPanel', () => {
++  it('tells a read_only member that its queries are not saved, with no sample names', () => {
++    member.isReadOnly = true
++    render(<EmptyPrivateQueriesPanel />)
++    expect(screen.getByText('Read-only: the queries you run here are not saved')).toBeInTheDocument()
++    expect(screen.queryByText(/automatically saved/)).toBeNull()
++    expect(screen.queryByText(/dummy_query/)).toBeNull()
++  })
++
++  it('keeps the upstream promise for a member whose queries are saved (control)', () => {
++    member.isReadOnly = false
++    render(<EmptyPrivateQueriesPanel />)
++    expect(screen.getByText(/automatically saved/)).toBeInTheDocument()
++  })
++})
+diff --git a/apps/studio/components/layouts/SQLEditorLayout/PrivateSqlSnippetEmpty.tsx b/apps/studio/components/layouts/SQLEditorLayout/PrivateSqlSnippetEmpty.tsx
+index a446e3de..cc318ea9 100644
+--- a/apps/studio/components/layouts/SQLEditorLayout/PrivateSqlSnippetEmpty.tsx
++++ b/apps/studio/components/layouts/SQLEditorLayout/PrivateSqlSnippetEmpty.tsx
+@@ -2,7 +2,27 @@ import { PointerIcon } from 'lucide-react'
+ import { TreeViewItem } from 'ui'
+ import { InnerSideBarEmptyPanel } from 'ui-patterns/InnerSideMenu'
+ 
+-export const EmptyPrivateQueriesPanel = () => (
++import { useIsReadOnlyMember } from '@/lib/member-role'
++
++/** What the empty list says to a read_only member, whose queries are never saved. */
++const READ_ONLY_EMPTY = 'Read-only: the queries you run here are not saved'
++
++export const EmptyPrivateQueriesPanel = () => {
++  // supapace: a read_only member's queries are never saved; no promise and no sample names
++  const isReadOnly = useIsReadOnlyMember()
++  if (isReadOnly) {
++    return (
++      <InnerSideBarEmptyPanel
++        title="No saved queries"
++        description={READ_ONLY_EMPTY}
++        className="mx-4"
++      />
++    )
++  }
++  return <WritableEmptyPanel />
++}
++
++const WritableEmptyPanel = () => (
+   <InnerSideBarEmptyPanel
+     title="No private queries created yet"
+     description="Queries will be automatically saved once you start writing in the editor"
+diff --git a/apps/studio/state/sql-editor/read-only-notice.test.ts b/apps/studio/state/sql-editor/read-only-notice.test.ts
+new file mode 100644
+index 00000000..78a03ef2
+--- /dev/null
++++ b/apps/studio/state/sql-editor/read-only-notice.test.ts
+@@ -0,0 +1,22 @@
++// SPDX-License-Identifier: Apache-2.0
++import { describe, expect, it, vi } from 'vitest'
++
++describe('tellReadOnlyOnce', () => {
++  it('tells once a page load, however many saves are refused', async () => {
++    vi.resetModules()
++    const { tellReadOnlyOnce } = await import('./read-only-notice')
++    const notify = vi.fn()
++    tellReadOnlyOnce(notify)
++    tellReadOnlyOnce(notify)
++    tellReadOnlyOnce(notify)
++    expect(notify).toHaveBeenCalledOnce()
++  })
++
++  it('tells again on a new page load (a new module)', async () => {
++    vi.resetModules()
++    const { tellReadOnlyOnce } = await import('./read-only-notice')
++    const notify = vi.fn()
++    tellReadOnlyOnce(notify)
++    expect(notify).toHaveBeenCalledOnce()
++  })
++})
+diff --git a/apps/studio/state/sql-editor/read-only-notice.ts b/apps/studio/state/sql-editor/read-only-notice.ts
+new file mode 100644
+index 00000000..60876d71
+--- /dev/null
++++ b/apps/studio/state/sql-editor/read-only-notice.ts
+@@ -0,0 +1,12 @@
++// SPDX-License-Identifier: Apache-2.0
++// A read_only member's queries are not saved: the store refuses every save (403). The editor
++// says so in its header all the time; the toast says it once a page load, not on every Run.
++
++let told = false
++
++/** Calls `notify` the first time only, for as long as the page is loaded. */
++export function tellReadOnlyOnce(notify: () => void): void {
++  if (told) return
++  told = true
++  notify()
++}
+diff --git a/apps/studio/state/sql-editor/sql-editor-save-coordinator.tsx b/apps/studio/state/sql-editor/sql-editor-save-coordinator.tsx
+index 067b9b65..40993915 100644
+--- a/apps/studio/state/sql-editor/sql-editor-save-coordinator.tsx
++++ b/apps/studio/state/sql-editor/sql-editor-save-coordinator.tsx
+@@ -10,6 +10,7 @@ import {
+ } from 'react'
+ import { toast } from 'sonner'
+ 
++import { tellReadOnlyOnce } from './read-only-notice'
+ import { hasUnsavedChanges } from './sql-editor-lifecycle'
+ import { createSaveMechanism } from './sql-editor-save'
+ import { createSaveScheduler, type SaveMode, type SaveScheduler } from './sql-editor-save-scheduler'
+@@ -65,13 +66,13 @@ export function SqlEditorSaveCoordinatorProvider({ children }: PropsWithChildren
+   const coordinator = useMemo(() => {
+     const mechanism = createSaveMechanism({
+       state: sqlEditorState,
+-      // supapace: the store refuses every save of a read_only member (403): say so, once
++      // supapace: the store refuses every save of a read_only member (403): say so, once a page load
+       upsertContent: async (vars) => {
+         try {
+           return await upsertContent(vars)
+         } catch (error) {
+           if ((error as { code?: unknown })?.code === 403) {
+-            toast.error(READ_ONLY_SAVE, { id: READ_ONLY_SAVE })
++            tellReadOnlyOnce(() => toast.error(READ_ONLY_SAVE, { id: READ_ONLY_SAVE }))
+           }
+           throw error
+         }

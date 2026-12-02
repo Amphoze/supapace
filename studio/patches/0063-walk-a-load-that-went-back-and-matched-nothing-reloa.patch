@@ -1,0 +1,199 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Amphoze <184834775+Amphoze@users.noreply.github.com>
+Date: Thu, 19 Nov 2026 00:00:00 +0000
+Subject: [PATCH 63/63] walk: a load that went back and matched nothing reloads
+ once; the no-access state links the projects
+
+---
+ apps/studio/data/sign-in-again.test.ts        |  1 +
+ .../lib/api/self-hosted/dash-socket.test.ts   |  2 +-
+ .../studio/lib/api/self-hosted/dash-socket.ts |  2 +-
+ apps/studio/lib/back-forward.test.ts          | 48 +++++++++++++++++++
+ apps/studio/lib/back-forward.ts               | 31 ++++++++++++
+ apps/studio/lib/project-host.ts               |  6 +++
+ apps/studio/router.tsx                        |  3 ++
+ .../routes/project/$ref.selfhosted.test.tsx   |  2 +
+ 8 files changed, 93 insertions(+), 2 deletions(-)
+ create mode 100644 apps/studio/lib/back-forward.test.ts
+ create mode 100644 apps/studio/lib/back-forward.ts
+
+diff --git a/apps/studio/data/sign-in-again.test.ts b/apps/studio/data/sign-in-again.test.ts
+index fa7995b1..f86c5616 100644
+--- a/apps/studio/data/sign-in-again.test.ts
++++ b/apps/studio/data/sign-in-again.test.ts
+@@ -83,6 +83,7 @@ describe('the client fetch and the gateway login_required', () => {
+     ])
+     expect(links).toEqual([
+       ['Sign in again', '/-/auth/login?return=%2Fproject%2Fx%2Feditor%3Fa%3D1'],
++      ['Your projects', '/'],
+       ['Log out', '/-/auth/logout'],
+     ])
+     expect(window.location.href).toBe(before)
+diff --git a/apps/studio/lib/api/self-hosted/dash-socket.test.ts b/apps/studio/lib/api/self-hosted/dash-socket.test.ts
+index 1e46d4d7..634f8db2 100644
+--- a/apps/studio/lib/api/self-hosted/dash-socket.test.ts
++++ b/apps/studio/lib/api/self-hosted/dash-socket.test.ts
+@@ -1042,7 +1042,7 @@ describe('api/self-hosted/dash-socket', () => {
+       // no service that needs a token: a plain message the member reads
+       handler = refuse(409, 'no_service')
+       const e: any = await m.token(who(REF_A, 'u-x')).catch((e) => e)
+-      expect(e.message).toBe('No service of this project that needs a token is on')
++      expect(e.message).toBe('No service of this project that needs a token is enabled')
+       handler = silent
+       expect(await refusal(m.token(who(REF_A, 'u-x')))).toEqual({
+         status: 503,
+diff --git a/apps/studio/lib/api/self-hosted/dash-socket.ts b/apps/studio/lib/api/self-hosted/dash-socket.ts
+index 85ea999e..5a7b635d 100644
+--- a/apps/studio/lib/api/self-hosted/dash-socket.ts
++++ b/apps/studio/lib/api/self-hosted/dash-socket.ts
+@@ -559,7 +559,7 @@ export async function token(a: Assertion): Promise<TokenAnswer> {
+   } catch (error) {
+     // the one refusal a member can act on: no service of the project needs a token
+     if (error instanceof ProjectError && error.code === 'no_service') {
+-      throw new ProjectError(409, 'no_service', 'No service of this project that needs a token is on')
++      throw new ProjectError(409, 'no_service', 'No service of this project that needs a token is enabled')
+     }
+     throw error
+   }
+diff --git a/apps/studio/lib/back-forward.test.ts b/apps/studio/lib/back-forward.test.ts
+new file mode 100644
+index 00000000..a369ee06
+--- /dev/null
++++ b/apps/studio/lib/back-forward.test.ts
+@@ -0,0 +1,48 @@
++// @vitest-environment jsdom
++// SPDX-License-Identifier: Apache-2.0
++import { afterEach, describe, expect, it, vi } from 'vitest'
++
++import { isEmptyBackForward, reloadAnEmptyBackForward } from './back-forward'
++
++describe('isEmptyBackForward', () => {
++  it('is a Back or Forward load whose router matched nothing', () => {
++    expect(isEmptyBackForward('back_forward', { state: { matches: [] } })).toBe(true)
++    expect(isEmptyBackForward('back_forward', undefined)).toBe(true)
++  })
++  it('is not a Back with matches, nor another load', () => {
++    expect(isEmptyBackForward('back_forward', { state: { matches: [{}] } })).toBe(false)
++    expect(isEmptyBackForward('reload', { state: { matches: [] } })).toBe(false)
++    expect(isEmptyBackForward('navigate', { state: { matches: [] } })).toBe(false)
++  })
++})
++
++describe('reloadAnEmptyBackForward', () => {
++  afterEach(() => {
++    vi.useRealTimers()
++    vi.restoreAllMocks()
++  })
++  const load = (type: string) =>
++    vi.spyOn(performance, 'getEntriesByType').mockReturnValue([{ type }] as unknown as PerformanceEntryList)
++
++  it('reloads once after the delay when a Back left the router empty', () => {
++    vi.useFakeTimers()
++    load('back_forward')
++    const reload = vi.fn(async () => {})
++    reloadAnEmptyBackForward(() => ({ state: { matches: [] } }), 5000, reload)
++    vi.advanceTimersByTime(4999)
++    expect(reload).not.toHaveBeenCalled()
++    vi.advanceTimersByTime(1)
++    expect(reload).toHaveBeenCalledOnce()
++  })
++
++  it('does nothing when the router matched, or for a load of another type', () => {
++    vi.useFakeTimers()
++    const reload = vi.fn(async () => {})
++    load('back_forward')
++    reloadAnEmptyBackForward(() => ({ state: { matches: [{}] } }), 5000, reload)
++    load('reload')
++    reloadAnEmptyBackForward(() => ({ state: { matches: [] } }), 5000, reload)
++    vi.advanceTimersByTime(10000)
++    expect(reload).not.toHaveBeenCalled()
++  })
++})
+diff --git a/apps/studio/lib/back-forward.ts b/apps/studio/lib/back-forward.ts
+new file mode 100644
+index 00000000..b8d0f128
+--- /dev/null
++++ b/apps/studio/lib/back-forward.ts
+@@ -0,0 +1,31 @@
++// SPDX-License-Identifier: Apache-2.0
++// A Back or Forward that loads a page anew (not from the page cache) has been seen, in one
++// engine, to leave the router with no match and the page empty. A reload of the same address
++// recovers. So once, a few seconds after such a load, a router that matched nothing has the
++// page reloaded — unless the session has ended (reloadUnlessSignedOut). The reload is a load of
++// another type: it never repeats itself.
++
++import { reloadUnlessSignedOut } from './project-host'
++
++type RouterLike = { state?: { matches?: unknown[] } }
++
++/** Whether a load of type `type` left `router` empty: a Back or Forward with no route matched. */
++export function isEmptyBackForward(type: string | undefined, router: RouterLike | undefined): boolean {
++  if (type !== 'back_forward') return false
++  const matches = router?.state?.matches
++  return !Array.isArray(matches) || matches.length === 0
++}
++
++/** Schedules the one check of this load, in a browser. */
++export function reloadAnEmptyBackForward(
++  getRouter: () => RouterLike | undefined,
++  after = 5000,
++  reload: () => Promise<void> = reloadUnlessSignedOut
++): void {
++  if (typeof window === 'undefined' || typeof performance === 'undefined') return
++  const nav = performance.getEntriesByType?.('navigation')[0] as PerformanceNavigationTiming | undefined
++  if (nav?.type !== 'back_forward') return
++  window.setTimeout(() => {
++    if (isEmptyBackForward(nav.type, getRouter())) void reload()
++  }, after)
++}
+diff --git a/apps/studio/lib/project-host.ts b/apps/studio/lib/project-host.ts
+index cffa403b..ebeb4a44 100644
+--- a/apps/studio/lib/project-host.ts
++++ b/apps/studio/lib/project-host.ts
+@@ -110,6 +110,12 @@ export function showSignedOut(doc: Document, end: SessionEnd = 'signed-out'): vo
+   link.style.cssText = 'text-decoration:underline'
+   box.append(title, text, link)
+   if (end === 'no-access') {
++    // where a member who was removed goes next: their projects
++    const projects = doc.createElement('a')
++    projects.href = signInHome(doc.defaultView?.location.host ?? '')
++    projects.textContent = 'Your projects'
++    projects.style.cssText = 'text-decoration:underline'
++    box.append(projects)
+     const logOut = doc.createElement('a')
+     logOut.href = LOGOUT_PATH
+     logOut.textContent = 'Log out'
+diff --git a/apps/studio/router.tsx b/apps/studio/router.tsx
+index 4fbac467..4405a73a 100644
+--- a/apps/studio/router.tsx
++++ b/apps/studio/router.tsx
+@@ -6,6 +6,7 @@ import { routeTree } from './routeTree.gen'
+ import { initSentryTanStackClient } from './sentry.tanstack'
+ import { getQueryClient } from '@/data/query-client'
+ import { parseSearch, stringifySearch } from '@/lib/router-search-params'
++import { reloadAnEmptyBackForward } from '@/lib/back-forward'
+ 
+ export interface RouterContext {
+   queryClient: QueryClient
+@@ -42,6 +43,8 @@ export function getRouter() {
+   initSentryTanStackClient(router)
+ 
+   setupRouterSsrQueryIntegration({ router, queryClient: context.queryClient })
++  // supapace: a Back that loaded the page anew and matched nothing is reloaded, once
++  reloadAnEmptyBackForward(() => router)
+ 
+   return router
+ }
+diff --git a/apps/studio/tests/routes/project/$ref.selfhosted.test.tsx b/apps/studio/tests/routes/project/$ref.selfhosted.test.tsx
+index 3032eda3..7f72d5cc 100644
+--- a/apps/studio/tests/routes/project/$ref.selfhosted.test.tsx
++++ b/apps/studio/tests/routes/project/$ref.selfhosted.test.tsx
+@@ -68,6 +68,8 @@ describe('/project/$ref, self-hosted', () => {
+     expect(screen.getByText(`supapace service enable ${REF} functions`)).toBeInTheDocument()
+     expect(container.textContent).not.toContain('curl')
+     expect(mounted()).toBe(false)
++    // nor is the tab's title the address's: the host's ref while the project's name is not known
++    expect(document.title).toBe(REF)
+   })
+ 
+   it('mounts no page of a service while the answer is awaited, when it fails, or when it names none', () => {

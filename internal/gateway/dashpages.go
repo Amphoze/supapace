@@ -25,10 +25,14 @@ const (
 
 // The pages' words. None holds anything of a request.
 const (
-	textDidNotComplete     = "Sign-in did not complete."
-	textFailed             = "Sign-in could not be completed."
-	textNoCookie           = "This browser did not keep the sign-in cookie. Allow cookies for this site, then start again."
-	textUnpresented        = "Sign-in completed, and this browser did not send back the session cookie it was given. Allow cookies for this site, then start again."
+	textDidNotComplete = "Sign-in did not complete."
+	textFailed         = "Sign-in could not be completed."
+	textNoCookie       = "This browser did not keep the sign-in cookie. Allow cookies for this site, then start again."
+	// textUnpresented is what a navigation without a session that comes from this host's session
+	// page is told. Back after a log-out and a browser that dropped the new cookie look the same to
+	// the gateway (no cookie, the session page as Referer), and nothing stored in the browser tells
+	// them apart: the page is true for both, and never shows the project.
+	textUnpresented        = "You are not signed in on this page. If you have just logged out, that is why: sign in again to continue. If you were signing in, this browser did not send back the session cookie it was given: allow cookies for this site, then sign in again."
 	textNotReauthenticated = "Sign-in could not be completed: the sign-in service did not confirm a new authentication. Tell the platform's operator."
 	textMethod             = "This address takes the sign-in form and nothing else."
 	textBadTicket          = "Log out did not complete: this log-out address is not valid or is no longer valid."

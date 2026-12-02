@@ -1,0 +1,145 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Amphoze <184834775+Amphoze@users.noreply.github.com>
+Date: Thu, 19 Nov 2026 00:00:00 +0000
+Subject: [PATCH 58/63] walk: a session without access to the project says so
+
+---
+ apps/studio/data/sign-in-again.test.ts | 21 ++++++++++
+ apps/studio/lib/project-host.ts        | 57 ++++++++++++++++++++------
+ 2 files changed, 66 insertions(+), 12 deletions(-)
+
+diff --git a/apps/studio/data/sign-in-again.test.ts b/apps/studio/data/sign-in-again.test.ts
+index ee676569..fa7995b1 100644
+--- a/apps/studio/data/sign-in-again.test.ts
++++ b/apps/studio/data/sign-in-again.test.ts
+@@ -69,8 +69,29 @@ describe('the client fetch and the gateway login_required', () => {
+     expect(document.querySelectorAll(`#${SIGNED_OUT_ID}`)).toHaveLength(1)
+   })
+ 
++  it('shows that the session has no access any more on 403 not_a_member, with sign-in and log-out', async () => {
++    const before = window.location.href
++    answer = () => json(403, { code: 'not_a_member', message: 'x' })
++    await fetchPost('/api/platform/pg-meta/x/query', { query: 'select 1' })
++    const box = shown()
++    expect(box?.getAttribute('role')).toBe('alertdialog')
++    expect(box?.textContent).toContain('You no longer have access to this project')
++    expect(box?.textContent).not.toContain('API error')
++    const links = Array.from(box?.querySelectorAll('a') ?? []).map((a) => [
++      a.textContent,
++      a.getAttribute('href'),
++    ])
++    expect(links).toEqual([
++      ['Sign in again', '/-/auth/login?return=%2Fproject%2Fx%2Feditor%3Fa%3D1'],
++      ['Log out', '/-/auth/logout'],
++    ])
++    expect(window.location.href).toBe(before)
++  })
++
+   it('is not shown on any other answer, whatever its body says', async () => {
+     for (const r of [
++      () => json(403, { code: 'read_only' }),
++      () => json(401, { code: 'not_a_member' }),
+       () => json(401, { code: 'bad_assertion' }),
+       () => json(403, { code: 'login_required' }),
+       () => json(200, { code: 'login_required' }),
+diff --git a/apps/studio/lib/project-host.ts b/apps/studio/lib/project-host.ts
+index 49ad1ff1..cffa403b 100644
+--- a/apps/studio/lib/project-host.ts
++++ b/apps/studio/lib/project-host.ts
+@@ -31,13 +31,26 @@ export const LOGOUT_PATH = '/-/auth/logout'
+ 
+ /** Whether an answer is the gateway's `401 login_required`: the session is gone or expired. */
+ export async function isLoginRequired(response: Response): Promise<boolean> {
+-  if (response.status !== 401) return false
++  return (await sessionEnd(response)) === 'signed-out'
++}
++
++/**
++ * How a refusal ends what the page may do: `signed-out` for `401 login_required` (the session is
++ * gone or expired), `no-access` for `403 not_a_member` (the session's member is no longer a member
++ * of this project in this role); undefined for any other answer.
++ */
++export type SessionEnd = 'signed-out' | 'no-access'
++export async function sessionEnd(response: Response): Promise<SessionEnd | undefined> {
++  if (response.status !== 401 && response.status !== 403) return undefined
++  let code: unknown
+   try {
+-    const body = await response.clone().json()
+-    return body?.code === 'login_required'
++    code = (await response.clone().json())?.code
+   } catch {
+-    return false
++    return undefined
+   }
++  if (response.status === 401 && code === 'login_required') return 'signed-out'
++  if (response.status === 403 && code === 'not_a_member') return 'no-access'
++  return undefined
+ }
+ 
+ /** The gateway's sign-in on the page's own origin, returning to `pathAndQuery`. */
+@@ -56,12 +69,24 @@ export const SIGNED_OUT_ID = 'supapace-signed-out'
+  * does.
+  */
+ export async function showSignedOutOn(response: Response): Promise<void> {
+-  if (typeof document === 'undefined' || !(await isLoginRequired(response))) return
+-  showSignedOut(document)
++  if (typeof document === 'undefined') return
++  const end = await sessionEnd(response)
++  if (end) showSignedOut(document, end)
+ }
+ 
+-/** Puts the signed-out state over the page, once. */
+-export function showSignedOut(doc: Document): void {
++const SESSION_END_TEXT: Record<SessionEnd, { title: string; text: string }> = {
++  'signed-out': {
++    title: 'You are signed out',
++    text: 'Your session has ended. Sign in again to continue.',
++  },
++  'no-access': {
++    title: 'You no longer have access to this project',
++    text: 'This session no longer has access to this project. Sign in again, or log out.',
++  },
++}
++
++/** Puts the signed-out state (or the no-access one) over the page, once. */
++export function showSignedOut(doc: Document, end: SessionEnd = 'signed-out'): void {
+   if (doc.getElementById(SIGNED_OUT_ID)) return
+   const { pathname, search } = doc.defaultView?.location ?? { pathname: '/', search: '' }
+   const box = doc.createElement('div')
+@@ -75,15 +100,22 @@ export function showSignedOut(doc: Document): void {
+     'color:hsl(var(--foreground-default));font-size:14px'
+   const title = doc.createElement('h2')
+   title.id = `${SIGNED_OUT_ID}-title`
+-  title.textContent = 'You are signed out'
++  title.textContent = SESSION_END_TEXT[end].title
+   title.style.cssText = 'font-size:18px;margin:0'
+   const text = doc.createElement('p')
+-  text.textContent = 'Your session has ended. Sign in again to continue.'
++  text.textContent = SESSION_END_TEXT[end].text
+   const link = doc.createElement('a')
+   link.href = loginPath(pathname + search)
+   link.textContent = 'Sign in again'
+   link.style.cssText = 'text-decoration:underline'
+   box.append(title, text, link)
++  if (end === 'no-access') {
++    const logOut = doc.createElement('a')
++    logOut.href = LOGOUT_PATH
++    logOut.textContent = 'Log out'
++    logOut.style.cssText = 'text-decoration:underline'
++    box.append(logOut)
++  }
+   // What the page showed goes out of view, of the keyboard's reach and of a copy, a search or a
+   // print: covering it is not enough. It stays in the tab's memory until the tab navigates.
+   for (const shown of Array.from(doc.body.children) as HTMLElement[]) {
+@@ -108,8 +140,9 @@ export async function reloadUnlessSignedOut(
+   } catch {
+     response = undefined
+   }
+-  if (response && (await isLoginRequired(response))) {
+-    showSignedOut(document)
++  const end = response && (await sessionEnd(response))
++  if (end) {
++    showSignedOut(document, end)
+     return
+   }
+   reload()

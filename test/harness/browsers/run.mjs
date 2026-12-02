@@ -30,6 +30,7 @@
 //                                                      once a mark the page wrote after it is (the mark is removed),
 //                                                      or, when the page holds no mark, after the page's own read;
 //                                                      page: the names the page reads back after its writes
+//   errors   {}                       → {errors: [{tab, message}]} the uncaught errors of the pages since the last call
 //   requests {}                       → {requests: [{tab, method, url, resourceType, initiator, site, referer, cookies}]} since the last call;
 //                                                      site and referer are the Sec-Fetch-Site and Referer headers sent,
 //                                                      cookies the names in the Cookie header sent
@@ -105,6 +106,7 @@ async function main() {
   ctx.setDefaultTimeout(sc.timeout_ms || 15000);
   const tabs = [];
   const seen = [];
+  const pageErrors = [];
   const insecure = [];
   await ctx.exposeBinding('__harnessSecure', (_src, origin, secure) => {
     if (out.secure[origin] !== false) out.secure[origin] = secure;
@@ -117,6 +119,7 @@ async function main() {
   const watch = (page) => {
     const tab = tabs.length;
     tabs.push(page);
+    page.on('pageerror', (e) => pageErrors.push({ tab, message: String((e && e.message) || e).slice(0, 500) }));
     page.on('request', (r) => {
       let initiator = '';
       try {
@@ -217,6 +220,9 @@ async function main() {
             r.kept = jar.some((c) => c.name === s.name);
             break;
           }
+          case 'errors':
+            r.errors = pageErrors.splice(0);
+            break;
           case 'requests':
             r.requests = seen.splice(0);
             break;

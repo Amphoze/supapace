@@ -10863,3 +10863,33 @@ Corrections to the first report
 - CI starts the dashboard node with `NODE_MEM=8`, to leave room beside Studio, the control plane
   and the fixtures. The Makefile default stays 6: raising it would make the svc job 12.
   A local reach-dash run with the browser tests wants `NODE_MEM=8`.
+
+### 2026-12-02 — Dashboard: what a member meets on the way out of a page
+
+- A SQL editor address naming a query the store does not hold (a read_only member's, after a Run)
+  opens a new query with "This query was not saved, or no longer exists. A new query is open."
+- A Back or Forward that loads a page anew and leaves the router with no match is reloaded once,
+  5 s on, unless the session has ended (`lib/back-forward.ts`, called from `getRouter`). Seen in
+  WebKit only, for a Run's address: the page's start throws while reading the router's kept state
+  ("undefined is not an object (evaluating 't.t=new Map(...)')"). Other Back loads were not tried
+  on a node. The cause in the router is not fixed; the reload ends the empty page.
+- A refusal 403 `not_a_member` of any client fetch shows the blocking state "You no longer have
+  access to this project", with Sign in again, Your projects and Log out, as 401 `login_required`
+  shows "You are signed out". Only the client's own fetch helper raises it: an answer a project
+  controls (a function's, a stored object's) must not pass through that helper.
+- The gateway's page for a navigation without a session from the session page (Back after a
+  log-out, or a dropped cookie: the two look the same) names both causes and offers "Sign in again".
+- read_only: the empty query list says the queries are not saved; the not-saved toast shows once a
+  page load; the table editor's record count uses the count statement without a temporary
+  function (a read-only transaction refuses one) and is asked only once the role is known. The
+  secret key's empty field says only an owner can reveal it.
+- The token route's 409 `no_service` says what must be enabled.
+- Browser harness: op `errors` returns the pages' uncaught errors since the last call; suite test
+  22 logs them for a Back and judges the Back in every engine where the harness can type.
+- Proven on a full-mode node (limits on), DASH=1 SVC=1: TestDash22 (both tests, three engines),
+  TestDash10/handlers_bypassed (every served route, the token route included), TestDash14, 23, 24,
+  TestDashSession_SecondTabAfterLogOut, TestDashSession_Replay. No token in the gateway's or
+  Studio's logs.
+- Owed: `build.sh test` does not run upstream's mirrored route tests under `tests/routes/`; nine of
+  them fail in four files on this tree (older than this change). A member removed while a page is
+  open has no browser test.

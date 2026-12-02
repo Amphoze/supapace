@@ -505,7 +505,7 @@ func displayName(name string) string {
 // The page's link carries the request's path and query as a return path.
 func (s *signIn) unpresented() {
 	s.count(causeNotPresented)
-	s.refusal(http.StatusUnauthorized, textUnpresented, "/-/auth/login?return="+url.QueryEscape(returnPath(s.r.RequestURI)))
+	s.refusalLink(http.StatusUnauthorized, textUnpresented, "/-/auth/login?return="+url.QueryEscape(returnPath(s.r.RequestURI)), "Sign in again")
 }
 
 // projects are the refs of the projects p is a member of, but for except, in

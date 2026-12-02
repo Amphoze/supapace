@@ -1,0 +1,112 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Amphoze <184834775+Amphoze@users.noreply.github.com>
+Date: Thu, 19 Nov 2026 00:00:00 +0000
+Subject: [PATCH 61/63] walk: titles of the notice pages, the home's tiles, the
+ operator's settings greyed
+
+---
+ .../interfaces/Integrations/DataApi/SettingsTab.tsx       | 2 +-
+ .../components/interfaces/ProjectHome/ConnectSection.tsx  | 8 +++++++-
+ apps/studio/routes/__root.tsx                             | 3 ++-
+ apps/studio/routes/project/$ref.tsx                       | 7 +++++++
+ apps/studio/tests/routes/project/$ref.selfhosted.test.tsx | 2 ++
+ 5 files changed, 19 insertions(+), 3 deletions(-)
+
+diff --git a/apps/studio/components/interfaces/Integrations/DataApi/SettingsTab.tsx b/apps/studio/components/interfaces/Integrations/DataApi/SettingsTab.tsx
+index 3282527e..ed3934ad 100644
+--- a/apps/studio/components/interfaces/Integrations/DataApi/SettingsTab.tsx
++++ b/apps/studio/components/interfaces/Integrations/DataApi/SettingsTab.tsx
+@@ -24,7 +24,7 @@ export const DataApiSettingsTab = () => {
+       {/* supapace: the operator manages these settings; the form is shown read-only (its save is
+           not served here) */}
+       {!IS_PLATFORM && <OperatorManagedNote className="mb-4" />}
+-      <fieldset disabled={!IS_PLATFORM} className="contents">
++      <fieldset disabled={!IS_PLATFORM} className={IS_PLATFORM ? 'contents' : 'min-w-0 opacity-60'}>
+         <ServiceList />
+       </fieldset>
+     </ConstrainedIntegrationTabScaffold>
+diff --git a/apps/studio/components/interfaces/ProjectHome/ConnectSection.tsx b/apps/studio/components/interfaces/ProjectHome/ConnectSection.tsx
+index 17e3d0a6..eba00347 100644
+--- a/apps/studio/components/interfaces/ProjectHome/ConnectSection.tsx
++++ b/apps/studio/components/interfaces/ProjectHome/ConnectSection.tsx
+@@ -72,7 +72,13 @@ export const ConnectSection = () => {
+         </div>
+ 
+         <CardContent className="relative z-10 p-0">
+-          <div className="grid grid-cols-1 xl:grid-cols-6 divide-y xl:divide-y-0 xl:divide-x border-muted">
++          <div
++            className={cn(
++              'grid grid-cols-1 divide-y xl:divide-y-0 xl:divide-x border-muted',
++              // supapace: the tiles offered here fill the card
++              IS_PLATFORM ? 'xl:grid-cols-6' : 'xl:grid-cols-2'
++            )}
++          >
+             {availableActions.map((action) => (
+               <button
+                 key={action.id}
+diff --git a/apps/studio/routes/__root.tsx b/apps/studio/routes/__root.tsx
+index 0118ad7f..d402b516 100644
+--- a/apps/studio/routes/__root.tsx
++++ b/apps/studio/routes/__root.tsx
+@@ -242,7 +242,8 @@ function buildRootHead(faviconRoute = FAVICON_ROUTE) {
+     { name: 'googlebot', content: 'notranslate' },
+     { name: 'application-name', content: APPLICATION_NAME },
+     { name: 'theme-color', content: `#${THEME_COLOR}` },
+-    { title: 'Supabase' },
++    // supapace: a page that names no project of its own (not found, not available) is the dashboard's
++    { title: IS_PLATFORM ? 'Supabase' : 'Dashboard' },
+   ]
+ 
+   const links: Array<Record<string, string>> = [
+diff --git a/apps/studio/routes/project/$ref.tsx b/apps/studio/routes/project/$ref.tsx
+index d08bdc2e..3bfe444b 100644
+--- a/apps/studio/routes/project/$ref.tsx
++++ b/apps/studio/routes/project/$ref.tsx
+@@ -2,6 +2,7 @@ import { createFileRoute, Outlet, useLocation, useMatches } from '@tanstack/reac
+ 
+ import { DefaultLayout } from '@/components/layouts/DefaultLayout'
+ import { useEnabledFeaturesOverrideQuery } from '@/data/misc/enabled-features-override-query'
++import { useSelectedProjectQuery } from '@/hooks/misc/useSelectedProject'
+ import { GUARD_NOTICE, isGuardedPage, serviceNotice, serviceOfPage } from '@/lib/guarded-pages'
+ import { hostRef } from '@/lib/project-host'
+ 
+@@ -10,6 +11,10 @@ export const Route = createFileRoute('/project/$ref')({
+ })
+ 
+ function ProjectShell() {
++  // a notice in place of a page keeps the project's name as the tab's title (the host's ref, never
++  // the address's, while the name is not known)
++  const { data: project } = useSelectedProjectQuery()
++  const title = <title>{project?.name ?? hostRef()}</title>
+   const shouldSkipLayout = useMatches({
+     select: (matches) =>
+       matches.some(
+@@ -31,6 +36,7 @@ function ProjectShell() {
+       const notice = serviceNotice(service, hostRef())
+       return (
+         <DefaultLayout>
++          {title}
+           <div className="flex h-full w-full flex-col items-center justify-center gap-2 p-8">
+             <p className="text-sm text-foreground">{notice.title}</p>
+             <p className="text-sm text-foreground-light">{notice.detail}</p>
+@@ -44,6 +50,7 @@ function ProjectShell() {
+   if (isGuardedPage(pathname) || (service !== undefined && isError)) {
+     return (
+       <DefaultLayout>
++        {title}
+         <div className="flex h-full w-full items-center justify-center p-8">
+           <p className="text-sm text-foreground-light">{GUARD_NOTICE}</p>
+         </div>
+diff --git a/apps/studio/tests/routes/project/$ref.selfhosted.test.tsx b/apps/studio/tests/routes/project/$ref.selfhosted.test.tsx
+index 59132c35..3032eda3 100644
+--- a/apps/studio/tests/routes/project/$ref.selfhosted.test.tsx
++++ b/apps/studio/tests/routes/project/$ref.selfhosted.test.tsx
+@@ -26,6 +26,8 @@ vi.mock('@/data/misc/enabled-features-override-query', () => ({
+   useEnabledFeaturesOverrideQuery: (options: unknown) => query(options),
+ }))
+ vi.mock('@/lib/project-host', () => ({ hostRef: () => REF }))
++// the project's name for the tab's title: not known here
++vi.mock('@/hooks/misc/useSelectedProject', () => ({ useSelectedProjectQuery: () => ({ data: undefined }) }))
+ 
+ const answered = (services_off?: string[]) => ({
+   data: { disabled_features: [], services_off },

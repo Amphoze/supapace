@@ -35,7 +35,7 @@ func (s *Server) token(ctx context.Context, w http.ResponseWriter, a dashtok.Ass
 	case !f.Services.Storage && !f.Services.Realtime && !f.Services.Functions:
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusConflict)
-		w.Write([]byte(`{"code":"no_service","message":"No service of this project that needs a token is on."}`))
+		w.Write([]byte(`{"code":"no_service","message":"No service of this project that needs a token is enabled."}`))
 		return
 	}
 	if !s.take(s.tokens, a.Ref+"\x00"+a.Iss+"\x00"+a.Sub, perToken, tokenBurst) {

@@ -236,7 +236,7 @@ func TestToken_OnlyUnderTheTokenPurpose(t *testing.T) {
 func TestToken_OnlyWhileAServiceIsOn(t *testing.T) {
 	r := newRig(t)
 	st, b, _ := r.token(refA, "owner-1", dashcfg.RoleOwner)
-	if st != 409 || !strings.Contains(string(b), `"code":"no_service"`) || !strings.Contains(string(b), "No service") {
+	if st != 409 || !strings.Contains(string(b), `"code":"no_service"`) || !strings.Contains(string(b), "No service of this project that needs a token is enabled.") {
 		t.Fatalf("no service on: %d %s", st, b)
 	}
 	for _, c := range r.f.take() {

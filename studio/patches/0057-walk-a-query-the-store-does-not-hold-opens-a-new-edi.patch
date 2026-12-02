@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Amphoze <184834775+Amphoze@users.noreply.github.com>
+Date: Thu, 19 Nov 2026 00:00:00 +0000
+Subject: [PATCH 57/63] walk: a query the store does not hold opens a new
+ editor
+
+---
+ apps/studio/routes/project/$ref/sql/$id.tsx | 15 +++++++++++++--
+ 1 file changed, 13 insertions(+), 2 deletions(-)
+
+diff --git a/apps/studio/routes/project/$ref/sql/$id.tsx b/apps/studio/routes/project/$ref/sql/$id.tsx
+index c2f297dd..b7de789d 100644
+--- a/apps/studio/routes/project/$ref/sql/$id.tsx
++++ b/apps/studio/routes/project/$ref/sql/$id.tsx
+@@ -16,6 +16,9 @@ import { wasNeverPersisted } from '@/state/sql-editor/sql-editor-lifecycle'
+ import { useSnippets, useSqlEditorV2StateSnapshot } from '@/state/sql-editor/sql-editor-state'
+ import { createTabId, useTabsStateSnapshot } from '@/state/tabs'
+ 
++// What a member is told when the address names a query the store does not hold
++const SNIPPET_NOT_SAVED = 'This query was not saved, or no longer exists. A new query is open.'
++
+ export const Route = createFileRoute('/project/$ref/sql/$id')({
+   component: SqlEditor,
+ })
+@@ -49,8 +52,12 @@ function SqlEditor() {
+     }
+   )
+ 
++  // supapace: the store answers a snippet it does not hold (never saved, or gone) 404 with its own
++  // message; a read_only member's queries are never saved, so a reload of one lands here
+   const snippetMissing =
+-    isError && error.code === 404 && error.message.includes('Content not found')
++    isError &&
++    error.code === 404 &&
++    (!IS_PLATFORM || error.message.includes('Content not found'))
+   const invalidId = isError && error.code === 400 && error.message.includes('Invalid uuid')
+ 
+   // [Joshen] Atm we suspect that replication lag is causing this to happen whereby a newly created snippet
+@@ -150,7 +157,11 @@ function SqlEditor() {
+     if (snippet !== undefined) snapV2.removeSnippet(id)
+     clearSnippetsFromHistory([id])
+ 
+-    toast(`The SQL snippet you were trying to open no longer exists. Opened a new query instead.`)
++    toast(
++      IS_PLATFORM
++        ? `The SQL snippet you were trying to open no longer exists. Opened a new query instead.`
++        : SNIPPET_NOT_SAVED
++    )
+     void navigate({ to: '/project/$ref/sql/$id', params: { ref, id: 'new' }, replace: true })
+     // eslint-disable-next-line react-hooks/exhaustive-deps
+   }, [isSnippetDeleted, id, ref])

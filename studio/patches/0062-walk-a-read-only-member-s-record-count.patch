@@ -1,0 +1,127 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Amphoze <184834775+Amphoze@users.noreply.github.com>
+Date: Thu, 19 Nov 2026 00:00:00 +0000
+Subject: [PATCH 62/63] walk: a read-only member's record count
+
+---
+ ...table-rows-count-query.selfhosted.test.tsx | 69 +++++++++++++++++++
+ .../data/table-rows/table-rows-count-query.ts |  9 ++-
+ 2 files changed, 77 insertions(+), 1 deletion(-)
+ create mode 100644 apps/studio/data/table-rows/table-rows-count-query.selfhosted.test.tsx
+
+diff --git a/apps/studio/data/table-rows/table-rows-count-query.selfhosted.test.tsx b/apps/studio/data/table-rows/table-rows-count-query.selfhosted.test.tsx
+new file mode 100644
+index 00000000..67237cc4
+--- /dev/null
++++ b/apps/studio/data/table-rows/table-rows-count-query.selfhosted.test.tsx
+@@ -0,0 +1,69 @@
++// SPDX-License-Identifier: Apache-2.0
++// A read_only member's record count: its statements run in a read-only transaction, which refuses
++// the estimate's temporary function, so the count takes the form without one; and no count is
++// asked before the member's role is known (the first answer is kept).
++import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
++import { renderHook, waitFor } from '@testing-library/react'
++import type { ReactNode } from 'react'
++import { beforeEach, describe, expect, it, vi } from 'vitest'
++
++const state = vi.hoisted(() => ({ role: undefined as string | undefined, sent: [] as string[] }))
++
++vi.mock('@/lib/member-role', () => ({ useMemberRole: () => state.role }))
++vi.mock('@/data/read-replicas/replicas-query', () => ({
++  useConnectionStringForReadOps: () => ({ connectionString: 'x', identifier: undefined, type: 'primary' }),
++}))
++vi.mock('@/hooks/misc/useCheckPermissionsV2', () => ({
++  FGA_PERMISSIONS: { PROJECT: { DATABASE_WRITE: 'write' } },
++  useAsyncCheckPermissionsV2: () => ({ can: true, isLoading: false }),
++}))
++vi.mock('@/data/table-editor/table-editor-query', () => ({ prefetchTableEditor: async () => ({ id: 1 }) }))
++vi.mock('@/components/grid/SupabaseGrid.utils', () => ({ parseSupaTable: () => ({ id: 1, columns: [] }) }))
++vi.mock('@supabase/pg-meta', () => ({
++  getTableRowsCountSql: ({ isReadOnlyContext }: { isReadOnlyContext: boolean }) =>
++    isReadOnlyContext ? 'select count without a function' : 'create or replace function pg_temp.count_estimate',
++}))
++vi.mock('@/data/sql/execute-sql-mutation', () => ({
++  executeSql: async ({ sql }: { sql: string }) => {
++    state.sent.push(sql)
++    return { result: [{ count: 3, is_estimate: false }] }
++  },
++}))
++
++import { useTableRowsCountQuery } from './table-rows-count-query'
++
++const render = () => {
++  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
++  const wrapper = ({ children }: { children: ReactNode }) => (
++    <QueryClientProvider client={client}>{children}</QueryClientProvider>
++  )
++  return renderHook(() => useTableRowsCountQuery({ projectRef: 'default', tableId: 1 }), { wrapper })
++}
++
++describe('useTableRowsCountQuery, self-hosted', () => {
++  beforeEach(() => {
++    state.sent = []
++  })
++
++  it('asks a read_only member’s count without the temporary function', async () => {
++    state.role = 'read_only'
++    const { result } = render()
++    await waitFor(() => expect(result.current.data?.count).toBe(3))
++    expect(state.sent).toEqual(['select count without a function'])
++  })
++
++  it('asks a developer’s count as upstream does (control)', async () => {
++    state.role = 'developer'
++    const { result } = render()
++    await waitFor(() => expect(result.current.data?.count).toBe(3))
++    expect(state.sent).toEqual(['create or replace function pg_temp.count_estimate'])
++  })
++
++  it('asks nothing before the member’s role is known', async () => {
++    state.role = undefined
++    const { result } = render()
++    await new Promise((r) => setTimeout(r, 50))
++    expect(result.current.fetchStatus).toBe('idle')
++    expect(state.sent).toEqual([])
++  })
++})
+diff --git a/apps/studio/data/table-rows/table-rows-count-query.ts b/apps/studio/data/table-rows/table-rows-count-query.ts
+index 1993ad27..03b2ca64 100644
+--- a/apps/studio/data/table-rows/table-rows-count-query.ts
++++ b/apps/studio/data/table-rows/table-rows-count-query.ts
+@@ -12,6 +12,7 @@ import { useConnectionStringForReadOps } from '@/data/read-replicas/replicas-que
+ import { executeSql } from '@/data/sql/execute-sql-mutation'
+ import { prefetchTableEditor } from '@/data/table-editor/table-editor-query'
+ import { FGA_PERMISSIONS, useAsyncCheckPermissionsV2 } from '@/hooks/misc/useCheckPermissionsV2'
++import { useMemberRole } from '@/lib/member-role'
+ import type { StudioError } from '@/lib/errors/studio-errors'
+ import { RoleImpersonationState, wrapWithRoleImpersonation } from '@/lib/role-impersonation'
+ import { isRoleImpersonationEnabled } from '@/state/role-impersonation-state'
+@@ -117,6 +118,11 @@ export const useTableRowsCountQuery = <TData = TableRowsCountData>(
+   const { can: canSQLAdminWrite, isLoading: isPermissionsLoading } = useAsyncCheckPermissionsV2(
+     FGA_PERMISSIONS.PROJECT.DATABASE_WRITE
+   )
++  // supapace: a read_only member's statements run in a read-only transaction, which refuses the
++  // estimate's temporary function: its count takes upstream's form without one. The role is
++  // known before the first call, whose answer is kept
++  const role = useMemberRole()
++  const isReadOnlyMember = !IS_PLATFORM && role === 'read_only'
+ 
+   return useQuery<TableRowsCountData, TableRowsCountError, TData>({
+     queryKey: tableRowKeys.tableRowsCount(projectRef, {
+@@ -131,7 +137,7 @@ export const useTableRowsCountQuery = <TData = TableRowsCountData>(
+           projectRef,
+           connectionString,
+           tableId,
+-          isReadOnlyContext: type === 'replica' || !canSQLAdminWrite,
++          isReadOnlyContext: type === 'replica' || !canSQLAdminWrite || isReadOnlyMember,
+           ...args,
+         },
+         signal
+@@ -141,6 +147,7 @@ export const useTableRowsCountQuery = <TData = TableRowsCountData>(
+       typeof projectRef !== 'undefined' &&
+       typeof tableId !== 'undefined' &&
+       (!IS_PLATFORM || typeof connectionString !== 'undefined') &&
++      (IS_PLATFORM || role !== undefined) &&
+       // isReadOnlyContext resolves to `type === 'replica' || !canSQLAdminWrite`: for
+       // read replicas it's already known synchronously, but otherwise it depends on
+       // canSQLAdminWrite, which starts out `false` while permissions are loading.
