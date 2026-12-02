@@ -601,7 +601,7 @@ func TestCreate_UploadSettings(t *testing.T) {
 	}
 }
 
-func TestCreate_Layout1OnlyOnDevelopmentNode(t *testing.T) {
+func TestCreate_LayoutOnlyOnDevelopmentNode(t *testing.T) {
 	e := newEnv(t)
 	withLayout(t, 2)
 	one := jwks(t, 1)
@@ -617,7 +617,7 @@ func TestCreate_Layout1OnlyOnDevelopmentNode(t *testing.T) {
 	e.wantCode(t, "POST", "/v1/projects", body("1"), 400, "bad_request")
 	must(t, os.Remove(marker))
 	must(t, os.WriteFile(marker, nil, 0o644))
-	for _, l := range []string{"2", "0", "3", "-1", "1.0e0", `"1"`} {
+	for _, l := range []string{"0", "3", "-1", "1.0e0", `"1"`, `"2"`} {
 		e.wantCode(t, "POST", "/v1/projects", body(l), 400, "bad_request")
 	}
 	var m mutation
@@ -625,6 +625,17 @@ func TestCreate_Layout1OnlyOnDevelopmentNode(t *testing.T) {
 	if c := e.storedConfig(t, m.Ref); strings.Contains(c, "layout") {
 		t.Fatalf("layout 1 stored %s", c)
 	}
+	// Either value, whatever the node's default.
+	for _, def := range []int{1, 2} {
+		withLayout(t, def)
+		for _, l := range []int{1, 2} {
+			strict(t, e.wantOK(t, "POST", "/v1/projects", body(fmt.Sprint(l)), 202), &m)
+			if got := e.project(t, m.Ref).Config.Layout; max(got, 1) != l {
+				t.Fatalf("default %d, --layout %d: stored layout %d", def, l, got)
+			}
+		}
+	}
+	withLayout(t, 2)
 	// The control: without the member the default applies.
 	strict(t, e.wantOK(t, "POST", "/v1/projects", createBody(t, ""), 202), &m)
 	if e.project(t, m.Ref).Config.Layout != 2 {
@@ -820,5 +831,72 @@ func TestRestore_WindowWithoutStartIsNull(t *testing.T) {
 	_, b := e.do(t, "POST", "/v1/projects/"+demoRef+"/restore", `{"to":"2020-01-01T00:00:00Z"}`)
 	if !strings.Contains(string(b), `"window":{"from":null,"to":"2026-11-18T10:43:32Z"}`) {
 		t.Fatalf("%s", b)
+	}
+}
+
+// A restart's layout member, on a development node only: 2 raises a project
+// without backups to them — the only way a restart raises a layout — 1 keeps
+// one so; a layout is never lowered.
+func TestRestart_LayoutOnlyOnDevelopmentNodeAndNeverLowered(t *testing.T) {
+	pr := "/v1/projects/" + demoRef + "/restart"
+	layoutAfter := func(t *testing.T, e *env, body string) int {
+		t.Helper()
+		e.wantOK(t, "POST", pr, body, 202)
+		var got restartShape
+		strict(t, e.ops.params, &got)
+		return max(got.Config.Layout, 1)
+	}
+	dev := func(e *env) {
+		must(t, os.MkdirAll(filepath.Dir(e.p.NodeJSON()), 0o755))
+		must(t, os.WriteFile(filepath.Join(filepath.Dir(e.p.NodeJSON()), "dev-mode"), nil, 0o644))
+	}
+	atLayout1 := func(t *testing.T, onDev bool) *env {
+		e := newEnv(t)
+		e.active(t, demoRef)
+		if onDev {
+			dev(e)
+		}
+		return e
+	}
+	// Not a development node: refused with the create's words, nothing submitted.
+	e := atLayout1(t, false)
+	if eb := e.wantCode(t, "POST", pr, `{"layout":2}`, 400, "bad_request"); !strings.Contains(eb.Message, "development node") {
+		t.Errorf("message %q", eb.Message)
+	}
+	if calls := e.ops.Calls(); len(calls) != 0 {
+		t.Fatalf("a refused restart reached Ops: %v", calls)
+	}
+	// Control: without the member a restart keeps the layout.
+	if l := layoutAfter(t, e, `{}`); l != 1 {
+		t.Fatalf("without the member: layout %d", l)
+	}
+	for _, c := range []struct {
+		body string
+		want int
+	}{{`{"layout":1}`, 1}, {`{"layout":2}`, 2}, {`{}`, 1}} {
+		if l := layoutAfter(t, atLayout1(t, true), c.body); l != c.want {
+			t.Errorf("%s: layout %d, want %d", c.body, l, c.want)
+		}
+	}
+	for _, l := range []string{"0", "3", "-1", `"2"`} {
+		atLayout1(t, true).wantCode(t, "POST", pr, `{"layout":`+l+`}`, 400, "bad_request")
+	}
+	// A project at layout 2: 1 is refused, never lowered; 2 and no member keep it.
+	atLayout2 := func(t *testing.T) *env {
+		e := newEnv(t)
+		withLayout(t, 2)
+		e.active(t, demoRef)
+		withLayout(t, 1)
+		dev(e)
+		return e
+	}
+	e = atLayout2(t)
+	if eb := e.wantCode(t, "POST", pr, `{"layout":1}`, 409, "conflict"); !strings.Contains(eb.Message, "never lowers") {
+		t.Errorf("message %q", eb.Message)
+	}
+	for _, body := range []string{`{"layout":2}`, `{}`} {
+		if l := layoutAfter(t, atLayout2(t), body); l != 2 {
+			t.Fatalf("%s: layout %d", body, l)
+		}
 	}
 }

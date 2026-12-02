@@ -24,6 +24,7 @@ import (
 	"github.com/Amphoze/supapace/internal/bklimit"
 	"github.com/Amphoze/supapace/internal/dockerx"
 	"github.com/Amphoze/supapace/internal/jobio"
+	"github.com/Amphoze/supapace/internal/nft"
 	"github.com/Amphoze/supapace/internal/nodecfg"
 	"github.com/Amphoze/supapace/internal/nodefs"
 	"github.com/Amphoze/supapace/internal/offsite"
@@ -492,6 +493,11 @@ func (r *recovery) prepare(ctx context.Context) error {
 	}
 	if err := r.ag.EnsureBackupNetwork(ctx); err != nil {
 		return err
+	}
+	// A wiped or new node has neither rules file: both are written as init
+	// writes them, so that the set's load below finds the limit table's file.
+	if _, err := nft.EnsureRules(ctx, paths, r.cfg, false); err != nil {
+		return fmt.Errorf("the rules files: %w", err)
 	}
 	set, err := resolveAndInstall(ctx, r.declaration(), r.cfg)
 	r.set = set

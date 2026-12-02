@@ -324,7 +324,9 @@ func buildImage(t testing.TB, name string, lines ...string) string {
 // the node's image. Then the IO limits are set and read back.
 func TestReach49_ImageBump(t *testing.T) {
 	_, B := fixtureAB(t)
-	S := fixtureScratch(t)
+	// Where the backup tests run, S is at layout 2: its restore sub-test runs then.
+	backups := backupsRun()
+	S := fixtureScratch(t, "--layout", map[bool]string{false: "1", true: "2"}[backups])
 	conf := nodeConf(t)
 	if _, err := os.Stat(filepath.Join(filepath.Dir(paths.NodeJSON()), "dev-mode")); err != nil {
 		t.Fatalf("not a development node: the suite's local builds are admitted on one only (%v)", err)
@@ -373,7 +375,6 @@ func TestReach49_ImageBump(t *testing.T) {
 		}
 	})
 
-	backups := nodeLayout(t) == 2
 	if backups {
 		addRow(t, S, "before-bump")
 		waitPush(t, S.Ref)

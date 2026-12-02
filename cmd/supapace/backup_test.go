@@ -98,6 +98,16 @@ func TestCLI_CreateLayoutFlag(t *testing.T) {
 	if got := f.requests(); len(got) != 1 || got[0].body != `{"upload_mb_per_day":2048,"upload_objects_per_day":0}` {
 		t.Fatalf("%+v", got)
 	}
+	// And a layout as the create does.
+	f = newFake(t, reply{202, accepted})
+	f.run(t, "project", "restart", bkRef, "--layout", "1", "--no-wait")
+	if got := f.requests(); len(got) != 1 || got[0].body != `{"layout":1}` {
+		t.Fatalf("%+v", got)
+	}
+	f = newFake(t, reply{202, accepted})
+	if _, _, code := f.run(t, "project", "restart", bkRef, "--layout", "one", "--no-wait"); code != 2 || len(f.requests()) != 0 {
+		t.Fatalf("--layout one: exit %d", code)
+	}
 	for _, s := range []string{"upload_per_day=x", "upload_per_day=1.5g", "upload_per_day=1", "upload_objects_per_day="} {
 		f := newFake(t, reply{202, accepted})
 		args := []string{"project", "restart", bkRef, "--set", s, "--no-wait"}

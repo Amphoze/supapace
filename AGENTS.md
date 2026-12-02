@@ -10913,3 +10913,55 @@ Corrections to the first report
   at its 6 GiB limit for the whole run (`memory.events max 2326`, no kill). The same step passed
   in the two runs before it. CI now starts that node with `NODE_MEM=8`; whether the limit was the
   cause is not proven. If the timeout comes back with room to spare, the test is the place to look.
+
+### 2026-12-02 — layout 2 on request on a development node; the suite names each layout
+
+adminapi, cmd/supapace, test/reach, test/measure, Makefile, .github/workflows/ci.yml.
+- The layout default is still 1: a create without the member, and a restart, keep a project
+  without backups. Layout 2 is for tests on a development node until backups are scheduled:
+  nothing yet takes a second full backup or expires one, so a project at layout 2 keeps its
+  first full backup and every WAL segment since in a repository as large as its disk quota;
+  when that fills, pushes fail, the spool grows inside the disk quota and the database stops.
+- On a development node a create and a restart take a layout member, 1 or 2
+  (`supapace project create|restart --layout N`); elsewhere it is refused ("only on a
+  development node"). On a restart, 2 raises a project without backups to them, for good — the
+  only way a restart raises a layout; 1 for a project at layout 2 is a conflict (never lowered).
+- The suite names the layout of every project it creates and of every restart: a restart names
+  the project's own layout unless the test asks for another. Projects are at layout 1, except in
+  a test that calls needBackups, whose fixtures and projects are at layout 2; needBackups skips
+  unless SUPAPACE_BACKUP=1. One fixture pair is on the node at a time (reach-a/b at 1,
+  reach-a2/b2 at 2), built again in place of the other, or after a build that failed. A kept
+  fixture is reused by name. TestMain fails a run whose first-layout fixtures end at the second.
+- With SUPAPACE_BACKUP=1, tests 6, 14 and 49 also take their layout-2 paths (the cluster's
+  mounts; the create's steps and the queue; the restore after an image change), and test 32
+  creates a project at layout 2 that must end with its first full backup.
+- The suite counts a daemon whose binary was installed again (" (deleted)") as running.
+- make reach and make reach-dash pass SUPAPACE_WIPE_NODE through: the wiped-node drill runs alone,
+  last, in an invocation of its own.
+- CI job reach-backup, two legs on nodes with the object-store stand-in: tests 6, 14, 20-26, 28,
+  49; then 29-32 and the drill, which must print its PASS. Each leg names its tests and fails on
+  a skip or on a test of its list that did not pass, and keeps its logs as an artefact on a
+  failure. Every other job keeps layout-1 projects and skips the backup tests.
+- test/measure/svc_mem.sh creates its projects at layout 1.
+- A quota fill in the suite goes through wantFilled: it must end on the quota (the tool's own
+  error text) and fails at once, with exit code and output, when it stopped for another reason.
+- The backup legs print the runner's disk, free the tool sets no step uses before the images,
+  and print the disk and the node's image sizes on a failure.
+Measured (development node without the limit modules, workstation)
+- A waited create: 57-105 s at layout 2, 11-14 s at layout 1. Layout 2 adds the stanza (~5 s),
+  the first full backup (~25-30 s), the check (~5 s), the record's rebuild and the first copy
+  (~6-8 s) and the control plane's segment off-site (~5 s); each job is a container start.
+- The backup tests: 3 h 10 min in one run (29: 43 min, 30: 52 min, 14: 32 min).
+Known limits
+- The wiped-node drill needs a node with the limit modules: after the wipe, recover runs with
+  the defaults, which load the limit table.
+- A create of a new project lists its empty off-site prefix to rebuild its record (one job),
+  and a replication queued while it is still being created is cancelled at pick (one row).
+Owed
+- The backup schedule (periodic full backups, expiry, checks, the spool drop), then the default
+  layout 2 with its documents, help, a create without the member on a node and a whole suite at
+  layout 2.
+- The controls of the written-ahead backup tests (each fails with its mechanism removed): the
+  restore's extension pin, the recovery start's removal at boot, the archive binary's partial
+  rule, the restore's push loop, and the controls named by the archive, spool, worker,
+  repository, replication and restore tests.

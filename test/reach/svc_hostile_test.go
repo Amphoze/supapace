@@ -245,7 +245,7 @@ func startupUser(msgs []frontendMsg) string {
 func hostileProject(t *testing.T, i int) Project {
 	t.Helper()
 	priv, kid, jwks := newIssuer(t)
-	out, code := cliWithin(t, 15*time.Minute, "project", "create", "--name", fmt.Sprintf("reach-hostile-%d", i), "--issuer-jwks", jwks)
+	out, code := cliWithin(t, 15*time.Minute, withLayout(t, []string{"project", "create", "--name", fmt.Sprintf("reach-hostile-%d", i), "--issuer-jwks", jwks})...)
 	var m mutationJSON
 	if json.Unmarshal([]byte(out), &m) != nil || m.Ref == "" || code != 0 {
 		t.Fatalf("hostile project %d: exit %d: %s", i, code, brief(out))

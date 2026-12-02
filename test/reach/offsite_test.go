@@ -850,7 +850,8 @@ func TestReach29_Replicator(t *testing.T) {
 		t.Cleanup(func() {
 			asProjectUID(t, S.Ref, []string{repoDir(S.Ref) + ":/repo"}, "rm", "-f", "/repo/reach-fill", "/repo/reach-fill2")
 		})
-		r := asProjectUID(t, S.Ref, []string{repoDir(S.Ref) + ":/repo"}, "sh", "-c", `dd if=/dev/zero of=/repo/reach-fill bs=1M count=2048 2>&1; echo "exit $?"; dd if=/dev/zero of=/repo/reach-fill2 bs=4k 2>/dev/null; sync`)
+		r := asProjectUID(t, S.Ref, []string{repoDir(S.Ref) + ":/repo"}, "sh", "-c", fillScript("/repo", 2048))
+		wantFilled(t, "S's repository (quota 1 GiB) with 2 GiB", r)
 		if !strings.Contains(r.stdout, "exit 1") {
 			t.Fatalf("control: 2 GiB fitted in S's repository quota of 1 GiB: %s", brief(r.stdout))
 		}

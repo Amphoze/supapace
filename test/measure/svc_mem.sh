@@ -134,7 +134,8 @@ log "MemAvailable before: $avail0 MiB"
 i=0
 while [ "$i" -lt "$N" ]; do
 	i=$((i + 1))
-	out=$("$CLI" project create --name "svcmem-$i" --issuer-jwks "$DIR/issuer.jwks") || die "create $i: $out"
+	# Without backups: the services' memory is measured, not a backup's job containers.
+	out=$("$CLI" project create --name "svcmem-$i" --issuer-jwks "$DIR/issuer.jwks" --layout 1) || die "create $i: $out"
 	r=$(echo "$out" | field ref)
 	[ -n "$r" ] || die "create $i: no ref in $out"
 	refs="$refs $r"

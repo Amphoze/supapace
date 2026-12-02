@@ -79,8 +79,12 @@ var (
 	cliBin    = binDir + "/supapace"
 	probeBin  = binDir + "/sp-probe"
 
-	fixA, fixB *Project // built once by TestMain
-	scratchRef string   // the live scratch project, "" when none
+	fixA, fixB *Project // the fixture pair: of layout 1 from TestMain, rebuilt by fixturePair
+	fixLayout  int      // their layout
+	// backupTests are the top-level tests that called needBackups: their
+	// fixtures and projects are created at layout 2, every other test's at 1.
+	backupTests sync.Map
+	scratchRef  string // the live scratch project, "" when none
 
 	holdMu sync.Mutex
 	holds  int // drift-hold users; the file exists while > 0
@@ -307,7 +311,7 @@ func cliWithin(t testing.TB, timeout time.Duration, args ...string) (stdout stri
 	if timeout <= 0 {
 		t.Fatalf("supapace %s: no time left", strings.Join(args[:min(2, len(args))], " "))
 	}
-	r, err := run(timeout, nil, append([]string{cliBin}, args...)...)
+	r, err := run(timeout, nil, append([]string{cliBin}, keepLayout(args)...)...)
 	if err != nil {
 		t.Fatalf("supapace %s: %v", strings.Join(args[:min(2, len(args))], " "), err)
 	}
@@ -414,13 +418,47 @@ func loadProject(t testing.TB, ref string, issuer *rsa.PrivateKey, kid string) P
 		UID: pj.UID, SubnetIndex: pj.SubnetIndex, Issuer: issuer, IssuerKID: kid}
 }
 
-// fixtureAB returns the two projects TestMain created.
-func fixtureAB(t testing.TB) (A, B Project) {
-	t.Helper()
-	if fixA == nil || fixB == nil {
-		t.Fatal("fixture projects A and B were not built (TestMain)")
+// testLayout is the layout t's projects are created at: 2 for a backup test
+// (one that called needBackups), else 1.
+func testLayout(t testing.TB) int {
+	top, _, _ := strings.Cut(t.Name(), "/")
+	if _, ok := backupTests.Load(top); ok {
+		return 2
 	}
-	return *fixA, *fixB
+	return 1
+}
+
+// keepLayout names the project's own layout on a restart that names none, so
+// that no restart of the suite changes a project's layout unless the test
+// says so (--layout 2), whatever the node's default. A project that
+// `project show` does not answer for is left to the restart's own answer.
+func keepLayout(args []string) []string {
+	if len(args) < 3 || args[0] != "project" || args[1] != "restart" || slices.Contains(args, "--layout") {
+		return args
+	}
+	r, err := run(cliTimeout, nil, cliBin, "project", "show", args[2])
+	var p struct {
+		Config struct {
+			Layout *int `json:"layout"`
+		} `json:"config"`
+	}
+	if err != nil || r.code != 0 || json.Unmarshal([]byte(r.stdout), &p) != nil {
+		return args
+	}
+	l := 1
+	if p.Config.Layout != nil {
+		l = *p.Config.Layout
+	}
+	return append(slices.Clone(args), "--layout", strconv.Itoa(l))
+}
+
+// withLayout adds --layout with t's layout to the arguments of a create that
+// names none.
+func withLayout(t testing.TB, args []string) []string {
+	if slices.Contains(args, "--layout") {
+		return args
+	}
+	return append(slices.Clone(args), "--layout", strconv.Itoa(testLayout(t)))
 }
 
 // fixtureScratch creates the one scratch project (args are extra `project
@@ -439,7 +477,7 @@ func fixtureScratch(t testing.TB, args ...string) Project {
 		args = append(slices.Clone(args), "--no-wait")
 	}
 	priv, kid, jwks := newIssuer(t)
-	out, code := cli(t, append([]string{"project", "create", "--name", scratchName, "--issuer-jwks", jwks}, args...)...)
+	out, code := cli(t, append([]string{"project", "create", "--name", scratchName, "--issuer-jwks", jwks}, withLayout(t, args)...)...)
 	var m mutationJSON
 	if json.Unmarshal([]byte(out), &m) != nil || m.Ref == "" {
 		t.Fatalf("scratch project create (exit %d) printed no ref", code)

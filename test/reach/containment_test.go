@@ -789,11 +789,25 @@ func TestReach06_Container(t *testing.T) {
 	})
 
 	t.Run("read_write_mounts", func(t *testing.T) {
-		writableMounts(t, pgA, writableClusterMounts(nodeLayout(t)))
+		writableMounts(t, pgA, writableClusterMounts(layoutOf(t, A.Ref)))
 		writableMounts(t, restA, nil)
 	})
 
 	t.Run("mounts_and_canaries", func(t *testing.T) { onlyProjectFiles(t, A, B) })
+
+	// The same at layout 2, where the backup tests run: the pair of that
+	// layout takes the place of the first on the node, last in this test.
+	if backupsRun() {
+		t.Run("layout2_mounts", func(t *testing.T) {
+			A2, B2 := fixturePair(t, 2)
+			if l := layoutOf(t, A2.Ref); l != 2 {
+				t.Fatalf("control: the fixture is at layout %d", l)
+			}
+			writableMounts(t, pgName(A2), writableClusterMounts(2))
+			writableMounts(t, restName(A2), nil)
+			onlyProjectFiles(t, A2, B2)
+		})
+	}
 }
 
 func nofile(t testing.TB, pid int) string {
@@ -892,7 +906,7 @@ func onlyProjectFiles(t *testing.T, A, B Project) {
 	}
 	docker(t, "exec", "--user", user, pgA, "sh", "-c", "echo visit > /tmp/.reach-visit")
 	t.Cleanup(func() { run(cmdTimeout, nil, "docker", "exec", "--user", user, pgA, "rm", "-f", "/tmp/.reach-visit") })
-	if nodeLayout(t) == 2 { // and the two spools, which a push or a restore leaves empty
+	if layoutOf(t, A.Ref) == 2 { // and the two spools, which a push or a restore leaves empty
 		visitSpools(t, A)
 	}
 

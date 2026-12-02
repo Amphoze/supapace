@@ -615,12 +615,10 @@ func (a *api) create(r *http.Request) (any, error) {
 	}
 	layout := DefaultLayout
 	if req.Layout != nil {
-		// The suite's fixture for a project without backups on a node whose
-		// default has them.
-		if *req.Layout != 1 || !a.devNode() {
-			return nil, badRequest("layout: only 1 (a project without backups) is accepted, and only on a development node")
+		if err := layoutMember(req.Layout, a.devNode()); err != nil {
+			return nil, err
 		}
-		layout = 1
+		layout = *req.Layout
 	}
 	if err := uploadSettings(req.UploadMB, req.UploadObj); err != nil {
 		return nil, err
@@ -881,8 +879,12 @@ func (a *api) restart(r *http.Request) (any, error) {
 		Image       *string           `json:"image"`
 		Outbound    *bool             `json:"outbound"`
 		Limits      *ioJSON           `json:"io"`
+		Layout      *int              `json:"layout"`
 	}
 	if err := decode(r, &req); err != nil {
+		return nil, err
+	}
+	if err := layoutMember(req.Layout, a.devNode()); err != nil {
 		return nil, err
 	}
 	if err := uploadSettings(req.UploadMB, req.UploadObj); err != nil {
@@ -897,6 +899,13 @@ func (a *api) restart(r *http.Request) (any, error) {
 	}
 	next := p.Config
 	next.Layout = stored(max(layoutOf(p.Config), DefaultLayout))
+	if req.Layout != nil {
+		// The suite keeps a project without backups so; a layout is never lowered.
+		if *req.Layout < layoutOf(p.Config) {
+			return nil, conflict("project %s is at layout %d; a restart never lowers a project's layout", ref, layoutOf(p.Config))
+		}
+		next.Layout = stored(*req.Layout)
+	}
 	if req.UploadMB != nil {
 		next.UploadMBPerDay = *req.UploadMB
 	}

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -320,6 +321,10 @@ func newRecNode(t *testing.T) *recNode {
 		// The lock file and the addresses file need the node directory.
 		if fi, err := os.Lstat(filepath.Dir(p.NftLock())); err != nil || !fi.IsDir() {
 			t.Errorf("the set is installed before the node directory exists: %v", err)
+		}
+		// Its load reads the limit table's file: a wiped node has none of its own.
+		if b, err := os.ReadFile(p.NftLimitFile()); err != nil || !bytes.Equal(b, nft.RenderLimit(c)) {
+			t.Errorf("the set is installed before the limit file is written as init writes it: %v", err)
 		}
 		r.installed = append(r.installed, set)
 		return r.instErr
@@ -735,13 +740,14 @@ func TestRecover_InstallsKeyWithMarker_PassphraseSealed_PartialDeclaration(t *te
 	if left := r.temporaries(); len(left) != 0 {
 		t.Fatalf("temporary files left: %v", left)
 	}
-	// Nothing else is written there: no node.json, no acknowledgement of this set.
+	// Nothing else is written there but the two rules files and their lock, as
+	// init writes them: no node.json, no acknowledgement of this set.
 	ents, _ := os.ReadDir(r.etc())
 	var names []string
 	for _, e := range ents {
 		names = append(names, e.Name())
 	}
-	if fmt.Sprint(names) != "[cp-stanza.sealed kek kek.escrowed offsite.sealed]" {
+	if fmt.Sprint(names) != "[cp-stanza.sealed kek kek.escrowed nft.lock nftables-limit.nft nftables.nft offsite.sealed]" {
 		t.Fatalf("the node directory holds %v", names)
 	}
 }

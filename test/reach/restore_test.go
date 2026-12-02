@@ -547,7 +547,7 @@ func restoreRefusals(t *testing.T) {
 
 	// The project at its disk quota: the server may stop on a full disk; the
 	// restart with a larger quota brings it back.
-	asUID(t, S, `dd if=/dev/zero of=/var/lib/postgresql/data/reach-fill bs=1M 2>/dev/null; dd if=/dev/zero of=/var/lib/postgresql/data/reach-fill2 bs=4k 2>/dev/null; sync`) // then block by block: a write of 1 MiB stops short of the quota
+	wantFilled(t, "S's data directory (quota 1 GiB)", asUID(t, S, fillScript("/var/lib/postgresql/data", 0)))
 	if q := quotaOf(t, S.UID); true {
 		t.Logf("after the fill: %d of %d KiB used, %d KiB below the quota", q.BlocksUsed, q.BlocksHard, q.BlocksHard-q.BlocksUsed)
 	}
@@ -1294,7 +1294,8 @@ func TestReach31_RestoreDrill(t *testing.T) {
 // TestReach32_Switch: a project made as before backups (fixture: project
 // create --layout 1 on a development node; the grant a cluster of that
 // release lacked is revoked) is adopted unchanged by a daemon restart, then
-// switched by one restart. Each sub-test says what makes it fail.
+// switched by one restart that names layout 2. Each sub-test says what makes
+// it fail.
 func TestReach32_Switch(t *testing.T) {
 	needBackups(t)
 
@@ -1346,7 +1347,7 @@ func TestReach32_Switch(t *testing.T) {
 			t.Errorf("after the daemon restart the project is at layout %d, want 1 until a restart", l)
 		}
 
-		out, code := cli(t, "project", "restart", S.Ref, "--no-wait")
+		out, code := cli(t, "project", "restart", S.Ref, "--layout", "2", "--no-wait")
 		var m mutationJSON
 		decode(t, "project restart", out, &m)
 		if code != 0 {
@@ -1399,7 +1400,7 @@ func TestReach32_Switch(t *testing.T) {
 		S := fixtureScratch(t, "--layout", "1")
 		addRow(t, S, "x")
 		mustUID(t, S, `ln -s /proc/self/environ /var/lib/postgresql/data/reach-link`)
-		out, code := cli(t, "project", "restart", S.Ref, "--no-wait")
+		out, code := cli(t, "project", "restart", S.Ref, "--layout", "2", "--no-wait")
 		var m mutationJSON
 		decode(t, "project restart", out, &m)
 		if code != 0 {
@@ -1416,6 +1417,19 @@ func TestReach32_Switch(t *testing.T) {
 		restartWait(t, S.Ref)
 		if b := waitPush(t, S.Ref); b.Stanza == "" || len(b.Sets) != 1 {
 			t.Errorf("after the next restart: stanza %q, %d sets; want the switch completed", b.Stanza, len(b.Sets))
+		}
+	})
+
+	// Fails if a create that names layout 2 — the plain create of the CLI —
+	// ends without the layout or without a backup set. (A create without
+	// the member takes the node's default, 1, until backups are scheduled.)
+	t.Run("create_at_layout_2", func(t *testing.T) {
+		S := fixtureScratch(t, "--layout", "2")
+		if l := layoutOf(t, S.Ref); l != 2 {
+			t.Fatalf("the project is at layout %d, want 2", l)
+		}
+		if b := backups(t, S.Ref); b.Stanza == "" || len(b.Sets) != 1 {
+			t.Fatalf("after the create: stanza %q, %d sets; want the first full backup", b.Stanza, len(b.Sets))
 		}
 	})
 }

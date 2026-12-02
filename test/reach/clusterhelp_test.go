@@ -573,7 +573,8 @@ func TestClusterhelp_StatePeer(t *testing.T) {
 // ───────── processes ─────────
 
 // procsOf lists the pids whose executable is exe and whose arguments include
-// arg ("" any), sorted.
+// arg ("" any), sorted. A process whose executable was replaced since it
+// started (the binaries installed again between two runs) still counts.
 func procsOf(exe, arg string) []int {
 	var out []int
 	ents, _ := os.ReadDir("/proc")
@@ -582,7 +583,7 @@ func procsOf(exe, arg string) []int {
 		if err != nil {
 			continue
 		}
-		if l, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid)); err != nil || l != exe {
+		if l, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid)); err != nil || strings.TrimSuffix(l, " (deleted)") != exe {
 			continue
 		}
 		cl, _ := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))

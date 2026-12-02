@@ -308,9 +308,11 @@ node-down:
 
 # With the node's stand-in present the suite is told so (SUPAPACE_STANDIN=1): a test
 # that needs it then fails instead of skipping.
-# SUPAPACE_BACKUP, when set, is passed on as set: =1 makes a node below layout 2 fail the
-# backup tests instead of skipping them (reach, reach-dash, reach-reboot).
+# SUPAPACE_BACKUP, when set, is passed on as set: =1 runs the backup tests (at layout 2) instead
+# of skipping them (reach, reach-dash, reach-reboot).
 backup_env = $(if $(SUPAPACE_BACKUP),--env SUPAPACE_BACKUP=$(SUPAPACE_BACKUP))
+# SUPAPACE_WIPE_NODE=1 lets the wiped-node drill run (alone and last, in an invocation of its own).
+wipe_env = $(if $(SUPAPACE_WIPE_NODE),--env SUPAPACE_WIPE_NODE=$(SUPAPACE_WIPE_NODE))
 # A node with a pooler label is told so (SUPAPACE_POOLER=1), and one with the outside client
 # (SUPAPACE_OUTSIDE=1), and one started with SVC=1 (SUPAPACE_SVC=1): a test that needs any
 # of them then fails instead of skipping.
@@ -318,7 +320,7 @@ pool_env = $$(docker exec $(NODE) grep -qs '"pooler_label"' /etc/supapace/node.j
 	$$(docker exec $(NODE) test -e /var/lib/sp/outside && echo --env SUPAPACE_OUTSIDE=1) \
 	$$(docker exec $(NODE) test -e /var/lib/sp/svc && echo --env SUPAPACE_SVC=1)
 reach: build
-	$(call node_reach,$(REACH_ARGS),$$(docker container inspect $(NODE)-s3 >/dev/null 2>&1 && echo --env SUPAPACE_STANDIN=1) $(backup_env) $(pool_env))
+	$(call node_reach,$(REACH_ARGS),$$(docker container inspect $(NODE)-s3 >/dev/null 2>&1 && echo --env SUPAPACE_STANDIN=1) $(backup_env) $(wipe_env) $(pool_env))
 
 # The suite built with the tags reach and dash (dash.test: every test of reach.test
 # and the dashboard's), on a node started with DASH=1, bracketed as make reach is.
@@ -330,7 +332,7 @@ reach-dash: build
 	cp studio/session.tsv $(BIN)/session.tsv
 	cp studio/routes.tsv $(BIN)/routes.tsv
 	@if [ -f "$(BROWSERS_TAR)" ]; then $(load_browsers); fi
-	$(call node_reach,$(REACH_ARGS),$$(docker container inspect $(NODE)-s3 >/dev/null 2>&1 && echo --env SUPAPACE_STANDIN=1) $(backup_env) $(pool_env),dash.test)
+	$(call node_reach,$(REACH_ARGS),$$(docker container inspect $(NODE)-s3 >/dev/null 2>&1 && echo --env SUPAPACE_STANDIN=1) $(backup_env) $(wipe_env) $(pool_env),dash.test)
 
 # A package's node tests (TestNode_…, or RUN=<pattern>), built with the reach tag, in a
 # node started bare, with the archives of $(IMAGE_CACHE)/dash loaded into it; CL_SUPAPACED

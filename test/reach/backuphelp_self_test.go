@@ -64,8 +64,9 @@ func stubCLI(t *testing.T, body string) {
 // withFixtureA makes fixture A (and B) the self-test's ref.
 func withFixtureA(t *testing.T) {
 	old1, old2 := fixA, fixB
-	fixA, fixB = &Project{Ref: selfRef}, &Project{Ref: selfRef}
-	t.Cleanup(func() { fixA, fixB = old1, old2 })
+	old3 := fixLayout
+	fixA, fixB, fixLayout = &Project{Ref: selfRef}, &Project{Ref: selfRef}, 1
+	t.Cleanup(func() { fixA, fixB, fixLayout = old1, old2, old3 })
 }
 
 const backupsDoc = `{"ref":"` + selfRef + `","stanza":"` + selfRef + `-1","incarnation":"1","layout":2,
@@ -159,35 +160,44 @@ func TestBackuphelp_AdminAPIGoldens(t *testing.T) {
 }
 
 // TestBackuphelp_LayoutAndNeedBackups: an absent layout is 1, a written one
-// 2, anything else fails; needBackups passes at 2, skips below it, and fails
-// below it when SUPAPACE_BACKUP=1.
+// 2, anything else fails; needBackups skips unless SUPAPACE_BACKUP=1, and
+// from it on the test's projects are at layout 2 (testLayout, withLayout).
 func TestBackuphelp_LayoutAndNeedBackups(t *testing.T) {
-	withFixtureA(t)
 	for _, c := range []struct {
-		config, env     string
-		layout          int // 0: layoutOf fails
-		skipped, failed bool
-	}{
-		{`{"disk_quota_mb":8192}`, "", 1, true, false},
-		{`{"disk_quota_mb":8192}`, "1", 1, false, true},
-		{`{"disk_quota_mb":8192}`, "0", 1, true, false},
-		{`{"layout":2}`, "", 2, false, false},
-		{`{"layout":2}`, "1", 2, false, false},
-		{`{"layout":3}`, "", 0, false, true},
-	} {
+		config string
+		layout int // 0: layoutOf fails
+	}{{`{"disk_quota_mb":8192}`, 1}, {`{"layout":2}`, 2}, {`{"layout":3}`, 0}} {
 		stubCLI(t, `"project show") echo '{"ref":"`+selfRef+`","config":`+c.config+`}' ;;`)
-		t.Setenv(backupEnv, c.env)
 		var got int
-		if _, failed, _ := ran(func(tb testing.TB) { got = nodeLayout(tb) }); failed != (c.layout == 0) || (c.layout != 0 && got != c.layout) {
-			t.Errorf("config %s: nodeLayout %d failed %v, want %d", c.config, got, failed, c.layout)
+		if _, failed, _ := ran(func(tb testing.TB) { got = layoutOf(tb, selfRef) }); failed != (c.layout == 0) || (c.layout != 0 && got != c.layout) {
+			t.Errorf("config %s: layoutOf %d failed %v, want %d", c.config, got, failed, c.layout)
 		}
-		skipped, failed, msg := ran(func(tb testing.TB) { needBackups(tb) })
-		if skipped != c.skipped || failed != c.failed {
-			t.Errorf("config %s, %s=%q: needBackups skipped %v failed %v (%s)", c.config, backupEnv, c.env, skipped, failed, msg)
+	}
+	for _, c := range []struct {
+		env     string
+		skipped bool
+	}{{"", true}, {"0", true}, {"1", false}} {
+		t.Setenv(backupEnv, c.env)
+		backupTests.Delete("TestMain")
+		layout := 0
+		skipped, failed, msg := ran(func(tb testing.TB) { needBackups(tb); layout = testLayout(tb) })
+		if skipped != c.skipped || failed || !skipped && layout != 2 {
+			t.Errorf("%s=%q: needBackups skipped %v failed %v, layout %d (%s)", backupEnv, c.env, skipped, failed, layout, msg)
 		}
-		if (skipped || failed) && c.layout == 1 && !strings.Contains(msg, "layout 1") {
-			t.Errorf("config %s: the message does not name the layout: %q", c.config, msg)
+		if skipped && !strings.Contains(msg, backupEnv+"=1") {
+			t.Errorf("the skip does not name the switch: %q", msg)
 		}
+	}
+	backupTests.Delete("TestMain")
+	// Control: a test that did not call it is at layout 1, and a create names it.
+	var args []string
+	ran(func(tb testing.TB) { args = withLayout(tb, []string{"--no-wait"}) })
+	if fmt.Sprint(args) != "[--no-wait --layout 1]" {
+		t.Errorf("withLayout: %v", args)
+	}
+	ran(func(tb testing.TB) { args = withLayout(tb, []string{"--layout", "2"}) })
+	if fmt.Sprint(args) != "[--layout 2]" {
+		t.Errorf("withLayout with a layout given: %v", args)
 	}
 	stubCLI(t, `"project show") echo '{"ref":"other"}' ;;`)
 	if _, failed, _ := ran(func(tb testing.TB) { layoutOf(tb, selfRef) }); !failed {
@@ -479,5 +489,31 @@ func TestBackuphelp_ArchivedAndQuarantined(t *testing.T) {
 	}
 	if want := []string{seg + ".quarantine", "--config=x", "0000000a0000000000000001"}; !slices.Equal(got, want) {
 		t.Errorf("quarantined %v, want %v", got, want)
+	}
+}
+
+// TestBackuphelp_KeepLayout: a restart that names no layout names the
+// project's own, 1 or 2; one that names a layout, one of another command and
+// one of a project the CLI does not show are left as they are.
+func TestBackuphelp_KeepLayout(t *testing.T) {
+	restart := []string{"project", "restart", selfRef}
+	for _, c := range []struct {
+		config string
+		args   []string
+		want   string
+	}{
+		{`{"disk_quota_mb":8192}`, restart, "[project restart " + selfRef + " --layout 1]"},
+		{`{"layout":2}`, restart, "[project restart " + selfRef + " --layout 2]"},
+		{`{"disk_quota_mb":8192}`, append(slices.Clone(restart), "--layout", "2"), "[project restart " + selfRef + " --layout 2]"},
+		{`{"disk_quota_mb":8192}`, []string{"project", "check", selfRef}, "[project check " + selfRef + "]"},
+	} {
+		stubCLI(t, `"project show") echo '{"ref":"`+selfRef+`","config":`+c.config+`}' ;;`)
+		if got := keepLayout(c.args); fmt.Sprint(got) != c.want {
+			t.Errorf("%s %v: %v, want %s", c.config, c.args, got, c.want)
+		}
+	}
+	stubCLI(t, `"project show") exit 1 ;;`)
+	if got := keepLayout(restart); fmt.Sprint(got) != fmt.Sprint(restart) {
+		t.Errorf("a project the CLI does not show: %v", got)
 	}
 }

@@ -461,3 +461,13 @@ func cleanValue(v any) any {
 	}
 	return v
 }
+
+// layoutMember checks a create's or a restart's layout member: absent, or 1
+// (without backups) or 2 (with backups) on a development node — the suite
+// names each project's layout, whatever the node's default.
+func layoutMember(l *int, dev bool) error {
+	if l != nil && (*l != 1 && *l != 2 || !dev) {
+		return badRequest("layout: only 1 (without backups) or 2 (with backups) is accepted, and only on a development node")
+	}
+	return nil
+}

@@ -5,6 +5,9 @@
 #   reach       the end-to-end suite in the test node container, as `make reach` locally,
 #               with the object-store stand-in beside the node; the object-store
 #               client's tests against the stand-in image; the release (make dist) as an artefact
+#   reach-backup the backup tests at layout 2 (tests name it on a development node; the default
+#               is still 1), in two legs on nodes with the stand-in, the wiped-node drill last;
+#               each leg fails on a skipped test or a test of its list that did not pass
 #   reach-host  the suite on the runner VM itself, installed by scripts/install-node.sh
 #               (no stand-in)
 #   dash        the dashboard: the Studio image (cached), the browser harness's own
@@ -235,6 +238,119 @@ jobs:
         run: |
           docker logs --tail 50 sp-node || true
           docker exec sp-node tail -n 200 /var/log/supapaced.log || true
+      - name: Node down
+        if: always()
+        run: make node-down
+
+  # The backup tests at layout 2, in two legs, each on a node of its own with the object-store
+  # stand-in: tests 6, 14 and 49 with their layout-2 paths and 20 to 28; then 29 to 32 and the
+  # wiped-node drill alone and last, in a second invocation on the same node. Every other job
+  # keeps layout-1 fixtures and skips the backup tests.
+  reach-backup:
+    needs: [public, unit]
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Measured on a workstation: about 90 minutes of tests plus 10 of set-up.
+          - leg: 1
+            tests: TestReach06_Container|TestReach14_SagaAndIdentity|TestReach20_NoBackupSecret|TestReach21_ArchiveContract|TestReach22_Spool|TestReach23_WorkerConfinement|TestReach24_RepositoryScope|TestReach25_ObjectLock|TestReach26_BackupRole|TestReach28_Quarantine|TestReach49_ImageBump
+            timeout: 210
+          # Measured on a workstation: about 110 minutes of tests, 20 of drill, 10 of set-up.
+          - leg: 2
+            tests: TestReach29_Replicator|TestReach30_Restore|TestReach31_RestoreDrill|TestReach32_Switch
+            timeout: 290
+    concurrency:
+      group: reach-backup-${{ matrix.leg }}-${{ github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    timeout-minutes: ${{ matrix.timeout }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+      - name: Runner facts
+        run: |
+          uname -r
+          df -h / /mnt 2>/dev/null || df -h /
+          docker version --format 'docker {{.Server.Version}}'
+          docker info -f 'store {{.Driver}} {{json .DriverStatus}}'
+          stat -fc 'cgroup %T' /sys/fs/cgroup
+          sudo losetup -f
+          grep -qw xfs /proc/filesystems || sudo modprobe xfs
+          grep -w xfs /proc/filesystems
+          # ct state in the bridge table needs bridge connection tracking.
+          sudo modprobe nf_conntrack_bridge && echo "nf_conntrack_bridge: available"
+          # The limit table's count and its reset need these two; every node's tables hold that table.
+          sudo modprobe -a nft_connlimit nft_reject_inet
+          test -e /sys/module/nft_connlimit && test -e /sys/module/nft_reject_inet && echo "nft_connlimit, nft_reject_inet: loaded"
+      # The node's sparse disk images and its volume grow to as much as 16 GiB in a leg; the
+      # hosted image leaves less. These are tool sets no step here uses.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h / /mnt 2>/dev/null || df -h /
+      # Archives by digest need the containerd image store (scripts/cache-images.sh).
+      - name: Containerd image store
+        run: |
+          f=/etc/docker/daemon.json
+          sudo test -s "$f" || echo '{}' | sudo tee "$f" >/dev/null
+          sudo jq '.features["containerd-snapshotter"] = true' "$f" | sudo tee "$f.new" >/dev/null
+          sudo mv "$f.new" "$f"
+          sudo systemctl restart docker
+          docker info -f '{{.Driver}} {{.DriverStatus}}'
+      # Upstream images by digest (images.lock); make images skips archives already cached.
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/supapace/images
+          key: images-${{ runner.arch }}-${{ hashFiles('internal/nodecfg/images.lock') }}
+      - run: make images
+      - run: make node-up
+      - name: make reach, the backup tests
+        run: |
+          set -o pipefail
+          make reach SUPAPACE_BACKUP=1 REACH_ARGS="-test.run '^(${{ matrix.tests }})\$\$'" 2>&1 | tee "$RUNNER_TEMP/reach.log"
+      # A skipped test fails the leg, and so does a test of the list that did not pass: a
+      # test renamed out of the list, or a list that names none, is no pass.
+      - name: Every backup test of the leg passed
+        run: |
+          if grep -- '--- SKIP' "$RUNNER_TEMP/reach.log"; then echo "a backup test was skipped"; exit 1; fi
+          s=0
+          for t in $(echo '${{ matrix.tests }}' | tr '|' ' '); do
+            grep -q -- "^--- PASS: $t " "$RUNNER_TEMP/reach.log" || { echo "$t did not pass"; s=1; }
+          done
+          exit "$s"
+      # The drill wipes the node: alone and last. It fails without its switch, so a PASS line
+      # is what proves it ran.
+      - name: make reach, the wiped-node drill
+        if: matrix.leg == 2
+        run: |
+          set -o pipefail
+          make reach SUPAPACE_BACKUP=1 SUPAPACE_WIPE_NODE=1 REACH_ARGS="-test.run '^TestReach27_WipedNode\$\$'" 2>&1 | tee "$RUNNER_TEMP/drill.log"
+          grep -q -- '--- PASS: TestReach27_WipedNode' "$RUNNER_TEMP/drill.log"
+      - name: Node logs
+        if: failure()
+        run: |
+          # The runner's disk, and what of it the node holds: its sparse filesystem images grow
+          # with every block first written and do not shrink.
+          df -h / /mnt 2>/dev/null || df -h /
+          docker exec sp-node sh -c 'du -sh /var/lib/sp/*.img /var/lib/docker' || true
+          docker logs --tail 50 sp-node || true
+          docker exec sp-node tail -n 200 /var/log/supapaced.log || true
+          docker exec sp-node cat /var/log/supapaced.log >"$RUNNER_TEMP/supapaced.log" || true
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: reach-backup-leg-${{ matrix.leg }}-logs
+          path: |
+            ${{ runner.temp }}/reach.log
+            ${{ runner.temp }}/drill.log
+            ${{ runner.temp }}/supapaced.log
+          if-no-files-found: ignore
+          retention-days: 7
       - name: Node down
         if: always()
         run: make node-down

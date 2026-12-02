@@ -234,7 +234,7 @@ func wantSameTenants(t testing.TB, what string, before, after map[string]string)
 func extraProject(t testing.TB, args ...string) (Project, int64) {
 	t.Helper()
 	priv, kid, jwks := newIssuer(t)
-	out, code := cli(t, append([]string{"project", "create", "--name", scratchName, "--issuer-jwks", jwks, "--no-wait"}, args...)...)
+	out, code := cli(t, append([]string{"project", "create", "--name", scratchName, "--issuer-jwks", jwks, "--no-wait"}, withLayout(t, args)...)...)
 	var m mutationJSON
 	if json.Unmarshal([]byte(out), &m) != nil || m.Ref == "" || code != 0 {
 		t.Fatalf("extra project create --no-wait: exit %d, no ref", code)
@@ -775,10 +775,11 @@ type replacedInit struct {
 }
 
 // restartB runs `project restart` of B and returns how long it took, or -1
-// if it failed; for inBackground (it calls no testing method).
+// if it failed; for inBackground (it calls no testing method). B is the
+// fixture of a test of the first layout: the restart keeps it there.
 func restartB(B Project) time.Duration {
 	start := time.Now()
-	if r, err := run(cliTimeout, nil, cliBin, "project", "restart", B.Ref); err != nil || r.code != 0 {
+	if r, err := run(cliTimeout, nil, cliBin, "project", "restart", B.Ref, "--layout", "1"); err != nil || r.code != 0 {
 		return -1
 	}
 	return time.Since(start)
@@ -989,7 +990,7 @@ func TestReach11_Refs(t *testing.T) {
 	refused := func(what, r, code string) {
 		t.Helper()
 		_, _, jwks := newIssuer(t)
-		out, exit := cli(t, "project", "create", "--name", scratchName, "--issuer-jwks", jwks, "--ref", r, "--no-wait")
+		out, exit := cli(t, withLayout(t, []string{"project", "create", "--name", scratchName, "--issuer-jwks", jwks, "--ref", r, "--no-wait"})...)
 		var e errorJSON
 		json.Unmarshal([]byte(out), &e)
 		if exit == 0 {
@@ -1377,55 +1378,59 @@ func TestReach14_SagaAndIdentity(t *testing.T) {
 	// Fails if the failpoint is never hit (no restart), if the create does not
 	// end done after the restart, if any object is missing or doubled, if a
 	// uid is reused or lower, or if A's or B's containers were restarted.
-	layout := nodeLayout(t)
-	for _, step := range createSteps(layout) {
-		t.Run("failpoint_create_"+step, func(t *testing.T) {
-			t.Cleanup(func() { os.Remove(paths.Failpoint()) })
-			old := daemonPid(t)
-			if err := os.WriteFile(paths.Failpoint(), []byte("create:"+step), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			S := fixtureScratch(t, "--no-wait")
-			waitDaemonBack(t, old, 5*time.Minute)
-			if _, err := os.Stat(paths.Failpoint()); !os.IsNotExist(err) {
-				t.Fatalf("the failpoint file is still present (%v): the daemon restarted for another reason", err)
-			}
-			waitDone(t, "create after the restart at create:"+step, newestOp(t, S.Ref).ID)
-			for _, f := range []struct{ kind, name string }{{"ps", pgName(S)}, {"ps", restName(S)}, {"network", "proj-" + S.Ref}} {
-				args := []string{"ps", "-aq", "--filter", "name=^" + f.name + "$"}
-				if f.kind == "network" {
-					args = []string{"network", "ls", "-q", "--filter", "name=^" + f.name + "$"}
+	// The first layout always; the second's steps too where the backup tests run.
+	layouts := []int{1}
+	if backupsRun() {
+		layouts = append(layouts, 2)
+	}
+	for _, layout := range layouts {
+		name := map[int]string{1: "failpoint_create_", 2: "layout2_failpoint_create_"}[layout]
+		for _, step := range createSteps(layout) {
+			t.Run(name+step, func(t *testing.T) {
+				t.Cleanup(func() { os.Remove(paths.Failpoint()) })
+				old := daemonPid(t)
+				if err := os.WriteFile(paths.Failpoint(), []byte("create:"+step), 0o600); err != nil {
+					t.Fatal(err)
 				}
-				if n := len(strings.Fields(docker(t, args...))); n != 1 {
-					t.Errorf("%s: %d objects, want exactly one", f.name, n)
+				S := fixtureScratch(t, "--no-wait", "--layout", strconv.Itoa(layout))
+				waitDaemonBack(t, old, 5*time.Minute)
+				if _, err := os.Stat(paths.Failpoint()); !os.IsNotExist(err) {
+					t.Fatalf("the failpoint file is still present (%v): the daemon restarted for another reason", err)
 				}
-			}
-			if n := len(strings.Fields(docker(t, "ps", "-aq", "--filter", "name=^task-"+S.Ref+"-"))); n != 0 {
-				t.Errorf("%d task containers of %s remain", n, S.Ref)
-			}
-			pl := showPlacement(t, S.Ref)
-			if pl.UID == nil || *pl.UID <= lastUID {
-				t.Fatalf("uid after a daemon restart: %v, want > %d", pl.UID, lastUID)
-			}
-			lastUID = *pl.UID
-			wantSameTenants(t, "after the daemon restart at create:"+step, before, tenants(t, A, B))
-		})
+				waitDone(t, "create after the restart at create:"+step, newestOp(t, S.Ref).ID)
+				for _, f := range []struct{ kind, name string }{{"ps", pgName(S)}, {"ps", restName(S)}, {"network", "proj-" + S.Ref}} {
+					args := []string{"ps", "-aq", "--filter", "name=^" + f.name + "$"}
+					if f.kind == "network" {
+						args = []string{"network", "ls", "-q", "--filter", "name=^" + f.name + "$"}
+					}
+					if n := len(strings.Fields(docker(t, args...))); n != 1 {
+						t.Errorf("%s: %d objects, want exactly one", f.name, n)
+					}
+				}
+				if n := len(strings.Fields(docker(t, "ps", "-aq", "--filter", "name=^task-"+S.Ref+"-"))); n != 0 {
+					t.Errorf("%d task containers of %s remain", n, S.Ref)
+				}
+				pl := showPlacement(t, S.Ref)
+				if pl.UID == nil || *pl.UID <= lastUID {
+					t.Fatalf("uid after a daemon restart: %v, want > %d", pl.UID, lastUID)
+				}
+				lastUID = *pl.UID
+				wantSameTenants(t, "after the daemon restart at create:"+step, before, tenants(t, A, B))
+			})
+		}
 	}
 
-	t.Run("queue_retention_and_release", func(t *testing.T) {
-		// S1 is the scratch project; S2 is created right after it and must wait
-		// for the single worker: pending at step 1 while S1's create runs. No
-		// single listing shows both running. A create parked on a job
-		// (waiting_job) gives the worker back, so at layout 2 S2 may run then;
-		// at layout 1 nothing parks and S2 starts only once S1 is done.
-		S1 := fixtureScratch(t, "--no-wait")
-		op1 := newestOp(t, S1.Ref)
-		_, op2id := extraProject(t)
+	// queue watches two creates of layout, S1's (op1) and S2's: S2 must wait
+	// for the single worker, pending at step 1 while S1's create runs, and no
+	// single listing shows both running. A create parked on a job
+	// (waiting_job) gives the worker back, so at layout 2 S2 may run then; at
+	// layout 1 nothing parks and S2 starts only once S1 is done.
+	queue := func(t *testing.T, layout int, op1, op2id int64) {
 		sawQueued, started := false, false
 		final := func(o Op) bool { return o.State == "done" || o.State == "failed" || o.State == "aborted" }
 		for deadline := time.Now().Add(2 * cliTimeout); ; time.Sleep(500 * time.Millisecond) {
 			ops := opListing(t)
-			o1, o2 := ops[op1.ID], ops[op2id]
+			o1, o2 := ops[op1], ops[op2id]
 			if o1.State == "running" && o2.State == "running" {
 				t.Fatalf("one listing shows both creates running (steps %q and %q)", o1.Step, o2.Step)
 			}
@@ -1447,8 +1452,23 @@ func TestReach14_SagaAndIdentity(t *testing.T) {
 		if !sawQueued {
 			t.Fatal("control: the first create was never seen running while the second waited")
 		}
-		waitDone(t, "first create", op1.ID)
+		waitDone(t, "first create", op1)
 		waitDone(t, "second create", op2id)
+	}
+	if backupsRun() {
+		t.Run("layout2_queue", func(t *testing.T) {
+			S1 := fixtureScratch(t, "--no-wait", "--layout", "2")
+			_, op2id := extraProject(t, "--layout", "2")
+			queue(t, 2, newestOp(t, S1.Ref).ID, op2id)
+		})
+	}
+
+	t.Run("queue_retention_and_release", func(t *testing.T) {
+		// S1 is the scratch project; S2, created right after it, queues (queue).
+		S1 := fixtureScratch(t, "--no-wait")
+		op1 := newestOp(t, S1.Ref)
+		_, op2id := extraProject(t)
+		queue(t, 1, op1.ID, op2id)
 		p1 := showPlacement(t, S1.Ref)
 		if p1.UID == nil || p1.SubnetIndex == nil {
 			t.Fatalf("S1 placement %+v", p1)
@@ -1506,7 +1526,7 @@ func TestReach14_SagaAndIdentity(t *testing.T) {
 			}
 			rows := len(listPlacements(t))
 			_, _, jwks := newIssuer(t)
-			out, code = cli(t, "project", "create", "--name", scratchName, "--issuer-jwks", jwks, "--no-wait")
+			out, code = cli(t, withLayout(t, []string{"project", "create", "--name", scratchName, "--issuer-jwks", jwks, "--no-wait"})...)
 			var full errorJSON
 			json.Unmarshal([]byte(out), &full)
 			if code == 0 {

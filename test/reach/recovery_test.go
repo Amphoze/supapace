@@ -241,7 +241,7 @@ func wnPause(t testing.TB) (resume func()) {
 func wnCreate(t testing.TB, wait bool) (Project, int64) {
 	t.Helper()
 	priv, kid, jwks := newIssuer(t)
-	out, code := cli(t, "project", "create", "--name", scratchName, "--issuer-jwks", jwks, "--no-wait")
+	out, code := cli(t, withLayout(t, []string{"project", "create", "--name", scratchName, "--issuer-jwks", jwks, "--no-wait"})...)
 	var m mutationJSON
 	if json.Unmarshal([]byte(out), &m) != nil || m.Ref == "" || code != 0 {
 		t.Fatalf("project create: exit %d, no ref", code)
@@ -994,12 +994,25 @@ func TestReach27_WipedNode(t *testing.T) {
 	if h := wnHistoriesAbove(t, filepath.Join(cpData, "pg_wal"), realMax); len(h) == 0 {
 		t.Error("the recovered database shows no promotion")
 	}
+	// The node's tables are in force as recover left them, the flow-limit
+	// table with them (no node.json: the check wants it): the files, the
+	// tables and their listings as the load recorded them.
+	if r := wnDaemon(t, cmdTimeout, "nft", "check"); r.code != 0 {
+		t.Errorf("supapaced nft check after recover: exit %d: %s", r.code, brief(r.stderr))
+	}
+	if r, err := run(cmdTimeout, nil, "nft", "list", "table", "inet", "supapace_limit"); err != nil || r.code != 0 || !strings.Contains(r.stdout, "chain") {
+		t.Errorf("the flow-limit table after recover: exit %d: %s", r.code, brief(r.stderr))
+	}
 	step = wnStep(t, "recover", step)
 
 	// ── init, the daemon released ──
 	initArgs := []string{"init", "--dev", "--no-systemd", "--ack-escrow", "--domain", "sp.test"}
 	if d := os.Getenv("SP_STUDIO_DOMAIN"); d != "" { // a dashboard node, as its boot runs init
 		initArgs = append(initArgs, "--studio-domain", d)
+	}
+	limits := os.Getenv("SP_LIMITS") != "0" // a node without the flow-limit table, as its boot runs init
+	if !limits {
+		initArgs = append(initArgs, "--flow-limits", "off")
 	}
 	initStart := func(release func()) {
 		t.Helper()
@@ -1009,6 +1022,9 @@ func TestReach27_WipedNode(t *testing.T) {
 		}
 		if r := wnDaemon(t, cmdTimeout, "nft", "load"); r.code != 0 {
 			t.Fatalf("supapaced nft load: exit %d: %s", r.code, brief(r.stderr))
+		}
+		if r, err := run(cmdTimeout, nil, "nft", "list", "table", "inet", "supapace_limit"); err != nil || (r.code == 0) != limits {
+			t.Errorf("the flow-limit table after init: listed %v, want %v", err == nil && r.code == 0, limits)
 		}
 		release()
 		step = wnStep(t, "init and the daemon's start", step)
@@ -1087,7 +1103,7 @@ func TestReach27_WipedNode(t *testing.T) {
 		t.Fatalf("the recovered store lists A as %s, want active", pj)
 	}
 	_, _, jwks := newIssuer(t)
-	cr, err := run(cliTimeout, nil, cliBin, "project", "create", "--name", scratchName, "--issuer-jwks", jwks, "--no-wait")
+	cr, err := run(cliTimeout, nil, append([]string{cliBin}, withLayout(t, []string{"project", "create", "--name", scratchName, "--issuer-jwks", jwks, "--no-wait"})...)...)
 	if err != nil {
 		t.Fatal(err)
 	}

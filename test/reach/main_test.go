@@ -19,6 +19,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -66,6 +67,17 @@ func TestMain(m *testing.M) {
 		os.Exit(1)
 	}
 	code := m.Run()
+	// A fixture pair of the first layout is still at it: no restart raised it.
+	if code == 0 && fixLayout == 1 && !mt.run(func(t testing.TB) {
+		for _, p := range []*Project{fixA, fixB} {
+			if l := layoutOf(t, p.Ref); l != 1 {
+				t.Errorf("fixture %s ends the run at layout %d, want 1", p.Ref, l)
+			}
+		}
+	}) {
+		fmt.Fprintln(os.Stderr, "reach: a fixture of the first layout was raised to the second")
+		code = 1
+	}
 	mt.cleanup()
 	os.Exit(code)
 }
@@ -189,9 +201,31 @@ func buildFixtures(t testing.TB) {
 			t.Fatalf("a scratch project of an earlier run (%s) cannot be removed", p.Ref)
 		}
 	}
-	a := suiteProject(t, list.Projects, "reach-a", true, sameBuild)
-	b := suiteProject(t, list.Projects, "reach-b", false, sameBuild)
-	fixA, fixB = &a, &b
+	buildPair(t, list.Projects, 1, sameBuild)
+	if err := os.WriteFile(buildFile(), []byte(build), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// fixtureNames are the names of the fixture pair of each layout.
+var fixtureNames = map[int][2]string{1: {"reach-a", "reach-b"}, 2: {"reach-a2", "reach-b2"}}
+
+// buildPair makes fixA and fixB the pair of layout. One pair is on the node
+// at a time — a node of the suite's size admits four projects, and a test
+// needs room for its scratch projects — so the other layout's pair is
+// removed first.
+func buildPair(t testing.TB, existing []listedProject, layout int, reuse bool) {
+	other := fixtureNames[3-layout]
+	for _, e := range existing {
+		if (e.Name == other[0] || e.Name == other[1]) && !removeProject(t, e.Ref) {
+			t.Fatalf("fixture %s (%s) of the other layout cannot be removed", e.Name, e.Ref)
+		}
+	}
+	fixA, fixB, fixLayout = nil, nil, 0
+	names := fixtureNames[layout]
+	a := suiteProject(t, existing, names[0], true, reuse, layout)
+	b := suiteProject(t, existing, names[1], false, reuse, layout)
+	fixA, fixB, fixLayout = &a, &b, layout
 	// Issuer keys of any other ref are stale.
 	files, _ := filepath.Glob(filepath.Join(suiteDir, "issuer-*.der"))
 	for _, f := range files {
@@ -200,9 +234,6 @@ func buildFixtures(t testing.TB) {
 				t.Errorf("removing a stale issuer key: %v", err)
 			}
 		}
-	}
-	if err := os.WriteFile(buildFile(), []byte(build), 0o600); err != nil {
-		t.Fatal(err)
 	}
 }
 
@@ -228,11 +259,12 @@ create or replace function public.headers() returns json language sql stable as 
 grant execute on function public.whoami(), public.headers() to anon, authenticated, service_role;`
 
 // suiteProject returns the project called name: when reuse is set, an active
-// one whose issuer key this suite kept; every other project of that name is
-// taken to a terminal state and a fresh one created. It then installs the
+// one whose issuer key this suite kept (a restart may have raised its layout:
+// the name tells the pairs apart); every other project of that name is taken
+// to a terminal state and a fresh one, created at layout. It then installs the
 // fixture functions (and pg_graphql when graphql is set) and waits until the
 // gateway serves them.
-func suiteProject(t testing.TB, existing []listedProject, name string, graphql, reuse bool) Project {
+func suiteProject(t testing.TB, existing []listedProject, name string, graphql, reuse bool, layout int) Project {
 	var p *Project
 	for _, e := range existing {
 		if e.Name != name {
@@ -255,7 +287,7 @@ func suiteProject(t testing.TB, existing []listedProject, name string, graphql, 
 	}
 	if p == nil {
 		priv, kid, jwks := newIssuer(t)
-		out, code := cli(t, "project", "create", "--name", name, "--issuer-jwks", jwks)
+		out, code := cli(t, "project", "create", "--name", name, "--issuer-jwks", jwks, "--layout", strconv.Itoa(layout))
 		var op Op
 		decode(t, "project create", out, &op)
 		if code != 0 || op.State != "done" {
@@ -372,4 +404,28 @@ func waitServed(t testing.TB, p Project) {
 			time.Sleep(time.Second)
 		}
 	}
+}
+
+// fixtureAB returns the fixture pair of t's layout (testLayout).
+func fixtureAB(t testing.TB) (A, B Project) {
+	t.Helper()
+	return fixturePair(t, testLayout(t))
+}
+
+// fixturePair is the fixture pair of layout, built in place of the other
+// layout's pair when that is the one on the node.
+func fixturePair(t testing.TB, layout int) (A, B Project) {
+	t.Helper()
+	// Built again also after a build that failed: the pair is then nil.
+	if fixA == nil || fixB == nil || fixLayout != layout {
+		t.Logf("building the fixture pair of layout %d in place of the pair on the node", layout)
+		out, code := cli(t, "project", "list")
+		if code != 0 {
+			t.Fatalf("project list: exit %d", code)
+		}
+		var list projectsJSON
+		decode(t, "project list", out, &list)
+		buildPair(t, list.Projects, layout, true)
+	}
+	return *fixA, *fixB
 }

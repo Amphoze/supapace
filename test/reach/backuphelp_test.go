@@ -218,27 +218,21 @@ func layoutOf(t testing.TB, ref string) int {
 	return 2
 }
 
-// nodeLayout is fixture A's layout: the layout the node's daemon gives a
-// project it creates.
-func nodeLayout(t testing.TB) int {
-	t.Helper()
-	A, _ := fixtureAB(t)
-	return layoutOf(t, A.Ref)
-}
-
-// needBackups is the first line of every backup test: it runs at layout 2.
-// Below it the test skips — or fails, when SUPAPACE_BACKUP=1 says the node
-// should be at layout 2.
+// needBackups is the first line of every backup test. The backup tests run
+// where SUPAPACE_BACKUP=1 asks for them, and skip elsewhere; from it on the
+// test's fixtures and the projects it creates are at layout 2 (testLayout).
 func needBackups(t testing.TB) {
 	t.Helper()
-	if l := nodeLayout(t); l != 2 {
-		msg := fmt.Sprintf("the node creates projects at layout %d; the backup tests need layout 2", l)
-		if os.Getenv(backupEnv) == "1" {
-			t.Fatalf("%s, and %s=1 is set", msg, backupEnv)
-		}
-		t.Skip(msg)
+	if os.Getenv(backupEnv) != "1" {
+		t.Skip("a backup test: it runs, at layout 2, with " + backupEnv + "=1")
 	}
+	top, _, _ := strings.Cut(t.Name(), "/")
+	backupTests.Store(top, true)
 }
+
+// backupsRun reports whether this run includes the backup tests: a test of
+// the first layout then also takes its paths at layout 2.
+func backupsRun() bool { return os.Getenv(backupEnv) == "1" }
 
 // needStandin skips where the harness declares no object-store stand-in — or
 // fails, when SUPAPACE_STANDIN=1 says there is one.
@@ -637,3 +631,31 @@ func s3KeyNeedles(t testing.TB) []needle {
 
 // workerImage is the image every job container runs.
 const workerImage = nodecfg.WorkerImage
+
+// fillScript is a shell script that fills dir to its quota: reach-fill in
+// direct (O_DIRECT) 1 MiB writes, 32 MiB a run, each run ended by an fsync —
+// at most mb MiB (0: no bound) — and the status of the run that stopped as
+// "exit N"; then reach-fill2 in 4 KiB writes for what is left. On the
+// harness's loop-backed file systems the loop device writes the backing
+// file's pages on behalf of the writer, charged to the writer's memory, and
+// O_DIRECT alone does not bound them: with the disk busy a direct fill was
+// killed for memory (exit 137, a 512 MiB container). Only a flush does, so
+// no more than 32 MiB is ever unwritten.
+func fillScript(dir string, mb int) string {
+	return fmt.Sprintf(`n=0; s=0; while [ %[2]d -eq 0 ] || [ $n -lt %[2]d ]; do `+
+		`dd if=/dev/zero of=%[1]s/reach-fill bs=1M count=32 oflag=direct,append conv=notrunc,fsync 2>&1 || { s=$?; break; }; `+
+		`n=$((n+32)); done; echo "exit $s"; `+
+		`dd if=/dev/zero of=%[1]s/reach-fill2 bs=4k oflag=direct conv=fsync 2>&1; sync`, dir, mb)
+}
+
+// wantFilled fails unless a fill (dd with its messages on stdout) ran to its
+// end and stopped at a quota: a fill that stops for another reason — the
+// node's own disk full, an I/O error, the container killed — fails here with
+// that reason, never later as a refusal that did not come.
+func wantFilled(t testing.TB, what string, r result) {
+	t.Helper()
+	// EDQUOT: glibc's "Disk quota exceeded", musl's "Quota exceeded".
+	if r.code != 0 || !strings.Contains(strings.ToLower(r.stdout), "quota exceeded") {
+		t.Fatalf("the fill of %s did not stop at the quota: exit %d: %s %s", what, r.code, brief(r.stdout), brief(r.stderr))
+	}
+}

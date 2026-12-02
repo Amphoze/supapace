@@ -73,8 +73,8 @@ Projects:
       --upload-objects-per-day N
                            the files they may copy per day (default: one per
                            512 KiB of the daily size, at least 7500)
-      --layout N           1: a project without backups. Accepted on a
-                           development node only, for tests
+      --layout N           1: a project without backups; 2: with backups.
+                           Accepted on a development node only, for tests
       User tokens: there is no shared secret. The issuer signs each token
       with RS256 and a private key of the set; the header carries
       "alg":"RS256" and that key's "kid"; the claims carry "role"
@@ -102,7 +102,7 @@ Projects:
                            psql -h 127.0.0.1 -U postgres
   project check REF        check the project's database server and report
   project restart REF [--set KEY=VALUE]... [--image REF] [--outbound on|off]
-                  [--io KEY=VALUE]... [--no-wait]
+                  [--io KEY=VALUE]... [--layout N] [--no-wait]
       --set KEY=VALUE      disk_quota_mb=MIB or one of these (repeatable):
 ` + wrap(strings.Join(pgconf.GUCAllowList, ", "), 27, 80) + `
       A disk_quota_mb below the project's disk usage plus 256 MiB (what a
@@ -137,6 +137,10 @@ Projects:
                            (100 to 100000); repeatable
       Each takes a restart: pooled and database sessions are cut while
       the cluster stops and starts.
+      --layout N           2 turns backups on for a project without them,
+                           for good; 1 keeps one without them and is
+                           refused for a project with backups.
+                           Development node only, for tests
   project backups REF      the project's backups: full backup sets, the
                            window a restore may target, the last push of
                            WAL and the last copy to the off-site store,
@@ -553,6 +557,7 @@ func parse(args []string) (c call, err error) {
 		intFlag("layout", &layout)
 	case "project restart":
 		fs.Var(&sets, "set", "")
+		intFlag("layout", &layout)
 		members.flags(fs)
 	case "project restore":
 		fs.Func("to", "", func(s string) error {
@@ -670,8 +675,9 @@ func parse(args []string) (c call, err error) {
 			DiskQuotaMB *int              `json:"disk_quota_mb,omitempty"`
 			UploadMB    *int              `json:"upload_mb_per_day,omitempty"`
 			UploadObj   *int              `json:"upload_objects_per_day,omitempty"`
+			Layout      *int              `json:"layout,omitempty"`
 			restartMembers
-		}{restartMembers: members}
+		}{Layout: layout, restartMembers: members}
 		// The settings that are members of their own, not database settings.
 		ints := map[string]**int{"disk_quota_mb": &body.DiskQuotaMB, "upload_per_day": &body.UploadMB,
 			"upload_objects_per_day": &body.UploadObj}
