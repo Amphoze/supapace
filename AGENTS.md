@@ -10676,3 +10676,13 @@ For whoever changes it
   are inside `projects/<ref>` and `repo/<ref>`.
 - `TestReaper_ThePlatformsOwnDirectoriesAreNoOrphans`; `TestReach42_ConcurrencyAndReaper`
   passes on a dashboard node.
+
+### 2026-12-02 — Lab kit: the pooler's cookie is letters and digits
+
+- `test/harness/experiments/lib-pool.sh`, `lab_secrets`: the cookie was 32 random bytes in
+  URL-safe base64, so one kit in 64 had a cookie beginning with `-`. The release's start script
+  puts the cookie on the VM's command line; one that begins with `-` is taken for an option, the
+  VM starts without a cookie and tries to write `/.erlang.cookie` on the read-only root
+  (`Failed to create cookie file '/.erlang.cookie': erofs`), and the lab ends with "the pooler
+  exited" and no verdict. Now `rand_alnum 43`, as the node's own cookie has always been
+  (`internal/agent/pooler.go` refuses a cookie that does not begin with a letter or a digit).

@@ -347,7 +347,9 @@ lab_tls() {
 }
 
 lab_secrets() {
-	mksecret cookie "$(head -c 32 /dev/urandom | base64 | tr '+/' '-_' | tr -d '=\n')"
+	# Letters and digits: the release takes a cookie that begins with "-" for an
+	# option and starts without one.
+	mksecret cookie "$(rand_alnum 43)"
 	mksecret vault "$(rand_alnum 32)"
 	mksecret api "$(rand_alnum 64)"
 	mksecret metrics "$(rand_alnum 64)"
