@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"io"
 	"math/big"
 	"net"
 	"net/http"
@@ -91,6 +92,7 @@ type result struct {
 	Secure                    map[string]bool
 	Tabs                      []string
 	Trail                     []request
+	NetworkChanged            int `json:"network_changed"`
 }
 
 // runScenario runs one scenario in a fresh browser container and returns its
@@ -1003,5 +1005,78 @@ func TestBrowsers_ExpiredCookiesLeftOut(t *testing.T) {
 			}
 			t.Logf("FACT %s: %v expired cookie(s) left out", engine, last["expired"])
 		})
+	}
+}
+
+// A navigation that ends in net::ERR_NETWORK_CHANGED — an interface of the
+// node appears while it is in flight; the engine shares the node's network
+// namespace — is done once more and counted in network_changed; any other
+// error is not retried. The interface is a bridge with a test address, as a
+// scratch network brings, added and removed while a slow page is loading.
+// Whether Chromium ends that navigation so is the engine's (on this node
+// it did not): the run says what it saw, and fails only on such an end left
+// unretried. The control — another error is not retried — always runs.
+func TestBrowsers_NetworkChangedRetriedOnce(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Fatal("needs root in a node started bare")
+	}
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const host = "slow.test"
+	ca, caKey := issue(t, &x509.Certificate{Subject: pkix.Name{CommonName: "test CA"}, IsCA: true, BasicConstraintsValid: true,
+		KeyUsage: x509.KeyUsageCertSign}, nil, nil, filepath.Join(dir, "ca.pem"), "")
+	issue(t, &x509.Certificate{Subject: pkix.Name{CommonName: host}, DNSNames: []string{host}, KeyUsage: x509.KeyUsageDigitalSignature,
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}, ca, caKey, filepath.Join(dir, "cert.pem"), filepath.Join(dir, "key.pem"))
+	pair, err := tls.LoadX509KeyPair(filepath.Join(dir, "cert.pem"), filepath.Join(dir, "key.pem"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{pair}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	slow := make(chan struct{}, 4)
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/slow" {
+			slow <- struct{}{}
+			time.Sleep(4 * time.Second)
+		}
+		io.WriteString(w, "<!doctype html><p>ok</p>")
+	})}
+	go srv.Serve(ln)
+	t.Cleanup(func() { srv.Close() })
+	if err := os.WriteFile(filepath.Join(dir, "resolv.conf"), []byte("nameserver "+deadResolver+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	base := fmt.Sprintf("https://%s:%d", host, ln.Addr().(*net.TCPAddr).Port)
+	sc := func(steps ...step) scenario {
+		return scenario{Engine: "chromium", Hosts: map[string]string{host: "127.0.0.1"}, Steps: steps,
+			caFile: filepath.Join(dir, "ca.pem"), resolv: filepath.Join(dir, "resolv.conf")}
+	}
+	// While the slow page loads, a bridge with a test address comes and goes.
+	go func() {
+		<-slow
+		time.Sleep(500 * time.Millisecond)
+		for _, args := range [][]string{{"link", "add", "sp-nc0", "type", "bridge"}, {"addr", "add", "10.215.250.1/32", "dev", "sp-nc0"},
+			{"link", "set", "sp-nc0", "up"}, {"link", "del", "sp-nc0"}} {
+			exec.Command("ip", args...).Run()
+		}
+	}()
+	t.Cleanup(func() { exec.Command("ip", "link", "del", "sp-nc0").Run() })
+	r := runScenario(t, sc(step{"op": "goto", "url": base + "/slow"}, step{"op": "wait", "url": base + "/slow"},
+		step{"op": "eval", "expr": "document.body.innerText"}))
+	t.Logf("FACT chromium: network_changed %v, error %q", r.NetworkChanged, r.Error)
+	if r.Error != "" && strings.Contains(r.Error, "ERR_NETWORK_CHANGED") && r.NetworkChanged == 0 {
+		t.Errorf("a navigation that ended in ERR_NETWORK_CHANGED was not retried: %s", r.Error)
+	}
+	if r.Error == "" && r.Steps[2]["value"] != "ok" {
+		t.Errorf("the page after the change: %v", r.Steps[2]["value"])
+	}
+	// Control: another error of a navigation is not retried.
+	r = runScenario(t, sc(step{"op": "goto", "url": "https://unmapped.test/"}))
+	if r.Error == "" || r.NetworkChanged != 0 || len(r.Steps) != 1 {
+		t.Errorf("an unreachable name: error %q, network_changed %d, %d steps; want the error once, not retried", r.Error, r.NetworkChanged, len(r.Steps))
 	}
 }

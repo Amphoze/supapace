@@ -105,14 +105,16 @@ func (f dashFetch) RoundTrip(r *http.Request) (*http.Response, error) {
 // control character; with the Kelvin sign for its first k; with a fragment at
 // the end, before a dot segment and after each segment but the last
 // ("fragment_<i>"); and,
-// for each segment equal to ref, foreign in its place ("foreign_<i>").
+// for each segment equal to ref, foreign in its place ("foreign_<i>"); and p
+// whose last segment ends in an encoded space ("space_end"), which the server
+// would read without the space.
 func dashPathForms(p, ref, foreign string) map[string]string {
 	segs := strings.Split(p[1:], "/")
 	rest := strings.TrimPrefix(p[1:], segs[0])
 	m := map[string]string{
 		"plain": p, "dotdot": "/x/.." + p, "dotdot_encoded": "/x/%2e%2e" + p, "dot_mixed": "/x/.%2E" + p,
 		"double_encoding": "/x/%252e%252e" + p, "overlong_dot": "/x/%C0%AE" + p,
-		"upper": "/" + strings.ToUpper(segs[0]) + rest, "control": p + "%01",
+		"upper": "/" + strings.ToUpper(segs[0]) + rest, "control": p + "%01", "space_end": p + "%20",
 		"fragment_end": p + "#", "fragment_dotdot": p + "#/../x",
 	}
 	if rest != "" {

@@ -10491,3 +10491,86 @@ Tests
   the fills use SYNs).
 
 Not built: `image roll`.
+
+### 2026-12-01 — Dashboard suite: the second-stage properties; one retry in the browser harness
+
+test/reach/dash_ref_test.go, dash_secret_test.go (build tags reach, dash); dashhelp_test.go;
+test/harness/browsers/run.mjs; test/browser/browser_test.go; Makefile. Tests only.
+
+The tests, each one sweep over the route table (studio/routes.tsv, copied beside the suite's
+binary by make reach-dash as routes.tsv; dashRoutes reads it and fails under 100 rows):
+- TestDash02_RefConfusion: on A's origin, every route that takes a ref, with B's ref plain,
+  in capitals and percent-encoded, is 404 with the gateway's own error body; A's own ref by
+  GET is passed on (control); the path forms a parser could read another way are 400. With
+  the gateway bypassed and A's assertion, Studio answers B's ref 404. Without an assertion
+  every row of the table is 401 in Studio. B's ref in a query, in two request headers and in
+  a statement of A's own request is one request each: answered about A.
+- TestDash20_OptInRefused: every AI route and MCP, for each role and method, as written, with
+  a letter percent-encoded and in capitals: 404 with the gateway's own body; by a dot segment
+  400; bypassed with an owner's assertion 404. Control: a served route answers 200 on both
+  paths.
+- TestDash05_DeletedRoutes: every deleted route answers 404 for each of its methods and GET;
+  no answer of the owner's sweep names jwt_secret; the signing-keys answer holds A's key id.
+- TestDash09_OriginBinding: A's session on B's host is none (302 to sign-in, 401); a
+  Service-Worker request is 404; a forged assertion does not reveal; and what a client sends
+  in the headers the gateway sets or removes does not reach Studio - by the recorder below.
+- TestDash16_NoSecretInResponses: per role, no answer of the sweep holds a secret; only an
+  owner's reveal holds the service key; in Chromium no page of the recording reveals a key on
+  its load, and one click on the key page is exactly one reveal; the description, environment
+  and mounts of Studio and both postgres-meta containers hold no project secret (control: the
+  header-encryption key is found in a postgres-meta mount).
+- TestDash19_BuildGates: the image's build record lists every gate with at least one seed it
+  refused, no unknown gate, and six named seeds. One seed, 40-compat.unshimmed.patch, reads
+  "needs a build" (a patch seed is listed, not run); no other result but "refused" passes.
+
+Helpers:
+- dashRoute.path(ref): the route's path with ref in its ref positions and x1 in every other
+  parameter; method(): its first method, GET for a page.
+- dashStudio(t, client, method, host, path, ref, sub, role, purpose): a request straight to
+  Studio from the gateway's network namespace with an assertion the test signs (none when
+  role is empty). dashGatewayRefused(resp, code): the answer is the gateway's own error body.
+- dashSweep(t, client, ref, pages): GET of every served API route and, when asked, every
+  page; each answer's headers and body as one text. It fails when no answer is 200 and logs
+  how many are: a sweep of refusals proves nothing.
+- dashPathForms has one form more, "space_end": the path with an encoded space at its end.
+
+The recorder (dashRecorded1), and where it may run:
+- It listens on 127.0.0.1 and Studio's port inside the gateway's network namespace, writes
+  the dashboard file with that address as the Studio address, makes the request, returns the
+  headers the gateway forwarded and puts the file back - only while the file is still its
+  own; a file the daemon wrote meanwhile stays. sp-studio is never replaced.
+- For one to three seconds EVERY project's dashboard request on the node reaches the
+  recorder and is answered {}. The suite runs its tests one after another, so that is safe
+  where it stands. Never make a test that uses it parallel, and never run it on a node
+  another run is using.
+- A test binary that is killed inside that window leaves the file naming an address nothing
+  listens on: the dashboard is down until the daemon writes the file again.
+
+What the secret sweep searches for, as written and in no encoded form: A's database password
+and service key, the header-encryption key, the cache key, B's ref, keys and database
+password; any connection string that carries a password; the words x-supapace-assertion and
+jwt_secret. A secret under 8 bytes fails the test: it cannot be searched for.
+
+The browser harness: one retry.
+- run.mjs: a goto, wait, reload or drive step that ends in net::ERR_NETWORK_CHANGED - the
+  engine shares the node's network namespace, and an interface that appears or goes there
+  ends a navigation in flight - is done once more from that step. The result counts such
+  steps in "network_changed" (absent when none). A second such end, any other error and any
+  other step fail as before.
+- A repeated step sends its request twice. A scenario that counts requests fails then, and
+  the suite's scene logs the count beside it.
+- TestBrowsers_NetworkChangedRetriedOnce (build tag browser, a bare node, root): a bridge
+  with a test address comes and goes while a slow page loads. It records what the engine
+  did, fails on such an end left unretried, and its control shows another error is not
+  retried.
+
+Known limits:
+- Bypassed, TestDash02 takes any 404: for a route with a parameter besides the ref, Studio's
+  own "not found" is not told from its refusal of the ref.
+- TestDash05 takes any 404 for a deleted route, its body unread. That a deleted route is not
+  built is the image's gate 50-routes, whose seeds TestDash19 reads.
+- The sweep does not know the read-only login's password, a project's other platform
+  secrets, the node's assertion key or a token's value, and searches no encoded form.
+- B's ref in a query, a header and a body is one request each, not a sweep.
+- The retry has not been seen to run: on the node Chromium did not end the navigation.
+- The reveal by click is counted after fixed pauses of 5 s and 3 s.

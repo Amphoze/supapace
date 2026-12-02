@@ -320,11 +320,13 @@ reach: build
 
 # The suite built with the tags reach and dash (dash.test: every test of reach.test
 # and the dashboard's), on a node started with DASH=1, bracketed as make reach is.
-# The recorded session (studio/session.tsv) goes beside it, where TestDashSession_Replay reads it.
+# The recorded session (studio/session.tsv) goes beside it, where TestDashSession_Replay reads it,
+# and the route table (studio/routes.tsv), which the ref, route and secret tests sweep.
 # The browser harness's image is loaded into the node first when its archive exists.
 reach-dash: build
 	CGO_ENABLED=0 $(GO) test -c -tags 'reach dash' -o $(BIN)/dash.test ./test/reach
 	cp studio/session.tsv $(BIN)/session.tsv
+	cp studio/routes.tsv $(BIN)/routes.tsv
 	@if [ -f "$(BROWSERS_TAR)" ]; then $(load_browsers); fi
 	$(call node_reach,$(REACH_ARGS),$$(docker container inspect $(NODE)-s3 >/dev/null 2>&1 && echo --env SUPAPACE_STANDIN=1) $(backup_env) $(pool_env),dash.test)
 

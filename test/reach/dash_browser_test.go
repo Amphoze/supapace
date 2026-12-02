@@ -91,11 +91,13 @@ type dashJar struct {
 }
 
 type dashResult struct {
-	Error  string
-	Steps  []map[string]any
-	Secure map[string]bool
-	Tabs   []string
-	Trail  []dashReq
+	// Steps the harness did once more after the node's network changed.
+	NetworkChanged int `json:"network_changed"`
+	Error          string
+	Steps          []map[string]any
+	Secure         map[string]bool
+	Tabs           []string
+	Trail          []dashReq
 }
 
 // dashEnv is what every browser scenario of a test shares.
@@ -163,6 +165,9 @@ func (e *dashEnv) scene(t *testing.T, engine string, script bool, steps ...dashS
 	var r dashResult
 	if err := json.Unmarshal(b, &r); err != nil {
 		t.Fatal(err)
+	}
+	if r.NetworkChanged > 0 {
+		t.Logf("%s: %d step(s) done once more after a network change: a count of requests may hold them twice", engine, r.NetworkChanged)
 	}
 	if r.Error != "" {
 		for _, q := range r.Trail {

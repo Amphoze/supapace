@@ -43,8 +43,12 @@
 // Result: {"engine", "playwright", "resolv": [the nameserver lines of
 // /etc/resolv.conf], "steps": [{op, ...}], "secure": {origin: bool},
 // "error", and on an error "tabs" (each tab's URL) and "trail" (the requests
-// not yet read)}. "secure" holds window.isSecureContext as every top-level document
-// reported it at its start; a document that reports false fails the scenario.
+// not yet read)}. "network_changed" counts the navigation and wait steps
+// (goto, wait, reload, drive) that ended in net::ERR_NETWORK_CHANGED — an
+// interface of the node appeared or went — and were done once more; absent
+// when none was. A second such end, and every other error, fails the step.
+// "secure" holds window.isSecureContext as every top-level document reported
+// it at its start; a document that reports false fails the scenario.
 // The first failing step carries "error" and ends the run; the result's
 // "error" repeats it.
 
@@ -136,7 +140,9 @@ async function main() {
   };
 
   try {
+    let failed = false;
     for (const s of sc.steps) {
+      for (let attempt = 0; ; attempt++) {
       const r = { op: s.op };
       out.steps.push(r);
       try {
@@ -247,15 +253,28 @@ async function main() {
             throw new Error(`unknown step ${JSON.stringify(s.op)}`);
         }
         if (insecure.length) throw new Error(`not a secure context: ${insecure.join(' ')}`);
+        break;
       } catch (e) {
         r.error = String(e && e.message ? e.message : e).split('\n')[0];
+        // The engine shares the node's network namespace: an interface that
+        // appears or goes there ends a navigation in flight with
+        // ERR_NETWORK_CHANGED. A navigation or a wait that ends so is done
+        // once more from this step, and counted; no other error is retried.
+        if (attempt === 0 && ['goto', 'wait', 'reload', 'drive'].includes(s.op) && r.error.includes('net::ERR_NETWORK_CHANGED')) {
+          out.network_changed = (out.network_changed || 0) + 1;
+          out.steps.pop();
+          continue;
+        }
         out.error = `step ${out.steps.length - 1} (${s.op}): ${r.error}`;
         // Where every tab stands, and the requests not yet read: the trail
         // that makes the failing step exact.
         out.tabs = tabs.map((p) => p.url());
         out.trail = seen.splice(0);
+        failed = true;
         break;
       }
+      }
+      if (failed) break;
     }
   } finally {
     await ctx.close().catch(() => {});

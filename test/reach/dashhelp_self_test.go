@@ -156,6 +156,7 @@ func TestDashHelp_PathForms(t *testing.T) {
 		"overlong_dot":      "/x/%C0%AE/project/" + a + "/sql",
 		"upper":             "/PROJECT/" + a + "/sql",
 		"control":           "/project/" + a + "/sql%01",
+		"space_end":         "/project/" + a + "/sql%20",
 		"double_slash":      "/project//" + a + "/sql",
 		"backslash":         `/project\` + a + "/sql",
 		"backslash_encoded": "/project%5c" + a + "/sql",
