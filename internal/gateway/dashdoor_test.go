@@ -129,15 +129,8 @@ func TestDoor_ClosedListAfterTheSessionRules(t *testing.T) {
 		}
 	}
 
-	// The same GET without an upgrade is no entry: it goes to Studio.
-	e.resetSeams()
-	r := e.as(t, rawReq("GET", dhostA, "/realtime/v1/websocket"), refA, subOwnerA)
-	if w := e.do(r); w.Code != 200 {
-		t.Errorf("a plain GET of the socket's path: %d", w.Code)
-	}
-	if f, _ := e.seams(); f != 1 {
-		t.Errorf("a plain GET of the socket's path was not Studio's (forwarded %d)", f)
-	}
+	// The same GET without an upgrade is no entry, and nothing else under /realtime/ is served.
+	e.dexpect(t, "a plain GET of the socket's path", e.as(t, rawReq("GET", dhostA, "/realtime/v1/websocket"), refA, subOwnerA), 404, "not_found")
 }
 
 // One connection carries several studio hosts: the door of B on a
@@ -202,11 +195,12 @@ func TestDoor_UpgradeOnlyOnTheRealtimePath(t *testing.T) {
 		status int
 		code   string
 	}{
-		{"/realtime/v1/api/broadcast" + q, nil, 400, "upgrade_not_supported"},
-		{"/Realtime/v1/websocket" + q, nil, 400, "upgrade_not_supported"},
+		// under /realtime/, nothing but the door (rule 3)
+		{"/realtime/v1/api/broadcast" + q, nil, 404, "not_found"},
+		{"/Realtime/v1/websocket" + q, nil, 404, "not_found"},
 		{"/realtime/v1/websocket/" + q, nil, 400, "bad_request"},
 		{"/realtime/v1/websocket%2F" + q, nil, 400, "bad_request"},
-		{"/realtime/v1/socket/websocket" + q, nil, 400, "upgrade_not_supported"},
+		{"/realtime/v1/socket/websocket" + q, nil, 404, "not_found"},
 		{"/storage/v1/upload/resumable" + q, nil, 400, "upgrade_not_supported"},
 		{"/functions/v1/hello" + q, nil, 400, "upgrade_not_supported"},
 		{"/project/" + refA + q, nil, 400, "upgrade_not_supported"},

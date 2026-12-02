@@ -1,0 +1,1114 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Amphoze <184834775+Amphoze@users.noreply.github.com>
+Date: Thu, 19 Nov 2026 00:00:00 +0000
+Subject: [PATCH 64/64] realtime: the inspector over the gateway's door, its
+ token renewed, its end shown
+
+---
+ .../Inspector/ChooseChannelPopover.tsx        |   3 +-
+ .../interfaces/Realtime/Inspector/Header.tsx  |   3 +-
+ .../Inspector/RealtimeTokensPopover.tsx       |   5 +
+ .../interfaces/Realtime/Inspector/index.tsx   |  10 +
+ .../Realtime/Inspector/useRealtimeMessages.ts |  91 +++++++--
+ .../temp-api-keys-utils.selfhosted.test.ts    |  72 +++++++
+ .../data/api-keys/temp-api-keys-utils.ts      |  33 +++-
+ .../misc/enabled-features-override-query.ts   |   6 +-
+ .../lib/api/self-hosted/api-keys.test.ts      |  16 ++
+ apps/studio/lib/api/self-hosted/api-keys.ts   |   7 +
+ .../lib/api/self-hosted/secrets.test.ts       |   8 +-
+ .../lib/api/self-hosted/services.test.ts      |   8 +
+ apps/studio/lib/api/self-hosted/services.ts   |   7 +-
+ apps/studio/lib/guarded-pages.test.ts         |   2 +-
+ apps/studio/lib/guarded-pages.ts              |  13 +-
+ apps/studio/lib/project-host.ts               |  16 +-
+ apps/studio/lib/realtime-door.test.ts         | 183 ++++++++++++++++++
+ apps/studio/lib/realtime-door.ts              | 125 ++++++++++++
+ .../routes/api/enabled-features-overrides.ts  |   1 +
+ .../projects/$ref/api-keys/temporary.ts       |   9 +-
+ apps/studio/routes/project/$ref.tsx           |  30 ++-
+ .../routes/project/$ref.selfhosted.test.tsx   |  27 ++-
+ 22 files changed, 635 insertions(+), 40 deletions(-)
+ create mode 100644 apps/studio/data/api-keys/temp-api-keys-utils.selfhosted.test.ts
+ create mode 100644 apps/studio/lib/api/self-hosted/api-keys.test.ts
+ create mode 100644 apps/studio/lib/realtime-door.test.ts
+ create mode 100644 apps/studio/lib/realtime-door.ts
+
+diff --git a/apps/studio/components/interfaces/Realtime/Inspector/ChooseChannelPopover.tsx b/apps/studio/components/interfaces/Realtime/Inspector/ChooseChannelPopover.tsx
+index 4224df0c..6c6fe87a 100644
+--- a/apps/studio/components/interfaces/Realtime/Inspector/ChooseChannelPopover.tsx
++++ b/apps/studio/components/interfaces/Realtime/Inspector/ChooseChannelPopover.tsx
+@@ -82,7 +82,8 @@ export const ChooseChannelPopover = ({
+     let token = config.token
+ 
+     // [Joshen] Refresh if starting to listen + using temp API key, since it has a low refresh rate
+-    if (token.startsWith('sb_temp') || !IS_PLATFORM) {
++    // supapace: self-hosted, the inspector asks its own token when it starts (useRealtimeMessages)
++    if (IS_PLATFORM && token.startsWith('sb_temp')) {
+       const data = await getTemporaryAPIKey({ projectRef: config.projectRef, expiry: 3600 })
+       token = data.api_key
+     }
+diff --git a/apps/studio/components/interfaces/Realtime/Inspector/Header.tsx b/apps/studio/components/interfaces/Realtime/Inspector/Header.tsx
+index 1a9be59d..3f94d5df 100644
+--- a/apps/studio/components/interfaces/Realtime/Inspector/Header.tsx
++++ b/apps/studio/components/interfaces/Realtime/Inspector/Header.tsx
+@@ -43,7 +43,8 @@ export const Header = ({
+   const handleToggleListening = useCallback(async () => {
+     const willStartListening = !config.enabled
+     // [Joshen] Refresh if starting to listen + using temp API key, since it has a low refresh rate
+-    if (willStartListening && (config.token.startsWith('sb_temp') || !IS_PLATFORM)) {
++    // supapace: self-hosted, the inspector asks its own token when it starts (useRealtimeMessages)
++    if (IS_PLATFORM && willStartListening && config.token.startsWith('sb_temp')) {
+       const data = await getTemporaryAPIKey({ projectRef: config.projectRef, expiry: 3600 })
+       const token = data.api_key
+       onChangeConfig({ ...config, token, enabled: !config.enabled })
+diff --git a/apps/studio/components/interfaces/Realtime/Inspector/RealtimeTokensPopover.tsx b/apps/studio/components/interfaces/Realtime/Inspector/RealtimeTokensPopover.tsx
+index 47d10558..dca647d1 100644
+--- a/apps/studio/components/interfaces/Realtime/Inspector/RealtimeTokensPopover.tsx
++++ b/apps/studio/components/interfaces/Realtime/Inspector/RealtimeTokensPopover.tsx
+@@ -60,6 +60,9 @@ export const RealtimeTokensPopover = ({ config, onChangeConfig }: RealtimeTokens
+       let token: string | undefined
+       let bearer: string | null = null
+ 
++      // supapace: self-hosted, the inspector asks its own token when it starts (useRealtimeMessages)
++      if (!IS_PLATFORM) return
++
+       if (
+         config.projectRef !== undefined &&
+         jwtSecret !== undefined &&
+@@ -87,5 +90,7 @@ export const RealtimeTokensPopover = ({ config, onChangeConfig }: RealtimeTokens
+     // eslint-disable-next-line react-hooks/exhaustive-deps
+   }, [snap.role, apiKeysData])
+ 
++  // supapace: acting as a role or a user (to try policies) is not offered yet
++  if (!IS_PLATFORM) return null
+   return <RoleImpersonationPopover align="start" variant="connected-on-both" />
+ }
+diff --git a/apps/studio/components/interfaces/Realtime/Inspector/index.tsx b/apps/studio/components/interfaces/Realtime/Inspector/index.tsx
+index ab2b33a4..9043ce97 100644
+--- a/apps/studio/components/interfaces/Realtime/Inspector/index.tsx
++++ b/apps/studio/components/interfaces/Realtime/Inspector/index.tsx
+@@ -1,5 +1,6 @@
+ import { useParams } from 'common'
+ import { useCallback, useEffect, useState } from 'react'
++import { Admonition } from 'ui-patterns/Admonition'
+ 
+ import { EmptyRealtime } from './EmptyRealtime'
+ import { Header } from './Header'
+@@ -101,6 +102,15 @@ export const RealtimeInspector = () => {
+         filterPopoverOpen={filterPopoverOpen}
+         onFilterPopoverChange={setFilterPopoverOpen}
+       />
++      {realtimeConfig.ended && (
++        // supapace: the inspector stopped by itself; it says why instead of reconnecting
++        <Admonition
++          type="warning"
++          className="rounded-none border-x-0 mb-0"
++          title="Listening stopped"
++          description={realtimeConfig.ended}
++        />
++      )}
+       <div className="relative flex flex-col grow">
+         <div className="flex grow">
+           {showMessagesTable ? (
+diff --git a/apps/studio/components/interfaces/Realtime/Inspector/useRealtimeMessages.ts b/apps/studio/components/interfaces/Realtime/Inspector/useRealtimeMessages.ts
+index df6681bf..2d686152 100644
+--- a/apps/studio/components/interfaces/Realtime/Inspector/useRealtimeMessages.ts
++++ b/apps/studio/components/interfaces/Realtime/Inspector/useRealtimeMessages.ts
+@@ -4,8 +4,14 @@ import { Dispatch, SetStateAction, useCallback, useEffect, useReducer, useState
+ import { toast } from 'sonner'
+ 
+ import type { LogData } from './Messages.types'
++import {
++  forgetTemporaryApiKey,
++  getOrRefreshTemporaryApiKey,
++} from '@/data/api-keys/temp-api-keys-utils'
+ import { useProjectSettingsV2Query } from '@/data/config/project-settings-v2-query'
++import { IS_PLATFORM } from '@/lib/constants'
+ import { uuidv4 } from '@/lib/helpers'
++import { DOOR_END_TEXT, doorUrl, droppedText, followTheDoor } from '@/lib/realtime-door'
+ import { EMPTY_ARR } from '@/lib/void'
+ import { useRoleImpersonationStateSnapshot } from '@/state/role-impersonation-state'
+ 
+@@ -52,8 +58,13 @@ export interface RealtimeConfig {
+   enableBroadcast: boolean
+   enablePresence: boolean
+   enableDbChanges: boolean
++  /** supapace: why the inspector stopped by itself (shown in place of a silent reconnect) */
++  ended?: string
+ }
+ 
++/** supapace: the text shown when no token could be had for the inspector */
++export const TOKEN_FAILED = DOOR_END_TEXT.token
++
+ export const useRealtimeMessages = (
+   config: RealtimeConfig,
+   setRealtimeConfig: Dispatch<SetStateAction<RealtimeConfig>>
+@@ -81,7 +92,8 @@ export const useRealtimeMessages = (
+   // the default host is prod until the correct one comes through an API call.
+   const host = settings ? `${protocol}://${endpoint}` : `https://${projectRef}.supabase.co`
+ 
+-  const realtimeUrl = `${host}/realtime/v1`.replace(/^http/i, 'ws')
++  // supapace: self-hosted, the socket goes to the gateway's door on the page's own origin
++  const realtimeUrl = IS_PLATFORM ? `${host}/realtime/v1`.replace(/^http/i, 'ws') : doorUrl()
+ 
+   const [logData, dispatch] = useReducer(reducer, [] as LogData[])
+   const pushMessage = (messageType: string, metadata: any) => {
+@@ -99,26 +111,66 @@ export const useRealtimeMessages = (
+       return
+     }
+ 
+-    const options = {
+-      vsn: '2.0.0',
+-      headers: DEFAULT_HEADERS,
+-      params: { apikey: token, log_level: logLevel },
+-    }
+-    const realtimeClient = new RealtimeClient(realtimeUrl, options)
++    let cancelled = false
++    let close: (() => void) | undefined
++    const start = (apikey: string) => {
++      const params = { apikey, log_level: logLevel }
++      // supapace: self-hosted, the token is renewed by the client and the socket ends visibly
++      const door = IS_PLATFORM
++        ? undefined
++        : followTheDoor(
++            params,
++            async () => (await getOrRefreshTemporaryApiKey(projectRef)).apiKey,
++            (end) =>
++              setRealtimeConfig((c) => ({ ...c, enabled: false, ended: DOOR_END_TEXT[end] })),
++            undefined,
++            () => forgetTemporaryApiKey(projectRef)
++          )
++      const options = {
++        vsn: '2.0.0',
++        headers: DEFAULT_HEADERS,
++        params,
++        ...(door ? door.clientOptions : {}),
++      }
++      const realtimeClient = new RealtimeClient(realtimeUrl, options)
++      door?.attach(realtimeClient)
+ 
+-    if (bearer) {
+-      realtimeClient.setAuth(bearer)
+-    }
++      if (bearer) {
++        realtimeClient.setAuth(bearer)
++      }
+ 
+-    setClient(realtimeClient)
++      setClient(realtimeClient)
++      close = () => {
++        door?.dispose()
++        realtimeClient.disconnect()
++        setClient(undefined)
++      }
++    }
++    if (IS_PLATFORM) {
++      start(token)
++    } else {
++      // supapace: a token of the control plane's, asked when the inspector starts
++      getOrRefreshTemporaryApiKey(projectRef).then(
++        ({ apiKey }) => {
++          if (cancelled) return
++          setRealtimeConfig((c) => ({ ...c, ended: undefined }))
++          start(apiKey)
++        },
++        () => {
++          if (!cancelled) setRealtimeConfig((c) => ({ ...c, enabled: false, ended: TOKEN_FAILED }))
++        }
++      )
++    }
+     return () => {
+-      realtimeClient.disconnect()
+-      setClient(undefined)
++      cancelled = true
++      close?.()
+     }
+   }, [enabled, bearer, host, logLevel, token])
+ 
+   useEffect(() => {
+-    if (!client) {
++    // supapace: no channel of a client that is being closed (listening stopped): its subscribe
++    // would open the socket again
++    if (!client || !enabled) {
+       return
+     }
+     dispatch({ type: 'clear' })
+@@ -196,7 +248,15 @@ export const useRealtimeMessages = (
+ 
+         newChannel.unsubscribe()
+         setChannel(undefined)
+-        setRealtimeConfig({ ...config, channelName: '', enabled: false })
++        // supapace: from the current state, so that a reason the door gave for the end is kept;
++        // self-hosted, any other end is shown with its reason too (the door's own, after it,
++        // replaces it)
++        setRealtimeConfig((c) => ({
++          ...c,
++          channelName: '',
++          enabled: false,
++          ended: IS_PLATFORM ? c.ended : (c.ended ?? droppedText(err?.message)),
++        }))
+       }
+     })
+ 
+@@ -207,6 +267,7 @@ export const useRealtimeMessages = (
+     }
+   }, [
+     client,
++    enabled,
+     channelName,
+     enableBroadcast,
+     enableDbChanges,
+diff --git a/apps/studio/data/api-keys/temp-api-keys-utils.selfhosted.test.ts b/apps/studio/data/api-keys/temp-api-keys-utils.selfhosted.test.ts
+new file mode 100644
+index 00000000..dc20d2f0
+--- /dev/null
++++ b/apps/studio/data/api-keys/temp-api-keys-utils.selfhosted.test.ts
+@@ -0,0 +1,72 @@
++// SPDX-License-Identifier: Apache-2.0
++// Self-hosted, a token lives as long as the control plane says (the route's expires_in), and is
++// asked again once less than a minute of it remains; a failed ask is never kept.
++import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
++
++const { ask } = vi.hoisted(() => ({ ask: vi.fn() }))
++vi.mock('./temp-api-keys-query', () => ({ getTemporaryAPIKey: ask }))
++
++import {
++  forgetTemporaryApiKey,
++  getOrRefreshTemporaryApiKey,
++  temporaryApiKeyFromAnswer,
++} from './temp-api-keys-utils'
++
++const NOW = 1_700_000_000_000
++
++beforeEach(() => {
++  vi.useFakeTimers()
++  vi.setSystemTime(NOW)
++  ask.mockReset()
++})
++afterEach(() => vi.useRealTimers())
++
++describe('temporaryApiKeyFromAnswer', () => {
++  it('takes the lifetime from the answer', () => {
++    expect(temporaryApiKeyFromAnswer({ api_key: 't', expires_in: 300 })).toEqual({
++      apiKey: 't',
++      expiryTimeMs: NOW + 300_000,
++    })
++  })
++  it.each([
++    [{ api_key: 't' }],
++    [{ api_key: 't', expires_in: '300' }],
++    [{ api_key: 't', expires_in: 60 }],
++    [{ api_key: '', expires_in: 300 }],
++    [{ expires_in: 300 }],
++    [null],
++  ])('refuses %j', (answer) => {
++    expect(() => temporaryApiKeyFromAnswer(answer)).toThrow()
++  })
++})
++
++describe('getOrRefreshTemporaryApiKey, self-hosted', () => {
++  it('keeps a token until less than a minute remains, then asks again', async () => {
++    ask.mockResolvedValueOnce({ api_key: 'one', expires_in: 300 })
++    ask.mockResolvedValueOnce({ api_key: 'two', expires_in: 300 })
++    expect((await getOrRefreshTemporaryApiKey('ref-a')).apiKey).toBe('one')
++    vi.setSystemTime(NOW + 239_000)
++    expect((await getOrRefreshTemporaryApiKey('ref-a')).apiKey).toBe('one')
++    vi.setSystemTime(NOW + 240_000)
++    expect((await getOrRefreshTemporaryApiKey('ref-a')).apiKey).toBe('two')
++    expect(ask).toHaveBeenCalledTimes(2)
++    // the page's ask carries no lifetime of its own
++    expect(ask.mock.calls[0][0]).toEqual({ projectRef: 'ref-a' })
++  })
++
++  it('does not keep a failed ask', async () => {
++    ask.mockRejectedValueOnce(new Error('refused'))
++    ask.mockResolvedValueOnce({ api_key: 'after', expires_in: 300 })
++    await expect(getOrRefreshTemporaryApiKey('ref-b')).rejects.toThrow('refused')
++    expect((await getOrRefreshTemporaryApiKey('ref-b')).apiKey).toBe('after')
++  })
++
++  it('asks again once the kept token is forgotten, whatever time it had left', async () => {
++    ask.mockResolvedValueOnce({ api_key: 'kept', expires_in: 300 })
++    ask.mockResolvedValueOnce({ api_key: 'new', expires_in: 300 })
++    expect((await getOrRefreshTemporaryApiKey('ref-c')).apiKey).toBe('kept')
++    forgetTemporaryApiKey('ref-c')
++    expect((await getOrRefreshTemporaryApiKey('ref-c')).apiKey).toBe('new')
++    expect(ask).toHaveBeenCalledTimes(2)
++  })
++})
+diff --git a/apps/studio/data/api-keys/temp-api-keys-utils.ts b/apps/studio/data/api-keys/temp-api-keys-utils.ts
+index 36074799..ebdb8d21 100644
+--- a/apps/studio/data/api-keys/temp-api-keys-utils.ts
++++ b/apps/studio/data/api-keys/temp-api-keys-utils.ts
+@@ -1,4 +1,5 @@
+ import { getTemporaryAPIKey } from './temp-api-keys-query'
++import { IS_PLATFORM } from '@/lib/constants'
+ 
+ type ProjectRef = string
+ 
+@@ -17,7 +18,8 @@ export function createTemporaryApiKey(apiKey: string, expiryInSeconds: number):
+ }
+ 
+ export function isTemporaryApiKeyValid(
+-  key: TemporaryApiKey | null | undefined
++  key: TemporaryApiKey | null | undefined,
++  marginMs = 30_000
+ ): key is TemporaryApiKey {
+   if (!key) return false
+ 
+@@ -25,14 +27,39 @@ export function isTemporaryApiKeyValid(
+   const timeRemaining = key.expiryTimeMs - now
+   // Consider the key invalid if it has less than 30 seconds remaining to avoid edge cases where the key
+   // expires during use.
+-  return timeRemaining > 30_000
++  return timeRemaining > marginMs
++}
++
++// supapace: the control plane decides a token's lifetime (the page's ask is not read); the route
++// answers the seconds left, and a token is renewed once less than a minute of it remains.
++export const RENEW_MARGIN_MS = 60_000
++
++/** supapace: drops the token kept for a project: the next call asks a new one. */
++export function forgetTemporaryApiKey(projectRef: ProjectRef): void {
++  projectApiKeys.delete(projectRef)
++}
++
++/** A token from the self-hosted route's answer; throws on an answer without a usable lifetime. */
++export function temporaryApiKeyFromAnswer(data: unknown): TemporaryApiKey {
++  const { api_key, expires_in } = (data ?? {}) as { api_key?: unknown; expires_in?: unknown }
++  if (typeof api_key !== 'string' || api_key === '') throw new Error('The token route answered no token')
++  if (typeof expires_in !== 'number' || !Number.isFinite(expires_in) || expires_in * 1000 <= RENEW_MARGIN_MS) {
++    throw new Error('The token route answered no usable lifetime')
++  }
++  return createTemporaryApiKey(api_key, expires_in)
+ }
+ 
+ const checkOrRefreshTemporaryApiKey = async (
+   projectRef: ProjectRef,
+   existingKey: Promise<TemporaryApiKey> | undefined
+ ): Promise<TemporaryApiKey> => {
+-  const resolvedKey = await existingKey
++  // a failed ask is not kept: the next call asks again
++  const resolvedKey = await existingKey?.catch(() => undefined)
++
++  if (!IS_PLATFORM) {
++    if (isTemporaryApiKeyValid(resolvedKey, RENEW_MARGIN_MS)) return resolvedKey
++    return getTemporaryAPIKey({ projectRef }).then(temporaryApiKeyFromAnswer)
++  }
+ 
+   if (isTemporaryApiKeyValid(resolvedKey)) {
+     return resolvedKey
+diff --git a/apps/studio/data/misc/enabled-features-override-query.ts b/apps/studio/data/misc/enabled-features-override-query.ts
+index c5e4d78d..b41d84e2 100644
+--- a/apps/studio/data/misc/enabled-features-override-query.ts
++++ b/apps/studio/data/misc/enabled-features-override-query.ts
+@@ -6,7 +6,11 @@ import { BASE_PATH, IS_PLATFORM } from '@/lib/constants'
+ import type { StudioError } from '@/lib/errors/studio-errors'
+ import type { UseCustomQueryOptions } from '@/types'
+ 
+-type EnabledFeaturesOverride = { disabled_features: string[]; services_off?: string[] }
++type EnabledFeaturesOverride = {
++  disabled_features: string[]
++  services_off?: string[]
++  services_read_only?: string[]
++}
+ 
+ export async function getEnabledFeaturesOverride(signal?: AbortSignal) {
+   const res = await fetchHandler(`${BASE_PATH}/api/enabled-features-overrides`, { signal })
+diff --git a/apps/studio/lib/api/self-hosted/api-keys.test.ts b/apps/studio/lib/api/self-hosted/api-keys.test.ts
+new file mode 100644
+index 00000000..2cda9e5b
+--- /dev/null
++++ b/apps/studio/lib/api/self-hosted/api-keys.test.ts
+@@ -0,0 +1,16 @@
++// SPDX-License-Identifier: Apache-2.0
++import { describe, expect, it } from 'vitest'
++
++import { secondsLeft } from './api-keys'
++
++describe('secondsLeft', () => {
++  const now = Date.parse('2026-01-01T00:00:00Z')
++  it('is the whole seconds until the control plane’s expiry, by this server’s clock', () => {
++    expect(secondsLeft('2026-01-01T00:05:00Z', now)).toBe(300)
++    expect(secondsLeft('2026-01-01T00:05:00Z', now + 500)).toBe(299)
++  })
++  it('is never below 0, and refuses an expiry it cannot read', () => {
++    expect(secondsLeft('2025-12-31T23:59:00Z', now)).toBe(0)
++    expect(() => secondsLeft('soon', now)).toThrow()
++  })
++})
+diff --git a/apps/studio/lib/api/self-hosted/api-keys.ts b/apps/studio/lib/api/self-hosted/api-keys.ts
+index b72f02bd..975ecc3a 100644
+--- a/apps/studio/lib/api/self-hosted/api-keys.ts
++++ b/apps/studio/lib/api/self-hosted/api-keys.ts
+@@ -35,6 +35,13 @@ export function projectToken() {
+   return token({ text: assertion, ref, ...principal, role, purpose })
+ }
+ 
++/** The whole seconds until `expiresAt` (RFC 3339, UTC); never below 0. */
++export function secondsLeft(expiresAt: string, now = Date.now()): number {
++  const at = Date.parse(expiresAt)
++  if (!Number.isFinite(at)) throw new Error('the control plane answered no expiry')
++  return Math.max(0, Math.floor((at - now) / 1000))
++}
++
+ /**
+  * The project's API keys. The service_role key is listed only when the request asks for it
+  * (`reveal`) and the control plane answered it — which it does for an owner under an
+diff --git a/apps/studio/lib/api/self-hosted/secrets.test.ts b/apps/studio/lib/api/self-hosted/secrets.test.ts
+index cfbab83d..8e11a3b2 100644
+--- a/apps/studio/lib/api/self-hosted/secrets.test.ts
++++ b/apps/studio/lib/api/self-hosted/secrets.test.ts
+@@ -561,7 +561,7 @@ describe('secrets and keys', () => {
+           method: 'POST',
+         })
+         expect([role, status]).toEqual([role, 200])
+-        expect(json).toEqual({ api_key: tempToken(REF_A) })
++        expect(json).toEqual({ api_key: tempToken(REF_A), expires_in: expect.any(Number) })
+         expect(response.headers.get('cache-control')).toBe('no-store')
+         expect(response.headers.get('content-type')).toMatch(/^application\/json/)
+         // the project's own token and nothing of the process
+@@ -583,13 +583,13 @@ describe('secrets and keys', () => {
+         headers: { 'content-type': 'application/json', 'x-role': 'owner', cookie: 'role=owner' },
+         body: JSON.stringify({ ref: REF_A, role: 'owner', authorization_exp: 86400, purpose: 'reveal' }),
+       })
+-      expect(asked1.json).toEqual({ api_key: tempToken(REF_A) })
++      expect(asked1.json).toEqual({ api_key: tempToken(REF_A), expires_in: expect.any(Number) })
+       expect(tokenCalls()).toEqual([`/v1/token ${REF_A} member-developer developer `])
+       expect(tokenSent).toEqual([{ method: 'POST', length: '0', body: 0 }])
+ 
+       // a path that names no project is answered for the assertion's project
+       const unnamed = await send(TOKEN('default'), assertion(REF_B, 'owner'), { method: 'POST' })
+-      expect(unnamed.json).toEqual({ api_key: tempToken(REF_B) })
++      expect(unnamed.json).toEqual({ api_key: tempToken(REF_B), expires_in: expect.any(Number) })
+ 
+       // a path that names another project is refused before the control plane is asked
+       asked = []
+@@ -647,6 +647,7 @@ describe('secrets and keys', () => {
+       expect(a.json).toEqual({
+         disabled_features: [FEATURE.storage, FEATURE.realtime, FEATURE.functions],
+         services_off: ['storage', 'realtime', 'functions'],
++        services_read_only: [],
+       })
+       expect(a.response.headers.get('cache-control')).toBe('no-store')
+       // B has Storage and Realtime: their features are off for read_only alone
+@@ -657,6 +658,7 @@ describe('secrets and keys', () => {
+             ? [FEATURE.storage, FEATURE.realtime, FEATURE.functions]
+             : [FEATURE.functions],
+         services_off: ['functions'],
++        services_read_only: role === 'read_only' ? ['storage', 'realtime'] : [],
+       })
+     })
+ 
+diff --git a/apps/studio/lib/api/self-hosted/services.test.ts b/apps/studio/lib/api/self-hosted/services.test.ts
+index 254b04f3..fa35c682 100644
+--- a/apps/studio/lib/api/self-hosted/services.test.ts
++++ b/apps/studio/lib/api/self-hosted/services.test.ts
+@@ -12,11 +12,13 @@ describe('api/self-hosted/services', () => {
+       expect(serviceOverrides({ services: none, role })).toEqual({
+         disabled_features: ['project_storage:all', 'realtime:all', 'project_edge_function:all'],
+         services_off: ['storage', 'realtime', 'functions'],
++        services_read_only: [],
+       })
+     }
+     expect(serviceOverrides({ services: { ...none, realtime: true }, role: 'developer' })).toEqual({
+       disabled_features: ['project_storage:all', 'project_edge_function:all'],
+       services_off: ['storage', 'functions'],
++      services_read_only: [],
+     })
+   })
+ 
+@@ -25,6 +27,7 @@ describe('api/self-hosted/services', () => {
+       expect(serviceOverrides({ services: all, role })).toEqual({
+         disabled_features: [],
+         services_off: [],
++        services_read_only: [],
+       })
+     }
+   })
+@@ -33,6 +36,11 @@ describe('api/self-hosted/services', () => {
+     expect(serviceOverrides({ services: all, role: 'read_only' })).toEqual({
+       disabled_features: ['project_storage:all', 'realtime:all'],
+       services_off: [],
++      services_read_only: ['storage', 'realtime'],
++    })
++    expect(serviceOverrides({ services: { ...all, storage: false }, role: 'read_only' })).toMatchObject({
++      services_off: ['storage'],
++      services_read_only: ['realtime'],
+     })
+   })
+ })
+diff --git a/apps/studio/lib/api/self-hosted/services.ts b/apps/studio/lib/api/self-hosted/services.ts
+index 89cd1984..437ce60e 100644
+--- a/apps/studio/lib/api/self-hosted/services.ts
++++ b/apps/studio/lib/api/self-hosted/services.ts
+@@ -18,11 +18,13 @@ export type Service = keyof typeof SERVICE_FEATURES
+ /**
+  * The project's services that are off, and the features switched off for the request's member:
+  * each off service's, and for read_only also Storage's and Realtime's, whose pages need a token
+- * a read_only member is not given.
++ * a read_only member is not given. `services_read_only`: the services that are on whose pages
++ * the member's role may not use (they show a notice in place of the page).
+  */
+ export function serviceOverrides(context: Pick<ProjectContext, 'services' | 'role'>): {
+   disabled_features: string[]
+   services_off: Service[]
++  services_read_only: Service[]
+ } {
+   const off = (Object.keys(SERVICE_FEATURES) as Service[]).filter((s) => !context.services[s])
+   const hidden = new Set<Service>(off)
+@@ -35,5 +37,8 @@ export function serviceOverrides(context: Pick<ProjectContext, 'services' | 'rol
+       .filter((s) => hidden.has(s))
+       .map((s) => SERVICE_FEATURES[s]),
+     services_off: off,
++    services_read_only: (Object.keys(SERVICE_FEATURES) as Service[]).filter(
++      (s) => hidden.has(s) && !off.includes(s)
++    ),
+   }
+ }
+diff --git a/apps/studio/lib/guarded-pages.test.ts b/apps/studio/lib/guarded-pages.test.ts
+index a253770a..e80e19c0 100644
+--- a/apps/studio/lib/guarded-pages.test.ts
++++ b/apps/studio/lib/guarded-pages.test.ts
+@@ -36,7 +36,7 @@ describe('isGuardedPage', () => {
+       '/merge',
+       '/observability',
+       '/query-performance',
+-      '/realtime',
++      '/realtime/settings',
+       '/settings/addons',
+       '/settings/billing',
+   '/settings/code-configuration',
+diff --git a/apps/studio/lib/guarded-pages.ts b/apps/studio/lib/guarded-pages.ts
+index 17e8b0bd..200727d6 100644
+--- a/apps/studio/lib/guarded-pages.ts
++++ b/apps/studio/lib/guarded-pages.ts
+@@ -24,7 +24,7 @@ export const GUARDED_PREFIXES: readonly string[] = [
+   '/merge',
+   '/observability',
+   '/query-performance',
+-  '/realtime',
++  '/realtime/settings',
+   '/settings/addons',
+   '/settings/billing',
+   '/settings/code-configuration',
+@@ -97,6 +97,17 @@ export function serviceNotice(service: Service, ref: string) {
+   }
+ }
+ 
++/**
++ * What a page of a service shows to a member whose role may not use it (read_only: the page acts
++ * with a token that can write to the project).
++ */
++export function serviceReadOnlyNotice(service: Service) {
++  return {
++    title: `Read-only access: ${SERVICE_PAGES[service].name} is not available to you`,
++    detail: 'Its pages act with a key that can change the project, which a read-only member is not given.',
++  }
++}
++
+ /** Whether a link or a command to `href` is offered: not to a guarded page (its query ignored). */
+ export function isOfferedLink(href: string): boolean {
+   return !isGuardedPage(href.split(/[?#]/)[0])
+diff --git a/apps/studio/lib/project-host.ts b/apps/studio/lib/project-host.ts
+index ebeb4a44..2c66e7e5 100644
+--- a/apps/studio/lib/project-host.ts
++++ b/apps/studio/lib/project-host.ts
+@@ -140,6 +140,15 @@ export function showSignedOut(doc: Document, end: SessionEnd = 'signed-out'): vo
+ export async function reloadUnlessSignedOut(
+   reload: () => void = () => window.location.reload()
+ ): Promise<void> {
++  if (!(await showIfSessionEnded())) reload()
++}
++
++/**
++ * Asks with a request of the page's own whether the session still allows this project; when it
++ * does not, shows the signed-out or no-access state and answers true. A failed request is not
++ * an end (false).
++ */
++export async function showIfSessionEnded(): Promise<boolean> {
+   let response: Response | undefined
+   try {
+     response = await fetch('/api/platform/profile', { credentials: 'include' })
+@@ -147,9 +156,6 @@ export async function reloadUnlessSignedOut(
+     response = undefined
+   }
+   const end = response && (await sessionEnd(response))
+-  if (end) {
+-    showSignedOut(document, end)
+-    return
+-  }
+-  reload()
++  if (end) showSignedOut(document, end)
++  return !!end
+ }
+diff --git a/apps/studio/lib/realtime-door.test.ts b/apps/studio/lib/realtime-door.test.ts
+new file mode 100644
+index 00000000..e3c4795c
+--- /dev/null
++++ b/apps/studio/lib/realtime-door.test.ts
+@@ -0,0 +1,183 @@
++// SPDX-License-Identifier: Apache-2.0
++import { describe, expect, it, vi } from 'vitest'
++
++import { RealtimeClient } from '@supabase/realtime-js'
++
++import { CLOSED_FOR_THE_SESSION, doorUrl, droppedText, followTheDoor, noHttpDelivery } from './realtime-door'
++
++const client = () => {
++  let onClose: (event?: { code?: number }) => void = () => {}
++  const socket = { disconnect: vi.fn() }
++  return {
++    disconnect: vi.fn(),
++    socket,
++    socketAdapter: { onClose: (cb: (event?: { code?: number }) => void) => (onClose = cb), getSocket: () => socket },
++    close: (code?: number) => onClose(code === undefined ? undefined : { code }),
++  }
++}
++const settle = () => new Promise((r) => setTimeout(r, 0))
++
++describe('doorUrl', () => {
++  it('is the page’s own origin, never another host', () => {
++    expect(doorUrl({ protocol: 'https:', host: 'abc.studio.test' })).toBe('wss://abc.studio.test/realtime/v1')
++    expect(doorUrl({ protocol: 'http:', host: 'abc.studio.test:8080' })).toBe('ws://abc.studio.test:8080/realtime/v1')
++  })
++})
++
++describe('droppedText', () => {
++  it('says the reason when there is one, and how to go on', () => {
++    expect(droppedText('socket closed: 1012')).toBe(
++      'The connection was closed: socket closed: 1012. Start listening again to reconnect.'
++    )
++    expect(droppedText()).toBe('The connection was closed. Start listening again to reconnect.')
++  })
++})
++
++describe('followTheDoor', () => {
++  it('gives the client each renewed token and keeps the address’s key current', async () => {
++    const params = { apikey: 'first' }
++    const door = followTheDoor(params, async () => 'second', vi.fn(), async () => false)
++    expect(await door.accessToken()).toBe('second')
++    expect(params.apikey).toBe('second')
++  })
++
++  it('stops the client and says so when no token can be had', async () => {
++    const onEnd = vi.fn()
++    const c = client()
++    const door = followTheDoor({ apikey: 'k' }, async () => Promise.reject(new Error('no')), onEnd, async () => false)
++    door.attach(c)
++    await expect(door.accessToken()).rejects.toThrow()
++    expect(c.disconnect).toHaveBeenCalledOnce()
++    expect(onEnd).toHaveBeenCalledWith('token')
++  })
++
++  it('stops for good when the gateway closes the socket for the session', async () => {
++    const onEnd = vi.fn()
++    const sessionEnded = vi.fn(async () => true)
++    const renew = vi.fn(async () => 't')
++    const c = client()
++    followTheDoor({ apikey: 'k' }, renew, onEnd, sessionEnded).attach(c)
++    c.close(CLOSED_FOR_THE_SESSION)
++    await settle()
++    expect(onEnd).toHaveBeenCalledWith('session')
++    expect(c.disconnect).toHaveBeenCalledOnce()
++    // the socket underneath too: its scheduled reconnect is cancelled
++    expect(c.socket.disconnect).toHaveBeenCalledOnce()
++    expect(sessionEnded).toHaveBeenCalledOnce() // the page then shows the signed-out or no-access state
++    expect(renew).not.toHaveBeenCalled()
++  })
++
++  it('stops on the gateway’s close for the session even while the session still holds', async () => {
++    // the member's role changed: the profile is still answered
++    const onEnd = vi.fn()
++    const renew = vi.fn(async () => 't')
++    const c = client()
++    followTheDoor({ apikey: 'k' }, renew, onEnd, async () => false).attach(c)
++    c.close(CLOSED_FOR_THE_SESSION)
++    await settle()
++    expect(onEnd).toHaveBeenCalledWith('session')
++    expect(c.disconnect).toHaveBeenCalledOnce()
++    expect(c.socket.disconnect).toHaveBeenCalledOnce()
++    expect(renew).not.toHaveBeenCalled()
++  })
++
++  it('stops on another close when the session no longer allows the project', async () => {
++    const onEnd = vi.fn()
++    const c = client()
++    followTheDoor({ apikey: 'k' }, async () => 't', onEnd, async () => true).attach(c)
++    c.close(1006)
++    await settle()
++    expect(onEnd).toHaveBeenCalledWith('session')
++    expect(c.disconnect).toHaveBeenCalledOnce()
++  })
++
++  it('lets the client reconnect with a current token while the session holds (control)', async () => {
++    const onEnd = vi.fn()
++    const params = { apikey: 'old' }
++    const c = client()
++    followTheDoor(params, async () => 'new', onEnd, async () => false).attach(c)
++    c.close(1006)
++    await settle()
++    expect(params.apikey).toBe('new')
++    expect(onEnd).not.toHaveBeenCalled()
++    expect(c.disconnect).not.toHaveBeenCalled()
++  })
++
++  it('still says why when the page closed the client while the session was asked', async () => {
++    const onEnd = vi.fn()
++    let answer: (ended: boolean) => void = () => {}
++    const c = client()
++    const door = followTheDoor({ apikey: 'k' }, async () => 't', onEnd, () => new Promise((r) => (answer = r)))
++    door.attach(c)
++    c.close(1006)
++    door.dispose()
++    answer(true)
++    await settle()
++    expect(onEnd).toHaveBeenCalledWith('session')
++    expect(c.socket.disconnect).toHaveBeenCalled()
++  })
++
++  it('does nothing for the page’s own close', async () => {
++    const onEnd = vi.fn()
++    const forget = vi.fn()
++    const sessionEnded = vi.fn(async () => true)
++    const c = client()
++    const door = followTheDoor({ apikey: 'k' }, async () => 't', onEnd, sessionEnded, forget)
++    door.attach(c)
++    door.dispose()
++    expect(c.socket.disconnect).toHaveBeenCalledOnce()
++    c.close(1000)
++    await settle()
++    expect(sessionEnded).not.toHaveBeenCalled()
++    expect(onEnd).not.toHaveBeenCalled()
++    expect(forget).not.toHaveBeenCalled()
++  })
++
++  it('cancels the reconnect of a socket opened again after the end', async () => {
++    const c = client()
++    followTheDoor({ apikey: 'k' }, async () => 't', vi.fn(), async () => true).attach(c)
++    c.close(CLOSED_FOR_THE_SESSION)
++    await settle()
++    c.socket.disconnect.mockClear()
++    c.close(1006) // something subscribed again; its socket was refused
++    await settle()
++    expect(c.socket.disconnect).toHaveBeenCalledOnce()
++  })
++
++  it('forgets the kept token at a close the page did not make, before it asks a current one', async () => {
++    // the token may have ended before its time: what starts next, or reconnects, asks a new one
++    for (const code of [CLOSED_FOR_THE_SESSION, 1006]) {
++      const order: string[] = []
++      const c = client()
++      followTheDoor(
++        { apikey: 'k' },
++        async () => (order.push('renew'), 't'),
++        vi.fn(),
++        async () => false,
++        () => order.push('forget')
++      ).attach(c)
++      c.close(code)
++      await settle()
++      expect(order, String(code)).toEqual(code === 1006 ? ['forget', 'renew'] : ['forget'])
++    }
++  })
++})
++
++describe('the client’s options', () => {
++  it('keep a broadcast on a channel that is not joined off HTTP, whose address would carry the token', async () => {
++    const outside = vi.spyOn(globalThis, 'fetch')
++    vi.spyOn(console, 'warn').mockImplementation(() => {})
++    const params = { apikey: 'the-token' }
++    const door = followTheDoor(params, async () => 'the-token', vi.fn(), async () => false)
++    expect(door.clientOptions).toEqual({ accessToken: door.accessToken, fetch: noHttpDelivery })
++    const c = new RealtimeClient('wss://abc.studio.test/realtime/v1', { params, ...door.clientOptions })
++    const channel = c.channel('room')
++    // where the client would send it: an address with the token in its query
++    expect(channel.broadcastEndpointURL).toBe(
++      'https://abc.studio.test/realtime/v1/api/broadcast?apikey=the-token&vsn=2.0.0'
++    )
++    expect(await channel.send({ type: 'broadcast', event: 'e', payload: {} })).toBe('error')
++    expect(outside).not.toHaveBeenCalled()
++    vi.restoreAllMocks()
++  })
++})
+diff --git a/apps/studio/lib/realtime-door.ts b/apps/studio/lib/realtime-door.ts
+new file mode 100644
+index 00000000..c26f3ad9
+--- /dev/null
++++ b/apps/studio/lib/realtime-door.ts
+@@ -0,0 +1,125 @@
++// SPDX-License-Identifier: Apache-2.0
++// The Realtime inspector's socket, self-hosted: it goes to the gateway's browser door on the page's
++// own origin (GET /realtime/v1/websocket), with a token the control plane issued for a few
++// minutes. The token is renewed before it ends (the client's accessToken callback, at each
++// heartbeat) and is kept in memory only. The socket never outlives what allowed it: when the
++// gateway closes it for the session (1008), when the session no longer allows the project, or when
++// no token can be had, the client stops and the page says why; it does not reconnect by itself.
++
++import { showIfSessionEnded } from './project-host'
++
++/** The gateway's close code for a socket whose session ended or whose member's access changed. */
++export const CLOSED_FOR_THE_SESSION = 1008
++
++export type DoorEnd = 'session' | 'token'
++
++export const DOOR_END_TEXT: Record<DoorEnd, string> = {
++  session:
++    'The connection was closed: your session has ended or your access to this project has changed.',
++  token: 'The connection was closed: a new token for this project could not be obtained.',
++}
++
++/** The notice of a channel that ended otherwise (the socket dropped, the join refused): its reason. */
++export function droppedText(reason?: string): string {
++  return `The connection was closed${reason ? `: ${reason}` : ''}. Start listening again to reconnect.`
++}
++
++/**
++ * The client's delivery over HTTP, refused. A broadcast sent while its channel is not joined is
++ * otherwise POSTed by the client to an address that carries the socket's query, the token in it;
++ * the inspector sends over its socket or not at all.
++ */
++export const noHttpDelivery = (): Promise<never> =>
++  Promise.reject(new Error('The inspector sends over its socket only'))
++
++/** The Realtime address the client is given: the page's own origin (the client adds /websocket). */
++export function doorUrl(loc: { protocol: string; host: string } = window.location): string {
++  return `${loc.protocol === 'http:' ? 'ws' : 'wss'}://${loc.host}/realtime/v1`
++}
++
++type ClientLike = {
++  disconnect: () => unknown
++  socketAdapter: {
++    onClose: (cb: (event?: { code?: number }) => void) => void
++    getSocket?: () => { disconnect: () => unknown }
++  }
++}
++
++/**
++ * Follows `client` on the door. `params` is the object the client builds its address from: its
++ * apikey is replaced by each renewed token, so that a reconnect presents a current one.
++ * `clientOptions` are the client's (its token callback, and no delivery over HTTP); `dispose`
++ * stops following before the page closes the client itself (a close that came before it is still
++ * judged). `forget` drops the token the page keeps: it is called for every close the page did not
++ * make, since the token may have ended before its time (a rotation of the project's keys), so
++ * that what starts next asks a new one.
++ */
++export function followTheDoor(
++  params: { apikey: string },
++  renew: () => Promise<string>,
++  onEnd: (end: DoorEnd) => void,
++  sessionEnded: () => Promise<boolean> = showIfSessionEnded,
++  forget: () => void = () => {}
++) {
++  let client: ClientLike | undefined
++  let stopped = false
++  let ended = false
++  // The client's own disconnect does nothing while its socket is closing, and a reconnect is
++  // already scheduled when a close is reported: the socket underneath is told as well, which
++  // cancels the scheduled reconnect.
++  const halt = () => {
++    stopped = true
++    client?.disconnect()
++    client?.socketAdapter.getSocket?.().disconnect()
++  }
++  const end = (why: DoorEnd) => {
++    halt()
++    if (ended) return
++    ended = true
++    onEnd(why)
++  }
++  const accessToken = async () => {
++    try {
++      const token = await renew()
++      params.apikey = token
++      return token
++    } catch (error) {
++      if (!stopped) end('token')
++      throw error
++    }
++  }
++  const attach = (c: ClientLike) => {
++    client = c
++    c.socketAdapter.onClose(async (event) => {
++      // a client that was stopped is not let reconnect, whatever opened it again
++      if (stopped) {
++        c.socketAdapter.getSocket?.().disconnect()
++        return
++      }
++      forget()
++      if (event?.code === CLOSED_FOR_THE_SESSION) {
++        end('session')
++        await sessionEnded()
++        return
++      }
++      // any other close: the client will try again; only while the session allows it, and
++      // with a current token
++      if (await sessionEnded()) {
++        end('session')
++        return
++      }
++      if (stopped) return
++      try {
++        params.apikey = await renew()
++      } catch {
++        end('token')
++      }
++    })
++  }
++  // the page closes the client itself; no reconnect of the socket underneath outlives it
++  const dispose = () => {
++    stopped = true
++    client?.socketAdapter.getSocket?.().disconnect()
++  }
++  return { accessToken, clientOptions: { accessToken, fetch: noHttpDelivery }, attach, dispose }
++}
+diff --git a/apps/studio/routes/api/enabled-features-overrides.ts b/apps/studio/routes/api/enabled-features-overrides.ts
+index a11b6252..36b65a5d 100644
+--- a/apps/studio/routes/api/enabled-features-overrides.ts
++++ b/apps/studio/routes/api/enabled-features-overrides.ts
+@@ -26,6 +26,7 @@ function handler(req: NextApiRequest, res: NextApiResponse) {
+       ...services.disabled_features,
+     ],
+     services_off: services.services_off,
++    services_read_only: services.services_read_only,
+   })
+ }
+ 
+diff --git a/apps/studio/routes/api/platform/projects/$ref/api-keys/temporary.ts b/apps/studio/routes/api/platform/projects/$ref/api-keys/temporary.ts
+index 13dda198..9a244f40 100644
+--- a/apps/studio/routes/api/platform/projects/$ref/api-keys/temporary.ts
++++ b/apps/studio/routes/api/platform/projects/$ref/api-keys/temporary.ts
+@@ -3,7 +3,7 @@ import { NextApiRequest, NextApiResponse } from 'next'
+ 
+ import { toWebHandler } from '@/compat/next/api'
+ import { apiWrapper } from '@/lib/api/apiWrapper'
+-import { projectToken } from '@/lib/api/self-hosted/api-keys'
++import { projectToken, secondsLeft } from '@/lib/api/self-hosted/api-keys'
+ 
+ const nextHandler = (req: NextApiRequest, res: NextApiResponse) => apiWrapper(req, res, handler)
+ 
+@@ -20,11 +20,14 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
+ }
+ 
+ // A token of the request's project, issued by the control plane to an owner or a developer, for
+-// the control plane's lifetime: the page's authorization_exp and claims are not read.
++// the control plane's lifetime: the page's authorization_exp and claims are not read. expires_in
++// is the seconds the token has left, by this server's clock (the page's may differ).
+ const handlePost = async (_req: NextApiRequest, res: NextApiResponse) => {
+   res.setHeader('Cache-Control', 'no-store')
++  const answer = await projectToken()
+   const response = {
+-    api_key: (await projectToken()).token,
++    api_key: answer.token,
++    expires_in: secondsLeft(answer.expires_at),
+   }
+ 
+   return res.status(200).json(response)
+diff --git a/apps/studio/routes/project/$ref.tsx b/apps/studio/routes/project/$ref.tsx
+index 3bfe444b..d2b84e06 100644
+--- a/apps/studio/routes/project/$ref.tsx
++++ b/apps/studio/routes/project/$ref.tsx
+@@ -3,7 +3,13 @@ import { createFileRoute, Outlet, useLocation, useMatches } from '@tanstack/reac
+ import { DefaultLayout } from '@/components/layouts/DefaultLayout'
+ import { useEnabledFeaturesOverrideQuery } from '@/data/misc/enabled-features-override-query'
+ import { useSelectedProjectQuery } from '@/hooks/misc/useSelectedProject'
+-import { GUARD_NOTICE, isGuardedPage, serviceNotice, serviceOfPage } from '@/lib/guarded-pages'
++import {
++  GUARD_NOTICE,
++  isGuardedPage,
++  serviceNotice,
++  serviceOfPage,
++  serviceReadOnlyNotice,
++} from '@/lib/guarded-pages'
+ import { hostRef } from '@/lib/project-host'
+ 
+ export const Route = createFileRoute('/project/$ref')({
+@@ -29,8 +35,26 @@ function ProjectShell() {
+   const { data: override, isSuccess, isError } = useEnabledFeaturesOverrideQuery({
+     enabled: service !== undefined,
+   })
+-  if (service !== undefined && !isError) {
++  // an answer that lists neither what is off nor what the role may not use mounts nothing
++  const unanswered =
++    service !== undefined &&
++    (isError ||
++      (isSuccess &&
++        (!Array.isArray(override.services_off) || !Array.isArray(override.services_read_only))))
++  if (service !== undefined && !unanswered) {
+     if (!isSuccess) return <DefaultLayout>{null}</DefaultLayout>
++    if (override.services_read_only?.includes(service)) {
++      const notice = serviceReadOnlyNotice(service)
++      return (
++        <DefaultLayout>
++          {title}
++          <div className="flex h-full w-full flex-col items-center justify-center gap-2 p-8">
++            <p className="text-sm text-foreground">{notice.title}</p>
++            <p className="text-sm text-foreground-light">{notice.detail}</p>
++          </div>
++        </DefaultLayout>
++      )
++    }
+     if (override.services_off?.includes(service)) {
+       // the page's project, from its host: the address's own ref is whatever was typed
+       const notice = serviceNotice(service, hostRef())
+@@ -47,7 +71,7 @@ function ProjectShell() {
+     }
+   }
+   // A typed address of a page this dashboard does not serve: the notice, not the page
+-  if (isGuardedPage(pathname) || (service !== undefined && isError)) {
++  if (isGuardedPage(pathname) || unanswered) {
+     return (
+       <DefaultLayout>
+         {title}
+diff --git a/apps/studio/tests/routes/project/$ref.selfhosted.test.tsx b/apps/studio/tests/routes/project/$ref.selfhosted.test.tsx
+index 7f72d5cc..8e296661 100644
+--- a/apps/studio/tests/routes/project/$ref.selfhosted.test.tsx
++++ b/apps/studio/tests/routes/project/$ref.selfhosted.test.tsx
+@@ -29,8 +29,9 @@ vi.mock('@/lib/project-host', () => ({ hostRef: () => REF }))
+ // the project's name for the tab's title: not known here
+ vi.mock('@/hooks/misc/useSelectedProject', () => ({ useSelectedProjectQuery: () => ({ data: undefined }) }))
+ 
+-const answered = (services_off?: string[]) => ({
+-  data: { disabled_features: [], services_off },
++// null: an answer without the read-only list
++const answered = (services_off?: string[], services_read_only: string[] | null = []) => ({
++  data: { disabled_features: [], services_off, services_read_only: services_read_only ?? undefined },
+   isSuccess: true,
+   isError: false,
+ })
+@@ -79,6 +80,7 @@ describe('/project/$ref, self-hosted', () => {
+       // a service that is on is not served by this dashboard yet
+       ['on', answered([]), GUARD],
+       ['an answer without the list', answered(undefined), GUARD],
++      ['an answer without the read-only list', answered([], null), GUARD],
+     ] as const) {
+       query.mockReturnValue(result)
+       const { unmount, container } = show(`/project/${REF}/storage/files`)
+@@ -96,6 +98,27 @@ describe('/project/$ref, self-hosted', () => {
+     expect(query).toHaveBeenLastCalledWith({ enabled: false })
+   })
+ 
++  it('mounts the Realtime inspector only when Realtime is on and the role may use it', () => {
++    for (const [name, result, isMounted, text] of [
++      ['on', answered([]), true, null],
++      ['off', answered(['realtime']), false, 'Realtime is not enabled for this project'],
++      ['read_only', answered([], ['realtime']), false, 'Read-only access: Realtime is not available to you'],
++      ['without the read-only list', answered([], null), false, GUARD],
++      ['failed', { data: undefined, isSuccess: false, isError: true }, false, GUARD],
++    ] as const) {
++      query.mockReturnValue(result)
++      const { unmount } = show(`/project/${REF}/realtime/inspector`)
++      expect(mounted(), name).toBe(isMounted)
++      if (text) expect(screen.getByText(text), name).toBeInTheDocument()
++      unmount()
++    }
++    // the settings page stays guarded, Realtime on or not
++    query.mockReturnValue(answered([]))
++    show(`/project/${REF}/realtime/settings`)
++    expect(screen.getByText(GUARD)).toBeInTheDocument()
++    expect(mounted()).toBe(false)
++  })
++
+   it('mounts a kept page (control)', () => {
+     query.mockReturnValue({ data: undefined, isSuccess: false, isError: false })
+     show(`/project/${REF}/editor`)

@@ -137,7 +137,8 @@ func dashDoorRun(t *testing.T, engine, sub string, hosts map[string]bool, steps 
 		t.Fatalf("%s: the browser: %s; tabs %v", engine, e, res["tabs"])
 	}
 	var out []struct {
-		Value json.RawMessage `json:"value"`
+		Value    json.RawMessage `json:"value"`
+		Requests json.RawMessage `json:"requests"`
 	}
 	b, _ := json.Marshal(res["steps"])
 	if err := json.Unmarshal(b, &out); err != nil || len(out) != len(steps) {
@@ -146,6 +147,9 @@ func dashDoorRun(t *testing.T, engine, sub string, hosts map[string]bool, steps 
 	v := make([]json.RawMessage, len(out))
 	for i, s := range out {
 		v[i] = s.Value
+		if s.Requests != nil {
+			v[i] = s.Requests // a requests step's: its list
+		}
 	}
 	return v
 }

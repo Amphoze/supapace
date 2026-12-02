@@ -502,6 +502,11 @@ func browsers(t testing.TB, sc dashScenario) map[string]any {
 	if jerr := json.Unmarshal(out, &r); jerr != nil {
 		t.Fatalf("browsers (%s): %v: %v; %s", sc.Engine, err, jerr, brief(stderr.String()))
 	}
+	if e, _ := r["error"].(string); e != "" {
+		// the last top-level answers and the failed navigations: where the tab went, and why not further
+		trail, _ := json.Marshal(map[string]any{"navigations": r["navigations"], "failed": r["navigation_failed"]})
+		t.Logf("browsers (%s): %s; %s", sc.Engine, e, trail)
+	}
 	return r
 }
 

@@ -34,8 +34,11 @@ func (d *Dashboard) rules(w http.ResponseWriter, r *http.Request, dt *dashTable,
 			return refuse(2, http.StatusNotFound, "not_found")
 		}
 	}
-	// 3. The opt-in routes are not served.
-	if apiPath(lp) && len(lp) >= 2 && (lp[1] == "mcp" || lp[1] == "ai") {
+	// 3. The opt-in routes are not served; nor is Realtime's address but the
+	// browser door: no other request under /realtime/ (a client's delivery
+	// over HTTP, its token in the query) reaches the Studio server.
+	if apiPath(lp) && len(lp) >= 2 && (lp[1] == "mcp" || lp[1] == "ai") ||
+		len(lp) >= 1 && lp[0] == "realtime" && !doorEntry(r, raw) {
 		return refuse(3, http.StatusNotFound, "not_found")
 	}
 	// 4. No service worker can be registered.

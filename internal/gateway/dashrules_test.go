@@ -1,8 +1,11 @@
 package gateway
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"errors"
+	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -94,6 +97,36 @@ func TestDashOptIn_Refused(t *testing.T) {
 		}
 		e.passes(t, m+" /api/mcpx", r("/api/mcpx"))
 		e.passes(t, m+" /api/aix/y", r("/api/aix/y"))
+	}
+}
+
+// Under /realtime/ only the browser door passes the rules: any other method,
+// path or spelling there is refused at rule 3, before the session is read,
+// and nothing of it (its query least) is forwarded or written to the access
+// log.
+func TestDashRealtimeAddress_OnlyTheDoor(t *testing.T) {
+	e := newDashEnv(t, active(), true)
+	var buf bytes.Buffer
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(io.Discard) })
+	for _, m := range allMethods {
+		for _, p := range []string{"/realtime/v1/api/broadcast?apikey=eyJ.x.y", "/realtime/v1/api/broadcast", "/realtime/v1/websocket",
+			"/realtime/v1/websocket?apikey=k", "/realtime", "/realtime/x", "/Realtime/v1/websocket", "/REALTIME/v1/api/broadcast",
+			"/%72ealtime/v1/websocket", "/realtime/v1/websocket/x", "/realtime/v2/websocket"} {
+			r := e.as(t, rawReq(m, dhostA, p), refA, subOwnerA)
+			if raw, _, _ := strings.Cut(p, "?"); m == "GET" && raw != "/realtime/v1/websocket" {
+				r.Header.Set("Upgrade", "websocket") // a socket's request on any address but the door's
+			}
+			e.dexpect(t, m+" "+p, r, 404, "not_found")
+		}
+	}
+	// without a session too: the rule comes before rule 5
+	e.dexpect(t, "no session", rawReq("POST", dhostA, "/realtime/v1/api/broadcast?apikey=k"), 404, "not_found")
+	// pages of the same words are not under it
+	e.passes(t, "the inspector page", e.as(t, rawReq("GET", dhostA, "/project/"+refA+"/realtime/inspector"), refA, subOwnerA))
+	e.passes(t, "not the segment", e.as(t, rawReq("GET", dhostA, "/realtimex/v1"), refA, subOwnerA))
+	if strings.Contains(buf.String(), "realtime/v1") || strings.Contains(buf.String(), "apikey") {
+		t.Errorf("a refused address under /realtime/ is logged:\n%s", buf.String())
 	}
 }
 

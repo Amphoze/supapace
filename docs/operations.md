@@ -721,6 +721,24 @@ The guide for developers is `docs/functions.md`. For the operator:
   and the expiry, never the token. Statements made with the token through the project's API are outside the
   dashboard's statement record.
 
+### The Realtime inspector
+
+- With Realtime on, an owner or a developer can use the dashboard's Realtime inspector (join a channel, see
+  its broadcasts, presence and database changes, broadcast a message). It acts as `service_role`, with the
+  token above, over the gateway's browser door on the dashboard's own address; the page renews the token
+  before it ends and keeps it in memory only.
+- The inspector stops, and says so, when the member's session ends (a log-out in any tab), when the member is
+  removed or their role changes (within the gateway's 15 s re-check), when the connection drops for another
+  reason (with that reason), or when no new token can be had. It does not reconnect by itself; Start listening
+  begins again, with a new token (the old one may have ended with a rotation of the project's keys).
+- It sends over its socket only: a message sent before the channel is joined fails and says so. On a dashboard
+  address the gateway passes nothing under `/realtime/` but the browser door.
+- A read-only member is shown that Realtime is not available to them, on the Policies page too: a
+  `service_role` socket could broadcast to the project's clients. The Policies page is served to an owner and a
+  developer; the Settings page is not.
+- Not yet: acting as another role or user in the inspector to try policies (the hosted dashboard's role
+  picker). Meanwhile a client of the project with that user's key and session tries them.
+
 ## Logs
 
 - The daemon: one text line per event on stderr, which systemd puts in the journal

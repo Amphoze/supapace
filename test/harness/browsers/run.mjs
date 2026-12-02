@@ -20,8 +20,9 @@
 //   goto     {tab, url}               → {url, status}   waits for the commit only
 //   click    {tab, selector}
 //   fill     {tab, selector, value}
-//   wait     {tab, url | contains, text} → {url}        until the tab is at url (or a URL holding contains),
-//                                                      loaded, and with text, until its body shows text
+//   wait     {tab, url | contains, text, until} → {url} until the tab is at url (or a URL holding contains),
+//                                                      loaded, and with text, until its body shows text;
+//                                                      with until, until that expression is true in the page
 //   eval     {tab, expr}              → {value}         an expression in the page
 //   eval     {tab, fetch: {url, init}} → {status, headers}
 //   cookies  {}                       → {cookies: [{name, value, domain, path, expires, httpOnly, secure, sameSite}], expired}
@@ -107,6 +108,11 @@ async function main() {
   const tabs = [];
   const seen = [];
   const pageErrors = [];
+  // Navigations that failed (a document request with no answer), with the
+  // engine's error text: a wait that times out then says why the tab stands
+  // where it does.
+  const navFailed = [];
+  const navs = []; // each top-level navigation's answers: status, Location
   const insecure = [];
   await ctx.exposeBinding('__harnessSecure', (_src, origin, secure) => {
     if (out.secure[origin] !== false) out.secure[origin] = secure;
@@ -119,6 +125,14 @@ async function main() {
   const watch = (page) => {
     const tab = tabs.length;
     tabs.push(page);
+    page.on('response', (resp) => {
+      const r = resp.request();
+      if (r.isNavigationRequest() && r.frame() === page.mainFrame())
+        navs.push({ tab, at: Date.now(), status: resp.status(), url: r.url(), location: resp.headers()['location'] || '' });
+    });
+    page.on('requestfailed', (r) => {
+      if (r.isNavigationRequest()) navFailed.push({ tab, url: r.url(), error: (r.failure() || {}).errorText || '', at: Date.now() });
+    });
     page.on('pageerror', (e) => pageErrors.push({ tab, message: String((e && e.message) || e).slice(0, 500) }));
     page.on('request', (r) => {
       let initiator = '';
@@ -147,6 +161,7 @@ async function main() {
     for (const s of sc.steps) {
       for (let attempt = 0; ; attempt++) {
       const r = { op: s.op };
+      const navBefore = navFailed.length;
       out.steps.push(r);
       try {
         switch (s.op) {
@@ -165,6 +180,7 @@ async function main() {
           case 'wait':
             await tab(s).waitForURL(s.contains ? (u) => u.href.includes(s.contains) : s.url, { waitUntil: 'load' });
             if (s.text) await tab(s).waitForFunction((t) => document.body && document.body.innerText.includes(t), s.text);
+            if (s.until) await tab(s).waitForFunction(s.until); // an expression the page makes true
             r.url = tab(s).url();
             break;
           case 'eval':
@@ -261,12 +277,17 @@ async function main() {
         if (insecure.length) throw new Error(`not a secure context: ${insecure.join(' ')}`);
         break;
       } catch (e) {
-        r.error = String(e && e.message ? e.message : e).split('\n')[0];
+        const cause = String(e && e.message ? e.message : e).split('\n')[0];
+        r.error = cause;
+        // a navigation of this step that failed on its way (a redirect's next
+        // hop) leaves the tab on an error page: its error is the step's cause
+        const lost = navFailed.slice(navBefore).map((f) => `${f.error} at ${f.url}`);
+        if (lost.length && !cause.includes('net::')) r.error += `; navigation failed: ${lost.join(', ')}`;
         // The engine shares the node's network namespace: an interface that
         // appears or goes there ends a navigation in flight with
         // ERR_NETWORK_CHANGED. A navigation or a wait that ends so is done
         // once more from this step, and counted; no other error is retried.
-        if (attempt === 0 && ['goto', 'wait', 'reload', 'drive'].includes(s.op) && r.error.includes('net::ERR_NETWORK_CHANGED')) {
+        if (attempt === 0 && ['goto', 'wait', 'reload', 'drive'].includes(s.op) && cause.includes('net::ERR_NETWORK_CHANGED')) {
           out.network_changed = (out.network_changed || 0) + 1;
           out.steps.pop();
           continue;
@@ -276,6 +297,8 @@ async function main() {
         // that makes the failing step exact.
         out.tabs = tabs.map((p) => p.url());
         out.trail = seen.splice(0);
+        out.navigation_failed = navFailed;
+        out.navigations = navs.slice(-12);
         failed = true;
         break;
       }

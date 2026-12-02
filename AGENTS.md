@@ -11027,3 +11027,24 @@ docs/operations.md, CI.
   one-minute development day also applies to the control plane and the layout-2 fixtures; the stagger
   holds after every start, not only after a missed slot. No outbound dead-man ping is sent: the dead-man
   is the internal page.
+
+### 2026-12-03 — Realtime inspector over the gateway's door (dashboard slice b)
+
+- Studio patch 0064: the Realtime inspector runs self-hosted for owners and developers as `service_role`,
+  over the gateway's browser door on the dashboard's own origin. The token comes from the control plane's
+  temporary-key route, lives in memory only, and is renewed below 60 s of its lifetime; a failed renewal
+  stops the inspector with a notice.
+- The inspector sends over its socket only: the client's HTTP delivery is replaced by a refusing fetch, so a
+  broadcast before the join fails visibly and no token travels in an HTTP query.
+- Every close the page did not make drops the kept token, so Start listening after a key rotation asks a new
+  one. A 1008 close (session ended, member removed or role changed) and any other drop each stop the
+  inspector with a notice; it never reconnects by itself.
+- Gateway rule 3 on a dashboard host: nothing under `/realtime/` passes but the browser door (404
+  `not_found`, before the session rules; the refused address is not logged).
+- read_only members get the Realtime notice on the inspector and the Policies page; the token route refuses
+  them. Owners and developers see the Policies page; Realtime Settings stays guarded.
+- Tests: Studio units (realtime-door, temporary-key cache); gateway unit `TestDashRealtimeAddress_OnlyTheDoor`;
+  reach `TestReach86` door rows; browser `TestDash25` in three engines (log-out in another tab, member
+  removed, renewal past 300 s, per-source socket cap 32, early broadcast, key rotation, policies, read_only;
+  no JWT in browser storage or in the gateway, Realtime and Studio logs).
+- Owed for parity: the inspector's role picker (acting as another role or user).

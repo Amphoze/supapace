@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"os/exec"
 	"slices"
 	"strings"
 	"testing"
@@ -360,6 +361,24 @@ func TestReach86_DashboardDoors(t *testing.T) {
 		for _, kv := range [][]string{{"Sec-Fetch-Dest", "", "Sec-Fetch-Mode", "", "Sec-Fetch-Site", ""}, {"Sec-Fetch-Dest", "empty"}} {
 			if resp, c := dashWS(t, S.Ref, owner, ws, kv...); c == nil {
 				t.Errorf("control %v: %s", kv, describe(resp))
+			}
+		}
+
+		// Nothing else under /realtime/ passes: a client's delivery over HTTP (its token in
+		// the query) is refused by the gateway and never reaches the Studio server.
+		dc := dash(t, S.Ref, owner)
+		since := time.Now()
+		for _, tc := range [][2]string{{"POST", "/realtime/v1/api/broadcast?apikey=" + url.QueryEscape(tok) + "&vsn=2.0.0"},
+			{"GET", "/realtime/v1/websocket?apikey=" + url.QueryEscape(tok)}, {"GET", "/Realtime/v1/api/broadcast"}} {
+			if resp := dashDo(t, dc.H1, tc[0], dc.Origin+tc[1], `{"messages":[]}`); resp.StatusCode != http.StatusNotFound ||
+				!strings.Contains(string(bodyOf(resp)), "not_found") {
+				t.Errorf("%s %s on the dashboard host: %s, want 404 not_found", tc[0], strings.Split(tc[1], "?")[0], describe(resp))
+			}
+		}
+		for _, name := range []string{dashcfg.StudioName, gatewayName} {
+			if out, _ := exec.Command("docker", "logs", "--since", since.UTC().Format(time.RFC3339), name).CombinedOutput(); strings.Contains(string(out), tok) ||
+				strings.Contains(string(out), "realtime/v1/api") {
+				t.Errorf("the log of %s names a refused Realtime address", name)
 			}
 		}
 

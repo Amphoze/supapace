@@ -158,7 +158,12 @@ func TestDash00_Smoke(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(file, "blocked"), 0o700); err != nil {
 		t.Fatal(err)
 	}
+	// Once: by the cleanup's turn the daemon has written the file again, and
+	// removing it then would close every dashboard until its next round.
 	restore := func() {
+		if _, err := os.Lstat(file + ".reach"); err != nil {
+			return
+		}
 		os.RemoveAll(file)
 		if _, err := os.Lstat(file); err != nil {
 			os.Rename(file+".reach", file)
