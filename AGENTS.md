@@ -10893,3 +10893,15 @@ Corrections to the first report
 - Owed: `build.sh test` does not run upstream's mirrored route tests under `tests/routes/`; nine of
   them fail in four files on this tree (older than this change). A member removed while a page is
   open has no browser test.
+
+### 2026-12-03 — Saga tests: stop the worker before a route write is judged
+
+- `TestRouteWriters_NoneAfterAFailedServiceOperation` failed now and then under load ("control:
+  written false, <nil>"; 9 of 200 race runs with a second package's tests as load). An operation's
+  row says "done" before its worker releases the project's lock, and `RewriteRoute` takes that lock
+  without waiting: a call right after "done", with the worker still running, is refused as busy.
+- Tests that call `RewriteRoute` (or anything that takes the lock without waiting) after `waitState`
+  stop the worker first. Fixed there and in `TestService_StoppedProject`. 200 race runs of both
+  under the same load: no failure. The lock as the cause is read from the code's order, not caught.
+- No product change: the operation's own steps write the route before "done", and a writer that
+  finds the lock busy is skipped and tried again by the reconciler.

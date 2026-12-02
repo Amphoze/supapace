@@ -410,8 +410,9 @@ func TestRouteWriters_NoneAfterAFailedServiceOperation(t *testing.T) {
 	}
 	e.ag.setErr(nil)
 	must(t, e.st.RetryOperation(ctx, id))
-	e.start(r)
+	stop = e.start(r)
 	e.waitState(id, "done")
+	stop() // "done" is written before the worker lets go of the project's lock
 	if ok, err := r.RewriteRoute(ctx, ref); !ok || err != nil {
 		t.Errorf("control: written %v, %v", ok, err)
 	}

@@ -239,7 +239,7 @@ func TestService_StoppedProject(t *testing.T) {
 	ctx := context.Background()
 	ref := e.active()
 	r := e.runner()
-	e.start(r)
+	stop := e.start(r)
 	e.waitState(e.svcSubmit(ref, "storage", true), "done")
 	e.stop(ref)
 	live, err := r.LiveServices(ctx)
@@ -255,6 +255,7 @@ func TestService_StoppedProject(t *testing.T) {
 		t.Fatalf("enable on a stopped project: %v", err)
 	}
 	e.waitState(e.svcSubmit(ref, "storage", false), "done")
+	stop() // "done" is written before the worker lets go of the project's lock
 	if st, member := e.routeOf(ref); st != "stopped" || member {
 		t.Errorf("after the disable: %s, member %v", st, member)
 	}
@@ -266,6 +267,7 @@ func TestService_StoppedProject(t *testing.T) {
 		t.Errorf("after the route writer: %s", st)
 	}
 	e.ag.reset()
+	e.start(r)
 	e.deleteOf(r, ref)
 	var disabled int
 	for _, m := range e.ag.methods(ref) {
