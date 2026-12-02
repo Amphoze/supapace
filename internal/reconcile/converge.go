@@ -62,6 +62,14 @@ func (cs *Convergers) Names(last bool) []string {
 	return n
 }
 
+// Idle reports that no converger runs: one that outlived its round's bound
+// or the round's context is still counted.
+func (cs *Convergers) Idle() bool {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	return len(cs.running) == 0
+}
+
 // Converge runs the convergers of the first place.
 func (cs *Convergers) Converge(ctx context.Context) { cs.place(ctx, false) }
 

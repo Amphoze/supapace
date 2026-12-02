@@ -10374,3 +10374,16 @@ Known limits
   again from its answers.
 - A run that is killed leaves scratch objects and the test's rule for the suite's reset, and a
   held socket for the hook that puts it back at the next start.
+
+### 2026-12-02 — Worker image: the OpenSSL pin; a converger that outlives serve in a test
+
+- `deploy/worker/Dockerfile`: Alpine 3.24 replaced OpenSSL 3.5.9 with 3.5.10, so `openssl-dev`,
+  `libssl3` and `libcrypto3` are pinned to 3.5.10 (the build refused to select packages, and every
+  job that runs `make images` failed with it). A version pin moves when the release moves it: read
+  the apk error, bump the three together.
+- `reconcile.Convergers.Idle()` reports that no converger runs. A converger may outlive the round
+  that started it (its bound, or the round's context ending), so a test that rewires a daemon
+  value after `serve` returned waits for it first:
+  `TestRotate_StoppedBetweenSwapAndKeySet_ConvergesAtStart` did not, and the race detector saw it.
+- Verify: `go test -race -count=40 -run TestRotate_StoppedBetweenSwapAndKeySet ./cmd/supapaced`;
+  `make images`.

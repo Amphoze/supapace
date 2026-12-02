@@ -494,6 +494,8 @@ func TestRotate_StoppedBetweenSwapAndKeySet_ConvergesAtStart(t *testing.T) {
 			eventually(t, 5*time.Second, "adopted", func() bool { return k.ag.route(ref) == "active" })
 			eventually(t, 5*time.Second, "the start's signal", func() bool { return len(k.kag.sent()) == 1 })
 			stop()
+			// A converger may outlive serve; the daemon value is rewired below.
+			eventually(t, 5*time.Second, "the convergers at rest", k.d.conv.Idle)
 
 			// The rotation, stopped.
 			switch at {
