@@ -477,3 +477,15 @@ func (s *Store) DoneReadOnlyCleanup(ctx context.Context, ref string, startedAt t
 		return err
 	})
 }
+
+// MemberSecret reads, in one statement (one snapshot), the principal's role
+// in the project and the project's sealed secret name: a change of the
+// membership and a rotation of the secret are each seen whole, never one
+// without the other's state at the same instant. ErrNotFound without a
+// member row or without the secret.
+func (s *Store) MemberSecret(ctx context.Context, ref, issuer, subject, name string) (role string, nonce, ct []byte, err error) {
+	err = s.pool.QueryRow(ctx, `select m.role, s.nonce, s.ciphertext from member m
+		join secret s on s.ref = m.ref and s.name = $4
+		where m.ref = $1 and m.issuer = $2 and m.subject = $3`, ref, issuer, subject, name).Scan(&role, &nonce, &ct)
+	return role, nonce, ct, wrap(err)
+}

@@ -12,11 +12,13 @@ import (
 	"io/fs"
 	"os"
 	"syscall"
+	"time"
 
 	"github.com/Amphoze/supapace/internal/dashcfg"
 	"github.com/Amphoze/supapace/internal/dashfile"
 	"github.com/Amphoze/supapace/internal/dashsock"
 	"github.com/Amphoze/supapace/internal/jwtx"
+	"github.com/Amphoze/supapace/internal/secrets"
 	"github.com/Amphoze/supapace/internal/store"
 )
 
@@ -41,7 +43,13 @@ func (d dashProjects) Facts(ctx context.Context, ref string) (dashsock.Facts, er
 	case p.State != "active" && p.State != "restarting" && p.State != "restoring":
 		return dashsock.Facts{}, dashsock.ErrNotHere
 	}
-	return dashsock.Facts{Name: p.Name, State: p.State, Generation: p.Generation, SubnetIndex: *p.SubnetIndex}, nil
+	set, err := d.r.st.GetSettings(ctx, ref)
+	if err != nil {
+		return dashsock.Facts{}, err
+	}
+	return dashsock.Facts{Name: p.Name, State: p.State, Generation: p.Generation, SubnetIndex: *p.SubnetIndex,
+		Services: dashsock.Services{Storage: set.Services.Storage != nil, Realtime: set.Services.Realtime != nil,
+			Functions: set.Services.Functions != nil}}, nil
 }
 
 // Passwords: the postgres role's, and the read-only login's ("" while the
@@ -101,6 +109,46 @@ func (d dashProjects) Keys(ctx context.Context, ref string) (anon, service strin
 		public = append(public, k)
 	}
 	return anon, service, public, nil
+}
+
+// ServiceToken: a service_role token of ref signed with its current
+// service_role key, as the stored keys are signed; a rotation replaces the key
+// and its key id, so a token issued before it is refused after it. The
+// member's role and the key are read in one statement: a removal and the
+// rotation it brings are never seen half (dashsock.ErrNotMember unless the
+// member holds role there).
+func (d dashProjects) ServiceToken(ctx context.Context, ref, iss, sub, role string, iat, exp time.Time) (string, error) {
+	const name = "jwt.service_role.private"
+	got, n, ct, err := d.r.st.MemberSecret(ctx, ref, iss, sub, name)
+	if errors.Is(err, store.ErrNotFound) {
+		_, _, serr := d.r.st.GetSecret(ctx, ref, name)
+		if serr == nil {
+			return "", dashsock.ErrNotMember // the key is there: the member is not
+		}
+		return "", fmt.Errorf("secret %s: %w", name, err)
+	}
+	if err != nil {
+		return "", err
+	}
+	if got != role {
+		return "", dashsock.ErrNotMember
+	}
+	dek, err := d.r.dek(ctx, ref, false)
+	if err != nil {
+		return "", err
+	}
+	defer clear(dek)
+	der, err := secrets.Open(dek, ref, name, n, ct)
+	if err != nil {
+		return "", err
+	}
+	priv, err := privateKey(der)
+	clear(der)
+	if err != nil {
+		return "", err
+	}
+	return jwtx.Sign(priv, jwtx.KID(&priv.PublicKey), map[string]any{"role": "service_role", "iss": "supapace",
+		"ref": ref, "iat": iat.Unix(), "exp": exp.Unix()})
 }
 
 // purgeDashData (purge P4, after the trees): the project's dashboard data —

@@ -41,11 +41,12 @@ type Dashboard struct {
 
 	slots chan struct{} // dashboard requests in flight, node-wide
 
-	mu       sync.Mutex
-	byRef    map[string]int                   // dashboard requests in flight per ref; no zero entries
-	refused  map[string]*[5]int64             // refusals of rules 0 to 4 per ref ("_": the sign-in host) since the last log line
-	signIns  map[string]*[nSignInCauses]int64 // the sign-in seam's answers per ref and cause, the same way
-	projects int                              // GatewayDashProject
+	mu        sync.Mutex
+	byRef     map[string]int                   // dashboard requests in flight per ref; no zero entries
+	refused   map[string]*[5]int64             // refusals of rules 0 to 4 per ref ("_": the sign-in host) since the last log line
+	signIns   map[string]*[nSignInCauses]int64 // the sign-in seam's answers per ref and cause, the same way
+	projects  int                              // GatewayDashProject
+	loggedOut map[principal]int64              // when each principal last logged out here, unix seconds (door sockets)
 }
 
 // dashRequest is what the sign-in and forwarding handlers get of a request
@@ -384,6 +385,10 @@ func (g *Gateway) serveDash(w http.ResponseWriter, r *http.Request, name, label 
 		return
 	}
 	if !d.rules(w, r, dt, dr, raw) {
+		return
+	}
+	if doorEntry(r, raw) {
+		g.serveDoor(w, r, dr)
 		return
 	}
 	release, ok := g.dashSlots(w, r, dr)

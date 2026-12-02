@@ -12,7 +12,7 @@ func TestAnswers_Shape(t *testing.T) {
 		DSNRW: "postgresql://postgres:x", DSNRO: "postgresql://supabase_read_only_user:y",
 		APIURL:     "https://abcdefghij0123456789.sp.test",
 		DataAPI:    DataAPI{Schemas: []string{"public", "graphql_public"}, ExtraSearchPath: []string{"public", "extensions"}},
-		Generation: 4, At: "2026-11-19T10:00:00Z",
+		Generation: 4, Services: Services{Functions: true}, At: "2026-11-19T10:00:00Z",
 	}
 	check := func(v any, want string) {
 		t.Helper()
@@ -28,13 +28,13 @@ func TestAnswers_Shape(t *testing.T) {
 		`"dsn_rw":"postgresql://postgres:x","dsn_ro":"postgresql://supabase_read_only_user:y",`+
 		`"api_url":"https://abcdefghij0123456789.sp.test",`+
 		`"data_api":{"schemas":["public","graphql_public"],"extra_search_path":["public","extensions"],"max_rows":null},`+
-		`"generation":4,"at":"2026-11-19T10:00:00Z"}`)
+		`"generation":4,"services":{"storage":false,"realtime":false,"functions":true},"at":"2026-11-19T10:00:00Z"}`)
 	// A read_only member of a project without its read-only secret: both DSNs absent, not empty.
 	r.DSNRW, r.DSNRO, r.DataAPI.MaxRows, r.PgMeta = "", "", &rows, 0
 	check(r, `{"ref":"abcdefghij0123456789","name":"Shop","state":"active","db_version":"17.6.1","pg_meta":0,`+
 		`"api_url":"https://abcdefghij0123456789.sp.test",`+
 		`"data_api":{"schemas":["public","graphql_public"],"extra_search_path":["public","extensions"],"max_rows":1000},`+
-		`"generation":4,"at":"2026-11-19T10:00:00Z"}`)
+		`"generation":4,"services":{"storage":false,"realtime":false,"functions":true},"at":"2026-11-19T10:00:00Z"}`)
 
 	k := KeysAnswer{
 		AnonKey:        "a.b.c",
@@ -44,6 +44,8 @@ func TestAnswers_Shape(t *testing.T) {
 	check(k, `{"anon_key":"a.b.c","signing_keys":[{"kid":"k1","class":"project","alg":"RS256","kty":"RSA","n":"AQAB","e":"AQAB"}],"service_role_key":"d.e.f"}`)
 	k.ServiceRoleKey = ""
 	check(k, `{"anon_key":"a.b.c","signing_keys":[{"kid":"k1","class":"project","alg":"RS256","kty":"RSA","n":"AQAB","e":"AQAB"}]}`)
+
+	check(TokenAnswer{Token: "a.b.c", ExpiresAt: "2026-11-19T10:05:00Z"}, `{"token":"a.b.c","expires_at":"2026-11-19T10:05:00Z"}`)
 
 	if HeaderAssertion != "X-Supapace-Assertion" {
 		t.Fatal(HeaderAssertion)

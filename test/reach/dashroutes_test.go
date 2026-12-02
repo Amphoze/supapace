@@ -11,6 +11,7 @@ var dashServedAPI = [][2]string{
 	{"GET", "/api/get-utc-time"}, {"POST", "/api/parse-query"}, {"GET", "/api/platform/database/$ref/pooling"},
 	{"GET", "/api/platform/deployment-mode"}, {"GET", "/api/platform/organizations/"}, {"POST", "/api/platform/pg-meta/$ref/query/"},
 	{"GET", "/api/platform/profile/"}, {"GET", "/api/platform/projects/"}, {"GET", "/api/platform/projects/$ref/"},
+	{"POST", "/api/platform/projects/$ref/api-keys/temporary"},
 	{"GET", "/api/platform/projects/$ref/config/"}, {"GET", "/api/platform/projects/$ref/config/postgrest"},
 	{"GET", "/api/platform/projects/$ref/config/secrets/update-status"}, {"GET", "/api/platform/projects/$ref/content/"},
 	{"GET", "/api/platform/projects/$ref/content/count"}, {"GET", "/api/platform/projects/$ref/content/folders/"},

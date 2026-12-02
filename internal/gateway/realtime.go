@@ -54,10 +54,10 @@ func upgradeRealtime(g *Gateway, w http.ResponseWriter, r *http.Request, c *clas
 		q = c.query + "&" + q
 	}
 	rt := c.p.realtime
-	g.relay(w, r, "http://"+rt.up+"/socket/websocket?"+q, socketLimits{ref: c.ref, host: c.name,
+	g.relay(w, r, "http://"+rt.up+"/socket/websocket?"+q, withDoor(r, socketLimits{ref: c.ref, host: c.name,
 		sockets: rt.sockets, bytesPerS: rt.bytesPerS,
 		// A sleeping project keeps no Realtime socket (an open one keeps it out of the idle report).
-		keep: func(p *project) bool { return hasRealtime(p) && !p.asleep }})
+		keep: func(p *project) bool { return hasRealtime(p) && !p.asleep }}))
 }
 
 // forwardRealtime sends a broadcast to Realtime's /api/broadcast under the

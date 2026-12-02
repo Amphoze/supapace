@@ -12,17 +12,32 @@ const HeaderAssertion = "X-Supapace-Assertion"
 // developer only; DSNRO when the project has its read-only login. Empty means
 // absent on the wire, never an empty string.
 type ResolveAnswer struct {
-	Ref        string  `json:"ref"`
-	Name       string  `json:"name"`
-	State      string  `json:"state"`
-	DBVersion  string  `json:"db_version"`
-	PgMeta     int     `json:"pg_meta"`
-	DSNRW      string  `json:"dsn_rw,omitempty"`
-	DSNRO      string  `json:"dsn_ro,omitempty"`
-	APIURL     string  `json:"api_url"`
-	DataAPI    DataAPI `json:"data_api"`
-	Generation int64   `json:"generation"`
-	At         string  `json:"at"` // RFC 3339, UTC
+	Ref        string   `json:"ref"`
+	Name       string   `json:"name"`
+	State      string   `json:"state"`
+	DBVersion  string   `json:"db_version"`
+	PgMeta     int      `json:"pg_meta"`
+	DSNRW      string   `json:"dsn_rw,omitempty"`
+	DSNRO      string   `json:"dsn_ro,omitempty"`
+	APIURL     string   `json:"api_url"`
+	DataAPI    DataAPI  `json:"data_api"`
+	Generation int64    `json:"generation"`
+	Services   Services `json:"services"`
+	At         string   `json:"at"` // RFC 3339, UTC
+}
+
+// Services tells which of the project's services are on.
+type Services struct {
+	Storage   bool `json:"storage"`
+	Realtime  bool `json:"realtime"`
+	Functions bool `json:"functions"`
+}
+
+// TokenAnswer is the answer to POST /v1/token: a service_role token of the
+// project and when it expires (RFC 3339, UTC).
+type TokenAnswer struct {
+	Token     string `json:"token"`
+	ExpiresAt string `json:"expires_at"`
 }
 
 // DataAPI is what the project's PostgREST is configured with; MaxRows is null

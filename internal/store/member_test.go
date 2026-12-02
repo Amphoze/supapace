@@ -770,3 +770,33 @@ func TestDashboardTable_OldRevocationsLeftOut(t *testing.T) {
 		t.Fatalf("not_before %v", tbl.Revoked[0].NotBefore)
 	}
 }
+
+// MemberSecret is one statement: the member's role and the secret, or
+// ErrNotFound without either; a changed role and a replaced secret are read
+// as they now are.
+func TestMemberSecret(t *testing.T) {
+	s := newStore(t, testConfig())
+	ctx := context.Background()
+	r := newActive(t, s, 1)
+	memberAdd(t, s, r, "user-1", "developer")
+	must(t, s.PutSecret(ctx, r, "jwt.service_role.private", []byte("n-1"), []byte("key-1")))
+	role, n, ct, err := s.MemberSecret(ctx, r, "https://issuer.test", "user-1", "jwt.service_role.private")
+	if err != nil || role != "developer" || string(n) != "n-1" || string(ct) != "key-1" {
+		t.Fatalf("%q %q %q %v", role, n, ct, err)
+	}
+	if _, _, _, err := s.MemberSecret(ctx, r, "https://issuer.test", "user-9", "jwt.service_role.private"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("no member: %v", err)
+	}
+	if _, _, _, err := s.MemberSecret(ctx, r, "https://issuer.test", "user-1", "no.such.secret"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("no secret: %v", err)
+	}
+	must(t, memberChange(s, r, "user-1", "developer", "read_only"))
+	sqlExec(t, s, "update secret set nonce = 'n-2', ciphertext = 'key-2' where ref = $1 and name = 'jwt.service_role.private'", r)
+	if role, n, _, err := s.MemberSecret(ctx, r, "https://issuer.test", "user-1", "jwt.service_role.private"); err != nil || role != "read_only" || string(n) != "n-2" {
+		t.Fatalf("after the change: %q %q %v", role, n, err)
+	}
+	must(t, memberChange(s, r, "user-1", "read_only", ""))
+	if _, _, _, err := s.MemberSecret(ctx, r, "https://issuer.test", "user-1", "jwt.service_role.private"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("after the removal: %v", err)
+	}
+}

@@ -236,3 +236,18 @@ func TestImage_UserAndHeapLimit(t *testing.T) {
 		t.Errorf("last USER line is %q", user)
 	}
 }
+
+func TestPlatformAddrs(t *testing.T) {
+	p, s, err := platformAddrs("10.212.0.2", "10.212.0.5")
+	if err != nil || p.String() != "10.212.0.2" || s.String() != "10.212.0.5" {
+		t.Fatalf("%v %v %v", p, s, err)
+	}
+	if _, s, err := platformAddrs("10.212.0.2", ""); err != nil || s.IsValid() {
+		t.Fatalf("no studio: %v %v", s, err)
+	}
+	for _, bad := range [][2]string{{"", ""}, {"::1", ""}, {"x", ""}, {"10.212.0.2", "::1"}, {"10.212.0.2", "10.212.0"}} {
+		if _, _, err := platformAddrs(bad[0], bad[1]); err == nil {
+			t.Errorf("%q accepted", bad)
+		}
+	}
+}

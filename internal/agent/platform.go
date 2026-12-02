@@ -492,7 +492,15 @@ func (a *Agent) gatewayConfig(ctx context.Context) (opts, cmd []string, conf str
 		opts = append(opts, "-v", a.wake+":/run/wake:ro")
 	}
 	opts = append(opts, dashcfg.NoForwardArgs()...) // on ingress and platform: nothing is forwarded between them
-	cmd = []string{a.cfg.Images.Gateway, "-edge", svccfg.Static(a.cfg).GatewayEdge.String()}
+	cmd = []string{a.cfg.Images.Gateway, "-edge", svccfg.Static(a.cfg).GatewayEdge.String(), "-platform", a.cfg.GatewayIP}
+	if a.cfg.StudioDomain != "" {
+		// Studio's server reaches project APIs at the platform address (its source, alone)
+		ad, err := dashcfg.For(a.cfg)
+		if err != nil {
+			return nil, nil, "", err
+		}
+		cmd = append(cmd, "-studio", ad.Studio.String())
+	}
 	extra, err := fileDigests(filepath.Join(gw, "tls", "cert.pem"), a.seccompFile())
 	if err != nil {
 		return nil, nil, "", err

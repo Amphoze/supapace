@@ -1,0 +1,546 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Amphoze <184834775+Amphoze@users.noreply.github.com>
+Date: Thu, 19 Nov 2026 00:00:00 +0000
+Subject: [PATCH 54/55] doors: the project's services, and the features of
+ those that are off
+
+---
+ .../misc/enabled-features-override-query.ts   |   2 +-
+ .../lib/api/self-hosted/config-review.test.ts |   1 +
+ .../lib/api/self-hosted/dash-socket.test.ts   |   4 +
+ .../studio/lib/api/self-hosted/dash-socket.ts |   2 +
+ .../lib/api/self-hosted/kept-answer.test.ts   |   1 +
+ .../self-hosted/member-store.hostile.test.ts  |   1 +
+ .../lib/api/self-hosted/member-store.test.ts  |   1 +
+ .../lib/api/self-hosted/pg-meta-testkit.ts    |   1 +
+ .../api/self-hosted/project-context.test.ts   |   1 +
+ .../lib/api/self-hosted/project-context.ts    |   2 +
+ .../api/self-hosted/project-values.test.ts    |   1 +
+ .../lib/api/self-hosted/request-guard.test.ts |   1 +
+ .../lib/api/self-hosted/secrets.test.ts       | 163 +++++++++++++++++-
+ .../lib/api/self-hosted/services.test.ts      |  38 ++++
+ apps/studio/lib/api/self-hosted/services.ts   |  39 +++++
+ apps/studio/lib/api/self-hosted/util.test.ts  |   1 +
+ .../routes/api/enabled-features-overrides.ts  |  11 +-
+ 17 files changed, 262 insertions(+), 8 deletions(-)
+ create mode 100644 apps/studio/lib/api/self-hosted/services.test.ts
+ create mode 100644 apps/studio/lib/api/self-hosted/services.ts
+
+diff --git a/apps/studio/data/misc/enabled-features-override-query.ts b/apps/studio/data/misc/enabled-features-override-query.ts
+index 2fd1f8b0..c5e4d78d 100644
+--- a/apps/studio/data/misc/enabled-features-override-query.ts
++++ b/apps/studio/data/misc/enabled-features-override-query.ts
+@@ -6,7 +6,7 @@ import { BASE_PATH, IS_PLATFORM } from '@/lib/constants'
+ import type { StudioError } from '@/lib/errors/studio-errors'
+ import type { UseCustomQueryOptions } from '@/types'
+ 
+-type EnabledFeaturesOverride = { disabled_features: string[] }
++type EnabledFeaturesOverride = { disabled_features: string[]; services_off?: string[] }
+ 
+ export async function getEnabledFeaturesOverride(signal?: AbortSignal) {
+   const res = await fetchHandler(`${BASE_PATH}/api/enabled-features-overrides`, { signal })
+diff --git a/apps/studio/lib/api/self-hosted/config-review.test.ts b/apps/studio/lib/api/self-hosted/config-review.test.ts
+index b4f6f548..c6e317c4 100644
+--- a/apps/studio/lib/api/self-hosted/config-review.test.ts
++++ b/apps/studio/lib/api/self-hosted/config-review.test.ts
+@@ -33,6 +33,7 @@ function answer(ref: string): ResolveAnswer {
+       ? { schemas: ['public', 'graphql_public'], extra_search_path: ['public', 'extensions'], max_rows: null }
+       : { schemas: ['api', 'reporting'], extra_search_path: ['extensions'], max_rows: 250 },
+     generation: 1,
++    services: { storage: false, realtime: false, functions: false },
+     at: '2026-11-19T10:00:00Z',
+   }
+ }
+diff --git a/apps/studio/lib/api/self-hosted/dash-socket.test.ts b/apps/studio/lib/api/self-hosted/dash-socket.test.ts
+index b670de07..ac79ecfb 100644
+--- a/apps/studio/lib/api/self-hosted/dash-socket.test.ts
++++ b/apps/studio/lib/api/self-hosted/dash-socket.test.ts
+@@ -51,6 +51,7 @@ function answer(ref: string, port: number, over: Record<string, unknown> = {}):
+       max_rows: null,
+     },
+     generation: 4,
++    services: { storage: false, realtime: false, functions: false },
+     at: AT,
+     ...over,
+   } as ResolveAnswer
+@@ -769,6 +770,9 @@ describe('api/self-hosted/dash-socket', () => {
+       ['a row limit as text', { ...base(), data_api: { ...base().data_api, max_rows: '10' } }],
+       ['a fractional generation', { ...base(), generation: 1.5 }],
+       ['a time of another form', { ...base(), at: 'yesterday' }],
++      ['no services', without('services')],
++      ['a service that is not a boolean', { ...base(), services: { ...base().services, realtime: 'yes' } }],
++      ['a service missing', { ...base(), services: { storage: true, realtime: true } }],
+     ]
+     it.each(cases)('refuses %s', async (_, body) => {
+       handler = json(200, body)
+diff --git a/apps/studio/lib/api/self-hosted/dash-socket.ts b/apps/studio/lib/api/self-hosted/dash-socket.ts
+index 0ef848e4..68245aae 100644
+--- a/apps/studio/lib/api/self-hosted/dash-socket.ts
++++ b/apps/studio/lib/api/self-hosted/dash-socket.ts
+@@ -224,6 +224,7 @@ const resolveSchema = z.object({
+     max_rows: count.nullable(),
+   }),
+   generation: count,
++  services: z.object({ storage: z.boolean(), realtime: z.boolean(), functions: z.boolean() }),
+   at: z.string().regex(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{1,9})?Z$/),
+ })
+ 
+@@ -270,6 +271,7 @@ function checkResolve(value: unknown, ref: string, cls: RoleClass): ResolveAnswe
+   Object.freeze(answer.data_api.schemas)
+   Object.freeze(answer.data_api.extra_search_path)
+   Object.freeze(answer.data_api)
++  Object.freeze(answer.services)
+   return Object.freeze(answer)
+ }
+ 
+diff --git a/apps/studio/lib/api/self-hosted/kept-answer.test.ts b/apps/studio/lib/api/self-hosted/kept-answer.test.ts
+index 46019b80..dacc63f9 100644
+--- a/apps/studio/lib/api/self-hosted/kept-answer.test.ts
++++ b/apps/studio/lib/api/self-hosted/kept-answer.test.ts
+@@ -24,6 +24,7 @@ const answer = (at: string) => ({
+   api_url: `https://${REF_A}.example.test`,
+   data_api: { schemas: ['public'], extra_search_path: [], max_rows: null },
+   generation: 1,
++  services: { storage: false, realtime: false, functions: false },
+   at,
+ })
+ const who = (sub: string): Assertion => ({
+diff --git a/apps/studio/lib/api/self-hosted/member-store.hostile.test.ts b/apps/studio/lib/api/self-hosted/member-store.hostile.test.ts
+index 85aec36c..1bdf9abc 100644
+--- a/apps/studio/lib/api/self-hosted/member-store.hostile.test.ts
++++ b/apps/studio/lib/api/self-hosted/member-store.hostile.test.ts
+@@ -79,6 +79,7 @@ function as<T>(who: Who, fn: () => Promise<T>): Promise<T> {
+       api_url: `https://${who.ref}.example.test`,
+       data_api: { schemas: ['public'], extra_search_path: [], max_rows: null },
+       generation: 1,
++      services: { storage: false, realtime: false, functions: false },
+       at: new Date().toISOString(),
+     }
+   )
+diff --git a/apps/studio/lib/api/self-hosted/member-store.test.ts b/apps/studio/lib/api/self-hosted/member-store.test.ts
+index 531c4ed6..162594a5 100644
+--- a/apps/studio/lib/api/self-hosted/member-store.test.ts
++++ b/apps/studio/lib/api/self-hosted/member-store.test.ts
+@@ -78,6 +78,7 @@ function as<T>(who: Who, fn: () => Promise<T>): Promise<T> {
+       api_url: `https://${who.ref}.example.test`,
+       data_api: { schemas: ['public'], extra_search_path: [], max_rows: null },
+       generation: 1,
++      services: { storage: false, realtime: false, functions: false },
+       at: new Date().toISOString(),
+     }
+   )
+diff --git a/apps/studio/lib/api/self-hosted/pg-meta-testkit.ts b/apps/studio/lib/api/self-hosted/pg-meta-testkit.ts
+index 0bcb1dd6..5f98602e 100644
+--- a/apps/studio/lib/api/self-hosted/pg-meta-testkit.ts
++++ b/apps/studio/lib/api/self-hosted/pg-meta-testkit.ts
+@@ -168,6 +168,7 @@ export async function startKit(limits: Partial<Limits> = {}) {
+     api_url: `https://${r}.example.test`,
+     data_api: { schemas: ['public'], extra_search_path: [], max_rows: null },
+     generation: 1,
++    services: { storage: false, realtime: false, functions: false },
+     at: new Date().toISOString().replace(/\.\d+Z$/, 'Z'),
+     ...more,
+   })
+diff --git a/apps/studio/lib/api/self-hosted/project-context.test.ts b/apps/studio/lib/api/self-hosted/project-context.test.ts
+index e8781fea..bbb605a2 100644
+--- a/apps/studio/lib/api/self-hosted/project-context.test.ts
++++ b/apps/studio/lib/api/self-hosted/project-context.test.ts
+@@ -31,6 +31,7 @@ function answer(ref: string, port: number): ResolveAnswer {
+       max_rows: null,
+     },
+     generation: 4,
++    services: { storage: false, realtime: false, functions: false },
+     at: '2026-11-19T10:00:00Z',
+   }
+ }
+diff --git a/apps/studio/lib/api/self-hosted/project-context.ts b/apps/studio/lib/api/self-hosted/project-context.ts
+index 9e8d5627..1b1d9ea4 100644
+--- a/apps/studio/lib/api/self-hosted/project-context.ts
++++ b/apps/studio/lib/api/self-hosted/project-context.ts
+@@ -40,6 +40,8 @@ export type ResolveAnswer = {
+     max_rows: number | null
+   }
+   generation: number
++  /** the services the project has on */
++  services: Readonly<{ storage: boolean; realtime: boolean; functions: boolean }>
+   at: string
+ }
+ 
+diff --git a/apps/studio/lib/api/self-hosted/project-values.test.ts b/apps/studio/lib/api/self-hosted/project-values.test.ts
+index d4ce94ba..29596291 100644
+--- a/apps/studio/lib/api/self-hosted/project-values.test.ts
++++ b/apps/studio/lib/api/self-hosted/project-values.test.ts
+@@ -37,6 +37,7 @@ function answer(ref: string, over: Over = {}): ResolveAnswer {
+       ? { schemas: ['public', 'graphql_public'], extra_search_path: ['public', 'extensions'], max_rows: null }
+       : { schemas: ['api', 'reporting'], extra_search_path: ['extensions'], max_rows: 250 },
+     generation: 1,
++    services: { storage: false, realtime: false, functions: false },
+     at: '2026-11-19T10:00:00Z',
+     ...over,
+   }
+diff --git a/apps/studio/lib/api/self-hosted/request-guard.test.ts b/apps/studio/lib/api/self-hosted/request-guard.test.ts
+index f03c5e67..947aff4d 100644
+--- a/apps/studio/lib/api/self-hosted/request-guard.test.ts
++++ b/apps/studio/lib/api/self-hosted/request-guard.test.ts
+@@ -119,6 +119,7 @@ function answer(ref: string, role: string) {
+       max_rows: null,
+     },
+     generation: 4,
++    services: { storage: false, realtime: false, functions: false },
+     at: new Date().toISOString().replace(/\.\d+Z$/, 'Z'),
+   }
+ }
+diff --git a/apps/studio/lib/api/self-hosted/secrets.test.ts b/apps/studio/lib/api/self-hosted/secrets.test.ts
+index 24a616b7..cfbab83d 100644
+--- a/apps/studio/lib/api/self-hosted/secrets.test.ts
++++ b/apps/studio/lib/api/self-hosted/secrets.test.ts
+@@ -103,6 +103,8 @@ function resolveAnswer(ref: string, role: string) {
+     api_url: `https://${ref}.example.test`,
+     data_api: { schemas: ['public'], extra_search_path: ['public', 'extensions'], max_rows: null },
+     generation: 4,
++    // A has no service on; B has Storage and Realtime
++    services: { storage: ref === REF_B, realtime: ref === REF_B, functions: false },
+     at: new Date().toISOString().replace(/\.\d+Z$/, 'Z'),
+   }
+ }
+@@ -110,6 +112,12 @@ function resolveAnswer(ref: string, role: string) {
+ type Claims = { ref: string; sub: string; role: string; purpose: string }
+ type Reply = { status: number; body: unknown }
+ // The control plane's own rule: the service_role key for an owner under the purpose reveal.
++// A temporary token as the control plane issues one: to an owner or a developer.
++const tempToken = (ref: string) => `temp.token.of-${ref}`
++const issued = (c: Claims): Reply =>
++  c.role === 'read_only'
++    ? { status: 403, body: { code: 'read_only', message: 'x' } }
++    : { status: 200, body: { token: tempToken(c.ref), expires_at: '2027-01-15T08:05:00Z' } }
+ const honest = (c: Claims): Reply => ({
+   status: 200,
+   body: {
+@@ -126,6 +134,9 @@ describe('secrets and keys', () => {
+   let asked: string[]
+   let metaSeen: { url: string; headers: IncomingHttpHeaders }[]
+   let keysReply: (c: Claims) => Reply
++  let tokenReply: (c: Claims) => Reply
++  // what the control plane was sent with each token call, besides the assertion
++  let tokenSent: { method?: string; length?: string; body: number }[]
+   let said: string[]
+   let guard: typeof import('./request-guard')
+   let router: any
+@@ -169,9 +180,13 @@ describe('secrets and keys', () => {
+   }
+   /** Every secret of the test that a text holds: the process's, and any project's service key. */
+   const secretsIn = (text: string) =>
+-    [...Object.values(PROCESS), serviceKey(REF_A), serviceKey(REF_B)].filter((s) =>
+-      text.includes(s)
+-    )
++    [
++      ...Object.values(PROCESS),
++      serviceKey(REF_A),
++      serviceKey(REF_B),
++      tempToken(REF_A),
++      tempToken(REF_B),
++    ].filter((s) => text.includes(s))
+   const keyCalls = () => asked.filter((line) => line.startsWith('/v1/keys '))
+ 
+   beforeAll(async () => {
+@@ -189,9 +204,18 @@ describe('secrets and keys', () => {
+       const reply =
+         req.url === '/v1/resolve'
+           ? { status: 200, body: resolveAnswer(claims.ref, claims.role) }
+-          : keysReply(claims)
+-      res.statusCode = reply.status
+-      res.end(typeof reply.body === 'string' ? reply.body : JSON.stringify(reply.body))
++          : req.url === '/v1/token'
++            ? tokenReply(claims)
++            : keysReply(claims)
++      let body = 0
++      req.on('data', (chunk: Buffer) => (body += chunk.length))
++      req.on('end', () => {
++        if (req.url === '/v1/token') {
++          tokenSent.push({ method: req.method, length: req.headers['content-length'], body })
++        }
++        res.statusCode = reply.status
++        res.end(typeof reply.body === 'string' ? reply.body : JSON.stringify(reply.body))
++      })
+     })
+     await new Promise<void>((done) => socket.listen(join(dir, 'dash.sock'), done))
+     pgMeta = createServer((req, res) => {
+@@ -233,6 +257,10 @@ describe('secrets and keys', () => {
+         '@/routes/api/platform/props/project/$ref/api'
+       ),
+       '/api/v1/projects/$ref/api-keys': await import('@/routes/api/v1/projects/$ref/api-keys'),
++      '/api/platform/projects/$ref/api-keys/temporary': await import(
++        '@/routes/api/platform/projects/$ref/api-keys/temporary'
++      ),
++      '/api/enabled-features-overrides': await import('@/routes/api/enabled-features-overrides'),
+       '/api/v1/projects/$ref/api-keys/$id': await import(
+         '@/routes/api/v1/projects/$ref/api-keys/$id'
+       ),
+@@ -271,6 +299,8 @@ describe('secrets and keys', () => {
+     asked = []
+     metaSeen = []
+     keysReply = honest
++    tokenReply = issued
++    tokenSent = []
+   })
+ 
+   afterAll(async () => {
+@@ -521,6 +551,127 @@ describe('secrets and keys', () => {
+     }, 120_000)
+   })
+ 
++  describe('a temporary token', () => {
++    const TOKEN = (ref: string) => `/api/platform/projects/${ref}/api-keys/temporary`
++    const tokenCalls = () => asked.filter((line) => line.startsWith('/v1/token '))
++
++    it('is the control plane’s, for an owner or a developer, and is not to be stored', async () => {
++      for (const role of ['owner', 'developer']) {
++        const { status, json, text, response } = await send(TOKEN(REF_A), assertion(REF_A, role), {
++          method: 'POST',
++        })
++        expect([role, status]).toEqual([role, 200])
++        expect(json).toEqual({ api_key: tempToken(REF_A) })
++        expect(response.headers.get('cache-control')).toBe('no-store')
++        expect(response.headers.get('content-type')).toMatch(/^application\/json/)
++        // the project's own token and nothing of the process
++        expect(secretsIn(text)).toEqual([tempToken(REF_A)])
++      }
++      expect(tokenCalls()).toEqual([
++        `/v1/token ${REF_A} member-owner owner `,
++        `/v1/token ${REF_A} member-developer developer `,
++      ])
++      // the token is in no log line
++      expect(secretsIn(said.join('\n'))).toEqual([])
++    })
++
++    it('takes the project, the role and the lifetime from the assertion alone', async () => {
++      // what the page sends, and more: none of it reaches the control plane
++      const query = `authorization_exp=86400&claims=${encodeURIComponent('{"role":"supabase_admin"}')}&ref=${REF_A}&role=owner&purpose=reveal`
++      const asked1 = await send(`${TOKEN(REF_A)}?${query}`, assertion(REF_A, 'developer'), {
++        method: 'POST',
++        headers: { 'content-type': 'application/json', 'x-role': 'owner', cookie: 'role=owner' },
++        body: JSON.stringify({ ref: REF_A, role: 'owner', authorization_exp: 86400, purpose: 'reveal' }),
++      })
++      expect(asked1.json).toEqual({ api_key: tempToken(REF_A) })
++      expect(tokenCalls()).toEqual([`/v1/token ${REF_A} member-developer developer `])
++      expect(tokenSent).toEqual([{ method: 'POST', length: '0', body: 0 }])
++
++      // a path that names no project is answered for the assertion's project
++      const unnamed = await send(TOKEN('default'), assertion(REF_B, 'owner'), { method: 'POST' })
++      expect(unnamed.json).toEqual({ api_key: tempToken(REF_B) })
++
++      // a path that names another project is refused before the control plane is asked
++      asked = []
++      const other = await send(TOKEN(REF_B), assertion(REF_A, 'owner'), { method: 'POST' })
++      expect([other.status, other.json?.code]).toEqual([404, 'not_found'])
++      expect(asked).toEqual([])
++    })
++
++    it('is refused to a read_only member before the control plane is asked for one', async () => {
++      // were the control plane to issue one all the same, none is answered
++      tokenReply = (c) => ({ status: 200, body: { token: tempToken(c.ref), expires_at: '2027-01-15T08:05:00Z' } })
++      const { status, json, text } = await send(TOKEN(REF_A), assertion(REF_A, 'read_only'), {
++        method: 'POST',
++      })
++      expect([status, json?.code]).toEqual([403, 'read_only'])
++      expect(secretsIn(text)).toEqual([])
++      expect(tokenCalls()).toEqual([])
++    })
++
++    it('answers POST alone, and passes the control plane’s refusal on', async () => {
++      for (const method of ['GET', 'PUT', 'DELETE']) {
++        const { status, response } = await send(TOKEN(REF_A), assertion(REF_A, 'owner'), { method })
++        expect([method, status, response.headers.get('allow')]).toEqual([method, 405, 'POST'])
++      }
++      expect(tokenCalls()).toEqual([])
++      tokenReply = () => ({ status: 429, body: { code: 'rate_limited', message: 'x' } })
++      const limited = await send(TOKEN(REF_A), assertion(REF_A, 'owner'), { method: 'POST' })
++      expect([limited.status, limited.json?.code]).toEqual([429, 'rate_limited'])
++    })
++
++    it('is never the process’s key, and an answer that cannot be used is in no body and no log', async () => {
++      // a token with a space is no token
++      tokenReply = (c) => ({ status: 200, body: { token: `bad ${tempToken(c.ref)}`, expires_at: 'x' } })
++      const { status, json, text } = await send(TOKEN(REF_A), assertion(REF_A, 'owner'), {
++        method: 'POST',
++      })
++      expect([status, json?.code]).toEqual([503, 'project_unavailable'])
++      expect(secretsIn(text)).toEqual([])
++      expect(secretsIn(said.join('\n'))).toEqual([])
++    })
++  })
++
++  describe('the services of a project', () => {
++    const OVERRIDES = '/api/enabled-features-overrides'
++    const FEATURE = {
++      storage: 'project_storage:all',
++      realtime: 'realtime:all',
++      functions: 'project_edge_function:all',
++    }
++
++    it.each(ROLES)('are the control plane’s, with the features they switch off, as %s', async (role) => {
++      // A has no service on: every role is told so
++      const a = await send(OVERRIDES, assertion(REF_A, role))
++      expect(a.status).toBe(200)
++      expect(a.json).toEqual({
++        disabled_features: [FEATURE.storage, FEATURE.realtime, FEATURE.functions],
++        services_off: ['storage', 'realtime', 'functions'],
++      })
++      expect(a.response.headers.get('cache-control')).toBe('no-store')
++      // B has Storage and Realtime: their features are off for read_only alone
++      const b = await send(OVERRIDES, assertion(REF_B, role))
++      expect(b.json).toEqual({
++        disabled_features:
++          role === 'read_only'
++            ? [FEATURE.storage, FEATURE.realtime, FEATURE.functions]
++            : [FEATURE.functions],
++        services_off: ['functions'],
++      })
++    })
++
++    it('are read from nothing the browser sends', async () => {
++      const { json } = await send(
++        `${OVERRIDES}?services_off=&role=owner&ref=${REF_A}&storage=true`,
++        assertion(REF_A, 'read_only'),
++        { headers: { 'x-services-off': 'none', cookie: 'services_off=; role=owner' } }
++      )
++      expect(json.services_off).toEqual(['storage', 'realtime', 'functions'])
++      const post = await send(OVERRIDES, assertion(REF_A, 'owner'), { method: 'POST', body: '{}' })
++      expect(post.status).toBe(405)
++    })
++  })
++
+   describe('the signing keys', () => {
+     it.each(ROLES)('are the project’s public keys and no other, as %s', async (role) => {
+       for (const ref of [REF_A, REF_B]) {
+diff --git a/apps/studio/lib/api/self-hosted/services.test.ts b/apps/studio/lib/api/self-hosted/services.test.ts
+new file mode 100644
+index 00000000..254b04f3
+--- /dev/null
++++ b/apps/studio/lib/api/self-hosted/services.test.ts
+@@ -0,0 +1,38 @@
++// SPDX-License-Identifier: Apache-2.0
++import { describe, expect, it } from 'vitest'
++
++import { serviceOverrides } from './services'
++
++const all = { storage: true, realtime: true, functions: true }
++const none = { storage: false, realtime: false, functions: false }
++
++describe('api/self-hosted/services', () => {
++  it('switches off the feature of each service that is off, for every role', () => {
++    for (const role of ['owner', 'developer', 'read_only'] as const) {
++      expect(serviceOverrides({ services: none, role })).toEqual({
++        disabled_features: ['project_storage:all', 'realtime:all', 'project_edge_function:all'],
++        services_off: ['storage', 'realtime', 'functions'],
++      })
++    }
++    expect(serviceOverrides({ services: { ...none, realtime: true }, role: 'developer' })).toEqual({
++      disabled_features: ['project_storage:all', 'project_edge_function:all'],
++      services_off: ['storage', 'functions'],
++    })
++  })
++
++  it('switches off nothing for an owner or a developer when every service is on', () => {
++    for (const role of ['owner', 'developer'] as const) {
++      expect(serviceOverrides({ services: all, role })).toEqual({
++        disabled_features: [],
++        services_off: [],
++      })
++    }
++  })
++
++  it('switches off Storage and Realtime for read_only, though they are on', () => {
++    expect(serviceOverrides({ services: all, role: 'read_only' })).toEqual({
++      disabled_features: ['project_storage:all', 'realtime:all'],
++      services_off: [],
++    })
++  })
++})
+diff --git a/apps/studio/lib/api/self-hosted/services.ts b/apps/studio/lib/api/self-hosted/services.ts
+new file mode 100644
+index 00000000..89cd1984
+--- /dev/null
++++ b/apps/studio/lib/api/self-hosted/services.ts
+@@ -0,0 +1,39 @@
++// SPDX-License-Identifier: Apache-2.0
++// What the dashboard shows of a project's services. Each service is switched on or off per
++// project by the platform's operator; the control plane says which are on. A service that is
++// off has its feature switched off for the project's origin (menus, commands, API docs) and its
++// pages show a notice in place of the page.
++
++import type { ProjectContext } from './project-context'
++
++/** The services, in their order, with the feature that holds each one's entries. */
++export const SERVICE_FEATURES = {
++  storage: 'project_storage:all',
++  realtime: 'realtime:all',
++  functions: 'project_edge_function:all',
++} as const
++
++export type Service = keyof typeof SERVICE_FEATURES
++
++/**
++ * The project's services that are off, and the features switched off for the request's member:
++ * each off service's, and for read_only also Storage's and Realtime's, whose pages need a token
++ * a read_only member is not given.
++ */
++export function serviceOverrides(context: Pick<ProjectContext, 'services' | 'role'>): {
++  disabled_features: string[]
++  services_off: Service[]
++} {
++  const off = (Object.keys(SERVICE_FEATURES) as Service[]).filter((s) => !context.services[s])
++  const hidden = new Set<Service>(off)
++  if (context.role === 'read_only') {
++    hidden.add('storage')
++    hidden.add('realtime')
++  }
++  return {
++    disabled_features: (Object.keys(SERVICE_FEATURES) as Service[])
++      .filter((s) => hidden.has(s))
++      .map((s) => SERVICE_FEATURES[s]),
++    services_off: off,
++  }
++}
+diff --git a/apps/studio/lib/api/self-hosted/util.test.ts b/apps/studio/lib/api/self-hosted/util.test.ts
+index b0ee0f2a..65cd3fb2 100644
+--- a/apps/studio/lib/api/self-hosted/util.test.ts
++++ b/apps/studio/lib/api/self-hosted/util.test.ts
+@@ -156,6 +156,7 @@ describe('api/self-hosted/util', () => {
+           max_rows: null,
+         },
+         generation: 1,
++        services: { storage: false, realtime: false, functions: false },
+         at: '2026-11-19T10:00:00Z',
+       }
+       if (role !== 'read_only') answer.dsn_rw = dsn('postgres', port)
+diff --git a/apps/studio/routes/api/enabled-features-overrides.ts b/apps/studio/routes/api/enabled-features-overrides.ts
+index d18c3277..a11b6252 100644
+--- a/apps/studio/routes/api/enabled-features-overrides.ts
++++ b/apps/studio/routes/api/enabled-features-overrides.ts
+@@ -4,6 +4,8 @@ import { getEnabledFeaturesOverrideDisabledList } from 'common/enabled-features/
+ import type { NextApiRequest, NextApiResponse } from 'next'
+ 
+ import { toWebHandler } from '@/compat/next/api'
++import { getProjectContext } from '@/lib/api/self-hosted/project-context'
++import { serviceOverrides } from '@/lib/api/self-hosted/services'
+ 
+ function handler(req: NextApiRequest, res: NextApiResponse) {
+   if (req.method !== 'GET') {
+@@ -15,8 +17,15 @@ function handler(req: NextApiRequest, res: NextApiResponse) {
+     return res.status(200).json({ disabled_features: [] })
+   }
+ 
++  res.setHeader('Cache-Control', 'no-store')
++  // The request's project: its services that are off, and the features they switch off
++  const services = serviceOverrides(getProjectContext())
+   return res.status(200).json({
+-    disabled_features: getEnabledFeaturesOverrideDisabledList(process.env),
++    disabled_features: [
++      ...getEnabledFeaturesOverrideDisabledList(process.env),
++      ...services.disabled_features,
++    ],
++    services_off: services.services_off,
+   })
+ }
+ 

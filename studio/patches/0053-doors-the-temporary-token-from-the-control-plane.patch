@@ -1,0 +1,191 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Amphoze <184834775+Amphoze@users.noreply.github.com>
+Date: Thu, 19 Nov 2026 00:00:00 +0000
+Subject: [PATCH 53/55] doors: the temporary token from the control plane
+
+---
+ apps/studio/lib/api/self-hosted/api-keys.ts   | 12 +++-
+ .../lib/api/self-hosted/dash-socket.test.ts   | 61 +++++++++++++++++++
+ .../studio/lib/api/self-hosted/dash-socket.ts | 22 +++++++
+ .../projects/$ref/api-keys/temporary.ts       |  6 +-
+ 4 files changed, 99 insertions(+), 2 deletions(-)
+
+diff --git a/apps/studio/lib/api/self-hosted/api-keys.ts b/apps/studio/lib/api/self-hosted/api-keys.ts
+index 710c0fda..b72f02bd 100644
+--- a/apps/studio/lib/api/self-hosted/api-keys.ts
++++ b/apps/studio/lib/api/self-hosted/api-keys.ts
+@@ -1,4 +1,4 @@
+-import { keys } from './dash-socket'
++import { keys, token } from './dash-socket'
+ import { getProjectContext } from './project-context'
+ 
+ export type NonPlatformApiKey = {
+@@ -25,6 +25,16 @@ export function projectKeys() {
+   return keys({ text: assertion, ref, ...principal, role, purpose })
+ }
+ 
++/**
++ * A service_role token of the request's project, asked of the control plane with the request's
++ * own assertion, every time: the control plane issues one to an owner or a developer, for its
++ * own lifetime, and nothing of the answer is kept.
++ */
++export function projectToken() {
++  const { assertion, ref, principal, role, purpose } = getProjectContext()
++  return token({ text: assertion, ref, ...principal, role, purpose })
++}
++
+ /**
+  * The project's API keys. The service_role key is listed only when the request asks for it
+  * (`reveal`) and the control plane answered it — which it does for an owner under an
+diff --git a/apps/studio/lib/api/self-hosted/dash-socket.test.ts b/apps/studio/lib/api/self-hosted/dash-socket.test.ts
+index cd0fbd6a..b670de07 100644
+--- a/apps/studio/lib/api/self-hosted/dash-socket.test.ts
++++ b/apps/studio/lib/api/self-hosted/dash-socket.test.ts
+@@ -994,6 +994,67 @@ describe('api/self-hosted/dash-socket', () => {
+     })
+   })
+ 
++  describe('token', () => {
++    const tokenAnswer = { token: 'eyJ.service-token.sig', expires_at: '2027-01-15T08:05:00Z' }
++
++    it('asks the socket every time, for an owner or a developer, and keeps nothing', async () => {
++      handler = json(200, tokenAnswer)
++      const { token } = await load()
++      for (const role of ['owner', 'developer'] as const) {
++        const a = who(REF_A, 'u-x', role)
++        expect(await token(a)).toEqual(tokenAnswer)
++        expect(seen.at(-1)?.url).toBe('/v1/token')
++        expect(seen.at(-1)?.headers['x-supapace-assertion']).toBe(a.text)
++        expect(seen.at(-1)?.body).toBe(0)
++      }
++      expect(await token(who(REF_A, 'u-x'))).toEqual(tokenAnswer)
++      expect(seen).toHaveLength(3)
++      expect(existsSync(join(dir, 'data', REF_A))).toBe(false)
++      expectNoSecret(said.join('\n'))
++    })
++
++    it('refuses a read_only member without asking the socket', async () => {
++      handler = json(200, tokenAnswer)
++      const { token } = await load()
++      expect(await refusal(token(who(REF_A, 'u-x', 'read_only')))).toEqual({
++        status: 403,
++        code: 'read_only',
++      })
++      expect(seen).toHaveLength(0)
++    })
++
++    it('passes the socket’s refusals on, and answers silence 503', async () => {
++      const m = await load(quick(150))
++      for (const [status, code] of [
++        [403, 'read_only'],
++        [403, 'not_a_member'],
++        [429, 'rate_limited'],
++      ] as const) {
++        handler = refuse(status, code)
++        expect(await refusal(m.token(who(REF_A, 'u-x')))).toEqual({ status, code })
++      }
++      handler = silent
++      expect(await refusal(m.token(who(REF_A, 'u-x')))).toEqual({
++        status: 503,
++        code: 'project_unavailable',
++      })
++    })
++
++    it.each([
++      ['no token', { expires_at: tokenAnswer.expires_at }],
++      ['a token with a space', { ...tokenAnswer, token: 'a b' }],
++      ['no expiry', { token: tokenAnswer.token }],
++      ['an expiry that is no time', { ...tokenAnswer, expires_at: 'soon' }],
++    ])('refuses an answer with %s', async (_, body) => {
++      handler = json(200, body)
++      const { token } = await load()
++      expect(await refusal(token(who(REF_A, 'u-x')))).toEqual({
++        status: 503,
++        code: 'project_unavailable',
++      })
++    })
++  })
++
+   describe('checkDsn', () => {
+     const addrs = {
+       addr: DSN.pgcap,
+diff --git a/apps/studio/lib/api/self-hosted/dash-socket.ts b/apps/studio/lib/api/self-hosted/dash-socket.ts
+index d5a3ee19..0ef848e4 100644
+--- a/apps/studio/lib/api/self-hosted/dash-socket.ts
++++ b/apps/studio/lib/api/self-hosted/dash-socket.ts
+@@ -45,6 +45,9 @@ export type KeysAnswer = {
+   service_role_key?: string
+ }
+ 
++/** The answer to `token`: a service_role token of the project and when it expires. */
++export type TokenAnswer = { token: string; expires_at: string }
++
+ /** The wire proxy's address and the port range of its postgres-meta class. */
+ export type Pgcap = { addr: string; lo: number; hi: number }
+ 
+@@ -241,6 +244,11 @@ const keysSchema = z.object({
+   service_role_key: z.string().regex(TOKEN).optional(),
+ })
+ 
++const tokenSchema = z.object({
++  token: z.string().regex(TOKEN),
++  expires_at: z.string().regex(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/),
++})
++
+ const invalid = (): never => {
+   throw new Error('invalid answer')
+ }
+@@ -281,6 +289,7 @@ const unavailable = () =>
+ const REFUSALS = new Map([
+   ['bad_assertion', 401],
+   ['not_a_member', 403],
++  ['read_only', 403],
+   ['not_here', 404],
+   ['rate_limited', 429],
+   ['unavailable', 503],
+@@ -532,6 +541,19 @@ export async function keys(a: Assertion): Promise<KeysAnswer> {
+   return answer
+ }
+ 
++/**
++ * A service_role token of the assertion's project, for an owner or a developer; asked every time,
++ * nothing of the answer is kept anywhere. A read_only member is refused before the socket is asked.
++ */
++export async function token(a: Assertion): Promise<TokenAnswer> {
++  if (checkCaller(a) !== 'rw') {
++    throw new ProjectError(403, 'read_only', 'A read-only member gets no token')
++  }
++  const answer = await ask('/v1/token', a, (value) => tokenSchema.parse(value))
++  if (!answer) throw unavailable()
++  return answer
++}
++
+ /** Drops every entry of one project, in memory and on disk; other projects' stay. */
+ export function dropProject(ref: string) {
+   if (!REF.test(ref)) throw new Error('not a project ref')
+diff --git a/apps/studio/routes/api/platform/projects/$ref/api-keys/temporary.ts b/apps/studio/routes/api/platform/projects/$ref/api-keys/temporary.ts
+index df10baf4..13dda198 100644
+--- a/apps/studio/routes/api/platform/projects/$ref/api-keys/temporary.ts
++++ b/apps/studio/routes/api/platform/projects/$ref/api-keys/temporary.ts
+@@ -3,6 +3,7 @@ import { NextApiRequest, NextApiResponse } from 'next'
+ 
+ import { toWebHandler } from '@/compat/next/api'
+ import { apiWrapper } from '@/lib/api/apiWrapper'
++import { projectToken } from '@/lib/api/self-hosted/api-keys'
+ 
+ const nextHandler = (req: NextApiRequest, res: NextApiResponse) => apiWrapper(req, res, handler)
+ 
+@@ -18,9 +19,12 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
+   }
+ }
+ 
++// A token of the request's project, issued by the control plane to an owner or a developer, for
++// the control plane's lifetime: the page's authorization_exp and claims are not read.
+ const handlePost = async (_req: NextApiRequest, res: NextApiResponse) => {
++  res.setHeader('Cache-Control', 'no-store')
+   const response = {
+-    api_key: process.env.SUPABASE_SERVICE_KEY ?? '',
++    api_key: (await projectToken()).token,
+   }
+ 
+   return res.status(200).json(response)

@@ -89,8 +89,13 @@ func (d *Dashboard) rules(w http.ResponseWriter, r *http.Request, dt *dashTable,
 		r.Method == http.MethodGet && query == "reveal=true" && (keys == "" || keys[0] == '/' && !strings.Contains(keys[1:], "/")) {
 		dr.Purpose = "reveal"
 	}
-	// 10. No upgrade; the body within its cap.
-	if len(headerValues(r.Header, "Upgrade")) > 0 {
+	// The token purpose: a member's POST of the project's temporary key route, spelled exactly
+	// (its query is the page's and is not read); the dashboard socket issues a token under it alone.
+	if r.Method == http.MethodPost && raw == "/api/platform/projects/"+dr.Ref+"/api-keys/temporary" {
+		dr.Purpose = "token"
+	}
+	// 10. No upgrade but the browser door's; the body within its cap.
+	if len(headerValues(r.Header, "Upgrade")) > 0 && !doorEntry(r, raw) {
 		return refuse(10, http.StatusBadRequest, "upgrade_not_supported")
 	}
 	limit := int64(dashcfg.Limits.BodyBytes)

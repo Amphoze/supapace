@@ -41,7 +41,6 @@ apps/studio/routes/api/edge-functions/test.ts
 apps/studio/routes/api/platform/projects/$ref/analytics/endpoints/$name.ts
 apps/studio/routes/api/platform/projects/$ref/analytics/log-drains.ts
 apps/studio/routes/api/platform/projects/$ref/analytics/log-drains/$uuid.ts
-apps/studio/routes/api/platform/projects/$ref/api-keys/temporary.ts
 apps/studio/routes/api/platform/projects/$ref/api/graphql.ts
 apps/studio/routes/api/platform/projects/$ref/api/rest.ts
 apps/studio/routes/api/platform/storage/$ref/buckets/$id/empty.ts

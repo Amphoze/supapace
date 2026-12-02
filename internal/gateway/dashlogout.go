@@ -45,10 +45,12 @@ func (s *signIn) logout(query string) {
 			return
 		}
 		s.clearSession() // without needing one in the request
+		s.d.noteLogout(principal{t.Iss, t.Sub}, s.now.Unix())
 		t.Refs = t.Refs[1:]
 	} else if sess, ok := s.d.session(s.r, s.dt, s.ref, s.now); ok {
 		s.clearSession()
 		now := s.now.Unix()
+		s.d.noteLogout(principal{sess.Iss, sess.Sub}, now)
 		t = dashtok.Ticket{Iss: sess.Iss, Sub: sess.Sub, Refs: s.projects(principal{sess.Iss, sess.Sub}, s.ref),
 			Iat: now, Exp: now + ticketSeconds}
 		if len(t.Refs) > maxHops {

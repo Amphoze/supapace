@@ -619,6 +619,19 @@ The guide for developers is `docs/functions.md`. For the operator:
 - `fn_idle_stop_s` in the node file shortens the idle period, on a development node only (the `dev-mode`
   marker beside node.json); on any other node it is ignored.
 
+## The dashboard's temporary token
+
+- While a service that needs one — Storage, Realtime or Edge Functions — is on for a project, an owner or a
+  developer signed in to the project's dashboard can obtain a `service_role` token of that project, valid for
+  300 s; the dashboard's pages of that service use it. It can be asked for again (six at once, then one every
+  10 s, per member and project). A read-only member is given none; with no such service on the request is
+  refused (409).
+- For its 300 s the token is a credential of the project's API as the service key is. It ends at its expiry and
+  with a rotation of the service key (`project rotate-key`, or a member change that rotates).
+- Only its issue is logged: the daemon's line `dashboard token issued` names the project, the member, the role
+  and the expiry, never the token. Statements made with the token through the project's API are outside the
+  dashboard's statement record.
+
 ## Logs
 
 - The daemon: one text line per event on stderr, which systemd puts in the journal

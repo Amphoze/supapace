@@ -34,10 +34,19 @@ const wakeSocket = "/run/wake/" + wakesock.SocketName
 func main() {
 	log.SetFlags(log.LstdFlags | log.LUTC)
 	edge := flag.String("edge", "", "the gateway's address on the functions network")
+	platform := flag.String("platform", "", "the gateway's address on the platform network")
+	studio := flag.String("studio", "", "Studio's address, the one source the platform address serves")
 	flag.Parse()
 	g, c, err := start(context.Background(), dir)
 	if err != nil {
 		log.Fatalf("gateway: tls: %v", err)
+	}
+	if *platform != "" {
+		p, s, err := platformAddrs(*platform, *studio)
+		if err != nil {
+			log.Fatalf("gateway: %v", err)
+		}
+		g.SetPlatform(p, s)
 	}
 	lim := gateway.NewLimiter(gateway.MaxConns, gateway.MaxConnsPerSource)
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
@@ -84,6 +93,20 @@ func start(ctx context.Context, dir string) (*gateway.Gateway, tls.Certificate, 
 		g.SetDashboard(d)
 	}
 	return g, c, nil
+}
+
+// platformAddrs reads -platform (an IPv4 address) and -studio (one, or empty:
+// the platform address then serves nothing).
+func platformAddrs(platform, studio string) (p, s netip.Addr, err error) {
+	if p, err = netip.ParseAddr(platform); err != nil || !p.Is4() {
+		return p, s, fmt.Errorf("-platform %q is not an IPv4 address", platform)
+	}
+	if studio != "" {
+		if s, err = netip.ParseAddr(studio); err != nil || !s.Is4() {
+			return p, s, fmt.Errorf("-studio %q is not an IPv4 address", studio)
+		}
+	}
+	return p, s, nil
 }
 
 // listeners opens the HTTPS and the plain listener, both behind lim.

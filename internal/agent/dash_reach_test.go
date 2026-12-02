@@ -298,6 +298,9 @@ func (dashNoProjects) Passwords(context.Context, string) (string, string, error)
 func (dashNoProjects) Keys(context.Context, string) (string, string, []jwtx.Key, error) {
 	return "", "", nil, dashsock.ErrNotHere
 }
+func (dashNoProjects) ServiceToken(context.Context, string, string, string, string, time.Time, time.Time) (string, error) {
+	return "", dashsock.ErrNotHere
+}
 
 // dashSocketCall is a node script that posts /v1/resolve on the mounted socket
 // with an assertion that does not verify and prints the status and body, or

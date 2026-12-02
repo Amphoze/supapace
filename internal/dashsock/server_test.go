@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/rsa"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -65,6 +66,7 @@ type fakeStore struct {
 	calledAt  time.Time
 	failWith  string // the method that fails, with an error text holding a secret
 	nilPubKey bool
+	signRole  map[[3]string]string // the role the signing reads, where it differs from members
 }
 
 func (f *fakeStore) enter(ctx context.Context, m, ref string) error {
@@ -133,6 +135,26 @@ func (f *fakeStore) Keys(ctx context.Context, ref string) (string, string, []jwt
 	return anonTok, svcTok, f.pub, nil
 }
 
+// ServiceToken signs as the platform does, with the fake's service_role key.
+func (f *fakeStore) ServiceToken(ctx context.Context, ref, iss, sub, role string, iat, exp time.Time) (string, error) {
+	if err := f.enter(ctx, "ServiceToken", ref); err != nil {
+		return "", err
+	}
+	// the role as the signing reads it: signRole when set (a change between
+	// the two reads), else the members
+	f.mu.Lock()
+	got, ok := f.signRole[[3]string{ref, iss, sub}]
+	if !ok {
+		got = f.members[[3]string{ref, iss, sub}]
+	}
+	f.mu.Unlock()
+	if got != role {
+		return "", ErrNotMember
+	}
+	return jwtx.Sign(svcPriv, jwtx.KID(&svcPriv.PublicKey), map[string]any{"role": "service_role", "iss": "supapace",
+		"ref": ref, "iat": iat.Unix(), "exp": exp.Unix()})
+}
+
 func (f *fakeStore) take() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -144,6 +166,7 @@ func (f *fakeStore) take() []string {
 var (
 	pubOnce sync.Once
 	pubKeys []jwtx.Key
+	svcPriv *rsa.PrivateKey // the service_role key of pubKeys
 )
 
 func testPub(t *testing.T) []jwtx.Key {
@@ -154,6 +177,9 @@ func testPub(t *testing.T) []jwtx.Key {
 				panic(err)
 			}
 			pubKeys = append(pubKeys, jwtx.Key{KID: kid, Class: c, Pub: &priv.PublicKey})
+			if c == "service_role" {
+				svcPriv = priv
+			}
 		}
 	})
 	return pubKeys
@@ -694,7 +720,7 @@ func TestServer_StrictRequests(t *testing.T) {
 		{"chunked body", "POST /v1/resolve HTTP/1.1\r\n" + hdr + "Transfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n", 400, "bad_request"},
 		{"GET", "GET /v1/resolve HTTP/1.1\r\n" + hdr + "\r\n", 405, "method_not_allowed"},
 		{"PUT", "PUT /v1/keys HTTP/1.1\r\n" + hdr + "Content-Length: 0\r\n\r\n", 405, "method_not_allowed"},
-		{"another path", "POST /v1/token HTTP/1.1\r\n" + hdr + "\r\n", 404, "not_found"},
+		{"another path", "POST /v1/tokens HTTP/1.1\r\n" + hdr + "\r\n", 404, "not_found"},
 		{"trailing slash", "POST /v1/resolve/ HTTP/1.1\r\n" + hdr + "\r\n", 404, "not_found"},
 		{"query", "POST /v1/resolve?x=1 HTTP/1.1\r\n" + hdr + "\r\n", 404, "not_found"},
 		{"case", "POST /v1/Resolve HTTP/1.1\r\n" + hdr + "\r\n", 404, "not_found"},

@@ -1,0 +1,123 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Amphoze <184834775+Amphoze@users.noreply.github.com>
+Date: Thu, 19 Nov 2026 00:00:00 +0000
+Subject: [PATCH] doors: the token under the gateway's token purpose; no token
+ without a service
+
+---
+ apps/studio/lib/api/self-hosted/assertion.test.ts   |  3 ++-
+ apps/studio/lib/api/self-hosted/assertion.ts        |  2 +-
+ apps/studio/lib/api/self-hosted/dash-socket.test.ts |  6 ++++++
+ apps/studio/lib/api/self-hosted/dash-socket.ts      | 13 ++++++++++++-
+ apps/studio/lib/api/self-hosted/project-context.ts  |  4 ++--
+ 5 files changed, 23 insertions(+), 5 deletions(-)
+
+diff --git a/apps/studio/lib/api/self-hosted/assertion.test.ts b/apps/studio/lib/api/self-hosted/assertion.test.ts
+index 6b26ad91..a493e0f2 100644
+--- a/apps/studio/lib/api/self-hosted/assertion.test.ts
++++ b/apps/studio/lib/api/self-hosted/assertion.test.ts
+@@ -209,6 +209,7 @@ describe('api/self-hosted/assertion', () => {
+         purpose: '',
+       })
+       expect(verifyAssertion(sign(payload({ purpose: 'reveal' })), NOW).purpose).toBe('reveal')
++      expect(verifyAssertion(sign(payload({ purpose: 'token' })), NOW).purpose).toBe('token')
+     })
+ 
+     it.each([
+@@ -324,7 +325,7 @@ describe('api/self-hosted/assertion', () => {
+       ['a ref of 21 characters', withText('ref', `"${REF}0"`)],
+       ['a role outside the three', withText('role', '"admin"')],
+       ['a role in capitals', withText('role', '"Owner"')],
+-      ['a purpose outside the two', withText('purpose', '"all"')],
++      ['a purpose outside the three', withText('purpose', '"all"')],
+     ])('refuses %s', (_, text) => {
+       refused(sign(text))
+     })
+diff --git a/apps/studio/lib/api/self-hosted/assertion.ts b/apps/studio/lib/api/self-hosted/assertion.ts
+index b090ec36..4bc98b9c 100644
+--- a/apps/studio/lib/api/self-hosted/assertion.ts
++++ b/apps/studio/lib/api/self-hosted/assertion.ts
+@@ -30,7 +30,7 @@ const PRINTABLE = /^[\x20-\x7e]{1,255}$/
+ // Control characters, and the two separators that JSON encoders do not all write the same way.
+ const UNWRITTEN = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/
+ const ROLES: readonly unknown[] = ['owner', 'developer', 'read_only']
+-const PURPOSES: readonly unknown[] = ['', 'reveal']
++const PURPOSES: readonly unknown[] = ['', 'reveal', 'token']
+ 
+ // One refusal for every cause: the answer says nothing about which check failed.
+ const refuse = () =>
+diff --git a/apps/studio/lib/api/self-hosted/dash-socket.test.ts b/apps/studio/lib/api/self-hosted/dash-socket.test.ts
+index ac79ecfb..1e46d4d7 100644
+--- a/apps/studio/lib/api/self-hosted/dash-socket.test.ts
++++ b/apps/studio/lib/api/self-hosted/dash-socket.test.ts
+@@ -1032,11 +1032,17 @@ describe('api/self-hosted/dash-socket', () => {
+       for (const [status, code] of [
+         [403, 'read_only'],
+         [403, 'not_a_member'],
++        [403, 'not_allowed'],
++        [409, 'no_service'],
+         [429, 'rate_limited'],
+       ] as const) {
+         handler = refuse(status, code)
+         expect(await refusal(m.token(who(REF_A, 'u-x')))).toEqual({ status, code })
+       }
++      // no service that needs a token: a plain message the member reads
++      handler = refuse(409, 'no_service')
++      const e: any = await m.token(who(REF_A, 'u-x')).catch((e) => e)
++      expect(e.message).toBe('No service of this project that needs a token is on')
+       handler = silent
+       expect(await refusal(m.token(who(REF_A, 'u-x')))).toEqual({
+         status: 503,
+diff --git a/apps/studio/lib/api/self-hosted/dash-socket.ts b/apps/studio/lib/api/self-hosted/dash-socket.ts
+index 68245aae..85ea999e 100644
+--- a/apps/studio/lib/api/self-hosted/dash-socket.ts
++++ b/apps/studio/lib/api/self-hosted/dash-socket.ts
+@@ -292,6 +292,8 @@ const REFUSALS = new Map([
+   ['bad_assertion', 401],
+   ['not_a_member', 403],
+   ['read_only', 403],
++  ['not_allowed', 403],
++  ['no_service', 409],
+   ['not_here', 404],
+   ['rate_limited', 429],
+   ['unavailable', 503],
+@@ -551,7 +553,16 @@ export async function token(a: Assertion): Promise<TokenAnswer> {
+   if (checkCaller(a) !== 'rw') {
+     throw new ProjectError(403, 'read_only', 'A read-only member gets no token')
+   }
+-  const answer = await ask('/v1/token', a, (value) => tokenSchema.parse(value))
++  let answer: TokenAnswer | undefined
++  try {
++    answer = await ask('/v1/token', a, (value) => tokenSchema.parse(value))
++  } catch (error) {
++    // the one refusal a member can act on: no service of the project needs a token
++    if (error instanceof ProjectError && error.code === 'no_service') {
++      throw new ProjectError(409, 'no_service', 'No service of this project that needs a token is on')
++    }
++    throw error
++  }
+   if (!answer) throw unavailable()
+   return answer
+ }
+diff --git a/apps/studio/lib/api/self-hosted/project-context.ts b/apps/studio/lib/api/self-hosted/project-context.ts
+index 1b1d9ea4..999bc2fe 100644
+--- a/apps/studio/lib/api/self-hosted/project-context.ts
++++ b/apps/studio/lib/api/self-hosted/project-context.ts
+@@ -18,7 +18,7 @@ export type Assertion = {
+   sub: string
+   name: string
+   role: Role
+-  purpose: '' | 'reveal'
++  purpose: '' | 'reveal' | 'token'
+ }
+ 
+ /** The control plane's answer for a project (the dashboard socket's `resolve`). */
+@@ -50,7 +50,7 @@ export type ProjectContext = Readonly<
+   ResolveAnswer & {
+     principal: Readonly<{ iss: string; sub: string; name: string }>
+     role: Role
+-    purpose: '' | 'reveal'
++    purpose: '' | 'reveal' | 'token'
+     assertion: string
+   }
+ >

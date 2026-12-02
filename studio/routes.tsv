@@ -74,7 +74,7 @@ api	/api/platform/projects/$ref/	GET	served	y	-
 api	/api/platform/projects/$ref/analytics/endpoints/$name	GET,POST	deleted	y	P2
 api	/api/platform/projects/$ref/analytics/log-drains	GET,POST	deleted	y	P2
 api	/api/platform/projects/$ref/analytics/log-drains/$uuid	DELETE,GET,PUT	deleted	y	P2
-api	/api/platform/projects/$ref/api-keys/temporary	POST	deleted	y	P1
+api	/api/platform/projects/$ref/api-keys/temporary	POST	served	y	-
 api	/api/platform/projects/$ref/api/graphql	POST	deleted	y	P1
 api	/api/platform/projects/$ref/api/rest	GET,HEAD	deleted	y	P1
 api	/api/platform/projects/$ref/billing/addons	GET	deleted	y	never

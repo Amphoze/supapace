@@ -35,6 +35,7 @@ const (
 	relayMaxMessage = 3 << 20
 
 	closeRestart = 1012 // the close code of a socket whose project's route changed
+	closePolicy  = 1008 // the close code of a socket whose session no longer allows it
 )
 
 // Durations of the relay; variables only so tests can shorten them.
@@ -59,6 +60,15 @@ type socketLimits struct {
 	// shared services' one).
 	header    http.Header
 	transport *http.Transport
+	// recheck, when set, is asked every recheckEvery whether the socket may
+	// stay; false ends it (close 1008). until, when not zero, ends it then.
+	// opened is told when the socket is switched; ended, how it ended and
+	// how long it lived (client, upstream, idle, route, session_ended).
+	recheck      func() bool
+	recheckEvery time.Duration
+	until        time.Time
+	opened       func()
+	ended        func(reason string, d time.Duration)
 }
 
 // sockets counts the relayed sockets; under Gateway.mu.
@@ -212,10 +222,23 @@ func (g *Gateway) relay(w http.ResponseWriter, r *http.Request, upstream string,
 	}
 	s := &socket{up: up, done: make(chan struct{}), pace: g.pace(lim.ref)}
 	s.touch()
+	start := time.Now()
+	if lim.opened != nil {
+		lim.opened()
+	}
+	if lim.ended != nil {
+		defer func() {
+			why := "client"
+			if p := s.why.Load(); p != nil {
+				why = *p
+			}
+			lim.ended(why, time.Since(start))
+		}()
+	}
 	var wg sync.WaitGroup
 	wg.Add(2)
-	go func() { defer wg.Done(); s.pump(brw.Reader, up, true, lim.bytesPerS); s.end() }()
-	go func() { defer wg.Done(); s.pump(upR, conn, false, lim.bytesPerS); s.end() }()
+	go func() { defer wg.Done(); s.pump(brw.Reader, up, true, lim.bytesPerS); s.note("client"); s.end() }()
+	go func() { defer wg.Done(); s.pump(upR, conn, false, lim.bytesPerS); s.note("upstream"); s.end() }()
 	s.supervise(g.table, lim)
 	s.end() // a pump waiting for its turn under the rate returns
 	conn.Close()
@@ -318,11 +341,15 @@ type socket struct {
 	closing atomic.Int32 // the close code to send the client, once set
 	done    chan struct{}
 	once    sync.Once
-	pace    *[2]pacer // the project's byte budgets; nil: the socket's own
+	why     atomic.Pointer[string] // who or what ended the socket first
+	pace    *[2]pacer              // the project's byte budgets; nil: the socket's own
 }
 
 func (s *socket) touch() { s.last.Store(time.Now().UnixNano()) }
 func (s *socket) end()   { s.once.Do(func() { close(s.done) }) }
+
+// note records why the socket ends, unless a reason is recorded already.
+func (s *socket) note(why string) { s.why.CompareAndSwap(nil, &why) }
 
 // supervise waits until a side ends the socket, the socket is idle, or a
 // new route table no longer carries the project's service; in the last two
@@ -330,12 +357,23 @@ func (s *socket) end()   { s.once.Do(func() { close(s.done) }) }
 func (s *socket) supervise(t *Table, lim socketLimits) {
 	idle := time.NewTimer(relayIdle)
 	defer idle.Stop()
+	var recheck, expire <-chan time.Time
+	if lim.recheck != nil {
+		tk := time.NewTicker(lim.recheckEvery)
+		defer tk.Stop()
+		recheck = tk.C
+	}
+	if !lim.until.IsZero() {
+		tm := time.NewTimer(time.Until(lim.until))
+		defer tm.Stop()
+		expire = tm.C
+	}
 	for {
 		changed := t.Changed()
 		if tb := t.cur.Load(); tb != nil {
 			p := tb.projects[lim.ref]
 			if p == nil || p.draining || p.stopped || !lim.keep(p) {
-				s.closeWith(closeRestart)
+				s.closeWith(closeRestart, "route")
 				return
 			}
 		}
@@ -343,12 +381,20 @@ func (s *socket) supervise(t *Table, lim socketLimits) {
 		case <-s.done:
 			return
 		case <-changed:
+		case <-recheck:
+			if !lim.recheck() {
+				s.closeWith(closePolicy, "session_ended")
+				return
+			}
+		case <-expire:
+			s.closeWith(closePolicy, "session_ended")
+			return
 		case <-idle.C:
 			if left := relayIdle - time.Since(time.Unix(0, s.last.Load())); left > 0 {
 				idle.Reset(left)
 				continue
 			}
-			s.closeWith(1000)
+			s.closeWith(1000, "idle")
 			return
 		}
 	}
@@ -356,7 +402,8 @@ func (s *socket) supervise(t *Table, lim socketLimits) {
 
 // closeWith asks the pump that writes to the client to send a close frame
 // with code at the next frame boundary, and waits for the pumps a grace.
-func (s *socket) closeWith(code int32) {
+func (s *socket) closeWith(code int32, why string) {
+	s.note(why)
 	s.closing.Store(code)
 	s.up.SetReadDeadline(time.Unix(1, 0)) // wakes the pump reading the upstream
 	select {

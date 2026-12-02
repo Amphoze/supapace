@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"sync"
 	"time"
 )
@@ -57,6 +58,8 @@ type Gateway struct {
 	fn         fnState        // the functions class
 
 	dash *Dashboard // nil without a studio domain
+
+	platform, studio netip.Addr // the platform address and the one source it serves (SetPlatform)
 }
 
 func New(t *Table) *Gateway {
@@ -102,6 +105,9 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	case r.Method == http.MethodConnect || r.URL.Scheme != "" || r.URL.Host != "":
 		fail(w, http.StatusBadRequest, "bad_request") // only origin-form targets
+		return
+	case g.onPlatform(r):
+		g.servePlatform(w, r)
 		return
 	case r.URL.Path == "/-/health":
 		w.Header().Set("Content-Type", "application/json")

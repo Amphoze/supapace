@@ -11,7 +11,8 @@
 #   NAME  dynamic  FILE    FILE (as envwalk.mjs names it) has a read that cannot be resolved;
 #                          NAME is one name it can yield, one row each: a name, a family
 #                          PREFIX_*, * when it hands the whole environment on, - for none
-# It fails on: a name read that is no set or unset row; an unset row nothing reads; an
+#   NAME  refused          never read, and never in the process environment
+# It fails on: a refused name read; a name read that is no row; an unset row nothing reads; an
 # unresolved read in a file with no dynamic row, or a dynamic row of a file with none; set rows
 # other than the process environment's names; a row of another shape or a name twice (so no
 # name in the process environment can be an unset row).
@@ -48,12 +49,12 @@ grep -q '^read' "$t/walk" || { echo "60-env: the walk found no read at all" >&2;
 } | grep -v '^$' | LC_ALL=C sort -u >"$t/process"
 [ "$(grep -c . "$t/process")" -gt 4 ] || { echo "60-env: no fixed or label names" >&2; exit 1; }
 
-: >"$t/set" && : >"$t/unset" && : >"$t/dynamic"
+: >"$t/set" && : >"$t/unset" && : >"$t/refused" && : >"$t/dynamic"
 while IFS=$'\t' read -r name class file extra; do
   case $name in '' | '#'*) continue ;; esac
   [ -z "$extra" ] || { fail "row \"$name\": more than three columns"; continue; }
   case $class in
-  set | unset)
+  set | unset | refused)
     [[ $name =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] && [ -z "$file" ] || { fail "row \"$name $class\": not NAME $class"; continue; }
     echo "$name" >>"$t/$class" ;;
   dynamic)
@@ -62,7 +63,7 @@ while IFS=$'\t' read -r name class file extra; do
   *) fail "row \"$name\": class \"$class\"" ;;
   esac
 done <"$d/env.tsv"
-dup=$(cat "$t/set" "$t/unset" | LC_ALL=C sort | uniq -d)
+dup=$(cat "$t/set" "$t/unset" "$t/refused" | LC_ALL=C sort | uniq -d)
 [ -z "$dup" ] || fail "names listed twice: $(echo "$dup" | tr '\n' ' ')"
 dup=$(LC_ALL=C sort "$t/dynamic" | uniq -d)
 [ -z "$dup" ] || fail "dynamic rows listed twice: $(echo "$dup" | tr '\t\n' '  ')"
@@ -74,8 +75,11 @@ diff=$(LC_ALL=C sort -u "$t/set" | LC_ALL=C comm -3 - "$t/process" | tr -d '\t' 
 awk -F'\t' '$1 == "read" { print $2 }' "$t/walk" | LC_ALL=C sort -u >"$t/read"
 s=$(LC_ALL=C sort -u "$t/unset" | LC_ALL=C comm -23 - "$t/read" | tr '\n' ' ')
 [ -z "$s" ] || fail "unset rows that nothing reads: $s"
+# refused rows: never read (one in the process environment is no set row, so it fails above)
+s=$(LC_ALL=C sort -u "$t/refused" | LC_ALL=C comm -12 - "$t/read" | tr '\n' ' ')
+[ -z "$s" ] || fail "refused names read: $s"
 # every name read is a row
-s=$(cat "$t/set" "$t/unset" | LC_ALL=C sort -u | LC_ALL=C comm -13 - "$t/read")
+s=$(cat "$t/set" "$t/unset" "$t/refused" | LC_ALL=C sort -u | LC_ALL=C comm -13 - "$t/read")
 if [ -n "$s" ]; then
   fail "names read that env.tsv does not list:"
   echo "$s" | while IFS= read -r n; do

@@ -118,6 +118,7 @@ type rtSocket struct {
 	mu   sync.Mutex
 	got  strings.Builder
 	done bool
+	code int // the close frame's code, when one came
 }
 
 // rtOpen opens p's socket through the gateway with key (a browser's way: the
@@ -128,11 +129,19 @@ func rtOpen(t *testing.T, p Project, key string) (*rtSocket, *http.Response) {
 	if ws == nil {
 		return nil, resp
 	}
+	return rtRead(ws), resp
+}
+
+// rtRead collects the frames of an open socket until it ends.
+func rtRead(ws *wsConn) *rtSocket {
 	s := &rtSocket{ws: ws}
 	go func() {
 		for {
 			op, b, err := ws.Recv(30 * time.Minute)
 			s.mu.Lock()
+			if op == 0x8 && len(b) >= 2 {
+				s.code = int(b[0])<<8 | int(b[1])
+			}
 			if err != nil || op == 0x8 {
 				s.done = true
 				s.mu.Unlock()
@@ -143,7 +152,7 @@ func rtOpen(t *testing.T, p Project, key string) (*rtSocket, *http.Response) {
 			s.mu.Unlock()
 		}
 	}()
-	return s, resp
+	return s
 }
 
 func (s *rtSocket) send(t *testing.T, text string) {

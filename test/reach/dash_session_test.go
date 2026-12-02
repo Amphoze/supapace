@@ -46,6 +46,21 @@ const dashSessionFile = "/opt/supapace/build/session.tsv"
 // dashGuardNotice is what a guarded page shows in place of its content.
 const dashGuardNotice = "Not available on this platform yet"
 
+// dashServiceOffNotice is the part of the notice a page of a service that is
+// off shows in place of its content (in place of the guard's, on a guarded page).
+const dashServiceOffNotice = " is not enabled for this project"
+
+// dashServicePage reports whether p is a page of one of ref's services
+// (Storage, Realtime, Functions): the pages that show that notice.
+func dashServicePage(p, ref string) bool {
+	rest, ok := strings.CutPrefix(p, "/project/"+ref+"/")
+	if !ok {
+		return false
+	}
+	first, _, _ := strings.Cut(rest, "/")
+	return first == "storage" || first == "realtime" || first == "functions"
+}
+
 // dashSessionPages are the pages under /project/<ref> the session loads (and
 // /account/me, Preferences, added by the recorder): the
 // kept ones, and the ones a menu of a kept page links to that are guarded.
@@ -255,7 +270,13 @@ func dashLoadPages(t *testing.T, ref, sub string, pages []string) ([]dashLoadedP
 		}
 		step(map[string]any{"op": "wait", "contains": at})
 		step(map[string]any{"op": "pause", "ms": 5000})
-		step(map[string]any{"op": "eval", "expr": "[Date.now(), document.body ? document.body.innerText.includes(" + strconv.Quote(dashGuardNotice) + ") : false]"})
+		// The service-off notice counts only on a page of a service: on any
+		// other page those words would be the page's own.
+		shows := "document.body.innerText.includes(" + strconv.Quote(dashGuardNotice) + ")"
+		if dashServicePage(p, ref) {
+			shows = "(" + shows + " || document.body.innerText.includes(" + strconv.Quote(dashServiceOffNotice) + "))"
+		}
+		step(map[string]any{"op": "eval", "expr": "[Date.now(), document.body ? " + shows + " : false]"})
 		step(map[string]any{"op": "requests"})
 	}
 	step(map[string]any{"op": "cookies"})

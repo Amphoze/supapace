@@ -10762,3 +10762,79 @@ Known limits
   path; it is not covered here.
 - The reaper reports the dashboard's data directory as an orphan on a dashboard node
   (TestReach42, seen with master e32b7f2; not from this change).
+
+### 2026-12-02 — Dashboard: the temporary token, the browser door, the platform address
+
+The token
+- Dashboard socket `POST /v1/token`: a service_role token of the assertion's project, 300 s whatever
+  the page asks. Issued only under an assertion the gateway marked with the purpose `token` (a member's
+  POST of `/api/platform/projects/<ref>/api-keys/temporary`, spelled exactly; its query is not read),
+  to owner and developer, and only while Storage, Realtime or Edge Functions is on for the project
+  (else 409 `no_service`). read_only: 403. Six a member and project at once, then one every 10 s
+  (429); the count is in memory (a daemon restart resets it).
+- The member's role and the signing key are read in one statement (`store.MemberSecret`): a removal
+  and the rotation it brings are never seen half. Signed with the current service_role key: a
+  rotation voids every token issued before it.
+- One daemon log line a token issued (`dashboard token issued`: ref, iss, sub, role, exp), never the
+  token; none for a refusal or a failed signing. Statements made with a token through the project's
+  API are outside the dashboard's statement record (docs/operations.md).
+- Studio's token route reads nothing of the request: the page's `authorization_exp` and `claims` are
+  ignored. Three upstream callers exist (Storage explorer, Realtime inspector, auth apps), all on
+  pages still guarded; no page asks for a token on its load.
+
+What the member sees
+- `resolve` answers `services` {storage, realtime, functions}. The overrides route switches off the
+  features of each service that is off, and Storage's and Realtime's for read_only, and lists
+  `services_off`. A page of a service that is off shows "<Service> is not enabled for this project"
+  and the operator's command; the command names the page's project from its host (`hostRef()`),
+  never the address, and writes `<project ref>` for anything that is not a ref.
+- In this slice the three prefixes are still in the guard list: a page of a service that is on shows
+  the guard's notice too ("Not available on this platform yet"). A switch shows after a reload.
+
+The browser door (gateway/dashdoor.go)
+- After the session rules: GET `/realtime/v1/websocket` with an upgrade, spelled exactly, on a
+  project's dashboard host. Exactly one Origin equal to that host's dashboard origin (case, one
+  trailing dot, port 443 ignored; the Host's port compared). Fetch metadata is checked only where
+  sent — Mode `websocket`, Dest `websocket` or `empty`, Site `same-origin`, none twice — because
+  Chromium sends none on a handshake and Firefox sends Dest `empty` (measured). In Chromium the
+  origin compare is therefore the one barrier against a sibling dashboard origin: never loosen it.
+- Then the host's project pipeline under its API host name; keys on Host alone. The door adds no
+  credential; the relay sends Realtime nothing of the browser's but the query (the accepted key as the
+  only apikey).
+- An open door socket is judged again every 15 s by the session rules (a valid session of the same
+  principal, the same role, issued after the principal's last log-out noted here) and ends at the
+  session's expiry: close 1008. A log-out clears the browser's cookies only; the gateway notes each
+  log-out of a principal (where it starts and at each hop, in memory) for this.
+  The same comparison refuses the open: a log-out shuts the door for every session of that
+  principal issued up to that second, on every browser; their pages keep working, and the door
+  opens again after a new sign-in (the hop carries no cookie, so it cannot name one browser).
+  Not covered: the note is one gateway process's memory, kept seven days, lost at a restart
+  (every socket ends with the process). With more than one gateway process, or several nodes
+  behind one studio domain, a door socket on a process that saw neither the log-out nor a hop
+  stays open until the session's expiry, idle, or a membership change.
+- For later slices: Studio's server gets a token under the token purpose only; a server-side
+  route that needs one (the Storage pages) is added to the gateway's purpose as a closed list.
+- The gateway logs a door socket's open and close (member, project, the close's reason — client,
+  upstream, idle, route, session_ended — and duration); never a query, key or cookie.
+- A door entry is added in three places together: `doorEntry`, rule 10's exception, and a class row
+  with `upgrade`.
+
+The platform address
+- gateway `-platform`, `-studio` (passed by the agent): connections made to the gateway's platform
+  address serve Studio's address only (403), project hosts only, the closed class list
+  `platformClasses` (now `fn`), no upgrade; then the public pipeline unchanged — the key rule, the
+  project's rate bucket, the caps. Nothing of the public rules is skipped. Studio's server calls
+  nothing over it yet; its first caller (the functions tester) comes with the functions pages.
+- Studio is one source to the gateway: its calls share one source's connection cap.
+
+Gates and tests
+- `studio/env.tsv` class `refused`: a name never read and never set; gate 60-env fails on a read.
+- A route that returns regenerates `studio/prove/paths.json` (gate 45-paths).
+- The replay counts the service-off notice as a guarded page's notice only on the three services' pages.
+
+Corrections to the first report
+- The class list's mutants: "every class served" on the platform address survived the first unit
+  tests; it is killed by `TestPlatformAddress_ClassListIsClosed` (review patch). A door entry by
+  prefix or any method survives the door's tests because the pipeline's class row is exact.
+- "The door requires one Sec-Fetch-Dest: websocket" was a condition no real browser met; replaced as
+  above, with the door opened by a real page in Chromium, Firefox and WebKit.

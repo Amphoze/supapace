@@ -152,6 +152,14 @@ func TestLogout_ChainFromAProjectOrigin(t *testing.T) {
 			t.Errorf("from %s: the signed-out page sets %q", c.start, cookies(end))
 		}
 	}
+	// Every log-out is noted for the principal, at the host it starts on and at
+	// each hop: an open door socket of its sessions ends. Control: another principal.
+	if at := e.d.loggedOutAt(principal{issuer, subOwnerA}); at == 0 || at > time.Now().Unix() {
+		t.Errorf("the log-out was not noted: %d", at)
+	}
+	if at := e.d.loggedOutAt(principal{issuer, subOwnerB}); at != 0 {
+		t.Errorf("another principal noted as logged out: %d", at)
+	}
 	// A session of the host logs out whether or not its principal is still
 	// a member there: the chain is the principal's other projects.
 	hops, _ := e.chain(t, dhostB, e.sessionOf(t, refB, subROA))
@@ -165,6 +173,9 @@ func TestLogout_ChainFromAProjectOrigin(t *testing.T) {
 	}
 	if plain, ended, more := signedOutPage(t, "one project", end); !plain || ended || more {
 		t.Errorf("one project: the page's sentences: %v %v %v", plain, ended, more)
+	}
+	if e.d.loggedOutAt(principal{issuer, subROA}) == 0 {
+		t.Error("a log-out with no hop was not noted")
 	}
 }
 
@@ -784,4 +795,24 @@ func endSessionOf(t *testing.T, w *httptest.ResponseRecorder) string {
 		return ""
 	}
 	return out[0]
+}
+
+// A log-out is noted for its principal where it starts and at each hop (an
+// open door socket of that principal's sessions then ends); nobody else is.
+func TestLogout_NotedForDoorSockets(t *testing.T) {
+	e := newAuthEnv(t)
+	now := time.Now().Unix()
+	// a hop alone: the ticket's principal, who never started a log-out here
+	w := e.ask(t, get(dhostA, "/-/auth/logout?t="+e.ticket(t, dashtok.Ticket{Iss: issuer, Sub: subDevA, Refs: []string{refA}, Iat: now, Exp: now + 60})))
+	if w.Code != 302 || e.d.loggedOutAt(principal{issuer, subDevA}) == 0 {
+		t.Errorf("a hop: %d, noted at %d", w.Code, e.d.loggedOutAt(principal{issuer, subDevA}))
+	}
+	// the start of a chain with no hop
+	e.chain(t, dhostA, e.sessionOf(t, refA, subROA))
+	if e.d.loggedOutAt(principal{issuer, subROA}) == 0 {
+		t.Error("the start of a log-out was not noted")
+	}
+	if at := e.d.loggedOutAt(principal{issuer, subOwnerB}); at != 0 {
+		t.Errorf("another principal noted: %d", at)
+	}
 }

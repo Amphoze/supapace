@@ -327,6 +327,7 @@ func TestAssertion_LifetimeSkewAndNode(t *testing.T) {
 		{"another node", nil, t0, "local2", ErrNode},
 		{"empty verifier node", nil, t0, "", ErrNode},
 		{"purpose reveal", func(a *Assertion) { a.Purpose = "reveal" }, t0, "local", nil},
+		{"purpose token", func(a *Assertion) { a.Purpose = "token" }, t0, "local", nil},
 		{"role developer", func(a *Assertion) { a.Role = "developer" }, t0, "local", nil},
 		{"role read_only", func(a *Assertion) { a.Role = "read_only" }, t0, "local", nil},
 	}

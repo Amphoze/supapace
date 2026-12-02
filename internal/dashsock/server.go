@@ -37,6 +37,7 @@ type Facts struct {
 	Name, State string
 	Generation  int64
 	SubnetIndex int
+	Services    Services // the services the project has on
 }
 
 // Projects reads a project's facts and secrets.
@@ -44,11 +45,20 @@ type Projects interface {
 	Facts(ctx context.Context, ref string) (Facts, error) // ErrNotHere: unknown, not placed on this node, or not live
 	Passwords(ctx context.Context, ref string) (rw, ro string, err error)
 	Keys(ctx context.Context, ref string) (anon, service string, public []jwtx.Key, err error)
+	// ServiceToken signs a service_role token of ref with the project's current
+	// service_role key, issued at iat and expiring at exp, for the member
+	// (iss, sub) whose role is role. The role and the key are read together,
+	// in one snapshot: ErrNotMember when the member's role there is not role.
+	ServiceToken(ctx context.Context, ref, iss, sub, role string, iat, exp time.Time) (string, error)
 }
 
 // ErrNotHere is what Projects.Facts returns for a project that is unknown, not
 // placed on this node, or not live.
 var ErrNotHere = errors.New("dashsock: project not placed on this node")
+
+// ErrNotMember is what Projects.ServiceToken returns when the member's role,
+// read with the key, is not the one asked.
+var ErrNotMember = errors.New("dashsock: not a member in this role")
 
 const (
 	socketFile     = "dash.sock"
@@ -86,7 +96,8 @@ type Server struct {
 	maxConns int
 
 	mu      sync.Mutex
-	buckets map[string]*bucket
+	buckets map[string]*bucket // per ref, every request
+	tokens  map[string]*bucket // per ref and member, the tokens issued
 }
 
 type bucket struct {
@@ -99,7 +110,7 @@ type bucket struct {
 // a zero address is answered unavailable.
 func NewServer(pub ed25519.PublicKey, node, baseDomain string, a dashcfg.Addrs, m Members, p Projects) *Server {
 	return &Server{pub: pub, node: node, base: baseDomain, addrs: a, members: m, projects: p,
-		now: time.Now, peerUID: socketPeerUID, maxConns: maxConns, buckets: map[string]*bucket{}}
+		now: time.Now, peerUID: socketPeerUID, maxConns: maxConns, buckets: map[string]*bucket{}, tokens: map[string]*bucket{}}
 }
 
 // Listen creates SocketDir (root, group StudioUID, 0750), removes a stale socket
@@ -232,7 +243,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		refuse(w, http.StatusForbidden, "peer")
 		return
 	}
-	if r.RequestURI != "/v1/resolve" && r.RequestURI != "/v1/keys" {
+	switch r.RequestURI {
+	case "/v1/resolve", "/v1/keys", "/v1/token":
+	default:
 		refuse(w, http.StatusNotFound, "not_found")
 		return
 	}
@@ -286,10 +299,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		refuse(w, http.StatusForbidden, "not_a_member")
 		return
 	}
-	if r.RequestURI == "/v1/resolve" {
+	switch r.RequestURI {
+	case "/v1/resolve":
 		s.resolve(ctx, w, a, f)
-	} else {
+	case "/v1/keys":
 		s.keys(ctx, w, a)
+	default:
+		s.token(ctx, w, a, f)
 	}
 }
 
@@ -316,7 +332,7 @@ func (s *Server) resolve(ctx context.Context, w http.ResponseWriter, a dashtok.A
 		APIURL: "https://" + a.Ref + "." + s.base,
 		DataAPI: DataAPI{Schemas: strings.Split(pgconf.PostgRESTSchemas, ", "),
 			ExtraSearchPath: strings.Split(pgconf.PostgRESTExtraSearchPath, ", ")},
-		Generation: f.Generation, At: s.now().UTC().Format(time.RFC3339),
+		Generation: f.Generation, Services: f.Services, At: s.now().UTC().Format(time.RFC3339),
 	}
 	var ok bool
 	if RoleClass(a.Role) == "rw" {
@@ -365,29 +381,33 @@ func (s *Server) keys(ctx context.Context, w http.ResponseWriter, a dashtok.Asse
 }
 
 // allow takes one request from ref's bucket.
-func (s *Server) allow(ref string) bool {
+func (s *Server) allow(ref string) bool { return s.take(s.buckets, ref, perRequest, burstCredit) }
+
+// take takes the cost per from key's bucket in m, whose credit never
+// exceeds burst.
+func (s *Server) take(m map[string]*bucket, key string, per, burst time.Duration) bool {
 	now := s.now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	b := s.buckets[ref]
+	b := m[key]
 	if b == nil {
-		if len(s.buckets) >= maxBuckets {
-			for k, o := range s.buckets {
-				if o.credit+now.Sub(o.at) >= burstCredit {
-					delete(s.buckets, k)
+		if len(m) >= maxBuckets {
+			for k, o := range m {
+				if o.credit+now.Sub(o.at) >= burst {
+					delete(m, k)
 				}
 			}
 		}
-		b = &bucket{credit: burstCredit, at: now}
-		s.buckets[ref] = b
+		b = &bucket{credit: burst, at: now}
+		m[key] = b
 	}
 	if d := now.Sub(b.at); d > 0 {
-		b.credit, b.at = min(burstCredit, b.credit+d), now
+		b.credit, b.at = min(burst, b.credit+d), now
 	}
-	if b.credit < perRequest {
+	if b.credit < per {
 		return false
 	}
-	b.credit -= perRequest
+	b.credit -= per
 	return true
 }
 
