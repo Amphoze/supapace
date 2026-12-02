@@ -100,7 +100,7 @@ func TestDelete_Order_DbD3DpDr(t *testing.T) {
 	id := e.deleteOf(r, ref)
 	wantSeq(t, e.steps(id), deleteSteps2)
 	wantSeq(t, e.jobSteps(id), []string{"Db/backup", "Dp/push", "Dr/replicate"})
-	wantSeq(t, e.ag.methods(ref), []string{"Jobs.CancelSubject", "SetRoute", "RemovePoolerTenant", "DisableStorage", "DisableRealtime", "DisableFunctions", "StopPostgREST", "StopCluster", "RemoveNetwork"})
+	wantSeq(t, e.ag.methods(ref), []string{"Jobs.CancelSubject", "SetRoute", "RemovePoolerTenant", "DisableStorage", "DisableFunctions", "StopPostgREST", "StopCluster", "RemoveNetwork"})
 	for kind, want := range map[string]bool{"backup": true, "push": false, "replicate": false} {
 		if v, ok := clusterAt.Load(kind); !ok || v.(bool) != want {
 			t.Errorf("%s job ran with the cluster running %v (seen %v), want %v", kind, v, ok, want)
@@ -509,7 +509,7 @@ func TestPurge_CancelsQueuedJobsFirst(t *testing.T) {
 	must(t, e.st.SetPurgeNow(context.Background(), ref))
 	e.start(e.runner())
 	e.waitState(purge, "done")
-	wantSeq(t, e.ag.methods(ref), []string{"Jobs.CancelSubject", "StopPostgREST", "StopCluster", "DisableStorage", "DisableRealtime", "DisableFunctions", "RemoveRender",
+	wantSeq(t, e.ag.methods(ref), []string{"Jobs.CancelSubject", "StopPostgREST", "StopCluster", "DisableStorage", "DisableFunctions", "RemoveRender",
 		"Jobs.CancelSubject", "PurgeDir", "PurgeRepo"})
 	if p1Done.Load() != "cancelled" || jobState(t, atP1) != "cancelled" || jobState(t, atP4.Load()) != "cancelled" {
 		t.Fatalf("at P3 %v; jobs %s, %s", p1Done.Load(), jobState(t, atP1), jobState(t, atP4.Load()))

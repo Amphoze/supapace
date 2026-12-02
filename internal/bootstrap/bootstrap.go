@@ -25,6 +25,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/Amphoze/supapace/internal/pgsock"
@@ -43,6 +44,9 @@ type Secrets struct {
 	ScramSalts                                                     map[string][]byte
 	PoolerPassword                                                 string
 	ReadOnlyPassword                                               string
+	// RealtimePassword is Realtime's login's, set only while the project has
+	// Realtime on: the re-key then sets its verifier where the login exists.
+	RealtimePassword string
 }
 
 // ErrAssertion is what a caller returns when a blocking assertion has
@@ -91,6 +95,8 @@ func run(ctx context.Context, c *pgx.Conn, s Secrets, bl Baseline) error {
 	if err != nil {
 		return err
 	}
+	// A first boot has no Realtime login: its verifier is the re-key's and the enable's.
+	vs = slices.DeleteFunc(vs, func(v roleVerifier) bool { return v.role == "supapace_realtime" })
 	pv, err := poolerVerifier(s)
 	if err != nil {
 		return err
@@ -170,8 +176,9 @@ type roleVerifier struct {
 
 // verifiers computes the verifiers of the platform's passwords, without
 // sending anything, in the order their statements are sent: supabase_admin,
-// postgres, authenticator, and, when s.ReadOnlyPassword is set, the read-only
-// login last (optional). The passwords must differ.
+// postgres, authenticator, then, optional (absent from a cluster: skipped by
+// the re-key), the read-only login when s.ReadOnlyPassword is set and
+// Realtime's login when s.RealtimePassword is set. The passwords must differ.
 func verifiers(s Secrets) ([]roleVerifier, error) {
 	pw := []struct{ role, password, prefix string }{
 		{"supabase_admin", s.SupabaseAdminPassword, sqlPasswordSupabaseAdmin},
@@ -180,6 +187,9 @@ func verifiers(s Secrets) ([]roleVerifier, error) {
 	}
 	if s.ReadOnlyPassword != "" {
 		pw = append(pw, struct{ role, password, prefix string }{"supabase_read_only_user", s.ReadOnlyPassword, sqlPasswordReadOnly})
+	}
+	if s.RealtimePassword != "" {
+		pw = append(pw, struct{ role, password, prefix string }{"supapace_realtime", s.RealtimePassword, sqlPasswordRealtime})
 	}
 	vs := make([]roleVerifier, len(pw))
 	for i, p := range pw {
@@ -192,7 +202,7 @@ func verifiers(s Secrets) ([]roleVerifier, error) {
 		if err != nil {
 			return nil, fmt.Errorf("bootstrap: verifier for %s: %w", p.role, err)
 		}
-		vs[i] = roleVerifier{p.role, p.prefix, v, i == 3}
+		vs[i] = roleVerifier{p.role, p.prefix, v, i >= 3}
 	}
 	return vs, nil
 }

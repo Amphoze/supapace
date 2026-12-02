@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -125,9 +126,15 @@ func (a *Agent) ensurePlatformDB(ctx context.Context, svc bool) error {
 		// A new node, an initialisation that did not complete (initdb writes
 		// PG_VERSION first; the stamp is written last), or the data are gone:
 		// derived state, made again from empty. The stamp goes first.
+		// Realtime makes its registry's tables only at its own start: one
+		// running against the new database is restarted once it is made.
+		if err := writeFile(a.p, a.pdbDir(), pdbRealtimeOwed, nil, 0o444, os.Geteuid(), os.Getegid()); err != nil {
+			return err
+		}
 		if err := os.Remove(stamp); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return err
 		}
+		a.forgetAllRealtimeKeys() // Realtime's registry is made again empty: every row is read again
 		if len(confs) == 1 {
 			logRecreate(poolcfg.PlatformDBName, "its data directory holds no database", confs[0].Running)
 			if err := removeControlPlaneDB(ctx, poolcfg.PlatformDBName, confs[0].Running); err != nil {
@@ -207,7 +214,37 @@ func (a *Agent) ensurePlatformDB(ctx context.Context, svc bool) error {
 	if made || started {
 		wait = pdbAnswerWait
 	}
-	return a.provisionPDB(ctx, regs, wait)
+	if err := a.provisionPDB(ctx, regs, wait); err != nil {
+		return err
+	}
+	return a.restartRealtimeOwed(ctx)
+}
+
+// pdbRealtimeOwed marks, beside the platform database's data, a restart of
+// sp-realtime owed since the database was made again from empty.
+const pdbRealtimeOwed = "realtime-restart-owed"
+
+// restartRealtimeOwed restarts a running sp-realtime once after the platform
+// database was made again (it then makes its registry's tables) and makes the
+// key sync read every row again, so the services round writes the missing
+// ones; a Realtime that is not running makes them at its start.
+func (a *Agent) restartRealtimeOwed(ctx context.Context) error {
+	owed := filepath.Join(a.pdbDir(), pdbRealtimeOwed)
+	if ok, err := present(owed); err != nil || !ok {
+		return err
+	}
+	c, err := dockerInspectContainer(ctx, svccfg.RealtimeName)
+	if err != nil {
+		return err
+	}
+	if c != nil && c.Running && c.Labels[labelRole] == realtimeRole {
+		slog.Warn("restarting " + svccfg.RealtimeName + ": the platform database was made again from empty")
+		if err := restartRealtime(ctx, c.ID); err != nil {
+			return err
+		}
+	}
+	a.forgetAllRealtimeKeys()
+	return os.Remove(owed)
 }
 
 // The registries' connection limits: the pooler's, and each service's.

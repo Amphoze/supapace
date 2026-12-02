@@ -1519,3 +1519,38 @@ func TestAssert_ServicePasswords_ReadOnlyLogin(t *testing.T) {
 		t.Error("no salt accepted")
 	}
 }
+
+// TestRekey_RealtimeLoginOnlyWhereItExists: with Realtime's password in the
+// secrets the re-key creates no login where there is none; where the login
+// exists its verifier is set back to the platform's. Control: without the
+// password the login's verifier is left as it is.
+func TestRekey_RealtimeLoginOnlyWhereItExists(t *testing.T) {
+	c := startCluster(t)
+	adm := c.dial("supabase_admin")
+	c.secrets.RealtimePassword = rnd(24)
+	c.secrets.ScramSalts["supapace_realtime"] = []byte(rnd(8))
+	const login = "select coalesce(string_agg(coalesce(rolpassword, '-'), ','), 'absent') from pg_catalog.pg_authid where rolname = 'supapace_realtime'"
+	if err := Rekey(context.Background(), adm, c.secrets); err != nil {
+		t.Fatalf("rekey: %v", err)
+	}
+	if got := c.str(adm, login); got != "absent" {
+		t.Fatalf("the re-key made Realtime's login: %s", got)
+	}
+	c.exec(adm, "create role supapace_realtime login password 't-other-"+rnd(8)+"'")
+	other := c.str(adm, login)
+	without := c.secrets
+	without.RealtimePassword = ""
+	if err := Rekey(context.Background(), adm, without); err != nil {
+		t.Fatal(err)
+	}
+	if got := c.str(adm, login); got != other {
+		t.Fatal("control: without the password the login's verifier changed")
+	}
+	if err := Rekey(context.Background(), adm, c.secrets); err != nil {
+		t.Fatalf("rekey: %v", err)
+	}
+	want, _ := pgsock.ScramVerifier(c.secrets.RealtimePassword, c.secrets.ScramSalts["supapace_realtime"])
+	if got := c.str(adm, login); got != want {
+		t.Fatalf("Realtime's login stores %q", got)
+	}
+}

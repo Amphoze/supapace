@@ -2,6 +2,7 @@ package saga
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 
@@ -48,6 +49,21 @@ func (f *fakeAgent) EnableRealtime(ctx context.Context, s agent.Spec) error {
 }
 func (f *fakeAgent) DisableRealtime(ctx context.Context, s agent.Spec) error {
 	return f.svc(ctx, "DisableRealtime", s)
+}
+func (f *fakeAgent) RegisterRealtime(ctx context.Context, s agent.Spec) error {
+	return f.svc(ctx, "RegisterRealtime", s)
+}
+func (f *fakeAgent) RemoveRealtimeTenant(ctx context.Context, ref string) error {
+	return f.enter(ctx, call{Method: "RemoveRealtimeTenant", Ref: ref}, nil)
+}
+
+// RealtimeMissing answers every ref as missing unless f.rtPresent lists it,
+// and f.rtAlso besides, asked or not; f.rtAsked keeps what it was asked.
+func (f *fakeAgent) RealtimeMissing(_ context.Context, refs []string) ([]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.rtAsked = append(f.rtAsked, refs...)
+	return append(slices.DeleteFunc(slices.Clone(refs), func(r string) bool { return f.rtPresent[r] }), f.rtAlso...), nil
 }
 func (f *fakeAgent) EnableFunctions(ctx context.Context, s agent.Spec) error {
 	return f.svc(ctx, "EnableFunctions", s)

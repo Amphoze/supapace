@@ -587,4 +587,17 @@ func (d *daemon) ensureServices(ctx context.Context) {
 	if err := d.ag.EnsureServices(sctx, d.liveChecked); err != nil {
 		slog.Warn("repair: the services' round; retried at the next round", "err", clean(err))
 	}
+	// Realtime's registry: a tenant row it lost is written again, a bounded
+	// number of projects a round.
+	if rh, ok := d.rn.(interface {
+		RehydrateRealtime(context.Context) (int, error)
+	}); ok {
+		n, err := rh.RehydrateRealtime(sctx)
+		if n > 0 {
+			slog.Info("repair: Realtime's registry: tenant rows written again", "projects", n)
+		}
+		if err != nil {
+			slog.Warn("repair: Realtime's registry; retried at the next round", "err", clean(err))
+		}
+	}
 }

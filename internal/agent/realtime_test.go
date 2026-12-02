@@ -680,6 +680,55 @@ func TestDisableRealtime_RowDeletedAndReadBackThenTheLogin(t *testing.T) {
 	}
 }
 
+// TestRemoveRealtimeTenant_AsksNothingOfTheCluster: the delete's part deletes
+// the row and reads it back, and opens no session to the cluster (control:
+// the disable, TestDisableRealtime_RowDeletedAndReadBackThenTheLogin, does);
+// a row that stays is an error; without a running sp-realtime nothing is asked.
+func TestRemoveRealtimeTenant_AsksNothingOfTheCluster(t *testing.T) {
+	x := newRtFix(t)
+	running := true
+	t.Cleanup(swap(&dockerInspectContainer, func(_ context.Context, name string) (*dockerx.Container, error) {
+		if name == clusterName(testRef) {
+			return &dockerx.Container{ID: "pg", Running: true, Pid: 43}, nil
+		}
+		return &dockerx.Container{ID: "c", Running: running, Pid: 42, Labels: map[string]string{labelRole: realtimeRole}}, nil
+	}))
+	if err := x.enable(); err != nil {
+		t.Fatal(err)
+	}
+	x.reset()
+	x.mu.Lock()
+	x.sessions = 0
+	x.mu.Unlock()
+	if err := x.a.RemoveRealtimeTenant(context.Background(), testRef); err != nil {
+		t.Fatal(err)
+	}
+	if calls, cluster := x.log(); !slices.Equal(calls, []string{"DELETE " + testRef, "GET " + testRef}) || len(cluster) != 0 || x.sessions != 0 {
+		t.Fatalf("calls %q, cluster %q, sessions %d", calls, cluster, x.sessions)
+	}
+	x.mu.Lock()
+	x.rows[testRef] = rtadmin.Registered{}
+	x.mu.Unlock()
+	t.Cleanup(swap(&rtDialHook, func(a *Agent, ctx context.Context) (net.Conn, error) {
+		x.mu.Lock()
+		x.rows[testRef] = rtadmin.Registered{}
+		x.mu.Unlock()
+		var d net.Dialer
+		return d.DialContext(ctx, "tcp", x.srvAddr)
+	}))
+	if err := x.a.RemoveRealtimeTenant(context.Background(), testRef); err == nil {
+		t.Fatal("a row that stays was not reported")
+	}
+	running = false
+	x.reset()
+	if err := x.a.RemoveRealtimeTenant(context.Background(), testRef); err != nil {
+		t.Fatal(err)
+	}
+	if calls, _ := x.log(); len(calls) != 0 {
+		t.Fatalf("without sp-realtime: %q", calls)
+	}
+}
+
 // TestCheckRealtime_Rows: enabled and registered passes; enabled and not
 // registered, or sp-realtime not running, fails; disabled with a row left
 // fails; disabled and clean, or without sp-realtime, has no row.
@@ -1122,12 +1171,19 @@ func TestSyncKeySet_BringsRealtimesKeySetToTheStores(t *testing.T) {
 	if err := sync(); err != nil || asked != 0 {
 		t.Fatalf("no row, again: %v, registry asked %d", err, asked)
 	}
+	// The read that found no row names the project as missing, without a read of its own.
+	if m, err := x.a.RealtimeMissing(ctx, []string{x.s.Ref, "other0000000000000000"}); err != nil || !slices.Equal(m, []string{x.s.Ref}) || asked != 0 {
+		t.Fatalf("missing after a read without a row: %q %v, registry asked %d", m, err, asked)
+	}
 	// Enabled with the store's keys: asked once more (the enable wrote the row), nothing written.
 	if err := x.enable(); err != nil {
 		t.Fatal(err)
 	}
 	if err := sync(); err != nil || asked != 1 || puts() != 0 {
 		t.Fatalf("control, an unchanged key set: %v, registry asked %d, %d writes", err, asked, puts())
+	}
+	if m, _ := x.a.RealtimeMissing(ctx, []string{x.s.Ref}); len(m) != 0 {
+		t.Fatalf("control: missing after the row was found: %q", m)
 	}
 	// A rotation: the old key leaves the row; limits and the rest stay.
 	old := rotate()

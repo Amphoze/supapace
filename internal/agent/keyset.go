@@ -53,6 +53,8 @@ type keyState struct {
 	// that ever matters.
 	rtMu   sync.Mutex
 	rtSeen map[string][sha256.Size]byte
+	// rtMissing: the projects whose row the last read found absent.
+	rtMissing map[string]bool
 }
 
 // keyStates holds each Agent's keyState.
@@ -64,7 +66,7 @@ func (a *Agent) keys() *keyState {
 	if v, ok := keyStates.Load(a); ok {
 		return v.(*keyState)
 	}
-	v, _ := keyStates.LoadOrStore(a, &keyState{owed: map[string]bool{}, count: map[string]uint64{}, rtSeen: map[string][sha256.Size]byte{}})
+	v, _ := keyStates.LoadOrStore(a, &keyState{owed: map[string]bool{}, count: map[string]uint64{}, rtSeen: map[string][sha256.Size]byte{}, rtMissing: map[string]bool{}})
 	return v.(*keyState)
 }
 

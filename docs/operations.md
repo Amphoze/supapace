@@ -258,6 +258,11 @@ command in this release: during the retention the data is on disk under
 queued purge now: keys destroyed first, then the rendered files and the data; the row stays
 as a `purged` tombstone and the uid is never reused.
 
+For Realtime a delete (and the purge after it) asks nothing of the project's cluster, which is
+removed anyway, and asks `sp-realtime` to remove the tenant row only of a project that once had
+Realtime on. While `sp-realtime` runs and does not answer, that step fails and is retried
+(`op retry`); a project that never had Realtime is deleted whatever state `sp-realtime` is in.
+
 ### `project abort REF [--no-wait]`
 
 Gives up a create that has not completed (project `provisioning`) and undoes what it did:
@@ -685,3 +690,21 @@ The guide for developers is `docs/functions.md`. For the operator:
 - Realtime's janitor drops the partitions of a project's `realtime.messages` older than 72
   hours, about every four hours, for the projects connected since its last pass, each on its
   own (a project whose database does not answer skips its own pass only).
+- A restore enables the project's services again on the restored database before the project
+  is served; the settings as they are now decide, not the restored point (Realtime off for a
+  project that once had it on is undone the same way; a project that never had it is not
+  touched). With Realtime on that step needs `sp-realtime` answering: while it does not, the
+  restore does not complete, the project is not served, and `op retry` continues it. A
+  restored database Realtime cannot be enabled on (its `realtime` schema is neither empty nor
+  the pinned one, or holds objects in the schema's way) ends the restore as `conflict`:
+  restore to another point — a service cannot be switched off while a project is restoring.
+- A tenant row that Realtime's registry loses while the daemon runs is not found at once: the
+  registry is read at a daemon start and when a project's key set changes, never each round.
+  Meanwhile that project's Realtime sockets are refused and `project check REF` fails its
+  `svc-realtime` row ("the project is not registered with sp-realtime"); other projects are
+  not affected. `systemctl restart supapaced` has the row written again within the daemon's
+  first rounds (at most eight projects a round).
+- A platform database made again from empty (its data gone) restarts a running `sp-realtime`
+  once it is provisioned: Realtime makes its registry's tables only at its start. Every
+  project's row is then written again over the following rounds, eight a round; meanwhile
+  those projects' Realtime sockets are refused.

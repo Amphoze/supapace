@@ -16,7 +16,7 @@ import (
 	"github.com/Amphoze/supapace/internal/store"
 )
 
-var restoreIDs = []string{"T1", "T2", "T3", "T4p", "T4r", "T5a", "T5b", "T5", "T6", "T7", "T8", "T9",
+var restoreIDs = []string{"T1", "T2", "T3", "T4p", "T4r", "T5a", "T5b", "T5", "T6", "T7", "T8", "T9", "T9s",
 	"T10p", "T10r", "T10c", "T10b", "T10s", "T11"}
 
 // ───────── restore: the path ─────────

@@ -3,6 +3,8 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -272,4 +274,36 @@ func TestSubmitService_StoppedProjectTakesNoEnable(t *testing.T) {
 	if _, err := s.SubmitService(ctx, r, "storage", stopped, stopped); err != nil {
 		t.Fatalf("control: disable on a stopped project: %v", err)
 	}
+}
+
+// A failed service change is retried only while it is the ref's newest
+// operation: its later steps would store its target over what a newer
+// operation (a restore that enabled the service again) left. Control: the
+// same failed change, still the newest, is retried.
+func TestRetryOperation_ServiceChangeOnlyWhileNewest(t *testing.T) {
+	s := newStore(t, testConfig())
+	ctx := context.Background()
+	failedChange := func(r string) int64 {
+		t.Helper()
+		id, err := s.SubmitService(ctx, r, "storage", ProjectSettings{}, ProjectSettings{Services: ServiceSettings{Storage: &StorageSettings{}}})
+		must(t, err)
+		must(t, s.StartOperation(ctx, id))
+		must(t, s.FinishOperation(ctx, id, "failed", "internal: x"))
+		return id
+	}
+	r := newActive(t, s, 1)
+	old := failedChange(r)
+	newer, err := s.SubmitOperation(ctx, r, "restart", nil, 1, time.Now())
+	must(t, err)
+	must(t, s.StartOperation(ctx, newer))
+	must(t, s.FinishOperation(ctx, newer, "done", ""))
+	err = s.RetryOperation(ctx, old)
+	if !errors.Is(err, ErrConflict) || !strings.Contains(err.Error(), fmt.Sprintf("operation %d", newer)) {
+		t.Fatalf("retry of a service change older than operation %d: %v", newer, err)
+	}
+	wantOpState(t, s, old, "failed")
+	r2 := newActive(t, s, 2)
+	last := failedChange(r2)
+	must(t, s.RetryOperation(ctx, last))
+	wantOpState(t, s, last, "pending")
 }

@@ -344,8 +344,8 @@ func (s *Store) FinishOperation(ctx context.Context, id int64, state, lastError 
 }
 
 // RetryOperation puts a failed operation back to pending with attempts 0,
-// unless its ref has another open operation, and a restore only while it is
-// the ref's newest operation. It also raises params.job_floor
+// unless its ref has another open operation, and a restore or a service change
+// only while it is the ref's newest operation. It also raises params.job_floor
 // to the highest job id, so the retried steps never take an earlier pass's job.
 func (s *Store) RetryOperation(ctx context.Context, id int64) error {
 	return s.tx(ctx, func(tx pgx.Tx) error {
@@ -370,13 +370,20 @@ func (s *Store) RetryOperation(ctx context.Context, id int64) error {
 		// accepted after it may have restored, restarted or let the tenant
 		// write since, and restores keep the generation, so no later check
 		// would see it.
+		// A service change's later steps store its target: after a newer
+		// operation (a restore that enabled the service again) they would store
+		// it over what that operation left, without its earlier steps.
 		var newer int64
 		if err := tx.QueryRow(ctx, "select coalesce((select max(id) from operation where ref = $2 and id > $1), 0)",
 			id, ref).Scan(&newer); err != nil {
 			return err
 		}
-		if kind == "restore" && newer != 0 {
+		switch {
+		case newer == 0:
+		case kind == "restore":
 			return fmt.Errorf("%w: operation %d was accepted after this restore; a restore is retried only while it is the project's newest operation", ErrConflict, newer)
+		case kind == "service":
+			return fmt.Errorf("%w: operation %d was accepted after this service change; a service change is retried only while it is the project's newest operation (submit it again)", ErrConflict, newer)
 		}
 		_, err := tx.Exec(ctx, "update operation set state = 'pending', attempts = 0, params = "+raiseFloor+", not_before = now(), updated_at = now() where id = $1", id)
 		return err

@@ -10686,3 +10686,79 @@ For whoever changes it
   (`Failed to create cookie file '/.erlang.cookie': erofs`), and the lab ends with "the pooler
   exited" and no verdict. Now `rand_alnum 43`, as the node's own cookie has always been
   (`internal/agent/pooler.go` refuses a cookie that does not begin with a letter or a digit).
+
+### 2026-12-02 — Lifecycle with services on: restore, re-key, registry loss, delete
+
+What changed
+- Restore: a new step T9s, after the restored cluster's check (T9) and before the route (T11).
+  The project's settings as they are now decide, not the restored point:
+  - Realtime on: Realtime is enabled again, as on a first enable for a point before it.
+  - Realtime off, for a project that once had it (its login's password is stored): Realtime is
+    undone. A project that never had Realtime gets no Realtime call.
+  - Functions on: Functions is enabled again.
+  - Any failure ends the step before the route, so no member is written in front of a service
+    that is not there. An enable that Realtime refuses ends the restore as `conflict`.
+- Re-key: Realtime's login is one optional line in the platform's verifier list. It is sent
+  only while the settings have Realtime on, and only where the login exists (none is created).
+  A first boot leaves it out.
+- Registry loss: the services round writes a tenant row again for each active project whose
+  settings have Realtime on and whose row the key sync last found absent.
+  - At most eight projects a round, each under its lock and only with no open operation; one
+    project's failure is its own.
+  - No read of its own: the registry is read by the key sync at a daemon start, after a write
+    and after the platform database was made again.
+  - A project with Realtime off is never registered.
+- Platform database made again from empty: a running `sp-realtime` is restarted once after the
+  registries are provisioned (Realtime makes its registry's tables only at its start). Every
+  key set is then read again, and the missing rows are written over the following rounds.
+- `op retry` of a service change is refused once a newer operation exists for the project, as
+  for a restore. The operator submits the change again.
+- Delete and purge ask nothing of the project's cluster for Realtime. `sp-realtime` is asked to
+  remove the tenant row only for a project that once had Realtime on; while it runs and does
+  not answer, that step fails and is retried. A project that never had Realtime is deleted
+  whatever state `sp-realtime` is in.
+
+Retry after a newer operation, the other kinds
+- create: safe. Nothing else is accepted for a provisioning project, so no newer operation can
+  exist.
+- restart: safe. Its stored generation is checked at its steps, so a stale restart is refused
+  there.
+- delete: safe. A deleting project accepts only the retry of its delete, and every step only
+  removes.
+- purge: safe. It runs only on a deleted project, and every step only removes.
+- settings: safe. It stores its document first and then converges to what is stored, so a
+  retry converges to the newest document.
+- rekey-login: safe by design. A restore in between sets the stored password; the retried
+  re-key then sets the new one (already a documented limit).
+- restore: already refused.
+
+Suite
+- TestReach83: a lost row is written again after a daemon start; then the platform database is
+  made again with `sp-realtime` running, and both rows come back.
+- TestReach84 and 85: restore with services, and a rotation with a restore open (layout 2).
+- TestReach86: delete and purge of a project with Realtime and Functions on; a project that
+  never had Realtime is deleted and purged while `sp-realtime` is paused.
+
+Owed
+- Owed once projects have backups by default:
+  - Tests 84 and 85, which skip at layout 1. The services job runs 84 and 85 with
+    SUPAPACE_BACKUP=1 and the stand-in.
+  - A restore of a project whose Realtime was on and is now off (the undo in T9s).
+  - A restore of a plain project while `sp-realtime` is paused.
+  - A restore that Realtime refuses: it ends `conflict`, and a restore to another point brings
+    the project back.
+- Tests 83 to 86 and the whole suite on a node with its kernel-module limits (these runs were
+  at `LIMITS=0`).
+
+Known limits
+- A registry row lost while the daemon runs is found at the next daemon start, or at the
+  project's next key-set change. Meanwhile that project's Realtime sockets are refused and
+  `project check` fails its `svc-realtime` row; nothing alerts.
+- A restore of a project with Realtime on, or once on, needs `sp-realtime` answering to
+  complete. Until then the project is not served, and `op retry` continues the restore.
+- A delete of a project that once had Realtime waits for `sp-realtime` to answer. Removing the
+  row later, so the delete can proceed with Realtime down, is open.
+- After the platform database is made again, the pooler's registry is made again by its own
+  path; it is not covered here.
+- The reaper reports the dashboard's data directory as an orphan on a dashboard node
+  (TestReach42, seen with master e32b7f2; not from this change).

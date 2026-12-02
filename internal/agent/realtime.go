@@ -224,15 +224,7 @@ func (a *Agent) EnableRealtime(ctx context.Context, s Spec) error {
 	if rs == nil || rs.LoginPassword == "" || rs.AnonToken == "" || rs.MaxSockets < 1 {
 		return fmt.Errorf("agent: %s: enable without Realtime's settings, login password and anon key", s.Ref)
 	}
-	ad, ok, err := a.dashAddrs()
-	if !ok {
-		return fmt.Errorf("%w: this node runs no wire proxy (%v)", ErrRealtimeRefused, err)
-	}
-	sa, err := svccfg.For(a.cfg)
-	if err != nil {
-		return err
-	}
-	jwks, err := renderJWKS(s.Keys)
+	t, err := a.realtimeTenant(s)
 	if err != nil {
 		return err
 	}
@@ -246,8 +238,6 @@ func (a *Agent) EnableRealtime(ctx context.Context, s Spec) error {
 	if err != nil {
 		return err
 	}
-	t := rtadmin.Tenant{Ref: s.Ref, JWKS: jwks, MaxSockets: rs.MaxSockets, DBHost: ad.Pgcap,
-		DBPort: sa.RtPortLo + s.SubnetIndex, DBPassword: rs.LoginPassword}
 	a.forgetRealtimeKeys(s.Ref) // the row is written from the specification's keys: the next sync compares it with the store's
 	if err := a.registerRealtime(ctx, cl, t); err != nil {
 		return fmt.Errorf("agent: %s: %w", s.Ref, err)
@@ -446,6 +436,11 @@ func (a *Agent) syncRealtimeKeys(ctx context.Context, ref string) error {
 	if err != nil {
 		return err
 	}
+	if found {
+		delete(ks.rtMissing, ref)
+	} else {
+		ks.rtMissing[ref] = true // no row: RealtimeMissing names it until a write
+	}
 	if found && !sameJSON(reg, jwks) {
 		cl, err := a.rtClient()
 		if err != nil {
@@ -468,6 +463,7 @@ func (a *Agent) forgetRealtimeKeys(ref string) {
 	ks := a.keys()
 	ks.rtMu.Lock()
 	delete(ks.rtSeen, ref)
+	delete(ks.rtMissing, ref)
 	ks.rtMu.Unlock()
 }
 
@@ -629,23 +625,8 @@ func (a *Agent) DisableRealtime(ctx context.Context, s Spec) error {
 	if err := checkRef(s.Ref); err != nil {
 		return err
 	}
-	c, err := dockerInspectContainer(ctx, svccfg.RealtimeName)
-	if err != nil {
+	if err := a.RemoveRealtimeTenant(ctx, s.Ref); err != nil {
 		return err
-	}
-	if c != nil && c.Running && c.Labels[labelRole] == realtimeRole {
-		cl, err := a.rtClient()
-		if err != nil {
-			return err
-		}
-		// The deletion is judged by the row read back: Realtime answers an error
-		// for a row it has deleted when the project's database does not answer.
-		derr := cl.Delete(ctx, s.Ref)
-		if _, ok, err := cl.Get(ctx, s.Ref); err != nil || ok {
-			return fmt.Errorf("agent: %s: the tenant row is still there after its deletion (%v)", s.Ref, errors.Join(derr, err))
-		}
-	} else {
-		slog.Info(svccfg.RealtimeName+" is not running: no tenant row is deleted", "ref", s.Ref)
 	}
 	st, have, err := a.readState(s.Ref)
 	if err != nil {
@@ -717,9 +698,8 @@ func (a *Agent) roundRealtime(ctx context.Context, specs []Spec) error {
 	}
 	rtHealth.id, rtHealth.misses = "", 0
 	slog.Warn("restarting "+svccfg.RealtimeName+": it stopped answering its health check", "misses", rtMissesMax)
-	dockerRun(ctx, "unpause", "--", c.ID) // a frozen container cannot be restarted; an error here is that it was not paused
-	if _, err := dockerRun(ctx, "restart", "--time", "10", "--", c.ID); err != nil {
-		return fmt.Errorf("agent: restarting %s: %w", svccfg.RealtimeName, err)
+	if err := restartRealtime(ctx, c.ID); err != nil {
+		return err
 	}
 	return fmt.Errorf("agent: %s was restarted: it missed its health check %d rounds in a row: %w", svccfg.RealtimeName, rtMissesMax, herr)
 }
@@ -757,4 +737,112 @@ func (a *Agent) checkRealtime(ctx context.Context, s Spec) []nodecfg.CheckResult
 		}
 	}
 	return []nodecfg.CheckResult{r}
+}
+
+// RealtimeMissing is the refs of refs whose tenant row the key sync last
+// found absent from Realtime's registry (syncRealtimeKeys: read at a daemon's
+// start, after a write and after the platform database was made again), for
+// the round that registers them again. It reads nothing itself: the registry
+// is read only by the key sync.
+func (a *Agent) RealtimeMissing(_ context.Context, refs []string) ([]string, error) {
+	ks := a.keys()
+	ks.rtMu.Lock()
+	defer ks.rtMu.Unlock()
+	return slices.DeleteFunc(slices.Clone(refs), func(r string) bool { return !ks.rtMissing[r] }), nil
+}
+
+// RegisterRealtime writes s's tenant row again (registerRealtime: created
+// when absent and read back, written only when it differs) — the
+// registration of an enable without its cluster's side, for a registry that
+// lost the row. s must have Realtime on.
+func (a *Agent) RegisterRealtime(ctx context.Context, s Spec) error {
+	rs := s.Realtime
+	if err := checkRef(s.Ref); err != nil {
+		return err
+	}
+	if rs == nil || rs.LoginPassword == "" || rs.MaxSockets < 1 {
+		return fmt.Errorf("agent: %s: a registration without Realtime's settings and login password", s.Ref)
+	}
+	t, err := a.realtimeTenant(s)
+	if err != nil {
+		return err
+	}
+	cl, err := a.rtClient()
+	if err != nil {
+		return err
+	}
+	a.forgetRealtimeKeys(s.Ref)
+	if err := a.registerRealtime(ctx, cl, t); err != nil {
+		return fmt.Errorf("agent: %s: %w", s.Ref, err)
+	}
+	return nil
+}
+
+// realtimeTenant is s's tenant row: its key set, its socket cap, the wire
+// proxy's address and s's port of the proxy's Realtime class, its login's
+// password. No wire proxy on the node is ErrRealtimeRefused.
+func (a *Agent) realtimeTenant(s Spec) (rtadmin.Tenant, error) {
+	ad, ok, err := a.dashAddrs()
+	if !ok {
+		return rtadmin.Tenant{}, fmt.Errorf("%w: this node runs no wire proxy (%v)", ErrRealtimeRefused, err)
+	}
+	sa, err := svccfg.For(a.cfg)
+	if err != nil {
+		return rtadmin.Tenant{}, err
+	}
+	jwks, err := renderJWKS(s.Keys)
+	if err != nil {
+		return rtadmin.Tenant{}, err
+	}
+	return rtadmin.Tenant{Ref: s.Ref, JWKS: jwks, MaxSockets: s.Realtime.MaxSockets, DBHost: ad.Pgcap,
+		DBPort: sa.RtPortLo + s.SubnetIndex, DBPassword: s.Realtime.LoginPassword}, nil
+}
+
+// forgetAllRealtimeKeys makes the next syncRealtimeKeys of every project ask
+// the registry: after the platform database was made again from empty.
+func (a *Agent) forgetAllRealtimeKeys() {
+	ks := a.keys()
+	ks.rtMu.Lock()
+	clear(ks.rtSeen)
+	clear(ks.rtMissing)
+	ks.rtMu.Unlock()
+}
+
+// RemoveRealtimeTenant deletes ref's tenant row from Realtime while
+// sp-realtime runs (judged by the row read back) and asks nothing of the
+// project's cluster: the delete's part of a disable. A Realtime that is not
+// running has no row deleted.
+func (a *Agent) RemoveRealtimeTenant(ctx context.Context, ref string) error {
+	if err := checkRef(ref); err != nil {
+		return err
+	}
+	c, err := dockerInspectContainer(ctx, svccfg.RealtimeName)
+	if err != nil {
+		return err
+	}
+	if c == nil || !c.Running || c.Labels[labelRole] != realtimeRole {
+		slog.Info(svccfg.RealtimeName+" is not running: no tenant row is deleted", "ref", ref)
+		return nil
+	}
+	cl, err := a.rtClient()
+	if err != nil {
+		return err
+	}
+	// The deletion is judged by the row read back: Realtime answers an error
+	// for a row it has deleted when the project's database does not answer.
+	derr := cl.Delete(ctx, ref)
+	if _, ok, err := cl.Get(ctx, ref); err != nil || ok {
+		return fmt.Errorf("agent: %s: the tenant row is still there after its deletion (%v)", ref, errors.Join(derr, err))
+	}
+	return nil
+}
+
+// restartRealtime restarts sp-realtime (container id), unpaused first: a
+// frozen container cannot be restarted.
+func restartRealtime(ctx context.Context, id string) error {
+	dockerRun(ctx, "unpause", "--", id) // an error here is that it was not paused
+	if _, err := dockerRun(ctx, "restart", "--time", "10", "--", id); err != nil {
+		return fmt.Errorf("agent: restarting %s: %w", svccfg.RealtimeName, err)
+	}
+	return nil
 }

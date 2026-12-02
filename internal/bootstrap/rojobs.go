@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/Amphoze/supapace/internal/nodecfg"
@@ -238,7 +239,7 @@ func SetReadOnlyVerifier(ctx context.Context, c *pgx.Conn, s Secrets) error {
 	if err != nil {
 		return err
 	}
-	v := vs[len(vs)-1]
+	v := vs[slices.IndexFunc(vs, func(v roleVerifier) bool { return v.role == "supabase_read_only_user" })]
 	if err := setVerifier(ctx, c, v.prefix, v.verifier); err != nil {
 		return fmt.Errorf("bootstrap: password of %s: %w", v.role, err)
 	}

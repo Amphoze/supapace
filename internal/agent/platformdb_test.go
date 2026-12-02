@@ -738,3 +738,61 @@ func TestPlatformDB_SecretPlacedWhole(t *testing.T) {
 		}
 	}
 }
+
+// TestPlatformDB_MadeAgainRestartsRealtimeOnce: a platform database made again
+// from empty restarts a running sp-realtime once, after the registries are
+// provisioned (Realtime makes its tables only at its start), also when the
+// provisioning failed the first time; every key set is then read again.
+// Control: an ensure over a database that is there restarts nothing.
+func TestPlatformDB_MadeAgainRestartsRealtimeOnce(t *testing.T) {
+	a, f, pf, _ := pdbNode(t)
+	ctx := context.Background()
+	if err := a.EnsurePlatformDB(ctx); err != nil {
+		t.Fatal(err)
+	}
+	f.ctr(fakeCtr{Name: svccfg.RealtimeName, Running: true, Labels: map[string]string{labelRole: realtimeRole}})
+	var restarts []string
+	run := f.onRun
+	f.onRun = func(args []string, in []byte) (string, error, bool) {
+		if args[0] == "restart" || args[0] == "unpause" {
+			f.record("docker " + strings.Join(args, " "))
+			if args[0] == "restart" {
+				restarts = append(restarts, clLast(args))
+			}
+			return "", nil, true
+		}
+		return run(args, in)
+	}
+	if err := a.EnsurePlatformDB(ctx); err != nil || len(restarts) != 0 {
+		t.Fatalf("control: over a database that is there: %v, restarts %q", err, restarts)
+	}
+	ks := a.keys()
+	ks.rtMu.Lock()
+	ks.rtSeen[testRef] = [32]byte{1}
+	ks.rtMu.Unlock()
+	os.Remove(filepath.Join(pdbDirOf(a), "data", "PG_VERSION"))
+	pf.err = func(int) error { return errors.New("not yet") }
+	if err := a.EnsurePlatformDB(ctx); err == nil || len(restarts) != 0 {
+		t.Fatalf("a failed provisioning: %v, restarts %q", err, restarts)
+	}
+	pf.err = nil
+	f.resetLog()
+	if err := a.EnsurePlatformDB(ctx); err != nil {
+		t.Fatal(err)
+	}
+	calls := f.calls()
+	prov := slices.IndexFunc(calls, func(c string) bool { return strings.HasPrefix(c, "provision ") })
+	rst := slices.IndexFunc(calls, func(c string) bool { return strings.HasPrefix(c, "docker restart ") })
+	if len(restarts) != 1 || prov < 0 || rst < prov {
+		t.Fatalf("restarts %q, calls %q", restarts, calls)
+	}
+	ks.rtMu.Lock()
+	seen := len(ks.rtSeen)
+	ks.rtMu.Unlock()
+	if seen != 0 {
+		t.Error("the key sets are not read again")
+	}
+	if err := a.EnsurePlatformDB(ctx); err != nil || len(restarts) != 1 {
+		t.Fatalf("restarted again: %v, %q", err, restarts)
+	}
+}

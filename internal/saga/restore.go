@@ -43,6 +43,7 @@ var restoreSteps = []step{
 	{id: "T7", do: timed((*job).restoreRecover)},
 	{id: "T8", do: timed((*job).restoreRekey)},
 	{id: "T9", do: timed((*job).restoreStart)},
+	{id: "T9s", do: timed((*job).restoreServices)},
 	{id: "T10p", do: timed((*job).pushEmpty)},
 	{id: "T10r", do: timed((*job).replicate)},
 	{id: "T10c", do: timed(func(x *job, ctx context.Context) error {

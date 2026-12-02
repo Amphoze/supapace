@@ -23,6 +23,7 @@ import (
 	"github.com/Amphoze/supapace/internal/poolcfg"
 	"github.com/Amphoze/supapace/internal/secrets"
 	"github.com/Amphoze/supapace/internal/store"
+	"github.com/Amphoze/supapace/internal/svccfg"
 )
 
 // Create steps. Step 1 (the project row and this operation) is the admin
@@ -76,7 +77,7 @@ var secretMakers = []struct {
 // scramRoles are the roles the platform logs in as or sets a password for.
 // The pooler's manager is among them on every node: its salt is derived,
 // never stored, and only a node with a pooler label gives it a password.
-var scramRoles = []string{"supabase_admin", "postgres", "authenticator", dashcfg.LoginRO, poolcfg.ManagerRole}
+var scramRoles = []string{"supabase_admin", "postgres", "authenticator", dashcfg.LoginRO, poolcfg.ManagerRole, svccfg.RealtimeLogin}
 
 // makers are the secrets step 2 writes: on a node with a pooler label also
 // the manager's password — one random password a project, which opens
@@ -260,6 +261,10 @@ func (r *Runner) spec(ctx context.Context, p store.Project, epoch, gen int64, cf
 	}
 	if s.SvcSpec, err = r.storedSvcSpec(ctx, dek, p.Ref); err != nil {
 		return s, err
+	}
+	// Realtime's login is re-keyed only while the settings have Realtime on.
+	if s.Realtime != nil {
+		s.Secrets.RealtimePassword = s.Realtime.LoginPassword
 	}
 	rows, err := r.st.ListKeys(ctx, p.Ref)
 	if err != nil {

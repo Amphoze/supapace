@@ -185,7 +185,7 @@ func TestDelete_ServiceLeftoversGo(t *testing.T) {
 			}
 		}
 	})
-	if len(disabled) < 3 || !slices.Equal(disabled[:3], []string{"DisableStorage", "DisableRealtime", "DisableFunctions"}) { // then Ps, once the purge runs
+	if len(disabled) < 2 || !slices.Equal(disabled[:2], []string{"DisableStorage", "DisableFunctions"}) || slices.Contains(e.ag.methods(ref), "RemoveRealtimeTenant") { // then Ps, once the purge runs; no Realtime call for a project that never had it
 		t.Errorf("disabled %v", disabled)
 	}
 	if calls := e.svcCalls(); !slices.Contains(calls, "EnsureServices") {
@@ -275,8 +275,8 @@ func TestService_StoppedProject(t *testing.T) {
 	}
 	st, err := e.st.GetServiceState(ctx, ref)
 	must(t, err)
-	// Ds disables the three, and Ps again when the purge has run.
-	if disabled < 3 || st != (store.ServiceState{}) || sqlInt(t, "select count(*) from project where svc_admit <> '{}'") != 0 {
+	// Ds disables Storage and Functions (Realtime never on), and Ps again when the purge has run.
+	if disabled < 2 || st != (store.ServiceState{}) || sqlInt(t, "select count(*) from project where svc_admit <> '{}'") != 0 {
 		t.Errorf("delete of a stopped project: %d disables, facts %+v", disabled, st)
 	}
 }
@@ -345,10 +345,9 @@ func TestService_RetryAfterALaterChangeIsRefused(t *testing.T) {
 	if adm, err := e.st.AdmittedServices(ctx, ref); err != nil || !slices.Equal(adm, []string{"realtime", "storage"}) {
 		t.Fatalf("after the later operation: admitted %v, %v", adm, err)
 	}
-	must(t, e.st.RetryOperation(ctx, first))
-	op := e.wait(first, "ended", func(op store.Operation) bool { return op.State == "done" || op.State == "failed" })
-	if op.State != "failed" || !strings.HasPrefix(op.LastError, "conflict: ") {
-		t.Errorf("retry %+v", op)
+	// The store refuses the retry: a newer operation exists for the project.
+	if err := e.st.RetryOperation(ctx, first); !errors.Is(err, store.ErrConflict) {
+		t.Errorf("retry after a later change: %v", err)
 	}
 	set, err := e.st.GetSettings(ctx, ref)
 	must(t, err)
@@ -367,7 +366,7 @@ func TestService_RetryAfterALaterChangeIsRefused(t *testing.T) {
 // a service not built is nothing to undo
 // (TestDelete_ServiceStubsAreNothingToUndo).
 func TestDelete_ServiceUndoErrorFailsTheStep(t *testing.T) {
-	for _, method := range []string{"DisableRealtime", "EnsureServices"} {
+	for _, method := range []string{"RemoveRealtimeTenant", "EnsureServices"} {
 		t.Run(method, func(t *testing.T) {
 			e := newSvcEnv(t)
 			ctx := context.Background()
@@ -377,20 +376,28 @@ func TestDelete_ServiceUndoErrorFailsTheStep(t *testing.T) {
 			for _, p := range []string{ref, stays} {
 				e.waitState(e.svcSubmit(p, "storage", true), "done")
 			}
+			// Realtime once on for ref: the delete asks Realtime to remove its row.
+			base, err := e.st.GetSettings(ctx, ref)
+			must(t, err)
+			rt := base
+			rt.Services.Realtime = &store.RealtimeSettings{}
+			id, err := e.st.SubmitService(ctx, ref, "realtime", base, rt)
+			must(t, err)
+			e.waitState(id, "done")
 			e.ag.setErr(func(c call) error {
 				if c.Method == method {
 					return final("internal", errors.New("undo failed"))
 				}
 				return nil
 			})
-			id, err := r.Submit(ctx, "delete", ref, nil)
+			id, err = r.Submit(ctx, "delete", ref, nil)
 			must(t, err)
 			if op := e.waitState(id, "failed"); op.Step != "D1p" {
 				t.Errorf("op %+v", op)
 			}
 			set, err := e.st.GetSettings(ctx, ref)
 			must(t, err)
-			if adm, err := e.st.AdmittedServices(ctx, ref); err != nil || !slices.Equal(adm, []string{"storage"}) || set.Services.Storage == nil {
+			if adm, err := e.st.AdmittedServices(ctx, ref); err != nil || !slices.Equal(adm, []string{"realtime", "storage"}) || set.Services.Storage == nil {
 				t.Errorf("cleared although the undo failed: admitted %v (%v), services %+v", adm, err, set.Services)
 			}
 			e.ag.setErr(nil)
@@ -401,7 +408,7 @@ func TestDelete_ServiceUndoErrorFailsTheStep(t *testing.T) {
 			var node string
 			e.ag.locked(func() {
 				for _, c := range e.ag.calls {
-					if strings.HasPrefix(c.Method, "Disable") {
+					if strings.HasPrefix(c.Method, "Disable") || c.Method == "RemoveRealtimeTenant" {
 						disabled = append(disabled, c.Method)
 					}
 					if c.Method == "EnsureServices" {
@@ -410,7 +417,7 @@ func TestDelete_ServiceUndoErrorFailsTheStep(t *testing.T) {
 				}
 			})
 			// The first three are the delete's; the purge's follow once it runs.
-			if len(disabled) < 3 || !slices.Equal(disabled[:3], []string{"DisableStorage", "DisableRealtime", "DisableFunctions"}) || node != stays {
+			if len(disabled) < 3 || !slices.Equal(disabled[:3], []string{"DisableStorage", "RemoveRealtimeTenant", "DisableFunctions"}) || node != stays {
 				t.Errorf("retry: disabled %v, node side made for %q, want %q", disabled, node, stays)
 			}
 			set, err = e.st.GetSettings(ctx, ref)

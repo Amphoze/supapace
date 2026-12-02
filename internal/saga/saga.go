@@ -89,6 +89,9 @@ type Agent interface {
 	DisableStorage(context.Context, agent.Spec) error
 	EnableRealtime(context.Context, agent.Spec) error
 	DisableRealtime(context.Context, agent.Spec) error
+	RealtimeMissing(context.Context, []string) ([]string, error) // RehydrateRealtime
+	RegisterRealtime(context.Context, agent.Spec) error          // RehydrateRealtime
+	RemoveRealtimeTenant(ctx context.Context, ref string) error  // delete Ds, purge Ps
 	EnableFunctions(context.Context, agent.Spec) error
 	DisableFunctions(context.Context, agent.Spec) error
 	ProbeService(ctx context.Context, ref, service, anonToken string) error

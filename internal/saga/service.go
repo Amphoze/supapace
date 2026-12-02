@@ -600,7 +600,16 @@ func (x *job) svcLeftovers(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		for _, disable := range []func(context.Context, agent.Spec) error{x.r.ag.DisableStorage, x.r.ag.DisableRealtime, x.r.ag.DisableFunctions} {
+		// Realtime: nothing is asked of the cluster (it is removed anyway); the
+		// tenant row only of a project that once had Realtime — a Realtime that
+		// does not answer then fails the step, retried.
+		realtime := func(ctx context.Context, s agent.Spec) error {
+			if had, err := x.hadRealtime(ctx); err != nil || !had {
+				return err
+			}
+			return x.r.ag.RemoveRealtimeTenant(ctx, s.Ref)
+		}
+		for _, disable := range []func(context.Context, agent.Spec) error{x.r.ag.DisableStorage, realtime, x.r.ag.DisableFunctions} {
 			if err := disable(ctx, s); err != nil && !errors.Is(err, agent.ErrNotBuilt) {
 				return err
 			}
