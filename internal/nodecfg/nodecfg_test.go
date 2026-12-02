@@ -702,3 +702,31 @@ func TestValidate_FunctionsDNS(t *testing.T) {
 		t.Errorf("a resolver in the backup network accepted: %v", err)
 	}
 }
+
+// outbound_dns is validated as functions_dns is, under its own name; absent,
+// it stays empty (no default: such a node's outbound clusters resolve no names).
+func TestValidate_OutboundDNS(t *testing.T) {
+	c := Default("sp.test")
+	if c.OutboundDNS != nil {
+		t.Errorf("default %v", c.OutboundDNS)
+	}
+	for _, ok := range [][]string{nil, {"203.0.113.53"}, {"1.1.1.1", "9.9.9.9", "192.0.2.53"}} {
+		c.OutboundDNS = ok
+		if err := c.Validate(); err != nil {
+			t.Errorf("%v: %v", ok, err)
+		}
+	}
+	for _, bad := range [][]string{{}, {"203.0.113.53", "203.0.113.54", "192.0.2.53", "198.51.100.53"}, {"10.212.0.1"}, {"127.0.0.53"},
+		{"169.254.169.254"}, {"192.168.0.1"}, {"100.64.0.1"}, {"224.0.0.251"}, {"2001:db8::53"}, {"203.0.113.53", "203.0.113.53"}, {"dns.example"}} {
+		c.OutboundDNS = bad
+		if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "outbound_dns") || strings.Contains(err.Error(), "functions_dns") {
+			t.Errorf("%q: %v", bad, err)
+		}
+	}
+	c = Default("sp.test")
+	c.OutboundDNS = []string{"198.51.100.7"}
+	c.BackupSubnet = "198.51.100.0/24"
+	if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "outbound_dns") {
+		t.Errorf("a resolver in the backup network accepted: %v", err)
+	}
+}

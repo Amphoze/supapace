@@ -630,6 +630,19 @@ func (a *Agent) clusterRunArgs(s Spec, phaseB bool) ([]string, error) {
 		// the two (IPv6 off is one of these settings).
 		args = append(append(args, "--network", networkName(s.Ref), "--ip", a.cfg.ClusterAddr(s.SubnetIndex).String(),
 			"--sysctl", "net.ipv4.ping_group_range=1 0"), dashcfg.NoForwardArgs()...)
+		// Its names: the engine's resolver forwards them from the cluster's
+		// namespace to the outbound resolvers, the only ones its tables admit
+		// (F18). Without any it is given its own loopback, where nothing
+		// answers, and resolves no names: the engine forwards the lookups of
+		// a container on a routed network that names no resolver to the node's
+		// own resolvers, from the node, outside the tables and the flow count.
+		dns := a.cfg.OutboundDNS
+		if len(dns) == 0 {
+			dns = []string{"127.0.0.1"}
+		}
+		for _, d := range dns {
+			args = append(args, "--dns", d)
+		}
 	case phaseB:
 		args = append(args, "--network", networkName(s.Ref), "--ip", a.cfg.ClusterAddr(s.SubnetIndex).String(),
 			"--sysctl", "net.ipv6.conf.all.disable_ipv6=1", "--sysctl", "net.ipv4.ping_group_range=1 0")

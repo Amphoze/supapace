@@ -9,8 +9,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/Amphoze/supapace/internal/nodecfg"
 )
 
 // The platform bridge's closed list, in a bare node: scratch members at the
@@ -129,7 +127,7 @@ func TestClosedList_ZeroInputLoads(t *testing.T) {
 			}
 		}
 	}
-	b, err := Render(nodecfg.Default("sp.test"))
+	b, err := Render(testNodeConfig())
 	if err != nil {
 		t.Fatal(err)
 	}

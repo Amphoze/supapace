@@ -2,10 +2,7 @@
 
 package nft
 
-import (
-	"testing"
-	"time"
-)
+import "testing"
 
 // A cluster with outbound network is a member of two networks, so it has a
 // second address of its own — the one on its project network — and needs no
@@ -25,21 +22,12 @@ func TestEgress_OnlyFromAnAddressOfTheOutboundNetwork(t *testing.T) {
 	// (a reverse-path filter) drops what arrives from it.
 	must(t, inNS(nb, "ip", "route", "add", other+"/32", "via", "10.215.250.1")...)
 	target := publicIP + ":7300"
-	arrived := receiver(t, nb, target)
-	sendFrom := func(src string) {
-		t.Helper()
-		argv := append([]string{"env", helperEnv + "=1"}, asTenant(m, self(t), "sendfrom", "udp", target, src)...)
-		if o, e, code, err := exe(nil, argv...); err != nil || code != 0 {
-			t.Fatalf("sending from %s: %q %q exit %d %v", src, o, e, code, err)
-		}
+	listen(t, nb, target)
+	// Control: the same connect from the member's address on the outbound network.
+	if v := dialFrom(t, m, target, egress1IP); v != "connected" {
+		t.Fatalf("control: member -> the public address from its outbound address: %s", v)
 	}
-	// Control: the same send from the member's address on the outbound network.
-	sendFrom(egress1IP)
-	if !arrived(2 * time.Second) {
-		t.Fatal("control: member -> the public address from its outbound address: nothing arrived")
-	}
-	sendFrom(other)
-	if arrived(2 * time.Second) {
-		t.Errorf("a new flow from %s, an address outside the outbound network %s, was routed out of the outbound bridge", other, egressSubnet)
+	if v := dialFrom(t, m, target, other); v != "timeout" {
+		t.Errorf("a new flow from %s, an address outside the outbound network %s, was routed out of the outbound bridge (%s)", other, egressSubnet, v)
 	}
 }

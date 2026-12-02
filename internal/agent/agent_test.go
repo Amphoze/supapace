@@ -2578,6 +2578,19 @@ func TestEnsurePlatform_RecreationLogged(t *testing.T) {
 // With the limits off the limit table's modules are not the node's: named in
 // the host's list or not, loaded or not, the modules row passes on the one
 // module every node needs.
+// The row outbound-dns never fails: it names the outbound resolvers, or says
+// that without them an outbound cluster resolves no names.
+func TestNodeCheck_OutboundDNSRow(t *testing.T) {
+	a, _ := goodNode(t)
+	if r := rows(t, a)["outbound-dns"]; !r.OK || !strings.HasPrefix(r.Detail, "informational: ") || !strings.Contains(r.Detail, "resolves no names") {
+		t.Errorf("without outbound_dns: %+v", r)
+	}
+	a.cfg.OutboundDNS = []string{"192.0.2.53", "203.0.113.53"}
+	if r := rows(t, a)["outbound-dns"]; !r.OK || r.Detail != "192.0.2.53, 203.0.113.53" {
+		t.Errorf("with outbound_dns: %+v", r)
+	}
+}
+
 func TestNodeCheck_FlowLimitsRow(t *testing.T) {
 	a, _ := goodNode(t)
 	if r, ok := rows(t, a)["flow-limits"]; !ok || !r.OK || r.Detail != "" {

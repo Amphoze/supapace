@@ -264,6 +264,60 @@ func TestNode_FunctionsBridgeRows(t *testing.T) {
 		}
 	}
 
+	// Protocols: a runtime's new flows out are TCP to a public address (the
+	// first probe above) and its lookups — UDP to port 53 of the functions
+	// resolvers, sent by the engine's resolver from the runtime's own
+	// namespace. A datagram to the public address is dropped; control: with an
+	// accept for it at the head of the forward chain, it arrives. A lookup of
+	// a public name through the engine's resolver answers; control: with F17
+	// deleted (the tables are loaded again after) it does not.
+	udpArrives := func() bool {
+		rx := exec.Command("ip", "netns", "exec", fxNeighbour, "timeout", "4", "nc", "-u", "-l", "-p", "5353")
+		var got strings.Builder
+		rx.Stdout = &got
+		// Three datagrams a second apart: the listener is bound before the later ones.
+		if err := rx.Start(); err != nil {
+			t.Fatal(err)
+		}
+		exec.Command("nsenter", "--net=/proc/"+strconv.Itoa(pidA)+"/ns/net", "--", "sh", "-c",
+			"for i in 1 2 3; do echo spfx | nc -u -w 1 "+fxPublic+" 5353; done").Run()
+		rx.Wait()
+		return strings.Contains(got.String(), "spfx")
+	}
+	if udpArrives() {
+		t.Error("a datagram from a runtime to a public address arrived")
+	}
+	remove := fxAccept(t, "inet", "forward", "iifname", `"spx0"`, "ip", "daddr", fxPublic, "udp", "dport", "5353")
+	ok := udpArrives()
+	remove()
+	if !ok {
+		t.Error("control: with an accept for it on the path, the datagram did not arrive")
+	}
+	resolves := func() bool {
+		_, err := exec.Command("nsenter", "--net=/proc/"+strconv.Itoa(pidA)+"/ns/net", "--",
+			"nslookup", "example.com", "127.0.0.11").CombinedOutput()
+		return err == nil
+	}
+	if !resolves() {
+		t.Error("a runtime's lookup of a public name through the engine's resolver did not answer")
+	}
+	if out, err := exec.Command("nft", "-a", "list", "chain", "inet", "supapace", "forward").Output(); err != nil {
+		t.Fatal(err)
+	} else {
+		for _, l := range strings.Split(string(out), "\n") {
+			if i := strings.Index(l, "# handle "); i >= 0 && strings.Contains(l, `comment "F17"`) {
+				obOut(t, "nft", "delete", "rule", "inet", "supapace", "forward", "handle", strings.TrimSpace(l[i+9:]))
+			}
+		}
+	}
+	answered := resolves()
+	if _, err := nft.EnsureRules(ctx, p, cfg, true); err != nil {
+		t.Fatalf("loading the tables again: %v", err)
+	}
+	if answered {
+		t.Error("control: with F17 deleted, the lookup still answered: lookups do not leave from the runtime's namespace")
+	}
+
 	// Names: a name taken from another project's ref does not resolve; the
 	// reverse lookup of its runtime's address names no ref. Control: the
 	// runtime's own name resolves to its address.

@@ -878,11 +878,17 @@ func (a *api) restart(r *http.Request) (any, error) {
 		DiskQuotaMB *int              `json:"disk_quota_mb"`
 		UploadMB    *int              `json:"upload_mb_per_day"`
 		UploadObj   *int              `json:"upload_objects_per_day"`
+		Image       *string           `json:"image"`
+		Outbound    *bool             `json:"outbound"`
+		Limits      *ioJSON           `json:"io"`
 	}
 	if err := decode(r, &req); err != nil {
 		return nil, err
 	}
 	if err := uploadSettings(req.UploadMB, req.UploadObj); err != nil {
+		return nil, err
+	}
+	if err := checkMembers(req.Image, req.Limits); err != nil {
 		return nil, err
 	}
 	p, err := a.st.GetProject(r.Context(), ref)
@@ -929,12 +935,18 @@ func (a *api) restart(r *http.Request) (any, error) {
 	}
 	// The worker refuses the restart when the project's generation is no
 	// longer the one this merge was based on.
+	if err := a.applyMembers(r.Context(), p.Config, &next, req.Image, req.Outbound, req.Limits); err != nil {
+		return nil, err
+	}
 	params, err := json.Marshal(restartParams{BaseGeneration: p.Generation, Config: next})
 	if err != nil {
 		return nil, err
 	}
-	id, err := a.ops.Submit(r.Context(), "restart", ref, params)
-	if err != nil {
+	var id int64
+	if err := a.underEgress(r.Context(), ref, turnsOutboundOn(p.Config, next), func() (err error) {
+		id, err = a.ops.Submit(r.Context(), "restart", ref, params)
+		return err
+	}); err != nil {
 		return nil, err
 	}
 	return mutationJSON{ref, id}, nil
@@ -1077,7 +1089,9 @@ func (a *api) retry(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := a.st.RetryOperation(r.Context(), id); err != nil {
+	if err := a.underEgress(r.Context(), o.Ref, retryTurnsOutboundOn(o), func() error {
+		return a.st.RetryOperation(r.Context(), id)
+	}); err != nil {
 		return nil, err
 	}
 	return mutationJSON{o.Ref, id}, nil

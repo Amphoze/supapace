@@ -344,9 +344,18 @@ Without the key, no project secret on the node can be read.
   public resolvers: `1.1.1.1` (Cloudflare) and `9.9.9.9` (Quad9). An address in a private,
   shared, loopback, link-local or multicast block, or in one of the node's own networks, is
   refused wherever the node file is validated (`supapaced init`, the daemon's start). The
-  runtimes reach them, as any public address, over the functions network's way out; a
+  runtimes reach them over UDP port 53 (and TCP) through the functions network's way out,
+  which admits a runtime's new flows only as TCP to public IPv4 addresses and as UDP to port
+  53 of these resolvers: other UDP, other protocols and IPv6 are dropped. A
   function cannot resolve another project's runtime from its ref (runtime containers carry
   names derived from a node key).
+- **Resolvers of clusters with outbound network:** `outbound_dns` (one to three public IPv4
+  addresses, refused as `functions_dns` is when it is not public or lies in one of the node's
+  networks). A project restarted with `--outbound on` gets them as its cluster's resolvers;
+  its lookups leave from the cluster's own network to these addresses only, over UDP port 53,
+  and count among its flows. Without the member there is no default: such a cluster reaches
+  public addresses over TCP and resolves no names, and `node check` says so (row
+  `outbound-dns`). A change reaches a cluster when it is next started.
 
 ## The reboot check
 

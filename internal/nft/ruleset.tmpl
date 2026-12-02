@@ -65,9 +65,17 @@ define RT_PORTS = {{.RealtimePorts}}
 define NOT_PUBLIC4 = { {{range $i, $e := .NotPublic}}{{if $i}}, {{end}}{{$e}}{{end}} }
 # the outbound network: what a cluster on it sends from another address is not its own
 define EGRESS_NET = {{.EgressNet}}
+{{- if .OutboundDNS}}
+# the resolvers an outbound cluster's lookups are forwarded to (outbound_dns)
+define OUTBOUND_DNS = { {{range $i, $e := .OutboundDNS}}{{if $i}}, {{end}}{{$e}}{{end}} }
+{{- end}}
 {{- if .RuntimeAddrs}}
 # the function runtimes' addresses on the functions network
 define RUNTIME_ADDRS = {{.RuntimeAddrs}}
+{{- if .FnDNS}}
+# the resolvers a runtime's lookups are forwarded to (functions_dns)
+define FN_DNS = { {{range $i, $e := .FnDNS}}{{if $i}}, {{end}}{{$e}}{{end}} }
+{{- end}}
 {{- end}}
 {{- if .GatewayEdgeIP}}
 define GATEWAY_EDGE_IP = {{.GatewayEdgeIP}}
@@ -104,14 +112,24 @@ table inet supapace {
 		# address has left the set
 		iifname "spb0" ct state established,related accept comment "F7"
 		# clusters with outbound network: their own flows, and new ones from an
-		# address of that network to public IPv4 addresses only
+		# address of that network: TCP to public IPv4 addresses only
 		iifname "spe0" ct state established,related accept comment "F12"
-		iifname "spe0" ip saddr $EGRESS_NET ct state new ip daddr != $NOT_PUBLIC4 accept comment "F8"
+		iifname "spe0" ip saddr $EGRESS_NET ct state new meta l4proto tcp ip daddr != $NOT_PUBLIC4 accept comment "F8"
+{{- if .OutboundDNS}}
+		# and their lookups: UDP to port 53 of the outbound resolvers (the engine's
+		# resolver forwards a cluster's lookups from its namespace)
+		iifname "spe0" ip saddr $EGRESS_NET ct state new ip daddr $OUTBOUND_DNS udp dport 53 accept comment "F18"
+{{- end}}
 {{- if .RuntimeAddrs}}
-		# function runtimes: their own flows, and new ones from a runtime's address to
-		# public IPv4 addresses only; another member of the functions bridge gets nothing
+		# function runtimes: their own flows, and new ones from a runtime's address: TCP
+		# to public IPv4 addresses, and UDP to port 53 of the functions resolvers (the
+		# engine's resolver forwards a runtime's lookups from its namespace); nothing
+		# else, and another member of the functions bridge gets nothing
 		iifname "spx0" ip saddr $RUNTIME_ADDRS ct state established,related accept comment "F14"
-		iifname "spx0" ip saddr $RUNTIME_ADDRS ct state new ip daddr != $NOT_PUBLIC4 accept comment "F15"
+		iifname "spx0" ip saddr $RUNTIME_ADDRS ct state new meta l4proto tcp ip daddr != $NOT_PUBLIC4 accept comment "F15"
+{{- if .FnDNS}}
+		iifname "spx0" ip saddr $RUNTIME_ADDRS ct state new ip daddr $FN_DNS udp dport 53 accept comment "F17"
+{{- end}}
 {{- end}}
 		# nothing is routed out of any bridge
 		meta iifkind "bridge" drop comment "F2"

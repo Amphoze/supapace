@@ -127,7 +127,7 @@ func newNode(t *testing.T, limit bool) nodecfg.Paths {
 	if os.Geteuid() != 0 {
 		t.Fatal("component tests run as root on a bare node")
 	}
-	c := nodecfg.Default("sp.test")
+	c := testNodeConfig()
 	b, err := Render(c)
 	if err != nil {
 		t.Fatal(err)
@@ -411,7 +411,7 @@ func TestLoad_ThenCheckPasses(t *testing.T) {
 	load(t, p)
 	// Every rule is installed with its label, once.
 	for _, c := range []struct{ table, family, chain, labels string }{
-		{"supapace", "inet", "input", "I1 I2"}, {"supapace", "inet", "forward", "F1 F5 F7 F12 F8 F14 F15 F2 F3 F10 F13 F11 F6 F9 F16 F4"},
+		{"supapace", "inet", "input", "I1 I2"}, {"supapace", "inet", "forward", "F1 F5 F7 F12 F8 F18 F14 F15 F17 F2 F3 F10 F13 F11 F6 F9 F16 F4"},
 		{"supapace", "bridge", "forward", "B1 B2 B3 B4 B11 B12 B13 B14 B15 B16 B20 B21 B22 B23 B24 B25 B26 B8 B6 B10 B17 B18 B19 B27 B28 B29 B30 B9"},
 		{"supapace_limit", "inet", "forward", "L1 L2 L3 L4 L5 L6"},
 	} {
@@ -457,7 +457,7 @@ func TestLoad_ThenCheckPasses(t *testing.T) {
 func TestCheck_FailsAfterRuleDeleted(t *testing.T) {
 	ctx := context.Background()
 	p := fullNode(t)
-	for _, r := range ruleRefs(append(strings.Fields(mainOrder), "L1", "L2", "L3", "L4", "L5", "L6")...) {
+	for _, r := range ruleRefs(append(strings.Fields(nodeOrder), "L1", "L2", "L3", "L4", "L5", "L6")...) {
 		withDeleted(t, p, []ruleRef{r}, func() {
 			if err := Check(ctx, p); !errors.Is(err, ErrDrift) {
 				t.Errorf("Check with %s deleted: %v, want ErrDrift", r, err)
@@ -1613,7 +1613,7 @@ func TestLoad_NothingPassesAChainWhileItsRulesAreReplaced(t *testing.T) {
 func TestLoad_ReplacesTheSetsElementsAndTheChainsRules(t *testing.T) {
 	node(t)
 	ctx := t.Context()
-	c := nodecfg.Default("sp.test")
+	c := testNodeConfig()
 	a, b := netip.MustParseAddrPort("192.0.2.10:443"), netip.MustParseAddrPort("192.0.2.11:8443")
 	var first []byte
 	for i, set := range [][]netip.AddrPort{{a}, {a}, {b}, {a, b}, nil, {a}} {
@@ -1656,7 +1656,7 @@ func TestLoad_OverTablesMadeByAFileThatDeletedThem(t *testing.T) {
 		return []byte(must(t, "nft", "-s", "list", "table", "inet", "supapace") + must(t, "nft", "-s", "list", "table", "bridge", "supapace"))
 	}
 	fresh := main()
-	with, err := RenderWith(nodecfg.Default("sp.test"), []netip.AddrPort{netip.MustParseAddrPort("192.0.2.10:443")})
+	with, err := RenderWith(testNodeConfig(), []netip.AddrPort{netip.MustParseAddrPort("192.0.2.10:443")})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1771,7 +1771,7 @@ func installSet(t *testing.T, p nodecfg.Paths, elems ...string) {
 	for _, e := range elems {
 		s = append(s, netip.MustParseAddrPort(e))
 	}
-	if err := InstallSet(t.Context(), p, nodecfg.Default("sp.test"), s); err != nil {
+	if err := InstallSet(t.Context(), p, testNodeConfig(), s); err != nil {
 		t.Fatalf("InstallSet %v: %v", elems, err)
 	}
 	if err := Check(t.Context(), p); err != nil {
@@ -2133,3 +2133,20 @@ func listing(ctx context.Context) ([]byte, error) {
 	main, limit, err := listTables(ctx, true)
 	return append(main, limit...), err
 }
+
+// outboundDNSIP is the outbound resolver of the node tests' tables: a
+// documentation address, public to the ruleset, held by the neighbour where a
+// test needs it to answer.
+const outboundDNSIP = "203.0.113.53"
+
+// testNodeConfig is the configuration the node tests load: a default node
+// with an outbound resolver, so that every row of the main file, F18
+// included, is in the loaded tables.
+func testNodeConfig() nodecfg.Config {
+	c := nodecfg.Default("sp.test")
+	c.OutboundDNS = []string{outboundDNSIP}
+	return c
+}
+
+// nodeOrder is the label order of the node tests' main file.
+var nodeOrder = strings.Replace(mainOrder, " F8 ", " F8 F18 ", 1)

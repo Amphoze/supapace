@@ -101,7 +101,8 @@ Projects:
                            for it: docker exec -it pg-REF
                            psql -h 127.0.0.1 -U postgres
   project check REF        check the project's database server and report
-  project restart REF [--set KEY=VALUE]... [--no-wait]
+  project restart REF [--set KEY=VALUE]... [--image REF] [--outbound on|off]
+                  [--io KEY=VALUE]... [--no-wait]
       --set KEY=VALUE      disk_quota_mb=MIB or one of these (repeatable):
 ` + wrap(strings.Join(pgconf.GUCAllowList, ", "), 27, 80) + `
       A disk_quota_mb below the project's disk usage plus 256 MiB (what a
@@ -119,6 +120,23 @@ Projects:
       project create (0: the default).
       A project left restarting by a failed restart accepts a new restart
       with other settings, or a delete.
+      --image NAME@sha256:DIGEST  the cluster's image: one the node's
+                           image lock names (on a development node also a
+                           local build labelled supapace.pg_version),
+                           present on the node, of the same major version
+                           as the project's current image
+      --outbound on|off    the cluster reaches public IPv4 addresses over
+                           TCP only; UDP, ICMP, other protocols and IPv6
+                           are dropped (nothing of the node, no private
+                           range, no other project); names resolve through
+                           the node file's outbound_dns, none without it;
+                           refused when the node's egress subnet has no
+                           free address
+      --io KEY=VALUE       read_bps, write_bps (MiB a second, 1 to 4096,
+                           a g suffix for GiB), read_iops, write_iops
+                           (100 to 100000); repeatable
+      Each takes a restart: pooled and database sessions are cut while
+      the cluster stops and starts.
   project backups REF      the project's backups: full backup sets, the
                            window a restore may target, the last push of
                            WAL and the last copy to the off-site store,
@@ -505,6 +523,7 @@ func parse(args []string) (c call, err error) {
 		})
 	}
 	var roles, sets, states list
+	var members restartMembers
 	switch verb {
 	case "project create":
 		fs.StringVar(&name, "name", "", "")
@@ -534,6 +553,7 @@ func parse(args []string) (c call, err error) {
 		intFlag("layout", &layout)
 	case "project restart":
 		fs.Var(&sets, "set", "")
+		members.flags(fs)
 	case "project restore":
 		fs.Func("to", "", func(s string) error {
 			if s == "" {
@@ -650,7 +670,8 @@ func parse(args []string) (c call, err error) {
 			DiskQuotaMB *int              `json:"disk_quota_mb,omitempty"`
 			UploadMB    *int              `json:"upload_mb_per_day,omitempty"`
 			UploadObj   *int              `json:"upload_objects_per_day,omitempty"`
-		}{}
+			restartMembers
+		}{restartMembers: members}
 		// The settings that are members of their own, not database settings.
 		ints := map[string]**int{"disk_quota_mb": &body.DiskQuotaMB, "upload_per_day": &body.UploadMB,
 			"upload_objects_per_day": &body.UploadObj}

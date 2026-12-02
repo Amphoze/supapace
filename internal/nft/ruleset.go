@@ -7,7 +7,7 @@
 // from the node configuration and the off-site endpoint's addresses, and a
 // third, "inet supapace_limit", in a file of its own: it holds the counts of
 // connections per source, so a reload of the first two never replaces it.
-// Every rule carries a comment with its label (I1–I2, F1–F16, B1–B4, B6,
+// Every rule carries a comment with its label (I1–I2, F1–F18, B1–B4, B6,
 // B8–B30, L1–L6), unique within its chain, so a rule can be found
 // by comment.
 //
@@ -107,6 +107,7 @@ func renderAddrs(gw, gwi netip.Addr, a dashcfg.Addrs, pa poolcfg.Addrs, sa svccf
 		GatewayIngressIP, PoolerIngressIP, PoolerIP, PlatDBIP, PoolPorts string
 		StorageIP, RealtimeIP, StoragePorts, RealtimePorts               string
 		RuntimeAddrs, GatewayEdgeIP, PoolerEdgeIP                        string
+		FnDNS, OutboundDNS                                               []netip.Addr
 		PgMetaIPs                                                        []netip.Addr
 		EgressNet                                                        netip.Prefix
 		NotPublic                                                        []netip.Prefix
@@ -114,7 +115,7 @@ func renderAddrs(gw, gwi netip.Addr, a dashcfg.Addrs, pa poolcfg.Addrs, sa svccf
 	}{gw.String(), rest, addr4(a.Studio), addr4(a.Pgcap), metaPorts,
 		gwi.String(), addr4(pa.PoolerIngress), addr4(pa.Pooler), addr4(pa.PlatformDB), ports(pa.PoolPortLo, pa.PoolPortHi),
 		addr4(sa.Storage), addr4(sa.Realtime), ports(sa.StPortLo, sa.StPortHi), ports(sa.RtPortLo, sa.RtPortHi),
-		ea.runtimes, addr4(ea.gateway), addr4(ea.pooler),
+		ea.runtimes, addr4(ea.gateway), addr4(ea.pooler), ea.dns, ea.outDNS,
 		pgmeta, egress, notPublic, set}); err != nil {
 		return nil, fmt.Errorf("nft: render: %w", err)
 	}
@@ -231,11 +232,15 @@ func RenderLimit(c nodecfg.Config) []byte {
 type edge struct {
 	runtimes        string
 	gateway, pooler netip.Addr
+	dns             []netip.Addr // the functions resolvers: a runtime's lookups go there
+	outDNS          []netip.Addr // the outbound resolvers: an outbound cluster's lookups go there
 }
 
 func edgeAddrs(c nodecfg.Config) edge {
 	ad := svccfg.Static(c)
 	e := edge{gateway: ad.GatewayEdge, pooler: ad.PoolerEdge}
+	np := notPublic(c)
+	e.dns, e.outDNS = publicResolvers(np, c.FnDNS()), publicResolvers(np, c.OutboundDNS)
 	if lo, hi := svccfg.RuntimeAddr(c, 0), svccfg.RuntimeAddr(c, c.Slices()-1); lo.Is4() && hi.Is4() {
 		e.runtimes = lo.String()
 		if hi != lo {
@@ -243,4 +248,19 @@ func edgeAddrs(c nodecfg.Config) edge {
 		}
 	}
 	return e
+}
+
+// publicResolvers are the addresses of list that are IPv4 and outside np: a
+// resolver enters the tables only as a public address, so the rows that
+// admit lookups name nothing that is not public, whatever the node file says
+// (its validation refuses such a file first). With none left a row and its
+// define are left out.
+func publicResolvers(np []netip.Prefix, list []string) []netip.Addr {
+	var out []netip.Addr
+	for _, s := range list {
+		if a, err := netip.ParseAddr(s); err == nil && a.Is4() && !slices.ContainsFunc(np, func(p netip.Prefix) bool { return p.Contains(a) }) {
+			out = append(out, a)
+		}
+	}
+	return out
 }

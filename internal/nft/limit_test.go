@@ -20,7 +20,7 @@ import (
 )
 
 // mainOrder is the label order of the main file on a default node.
-const mainOrder = "I1 I2 F1 F5 F7 F12 F8 F14 F15 F2 F3 F10 F13 F11 F6 F9 F16 F4 B1 B2 B3 B4 B11 B12 B13 B14 B15 B16 B20 B21 B22 B23 B24 B25 B26 B8 B6 B10 B17 B18 B19 B27 B28 B29 B30 B9"
+const mainOrder = "I1 I2 F1 F5 F7 F12 F8 F14 F15 F17 F2 F3 F10 F13 F11 F6 F9 F16 F4 B1 B2 B3 B4 B11 B12 B13 B14 B15 B16 B20 B21 B22 B23 B24 B25 B26 B8 B6 B10 B17 B18 B19 B27 B28 B29 B30 B9"
 
 func TestRender_LabelOrder(t *testing.T) {
 	if got := labelOrder(t, render(t, defaultConfig(t))); got != mainOrder {
@@ -34,7 +34,7 @@ func TestRender_LabelOrder(t *testing.T) {
 		{"F9", "F4"},                 // replies into the outbound bridge before the drop of everything into a bridge
 		{"B15", "B8"}, {"B16", "B8"}, // the closed list before its drop
 		{"B17", "B9"},
-		{"F14", "F2"}, {"F15", "F2"}, {"F16", "F4"}, // a runtime's flows before the drops of everything out of and into a bridge
+		{"F14", "F2"}, {"F15", "F2"}, {"F17", "F2"}, {"F16", "F4"}, // a runtime's flows before the drops of everything out of and into a bridge
 		{"B30", "B9"},
 	} {
 		fields := strings.Fields(mainOrder)
@@ -160,7 +160,7 @@ var refusedNodes = []struct {
 	}, []string{"F10", "L1", "L2"}},
 	// The same slice count takes the dashboard's meta ports past 65535 and the
 	// PostgREST range out of the platform subnet: its two rules go as well.
-	{"the pool ports pass 65535", func(c *nodecfg.Config) { c.ProjectBlock, c.SlicePrefix = "10.213.0.0/16", 32 }, []string{"B16", "B11", "B14", "F14", "F15", "F16", "B27", "B28", "B29", "B24", "B25"}},
+	{"the pool ports pass 65535", func(c *nodecfg.Config) { c.ProjectBlock, c.SlicePrefix = "10.213.0.0/16", 32 }, []string{"B16", "B11", "B14", "F14", "F15", "F16", "F17", "B27", "B28", "B29", "B24", "B25"}},
 }
 
 func TestRender_UsesStaticAndCannotFailOnAPoolerSetting(t *testing.T) {
@@ -345,7 +345,7 @@ func TestRender_NotPublicHoldsTheNodesOwnBlocks(t *testing.T) {
 	if got := render(t, defaultConfig(t)); !strings.Contains(got, "\ndefine NOT_PUBLIC4 = { "+fixed+" }\n") {
 		t.Errorf("the default node's set is not the fixed blocks alone:\n%s", got)
 	}
-	if got := ruleText(t, "F8"); got != `iifname "spe0" ip saddr $EGRESS_NET ct state new ip daddr != $NOT_PUBLIC4 accept comment "F8"` {
+	if got := ruleText(t, "F8"); got != `iifname "spe0" ip saddr $EGRESS_NET ct state new meta l4proto tcp ip daddr != $NOT_PUBLIC4 accept comment "F8"` {
 		t.Errorf("F8 = %q", got)
 	}
 	// The source F8 names is the outbound network, as the node file gives it.

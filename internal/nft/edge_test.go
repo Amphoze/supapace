@@ -2,6 +2,7 @@ package nft
 
 import (
 	"net/netip"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -16,7 +17,8 @@ import (
 // of their chains.
 var edgeRows = []string{
 	`iifname "spx0" ip saddr $RUNTIME_ADDRS ct state established,related accept comment "F14"`,
-	`iifname "spx0" ip saddr $RUNTIME_ADDRS ct state new ip daddr != $NOT_PUBLIC4 accept comment "F15"`,
+	`iifname "spx0" ip saddr $RUNTIME_ADDRS ct state new meta l4proto tcp ip daddr != $NOT_PUBLIC4 accept comment "F15"`,
+	`iifname "spx0" ip saddr $RUNTIME_ADDRS ct state new ip daddr $FN_DNS udp dport 53 accept comment "F17"`,
 	`oifname "spx0" ip daddr $RUNTIME_ADDRS ct state established,related accept comment "F16"`,
 	`meta ibrname "spx0" ether type arp accept comment "B18"`,
 	`meta ibrname "spx0" ether type ip ct state established,related accept comment "B19"`,
@@ -48,8 +50,8 @@ func TestRuleset_EdgeRows(t *testing.T) {
 	order := strings.Fields(labelOrder(t, got))
 	at := func(l string) int { return slices.Index(order, l) }
 	for _, seq := range [][]string{
-		{"F8", "F14", "F15", "F2"}, // after the outbound network's rows, before the drop out of a bridge
-		{"F9", "F16", "F4"},        // replies before the drop into a bridge
+		{"F8", "F14", "F15", "F17", "F2"}, // after the outbound network's rows, before the drop out of a bridge
+		{"F9", "F16", "F4"},               // replies before the drop into a bridge
 		{"B17", "B18", "B19", "B27", "B28", "B29", "B30", "B9"},
 	} {
 		for i := 1; i < len(seq); i++ {
@@ -59,7 +61,7 @@ func TestRuleset_EdgeRows(t *testing.T) {
 		}
 	}
 	for _, d := range []string{"define RUNTIME_ADDRS = 10.212.16.16-10.212.20.15", "define GATEWAY_EDGE_IP = 10.212.16.2",
-		"define POOLER_EDGE_IP = 10.212.16.3"} {
+		"define POOLER_EDGE_IP = 10.212.16.3", "define FN_DNS = { 1.1.1.1, 9.9.9.9 }"} {
 		if strings.Count(got, "\n"+d+"\n") != 1 {
 			t.Errorf("%q is not defined once", d)
 		}
@@ -97,7 +99,7 @@ func TestRuleset_EdgeRowsOfAZeroMember(t *testing.T) {
 		gone  []string
 		names []string
 	}{
-		{"no runtimes' range", func(e *edge) { e.runtimes = "" }, []string{"F14", "F15", "F16", "B27", "B28", "B29"}, []string{"RUNTIME_ADDRS"}},
+		{"no runtimes' range", func(e *edge) { e.runtimes = "" }, []string{"F14", "F15", "F16", "F17", "B27", "B28", "B29"}, []string{"RUNTIME_ADDRS", "FN_DNS"}},
 		{"no gateway's edge address", func(e *edge) { e.gateway = netip.Addr{} }, []string{"B27", "B28"}, []string{"GATEWAY_EDGE_IP"}},
 		{"no pooler's edge address", func(e *edge) { e.pooler = netip.Addr{} }, []string{"B29"}, []string{"POOLER_EDGE_IP"}},
 	} {
@@ -124,4 +126,30 @@ func TestRuleset_EdgeRowsOfAZeroMember(t *testing.T) {
 	if e := edgeAddrs(o); e.runtimes != "" || !e.gateway.IsValid() {
 		t.Errorf("a /24 for 1024 runtimes: %+v", e)
 	}
+}
+
+// The row that admits a runtime's lookups names public IPv4 addresses only,
+// whatever configuration reaches the renderer: a resolver that is the
+// metadata address, a private address, an address of one of the node's own
+// networks, an IPv6 address or no address at all is rendered nowhere
+// (control: the public one beside it is), and with none left the row and its
+// define are left out while the runtime's other rows stay.
+func TestRuleset_OnlyPublicResolversAreRendered(t *testing.T) {
+	c := defaultConfig(t)
+	c.BackupSubnet = "198.51.100.0/24" // a node network outside the private blocks
+	c.FunctionsDNS = []string{"169.254.169.254", "10.212.0.2", "198.51.100.7", "2001:db8::53", "1.1.1.1 }\ndefine X = { 9.9.9.9", "192.0.2.53"}
+	got := render(t, c)
+	if strings.Count(got, "\ndefine FN_DNS = { 192.0.2.53 }\n") != 1 || strings.Contains(got, "define X") {
+		t.Errorf("the resolvers as rendered:\n%s", regexp.MustCompile(`(?m)^define FN_DNS.*$`).FindString(got))
+	}
+	if !strings.Contains(labelOrder(t, got), " F15 F17 F2 ") {
+		t.Errorf("control: the lookups' row with a public resolver: %s", labelOrder(t, got))
+	}
+	nftCheck(t, []byte(got))
+	c.FunctionsDNS = []string{"169.254.169.254", "127.0.0.53"}
+	got = render(t, c)
+	if strings.Contains(got, "FN_DNS") || !strings.Contains(labelOrder(t, got), " F14 F15 F2 ") {
+		t.Errorf("no public resolver: %s", labelOrder(t, got))
+	}
+	nftCheck(t, []byte(got))
 }

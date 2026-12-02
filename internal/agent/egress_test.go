@@ -475,3 +475,51 @@ func TestCheckHost_AStoppedProjectStillFailsWhatIsNotStopped(t *testing.T) {
 		}
 	}
 }
+
+// An outbound cluster is created with the node's outbound resolvers as its
+// container resolvers, and they are in its configuration label; a cluster
+// without the option has none (the engine forwards nothing for a container
+// on an internal network alone). On a node without outbound_dns an outbound
+// cluster is given its own loopback, never left without a resolver: the
+// engine would forward its lookups to the node's resolvers, from the node.
+func TestCluster_OutboundResolvers(t *testing.T) {
+	a, f, s, _ := clSetup(t)
+	egressNet(a, f)
+	s.Outbound = true
+	if err := a.RenderCluster(context.Background(), s); err != nil {
+		t.Fatal(err)
+	}
+	dns := func() []string {
+		t.Helper()
+		args, err := a.clusterRunArgs(s, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []string
+		for i, v := range clFlags(args) {
+			if v == "--dns" {
+				out = append(out, clFlags(args)[i+1])
+			}
+		}
+		return out
+	}
+	if got := dns(); !slices.Equal(got, []string{"127.0.0.1"}) {
+		t.Errorf("a node without outbound_dns: %v, want the cluster's own loopback", got)
+	}
+	plain, _ := a.clusterRunArgs(s, true)
+	a.cfg.OutboundDNS = []string{"192.0.2.53", "203.0.113.53"}
+	if got := dns(); !slices.Equal(got, a.cfg.OutboundDNS) {
+		t.Errorf("an outbound cluster's resolvers: %v, want %v", got, a.cfg.OutboundDNS)
+	}
+	with, _ := a.clusterRunArgs(s, true)
+	if clLabel(with, labelConfig) == clLabel(plain, labelConfig) {
+		t.Error("the configuration label does not cover the resolvers")
+	}
+	s.Outbound = false
+	if err := a.RenderCluster(context.Background(), s); err != nil {
+		t.Fatal(err)
+	}
+	if got := dns(); len(got) != 0 {
+		t.Errorf("a cluster without the option: %v", got)
+	}
+}

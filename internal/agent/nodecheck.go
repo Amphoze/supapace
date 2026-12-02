@@ -61,6 +61,7 @@ func (a *Agent) NodeCheck(ctx context.Context) []nodecfg.CheckResult {
 
 	add("nft", nftCheck(ctx, a.p))
 	rows = append(rows, flowLimitsRow(a.cfg))
+	rows = append(rows, outboundDNSRow(a.cfg))
 	add("docker-version", checkDockerVersion(ctx))
 	info, infoErr := dockerInfo(ctx)
 	nets, netsErr := dockerNetworks(ctx)
@@ -855,6 +856,18 @@ func flowLimitsRow(c nodecfg.Config) nodecfg.CheckResult {
 	r := nodecfg.CheckResult{Name: "flow-limits", OK: true}
 	if c.NoFlowLimits {
 		r.Detail = "WARNING: " + nodecfg.NoFlowLimitsWarning
+	}
+	return r
+}
+
+// outboundDNSRow is the standing row of the outbound resolvers. It never
+// fails: without outbound_dns a cluster with the outbound option reaches
+// public addresses and resolves no names, and the row says so.
+func outboundDNSRow(c nodecfg.Config) nodecfg.CheckResult {
+	r := nodecfg.CheckResult{Name: "outbound-dns", OK: true, Detail: strings.Join(c.OutboundDNS, ", ")}
+	if len(c.OutboundDNS) == 0 {
+		r.Detail = "informational: outbound_dns is not set in the node file: a project with the outbound option " +
+			"reaches public addresses over TCP and resolves no names"
 	}
 	return r
 }

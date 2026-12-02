@@ -58,6 +58,7 @@ type Config struct {
 	EdgeSubnet       string   `json:"edge_subnet,omitempty"`      // the functions network; empty: defaultEdgeSubnet
 	StorageQuotaMB   int      `json:"storage_quota_mb,omitempty"` // every project's objects together; 0: defaultStorageQuotaMB
 	FunctionsDNS     []string `json:"functions_dns,omitempty"`    // the function runtimes' resolvers; empty: DefaultFunctionsDNS
+	OutboundDNS      []string `json:"outbound_dns,omitempty"`     // the resolvers of clusters with the outbound option; empty: such a cluster resolves no names
 }
 
 type Images struct {
@@ -383,7 +384,8 @@ func (c Config) Validate() error {
 		}
 	}
 	c.validatePooler(valid, bad)
-	c.validateFunctionsDNS(valid, bad)
+	validateResolvers("functions_dns", c.FunctionsDNS, valid, bad)
+	validateResolvers("outbound_dns", c.OutboundDNS, valid, bad)
 	// The last uid, base + count − 1, must not pass maxUID; tested without the sum, which can overflow.
 	if c.UIDBase <= 0 || c.UIDBase > maxUID || c.UIDCount <= 0 || c.UIDCount > maxUID-c.UIDBase+1 {
 		bad("uid_base/uid_count: %d/%d out of range", c.UIDBase, c.UIDCount)
@@ -639,35 +641,36 @@ func (c Config) FnDNS() []string {
 	return c.FunctionsDNS
 }
 
-// validateFunctionsDNS: one to three distinct IPv4 addresses, each outside
-// NotPublic4 and the node's networks nets — a runtime may open connections to
+// validateResolvers: a resolver list (key in the node file) is absent or one
+// to three distinct IPv4 addresses, each outside NotPublic4 and the node's
+// networks nets — a runtime or an outbound cluster opens connections to
 // public addresses only, and its resolvers are where its names go.
-func (c Config) validateFunctionsDNS(nets []netip.Prefix, bad func(string, ...any)) {
-	if c.FunctionsDNS == nil {
+func validateResolvers(key string, list []string, nets []netip.Prefix, bad func(string, ...any)) {
+	if list == nil {
 		return
 	}
-	if n := len(c.FunctionsDNS); n < 1 || n > maxFunctionsDNS {
-		bad("functions_dns: %d addresses, 1 to %d", n, maxFunctionsDNS)
+	if n := len(list); n < 1 || n > maxFunctionsDNS {
+		bad("%s: %d addresses, 1 to %d", key, n, maxFunctionsDNS)
 	}
 	seen := map[netip.Addr]bool{}
-	for _, s := range c.FunctionsDNS {
+	for _, s := range list {
 		a, err := netip.ParseAddr(s)
 		if err != nil || !a.Is4() {
-			bad("functions_dns: %q is not an IPv4 address", s)
+			bad("%s: %q is not an IPv4 address", key, s)
 			continue
 		}
 		if seen[a] {
-			bad("functions_dns: %s twice", s)
+			bad("%s: %s twice", key, s)
 		}
 		seen[a] = true
 		for _, p := range NotPublic4 {
 			if netip.MustParsePrefix(p).Contains(a) {
-				bad("functions_dns: %s is not a public address (%s)", s, p)
+				bad("%s: %s is not a public address (%s)", key, s, p)
 			}
 		}
 		for _, p := range nets {
 			if p.Contains(a) {
-				bad("functions_dns: %s lies in the node's network %s", s, p)
+				bad("%s: %s lies in the node's network %s", key, s, p)
 			}
 		}
 	}

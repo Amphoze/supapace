@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -112,6 +113,36 @@ func limitHelper(a []string) (int, bool) {
 		close(stop)
 		wg.Wait()
 		fmt.Println("alive", alive.Load())
+		return 0, true
+	case len(a) == 4 && a[0] == "dnsserve" && a[1] == "udp":
+		return dnsServe(a[2], a[3]), true
+	case len(a) == 5 && a[0] == "synports" && a[1] == "tcp":
+		// One SYN to each of COUNT ports of HOST, from FIRST on, each socket
+		// closed at once: the SYN leaves inside connect, and closing a socket
+		// in SYN_SENT sends nothing. To a host that does not answer, COUNT
+		// half-open flows, each tracked as SYN_SENT.
+		ip := net.ParseIP(a[2]).To4()
+		first, _ := strconv.Atoi(a[3])
+		n, _ := strconv.Atoi(a[4])
+		if ip == nil {
+			fmt.Println("error usage", a)
+			return 3, true
+		}
+		sent := 0
+		for i := 0; i < n; i++ {
+			fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM|syscall.SOCK_NONBLOCK|syscall.SOCK_CLOEXEC, 0)
+			if err != nil {
+				fmt.Println("error", err)
+				return 3, true
+			}
+			sa := &syscall.SockaddrInet4{Port: first + i}
+			copy(sa.Addr[:], ip)
+			if err := syscall.Connect(fd, sa); err == syscall.EINPROGRESS {
+				sent++
+			}
+			syscall.Close(fd)
+		}
+		fmt.Println("sent", sent)
 		return 0, true
 	case len(a) == 5 && a[0] == "sendports" && a[1] == "udp":
 		// One datagram to each of COUNT ports of HOST, from FIRST on: COUNT flows.
@@ -520,6 +551,35 @@ func TestEgress_PublicOnly(t *testing.T) {
 	texpect(t, "node -> the public address (allowed peer)", probe(t, hostNS, public), "connected")
 	texpect(t, "member -> the public address", probe(t, m, public), "connected")
 
+	// TCP only: a datagram and an echo request to the same public address are
+	// dropped, while the TCP connect above, on the same path, arrives. Control:
+	// with F8's protocol match taken out, both arrive.
+	f8 := ruleRef{"inet", "forward", "F8"}
+	udp := receiver(t, nb, publicIP+":7003")
+	pinged := func() bool {
+		_, _, code, err := exe(nil, inNS(m, "ping", "-c", "1", "-W", "1", publicIP)...)
+		return err == nil && code == 0
+	}
+	tsend(t, m, publicIP+":7003", "-", 3)
+	if udp(2 * time.Second) {
+		t.Error("member -> the public address over UDP: a datagram arrived")
+	}
+	if pinged() {
+		t.Error("member -> the public address over ICMP: an echo request was answered")
+	}
+	func() {
+		defer load(t, p)
+		replaceRule(t, f8, fmt.Sprintf(`iifname "spe0" ip saddr %s ct state new ip daddr != { %s } accept comment "F8"`, egressSubnet, strings.Join(specialPurpose4, ", ")))
+		tsend(t, m, publicIP+":7003", "-", 3)
+		if !udp(2 * time.Second) {
+			t.Error("control: with F8's protocol match taken out, nothing arrived over UDP")
+		}
+		if !pinged() {
+			t.Error("control: with F8's protocol match taken out, the echo request was not answered")
+		}
+	}()
+	texpect(t, "member -> the public address over TCP, restored", probe(t, m, public), "connected")
+
 	// Not public: each address is on the neighbour, as the public one is, and is
 	// refused by the set alone — with its block taken out of the set it connects.
 	rows := []struct{ what, addr, block string }{
@@ -529,7 +589,6 @@ func TestEgress_PublicOnly(t *testing.T) {
 		{"a link-local address", "169.254.169.254", "169.254.0.0/16"},
 		{"a private address (10), the neighbour's own", "10.215.250.2", "10.0.0.0/8"},
 	}
-	f8 := ruleRef{"inet", "forward", "F8"}
 	for _, r := range rows {
 		if r.addr != "10.215.250.2" {
 			nbAddr(t, nb, r.addr)
@@ -549,7 +608,7 @@ func TestEgress_PublicOnly(t *testing.T) {
 		}
 		func() {
 			defer load(t, p)
-			replaceRule(t, f8, fmt.Sprintf(`iifname "spe0" ip saddr %s ct state new ip daddr != { %s } accept comment "F8"`, egressSubnet, strings.Join(set, ", ")))
+			replaceRule(t, f8, fmt.Sprintf(`iifname "spe0" ip saddr %s ct state new meta l4proto tcp ip daddr != { %s } accept comment "F8"`, egressSubnet, strings.Join(set, ", ")))
 			texpect(t, "control: member -> "+r.what+" with "+r.block+" out of the set", probe(t, m, target), "connected")
 		}()
 		texpect(t, "member -> "+r.what+", restored", probe(t, m, target), "timeout")
@@ -592,12 +651,14 @@ func TestEgress_PublicOnly(t *testing.T) {
 			continue
 		}
 		egressRules++
-		if !strings.Contains(l, "ct state established,related accept") && !strings.Contains(l, "ip daddr != {") {
-			t.Errorf("a rule before F2 accepts more than replies and new IPv4 flows from the outbound bridge: %s", strings.TrimSpace(l))
+		// F18 admits only UDP to port 53 of the outbound resolver.
+		lookups := strings.Contains(l, "ip daddr "+outboundDNSIP+" udp dport 53 accept")
+		if !strings.Contains(l, "ct state established,related accept") && !strings.Contains(l, "meta l4proto tcp ip daddr != {") && !lookups {
+			t.Errorf("a rule before F2 accepts more than replies, new TCP flows and lookups from the outbound bridge: %s", strings.TrimSpace(l))
 		}
 	}
-	if egressRules != 2 {
-		t.Errorf("%d rules name the outbound bridge before F2, want F12 and F8:\n%s", egressRules, before)
+	if egressRules != 3 {
+		t.Errorf("%d rules name the outbound bridge before F2, want F12, F8 and F18:\n%s", egressRules, before)
 	}
 }
 
@@ -833,40 +894,49 @@ func TestLimit_FullSetRefusesAFurtherSource(t *testing.T) {
 	}
 }
 
+// silentIP is a public address the neighbour drops in silence (a blackhole
+// route): a SYN sent there is never answered, so its flow stays tracked as
+// SYN_SENT and counted.
+const silentIP = "203.0.113.10"
+
 func TestLimit_EgressFlowsCountedPerMember(t *testing.T) {
 	p := fullNode(t)
 	must(t, "env", helperEnv+"=1", self(t), "ctflush")
 	nb := egress(t)
+	must(t, inNS(nb, "ip", "route", "add", "blackhole", silentIP+"/32")...)
+	t.Cleanup(func() { try(t, "ip", "route", "del", silentIP+"/32") })
+	must(t, "ip", "route", "add", silentIP+"/32", "via", "10.215.250.2")
 	m1 := member(t, "spnft-eg1", "spnft-egress", egress1IP)
 	m2 := member(t, "spnft-eg2", "spnft-egress", egress2IP)
-	first, further, control := receiver(t, nb, publicIP+":7300"), receiver(t, nb, publicIP+":7301"), receiver(t, nb, publicIP+":7302")
-	tsend(t, m1, publicIP+":7300", "-", 1)
-	if !first(2 * time.Second) {
-		t.Fatal("member -> the public address over UDP: nothing arrived")
+	public := publicIP + ":7300"
+	listen(t, nb, public)
+	texpect(t, "member -> the public address over TCP", probe(t, m1, public), "connected")
+	// How long an unanswered SYN's flow stays tracked: everything below must
+	// happen within it, or the fill would drain before the further flow.
+	life, err := strconv.Atoi(strings.TrimSpace(must(t, "cat", "/proc/sys/net/netfilter/nf_conntrack_tcp_timeout_syn_sent")))
+	if err != nil {
+		t.Fatal(err)
 	}
-	// As many flows as a member may have tracked, and a few more in case a
-	// datagram is lost on its way: UDP to distinct ports, each a flow of its
-	// own for 30 s.
+	start := time.Now()
+	// As many flows as a member may have tracked, and a few more: a SYN to
+	// each of as many ports of an address that never answers. A refused SYN
+	// would not do — the reset closes its flow, and a closed flow is not counted.
 	fill := poolcfg.EgressFlowMax + 64
-	argv := append([]string{"env", helperEnv + "=1"}, asTenant(m1, self(t), "sendports", "udp", publicIP, "20000", strconv.Itoa(fill))...)
+	argv := append([]string{"env", helperEnv + "=1"}, asTenant(m1, self(t), "synports", "tcp", silentIP, "20000", strconv.Itoa(fill))...)
 	if o, e, code, err := exe(nil, argv...); err != nil || code != 0 || strings.TrimSpace(o) != fmt.Sprintf("sent %d", fill) {
 		t.Fatalf("opening %d flows: %q %q exit %d %v", fill, o, e, code, err)
 	}
-	tsend(t, m1, publicIP+":7301", "-", 3)
-	if further(2 * time.Second) {
-		t.Error("a member at its count of flows opened a further one")
-	}
-	tsend(t, m2, publicIP+":7301", "-", 3)
-	if !further(2 * time.Second) {
-		t.Error("another member meanwhile: nothing arrived")
-	}
+	texpect(t, "a member at its count of flows -> the public address", probe(t, m1, public), "timeout")
+	texpect(t, "another member meanwhile", probe(t, m2, public), "connected")
 	// Control, last: without the count's rule the member's further flow passes.
 	withDeleted(t, p, ruleRefs("L3"), func() {
-		tsend(t, m1, publicIP+":7302", "-", 3)
-		if !control(2 * time.Second) {
-			t.Error("control: with L3 deleted the member's further flow did not arrive")
-		}
+		texpect(t, "control: with L3 deleted, the member at its count", probe(t, m1, public), "connected")
 	})
+	took := time.Since(start)
+	t.Logf("an unanswered SYN's flow is tracked for %d s; fill, probes and control took %v", life, took.Round(time.Millisecond))
+	if took >= time.Duration(life)*time.Second {
+		t.Errorf("the test took %v, longer than an unanswered flow is tracked (%d s): the count may have drained", took, life)
+	}
 }
 
 func TestLimit_EgressSetFullRefusesAFurtherMember(t *testing.T) {

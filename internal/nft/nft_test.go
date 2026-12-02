@@ -67,6 +67,8 @@ define NOT_PUBLIC4 = { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.25
 define EGRESS_NET = 10.212.10.0/24
 # the function runtimes' addresses on the functions network
 define RUNTIME_ADDRS = 10.212.16.16-10.212.20.15
+# the resolvers a runtime's lookups are forwarded to (functions_dns)
+define FN_DNS = { 1.1.1.1, 9.9.9.9 }
 define GATEWAY_EDGE_IP = 10.212.16.2
 define POOLER_EDGE_IP = 10.212.16.3
 
@@ -95,13 +97,16 @@ table inet supapace {
 		# address has left the set
 		iifname "spb0" ct state established,related accept comment "F7"
 		# clusters with outbound network: their own flows, and new ones from an
-		# address of that network to public IPv4 addresses only
+		# address of that network: TCP to public IPv4 addresses only
 		iifname "spe0" ct state established,related accept comment "F12"
-		iifname "spe0" ip saddr $EGRESS_NET ct state new ip daddr != $NOT_PUBLIC4 accept comment "F8"
-		# function runtimes: their own flows, and new ones from a runtime's address to
-		# public IPv4 addresses only; another member of the functions bridge gets nothing
+		iifname "spe0" ip saddr $EGRESS_NET ct state new meta l4proto tcp ip daddr != $NOT_PUBLIC4 accept comment "F8"
+		# function runtimes: their own flows, and new ones from a runtime's address: TCP
+		# to public IPv4 addresses, and UDP to port 53 of the functions resolvers (the
+		# engine's resolver forwards a runtime's lookups from its namespace); nothing
+		# else, and another member of the functions bridge gets nothing
 		iifname "spx0" ip saddr $RUNTIME_ADDRS ct state established,related accept comment "F14"
-		iifname "spx0" ip saddr $RUNTIME_ADDRS ct state new ip daddr != $NOT_PUBLIC4 accept comment "F15"
+		iifname "spx0" ip saddr $RUNTIME_ADDRS ct state new meta l4proto tcp ip daddr != $NOT_PUBLIC4 accept comment "F15"
+		iifname "spx0" ip saddr $RUNTIME_ADDRS ct state new ip daddr $FN_DNS udp dport 53 accept comment "F17"
 		# nothing is routed out of any bridge
 		meta iifkind "bridge" drop comment "F2"
 		# clients to the gateway's published ports, and to the pooler's two; nothing
@@ -253,6 +258,12 @@ func TestRender_NoProjectIndexNoContainerAddress(t *testing.T) {
 		t.Fatal("the ruleset does not define EGRESS_NET once, as a network")
 	}
 	rest = egressRE.ReplaceAllString(rest, "")
+	// And the functions resolvers, the one place their addresses stand.
+	dnsRE := regexp.MustCompile(`(?m)^define FN_DNS = \{ [0-9.]+(, [0-9.]+)* \}\n`)
+	if len(dnsRE.FindAllString(rest, -1)) != 1 {
+		t.Fatal("the ruleset does not define FN_DNS once")
+	}
+	rest = dnsRE.ReplaceAllString(rest, "")
 	// The node's static addresses, each once: the gateway, the two ends of the
 	// PostgREST range, Studio, the two postgres-meta instances, the proxy; the
 	// gateway's ingress address, the pooler's two and the platform database's;
@@ -387,12 +398,15 @@ func rules(t *testing.T, s string) []rule {
 }
 
 func TestRender_EveryRuleHasUniqueComment(t *testing.T) {
-	rs := rules(t, render(t, defaultConfig(t)))
+	// With an outbound resolver, so that every label of the main file is rendered.
+	c := defaultConfig(t)
+	c.OutboundDNS = []string{"192.0.2.53"}
+	rs := rules(t, render(t, c))
 	want := map[string]string{ // label → table/chain
 		"I1": "inet supapace/input", "I2": "inet supapace/input",
 		"F1": "inet supapace/forward", "F5": "inet supapace/forward", "F6": "inet supapace/forward", "F7": "inet supapace/forward", "F2": "inet supapace/forward", "F3": "inet supapace/forward", "F4": "inet supapace/forward",
 		"F8": "inet supapace/forward", "F9": "inet supapace/forward", "F10": "inet supapace/forward", "F11": "inet supapace/forward", "F12": "inet supapace/forward", "F13": "inet supapace/forward",
-		"F14": "inet supapace/forward", "F15": "inet supapace/forward", "F16": "inet supapace/forward",
+		"F14": "inet supapace/forward", "F15": "inet supapace/forward", "F16": "inet supapace/forward", "F17": "inet supapace/forward", "F18": "inet supapace/forward",
 	}
 	for _, l := range []string{"B1", "B2", "B3", "B4", "B11", "B12", "B13", "B14", "B15", "B16", "B17", "B20", "B21", "B22", "B23", "B24", "B25", "B26", "B18", "B19", "B27", "B28", "B29", "B30", "B6", "B8", "B9", "B10"} {
 		want[l] = "bridge supapace/forward"
@@ -416,7 +430,7 @@ func TestRender_EveryRuleHasUniqueComment(t *testing.T) {
 	// The closed list B11–B16 sits before B8, which drops every other new
 	// connection; B8 before B6, which accepts the rest of the platform bridge; B9
 	// is last.
-	if got := strings.Join(order, " "); got != closedListOrder {
+	if got := strings.Join(order, " "); got != strings.Replace(closedListOrder, " F8 ", " F8 F18 ", 1) {
 		t.Errorf("rule order %q", got)
 	}
 }
@@ -447,7 +461,7 @@ func TestRender_B8MatchesNotEstablishedOrRelated(t *testing.T) {
 }
 
 // closedListOrder is the label order of the whole ruleset.
-const closedListOrder = "I1 I2 F1 F5 F7 F12 F8 F14 F15 F2 F3 F10 F13 F11 F6 F9 F16 F4 B1 B2 B3 B4 B11 B12 B13 B14 B15 B16 B20 B21 B22 B23 B24 B25 B26 B8 B6 B10 B17 B18 B19 B27 B28 B29 B30 B9"
+const closedListOrder = "I1 I2 F1 F5 F7 F12 F8 F14 F15 F17 F2 F3 F10 F13 F11 F6 F9 F16 F4 B1 B2 B3 B4 B11 B12 B13 B14 B15 B16 B20 B21 B22 B23 B24 B25 B26 B8 B6 B10 B17 B18 B19 B27 B28 B29 B30 B9"
 
 // closedListRecorded are the defines and the four flow rules of the default node.
 var closedListRecorded = []string{

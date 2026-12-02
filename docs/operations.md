@@ -189,6 +189,55 @@ at its quota needs more, see [the quota runbook](#a-project-at-its-disk-quota). 
 whose stop/start step (R3) or health check (R4) fails is rolled back, see
 [restart outcomes](#restart-outcomes).
 
+#### The image, the outbound option and IO limits
+
+Three more members of the configuration, each applied by the same restart (and each stored
+with it, so later restarts keep it):
+
+- `--image NAME@sha256:DIGEST` — the cluster's image. Admitted only when the node's image lock
+  names it (on a development node also a local build labelled `supapace.pg_version`), it is
+  present in the node's Docker, its version is of the same major as the project's current image,
+  and the platform knows that version's settings baseline; each refusal (`conflict`, nothing
+  submitted) says which. The version is stored beside the image (`image_version` in `project
+  show`'s `config`). To go back, restart with the previous image. A restart onto an image that
+  does not come up healthy is rolled back to the previous configuration, image included.
+- `--outbound on|off` — the cluster gets a second network through which it opens connections
+  to public IPv4 addresses: not the metadata address, no private range, no address of the node
+  (so not its own API or pooler where the node holds that address), no other project's
+  containers. It reaches public IPv4 addresses over TCP only; UDP, ICMP, other protocols and
+  IPv6 are dropped. Nothing outside can open a connection to the cluster through it. Its names
+  resolve through the node file's `outbound_dns` (one to three public IPv4 resolvers): the
+  container engine's resolver forwards a lookup from the cluster's own network to them over UDP
+  port 53, the one UDP the cluster may send. Without `outbound_dns` such a cluster reaches
+  addresses but resolves no names (`node check`, row `outbound-dns`, says so). The engine's
+  resolver also answers the names of the node's other projects with the option. At most 4096
+  tracked flows per cluster, lookups included (on a node with the limit table). Turning it on is
+  refused (`conflict`, naming the subnet) when the node's egress subnet (`egress_subnet` in the
+  node file, default `10.212.10.0/24`: 252 projects) has no free address; the count is of every
+  project that has the option or a restart open that turns it on. `op retry` of a failed
+  restart that turned it on is checked the same way.
+- `--io KEY=VALUE` (repeatable) — the cluster's limits on the device of the projects
+  filesystem: `read_bps` and `write_bps` in MiB a second (1 to 4096; `1g` is 1024), `read_iops`
+  and `write_iops` in operations a second (100 to 100000). A key not given keeps its value
+  (defaults 128 and 64 MiB/s, 2000 and 1000 operations). The limits are written after every
+  start; `project check` (row `io-limits`) reads them back.
+
+What each costs: every one is a restart — about 8 s during which the REST API answers
+`503 project_restarting`, the pooler's sessions of the project are cut and database sessions
+end when the cluster stops. Nothing else of the project changes: its pooler tenant is
+registered again only if its pool settings differ (they do not), its services' routes stay,
+and an Edge Functions runtime keeps running. A stopped project stays stopped (the members are
+stored and take effect at its start); a sleeping project's REST service is started by the restart and
+sleeps again after its idle period.
+
+```
+$ supapace project restart qg6zivyo8iazv6bzkb5r --outbound on --io read_bps=256 --io write_iops=500
+$ supapace project restart qg6zivyo8iazv6bzkb5r --image example/postgres@sha256:0000…
+{"code":"conflict","message":"image refused: image example/postgres@sha256:0000… is not present in the node's Docker: …"}
+$ supapace project restart qg6zivyo8iazv6bzkb5r --io read_iops=50
+{"code":"bad_request","message":"io.read_iops: 50 is outside operations a second (100 to 100000)"}
+```
+
 ### `project delete REF [--no-wait]`, `project purge REF [--no-wait]`
 
 ```

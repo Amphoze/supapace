@@ -10387,3 +10387,107 @@ Known limits
   `TestRotate_StoppedBetweenSwapAndKeySet_ConvergesAtStart` did not, and the race detector saw it.
 - Verify: `go test -race -count=40 -run TestRotate_StoppedBetweenSwapAndKeySet ./cmd/supapaced`;
   `make images`.
+
+### 2026-12-02 — Restart's members: image, the outbound option and its names, IO limits
+
+`supapace project restart REF [--image NAME@sha256:DIGEST] [--outbound on|off] [--io K=V]...`;
+internal/adminapi/restartmembers.go, cmd/supapaced/restartops.go, cmd/supapace/restartmembers.go.
+Each member is stored with the restart that applies it, so later restarts keep it.
+
+The call
+- `adminapi.RestartAgent` (ImageVersion, EnsureImageFilesFor, EgressSubnet): asserted on Ops at
+  use; without it an image and turning the option on are `conflict`, nothing changed.
+- Each member costs a restart: pooled and database sessions are cut; the pooler tenant is not
+  registered again; services' routes and function runtimes are untouched; a stopped project
+  stays stopped and takes the members at its start.
+
+Image
+- Form `^[a-z0-9][a-z0-9._/:-]{0,254}@sha256:<64 hex>$` (else 400), then ImageVersion: the
+  lock's row, or the version label on a dev-mode node only; present in the node's Docker; the
+  same major as the stored image_version (or the locked one); an embedded baseline; its files
+  extracted. Each refusal is a 409 that says which. The version is stored beside the image.
+  Back to the node's image = `--image <it>`, stored as given.
+- A failed bump (R3/R4) rolls forward to g+2 with the previous image and version, op `aborted`
+  (not retryable); a second attempt repeats it. The refused image's files stay, inert.
+
+Outbound: admission
+- Admitted under one package mutex across CheckEgress and Submit/RetryOperation; capacity =
+  the egress subnet's host addresses - 2 (gateway, probe); the refusal is the store's text
+  + ", on <subnet>". Counted only when a restart turns the option on; a retry of a rollback
+  pass is never counted.
+
+Outbound: what the cluster reaches (internal/nft)
+- `F12` its established flows out. `F8` new flows from an address of the outbound network
+  (define `EGRESS_NET`): TCP only, to public IPv4 only (`NOT_PUBLIC4` holds the special-purpose
+  blocks, the metadata address among them, and every network of the node). `F9` replies in,
+  the ICMP errors of a flow with them. UDP, ICMP, every other protocol and IPv6 are dropped
+  (`F2`). An address the node itself holds is never reached: the input chain drops every
+  bridge. Members never reach each other (`B17`).
+- `F18`, right after `F8`, only where the node file names outbound resolvers:
+  `iifname "spe0" ip saddr $EGRESS_NET ct state new ip daddr $OUTBOUND_DNS udp dport 53 accept`.
+  It is the one UDP a cluster may send. A lookup over TCP is `F8`'s.
+- `L3` (limit table) has no protocol match: a cluster's lookups and its TCP flows share one
+  count per member address, 4096 tracked flows. With `no_flow_limits` nothing bounds either.
+- A default node renders no `F18` and no `OUTBOUND_DNS`: its file is byte for byte as before.
+
+Outbound: names
+- Node file `outbound_dns`: absent, or one to three distinct IPv4 addresses, none in
+  `nodecfg.NotPublic4` or in a network of the node (`validateResolvers`, shared with
+  `functions_dns`; an empty list is refused). No default. The renderer keeps only public IPv4
+  resolvers again (`publicResolvers`, for both lists): with none left the define and the row
+  are left out and the tables still load.
+- A cluster with the option is created with `--dns` for each outbound resolver. The engine's
+  resolver (the container's resolv.conf names it) then sends a lookup from inside the
+  cluster's namespace, source its outbound address, to those addresses: that is what `F18`
+  admits and `L3` counts.
+- Without `outbound_dns` such a cluster is created with `--dns 127.0.0.1`, its own loopback,
+  where nothing answers: it reaches addresses and resolves no names. NEVER create a container
+  on a routed network without a resolver of its own: the engine then forwards its lookups to
+  the node's own resolvers, from the node (always from Docker 28; before that when the node's
+  resolver is a loopback address), outside the tables and the count, and they see every name
+  the node's resolvers serve.
+- A cluster WITHOUT the option gets no `--dns` and is as before: on its internal project
+  network alone the engine forwards nothing outward, and the cluster has no route out.
+- The option and the resolvers are in the cluster's configuration label: turning the option
+  on or off, or changing `outbound_dns`, makes a new container at the next start.
+- `node check` row `outbound-dns` never fails: it lists the resolvers, or says that an
+  outbound cluster resolves no names.
+- Known limits: the engine's resolver answers the names and reverse lookups of the other
+  members of the outbound network, and cluster names carry the ref: projects with the option
+  can see each other's refs (nothing passes between them). A cluster can send any UDP payload
+  to port 53 of the outbound resolvers itself. Lookups are a way out, as on any system that
+  resolves names.
+
+IO
+- API in bytes (1 MiB..4 GiB) and operations (100..100000); the CLI's bps in MiB. Keys not
+  given keep the stored values (none stored: DefaultIO). `project check` row `io-limits`.
+
+Function runtimes, changed with the same rules (see the functions bridge's entry)
+- `F15` is TCP only. `F17` admits new UDP from a runtime's address to port 53 of the functions
+  resolvers (define `FN_DNS`, from `functions_dns`); other UDP, ICMP and other protocols are
+  dropped. `L5` counts a runtime's lookups and TCP flows together. `FN_DNS` holds public IPv4
+  addresses only, checked at render as `OUTBOUND_DNS` is.
+
+Tests
+- Unit: `TestValidate_OutboundDNS`, `TestRuleset_OutboundResolvers`,
+  `TestRuleset_OnlyPublicResolversAreRendered`, `TestCluster_OutboundResolvers`,
+  `TestNodeCheck_OutboundDNSRow`; the golden text, `mainOrder` and `closedListOrder` stay those
+  of a default node (no `F18`); `TestRender_EveryRuleHasUniqueComment` renders with a resolver.
+- Node, internal/nft: the tests load `testNodeConfig()`, a default node plus one outbound
+  resolver, so `F18` is in the loaded tables (`nodeOrder`). `TestEgress_OutboundLookupsOnly`:
+  a lookup through the engine's resolver answers, and does not with `F18` deleted; port 53 of
+  another public address and another port of the resolver are dropped. `TestEgress_PublicOnly`
+  (a datagram and an echo request dropped where TCP arrives), the two flow-count tests (SYN
+  fills). A default node's file is loaded on a kernel by the agent's node tests and the suite.
+- Suite: `TestReach41_OutboundOptIn` (the lab serves no names: it reads the `outbound-dns`
+  row), `TestReach49_ImageBump`. On a host install whose Docker cannot resolve a local build by
+  name@<id> (a classic image store) Reach49's image rows skip; on a node that is a failure.
+  Its restore row runs only on a layout-2 node.
+- A cluster created with `--dns 127.0.0.1` resolves nothing while a container on the same
+  network that names no resolver is answered through the node (Docker 29):
+  TestReach41_OutboundOptIn/names_without_outbound_dns. It fails, never skips, when the node
+  itself cannot resolve the name.
+- Not shown by a test: that lookups are counted by `L3` (the rule cannot tell protocols apart;
+  the fills use SYNs).
+
+Not built: `image roll`.
