@@ -608,8 +608,15 @@ jobs:
         run: |
           set -o pipefail
           trap 'make node-down NODE=sp-browsers SP_OFFSITE=0' EXIT
-          make node-bare NODE=sp-browsers SP_OFFSITE=0
-          make browser-test NODE=sp-browsers 2>&1 | tee "$RUNNER_TEMP/browser.log"
+          make node-bare NODE=sp-browsers SP_OFFSITE=0 NODE_MEM=6
+          make browser-test NODE=sp-browsers 2>&1 | tee "$RUNNER_TEMP/browser.log" || { rc=$?
+            # What decides an engine crash: the machine, the browser container's limits, the node's
+            # (its memory.events counts the OOM kills in the containers it runs), the kernel's log.
+            nproc; free -m || :
+            grep -o -- '"--tmpfs", "[^"]*", "--memory", "[^"]*"' test/browser/browser_test.go || :
+            docker exec sp-browsers sh -c 'cd /sys/fs/cgroup && grep -H . memory.max memory.swap.max memory.peak memory.events pids.max pids.peak pids.events' || :
+            { dmesg 2>/dev/null || sudo -n dmesg; } | grep -iE 'oom|killed process|segfault|traps:' | tail -n 40 || :
+            exit $rc; }
       - name: make node-up DASH=1
         if: env.CONFIG == 'unlisted' || env.DASH_TESTS == '1'
         run: make node-up DASH=1 STUDIO_DOMAIN=${{ matrix.domain }}

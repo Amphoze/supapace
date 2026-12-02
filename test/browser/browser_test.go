@@ -100,8 +100,12 @@ type result struct {
 func runScenario(t *testing.T, sc scenario) result {
 	t.Helper()
 	name := fmt.Sprintf("sp-test-browser-%s-%d", sc.Engine, time.Now().UnixNano())
+	// WebKit with seventeen tabs open (the concurrent attempts) peaks near
+	// 3.6 GiB: under a 2 GiB limit it pages, and with no room to page the
+	// kernel kills a web process ("Target crashed"). The node needs the room
+	// too: make node-bare NODE_MEM=6.
 	args := []string{"run", "--rm", "-i", "--name", name, "--label", "supapace.test=1", "--network", "host",
-		"--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only", "--tmpfs", "/tmp:size=512m", "--memory", "2g"}
+		"--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only", "--tmpfs", "/tmp:size=512m", "--memory", "4g"}
 	for h, a := range sc.Hosts {
 		args = append(args, "--add-host", h+":"+a)
 	}

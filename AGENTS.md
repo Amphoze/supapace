@@ -10838,3 +10838,19 @@ Corrections to the first report
   prefix or any method survives the door's tests because the pipeline's class row is exact.
 - "The door requires one Sec-Fetch-Dest: websocket" was a condition no real browser met; replaced as
   above, with the door opened by a real page in Chromium, Firefox and WebKit.
+
+### 2026-12-02 — Browser harness: room for WebKit's seventeen tabs
+
+- `TestBrowsers_FlowModel_ConcurrentAttempts/*/webkit/seventeen_attempts` failed in 2 of 6 CI runs,
+  both variants at step 54 (the first click), `page.click: Target crashed`. Measured on a bare node:
+  WebKit with seventeen tabs peaks near 3.6 GiB. The browser container's limit was 2 GiB, so the
+  container sat at its limit for ~30 s and passed only because swap took the excess. Every other
+  scenario stays at or below 1.8 GiB. The CI logs hold no memory or kernel lines, so the OOM kill
+  on the runner is inferred, not seen.
+- `test/browser`: the browser container's limit is 4 GiB. `make browser-test` wants a node started
+  bare with `NODE_MEM=6`, as CI now starts it.
+- CI step "make browser-test": on failure it prints nproc, free -m, the container's limits, the
+  node's cgroup limits and events (`oom_kill` counts the browser containers too), and the kernel's
+  OOM/segfault lines. The step's exit status is kept.
+- No rerun of a crashed engine. If a crash comes back with `oom_kill 0` and no OOM line, that is
+  the case for one.
