@@ -64,7 +64,8 @@ body=$(awk '/^func \(a \*Agent\) clusterRunArgs/,/^}/' "$src")
 kitline=$(sed -n 's/^CLUSTER_FLAGS="\(.*\)"$/\1/p' "$here/lib-pool.sh")
 [[ -n $kitline ]] || { say "lib-pool.sh has no CLUSTER_FLAGS line"; exit 1; }
 for opt in $(grep -o '"--[a-z][a-z-]*"' <<<"$body" | tr -d '"' | sort -u); do
-	case $opt in --name | --hostname | --user | --memory | --memory-swap | --pids-limit | --label | --network | --ip | --sysctl) continue ;; esac
+	# --dns belongs to a cluster on the outbound network only; the kit's have none.
+	case $opt in --name | --hostname | --user | --memory | --memory-swap | --pids-limit | --label | --network | --ip | --sysctl | --dns) continue ;; esac
 	[[ " $kitline " == *" $opt "* ]] || { say "cluster flag $opt of cluster.go is missing from lib-pool.sh"; exit 1; }
 done
 for tok in $kitline; do

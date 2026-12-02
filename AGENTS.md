@@ -10574,3 +10574,12 @@ Known limits:
 - B's ref in a query, a header and a body is one request each, not a sweep.
 - The retry has not been seen to run: on the node Chromium did not end the navigation.
 - The reveal by click is counted after fixed pauses of 5 s and 3 s.
+
+### 2026-12-02 — Lab kit: the cluster flag guard knows `--dns`
+
+- `test/harness/experiments/pool-lab.sh` compares the kit's cluster flags with `clusterRunArgs`
+  and refuses a flag the kit lacks. `--dns` is given only to a cluster on the outbound network
+  (see the restart entry above), which the kit's clusters are not on: it is exempt like
+  `--network` and `--ip`. Without the exemption the limit experiment ended with no verdict.
+- A flag added to `clusterRunArgs` is either added to `CLUSTER_FLAGS` in `lib-pool.sh` or, when
+  it belongs to one network phase only, to that exemption list — in the same change.
