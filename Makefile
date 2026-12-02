@@ -45,6 +45,8 @@ nolimits := $(filter 0,$(LIMITS))
 SVC ?=
 # The node's memory limit in GiB; node-up and node-bare refuse to start the node
 # unless this machine has that and 2 GiB more available.
+# make reach-dash runs the browser tests, whose container may take 4 GiB: start that
+# node with NODE_MEM=8 (CI does).
 NODE_MEM ?= $(shell expr $(if $(POOLER),$(if $(DASH),8,6),$(if $(DASH),6,4)) + $(if $(SVC),4,0))
 ifneq ($(DASH),)
 export SP_DASH := 1

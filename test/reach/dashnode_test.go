@@ -479,8 +479,10 @@ func browsers(t testing.TB, sc dashScenario) map[string]any {
 		sc.Timeout = 45000
 	}
 	name := fmt.Sprintf("sp-test-browser-%s-%d", sc.Engine, time.Now().UnixNano())
+	// WebKit with seventeen tabs open (TestDash14's seventeen_attempts) peaks
+	// near 3.6 GiB, as in test/browser: 4 GiB, in a node started with NODE_MEM=8.
 	args := []string{"run", "--rm", "-i", "--name", name, "--label", testLabel, "--network", "host", "--cap-drop", "ALL",
-		"--security-opt", "no-new-privileges", "--read-only", "--tmpfs", "/tmp:size=512m", "--memory", "2g",
+		"--security-opt", "no-new-privileges", "--read-only", "--tmpfs", "/tmp:size=512m", "--memory", "4g",
 		"-v", resolv + ":/etc/resolv.conf:ro", "-v", filepath.Join(paths.CADir(), "ca.pem") + ":" + sc.CA + ":ro"}
 	for h, a := range sc.Hosts {
 		args = append(args, "--add-host", h+":"+a)

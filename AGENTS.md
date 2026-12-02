@@ -10854,3 +10854,12 @@ Corrections to the first report
   OOM/segfault lines. The step's exit status is kept.
 - No rerun of a crashed engine. If a crash comes back with `oom_kill 0` and no OOM line, that is
   the case for one.
+
+### 2026-12-02 — Dashboard suite: room for WebKit's seventeen tabs
+
+- `TestDash14_SignIn_Browser/webkit/seventeen_attempts` holds the same seventeen WebKit tabs as
+  test/browser (peak near 3.6 GiB), but its browser container had a 2 GiB limit. Its CI times
+  (23–47 s) are those of paging. The limit is now 4 GiB (`test/reach/dashnode_test.go`).
+- CI starts the dashboard node with `NODE_MEM=8`, to leave room beside Studio, the control plane
+  and the fixtures. The Makefile default stays 6: raising it would make the svc job 12.
+  A local reach-dash run with the browser tests wants `NODE_MEM=8`.

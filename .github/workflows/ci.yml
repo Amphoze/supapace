@@ -619,7 +619,8 @@ jobs:
             exit $rc; }
       - name: make node-up DASH=1
         if: env.CONFIG == 'unlisted' || env.DASH_TESTS == '1'
-        run: make node-up DASH=1 STUDIO_DOMAIN=${{ matrix.domain }}
+        # 8 GiB, not 6: the suite's browser container may take 4 GiB beside Studio and the projects.
+        run: make node-up DASH=1 STUDIO_DOMAIN=${{ matrix.domain }} NODE_MEM=8
       - name: the suite on the dashboard node
         if: env.CONFIG == 'unlisted' || env.DASH_TESTS == '1'
         run: |
