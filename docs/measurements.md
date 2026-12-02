@@ -134,3 +134,85 @@ Still open because the run needs what the repository does not have: a load clien
 and streams 8 MiB bodies; an upstream stand-in that keeps 128 requests per project in flight
 (PostgREST answers them too quickly to hold them); and a delayed link for the 100 ms and 200 ms
 round trips, which needs a traffic-control queueing discipline on the host.
+
+## Hostile clusters against Realtime (`TestReach87_HostileClusterBehindTheProxy`)
+
+Question: whether projects whose cluster misbehaves can kill the node's shared Realtime or slow
+another project's Realtime, through the wire proxy's realtime class at its stated number of
+simultaneous attackers (three).
+
+Method: a node started with `DASH=1 SVC=1` (10 GiB). Project B with Realtime on keeps one socket
+open on a channel it joined with self-broadcast and sends one broadcast at a time, timing the
+echo. Three other projects with Realtime on have their cluster replaced by a fake server
+(`sp-probe fakepg`) at the cluster's own address, with the cluster's flags, mounts and labels;
+Realtime reaches it only through the wire proxy, as it reaches any cluster. Each attacker opens a
+socket that subscribes to Postgres Changes, so Realtime opens its connections and its stream to
+the fake. Each way of misbehaving runs 60 s with the three attackers at once. Checked: the
+Realtime container is never re-created or restarted (id, start time, restart count); every one of
+B's round trips is echoed within 10 s; B's 95th percentile stays under the larger of 500 ms and
+five times its own at rest (measured first in the same run, at the same pace); Realtime stays
+under 80 % of its 2,048 MiB limit and within 96 MiB an attacker of its size at rest. Controls,
+counting only the connections that log in as Realtime (the project's own PostgREST reaches the
+fake too, directly): at least one fake was reached and, in the rows after login, at least one
+fake was asked something after the login (otherwise the row proves nothing). Where the proxy ends
+the connection itself, its log must say so: the message cap (the 1 GiB message, the 64 MiB row),
+a message before the login is complete (the flood), the SCRAM iteration count — and for that one
+no fake may receive a client-final message from Realtime. The other rows have no such check: for
+the endless result the proxy logged no cut at the byte window of one response (12 MiB) in three
+runs — the connection ends before the window is reached, apparently from Realtime's side; the
+cause was not traced, and this row does not show the window (the proxy's own tests do); the
+parameter-status flood stays under the class's count caps of one response and is passed
+on; the both-ways copy is refused above one stream a project and paced within it; a server silent
+before login is ended at the proxy's login deadline of 10 s unless Realtime gives up first; a
+server silent after login is not the proxy's to end. Recorded besides: Realtime's log volume and
+the writes of Realtime's registry database during the 60 s, which is what an attacker's own
+tenant failing costs the others.
+
+Run 2026-12-02, same machine class as above; the node without its kernel-module limits
+(`LIMITS=0`). B at rest, at the loop's pace (a memory reading and 200 ms after each round trip):
+95th percentile 1.26 ms over 40 round trips; Realtime 289 MiB.
+
+| Fake server | B p95 (ms) | B max (ms) | Realtime peak (MiB) | Log in 60 s (KiB) | Proxy's cuts |
+|---|---|---|---|---|---|
+| authentication message announcing 1 GiB | 1.23 | 1.61 | 292 | 39 | 105 |
+| one 64 MiB row after login | 1.22 | 1.67 | 299 | 156 | 35 |
+| rows under the message cap, without end | 1.22 | 2.40 | 304 | 194 | — |
+| a both-ways copy streaming without end | 1.20 | 3.14 | 305 | 211 | — |
+| a notice flood before login | 1.21 | 2.64 | 306 | 38 | 100 |
+| a parameter-status flood after login | 1.18 | 2.91 | 308 | 254 | — |
+| never answers | 1.22 | 1.53 | 277 | 38 | — |
+| never answers after login | 1.24 | 2.16 | 278 | 70 | — |
+| SCRAM iteration count of ten million | 1.17 | 1.51 | 277 | 34 | 101 |
+
+Every row: no round trip of B lost (277 to 280 per row), the Realtime container unchanged, no
+attacker's socket ended by Realtime, no write in Realtime's registry, every fake reached by
+Realtime and, after login, asked by it; for the SCRAM row no client-final message from Realtime.
+Under attack B reads the same as at rest. Realtime's memory stays within 20 MiB of its size at
+rest. No row reaches Realtime's heap cap, and none is built to: the endless result ends before the
+proxy's byte window is reached (see above), and this fake's both-ways copy is not a stream
+Realtime decodes. A stream of well-formed replication messages without end — what the heap cap
+is for — is not among the rows. What three failing tenants cost the others is log volume only, at
+most 260 KiB a minute. An earlier run on a node with its limits (the five rows after login, before
+the checks of the proxy's log) gave the same figures; the four rows before login have not run on
+such a node.
+
+## Shared-tier memory (`test/measure/svc_mem.sh`)
+
+Question: the node's working set with 28 projects and every service on, against the sum of the
+limits admission counts.
+
+Method: `make measure-svc` (parameters `N`, `WARM`, `HOLD`, `KEEP`) on a node whose
+`mem_alloc_mb` is raised by hand so that it admits the projects and their services. The script
+creates `N` projects (default 28), enables Realtime and Functions on each, deploys one function,
+opens one Realtime socket per project through the gateway (joined to a channel, a heartbeat every
+25 s) and calls each function once a minute, so every runtime stays awake. After `WARM` seconds it
+samples every running container's cgroup every 5 s for `HOLD` seconds. The working set is
+`memory.current` minus the `inactive_file` line of `memory.stat`. It reports, per kind of
+container (clusters, PostgREST, function runtimes, each shared container) and in total, the sum of
+the limits and the highest sampled sums of working set and of `anon`, with the node's
+`MemAvailable` before and after.
+
+| Reading | Value |
+|---|---|
+| sum of limits, 28 projects, every service on | still open |
+| highest working set | still open |

@@ -164,7 +164,7 @@ load_tar = ref=$$(tar -xOf "$(1)" index.json | sed -n 's/.*"io.containerd.image.
 load_browsers = { test -f "$(BROWSERS_TAR)" || { echo "$(BROWSERS_TAR) is missing: run make browsers" >&2; exit 1; }; }; \
 	$(call load_tar,$(BROWSERS_TAR))
 
-.PHONY: setup build images unit gate-test node-up node-bare node-down reach reach-reboot reach-host measure public-check \
+.PHONY: setup build images unit gate-test node-up node-bare node-down reach reach-reboot reach-host measure measure-svc public-check \
 	standin-test harness-test lab studio browsers reach-dash node-proof browser-test check-exp dist
 
 setup:
@@ -370,6 +370,10 @@ reach-host: build
 # script still running afterwards (its pid file exists) is stopped.
 measure:
 	docker exec -i $(foreach v,REF IDLE LOAD CLIENTS,$(if $($(v)),-e $(v)=$($(v)))) $(NODE) sh -s < test/measure/cluster_mem.sh; s=$$?; \
+	docker exec $(NODE) sh -c 'test ! -e /run/sp-measure.pid || kill $$(cat /run/sp-measure.pid)'; exit $$s
+
+measure-svc:
+	docker exec -i $(foreach v,N WARM HOLD KEEP,$(if $($(v)),-e $(v)=$($(v)))) $(NODE) sh -s < test/measure/svc_mem.sh; s=$$?; \
 	docker exec $(NODE) sh -c 'test ! -e /run/sp-measure.pid || kill $$(cat /run/sp-measure.pid)'; exit $$s
 
 public-check:

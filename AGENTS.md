@@ -10600,3 +10600,56 @@ Known limits:
 - Not changed: a restart that raises the quota does not remove the default at once — no hook
   from a finished operation to the reconciler exists; the documented behaviour is "within about
   a minute". `TestReach48_QuotaStops` stays the signal's own test.
+
+### 2026-12-02 — Hostile clusters against the shared Realtime (`TestReach87`)
+
+`test/reach/svc_hostile_test.go`, `TestReach87_HostileClusterBehindTheProxy`; in the services job
+(`TestReach(7[0-9]|8[0-9])_`), about 19 minutes on a `DASH=1 SVC=1` node of 10 GiB (a smaller
+node refuses the fifth project). Results: `docs/measurements.md`.
+
+What it does
+- Three projects with Realtime on have their cluster replaced by `sp-probe fakepg` at the
+  cluster's own address, with the cluster's image, flags, mounts and labels; Realtime reaches a
+  fake only through the wire proxy's realtime class. Each attacker opens a socket subscribed to
+  Postgres Changes. Nine ways of misbehaving run 60 s each, the three attackers at once, while
+  project B times broadcast round trips on its own socket.
+- The drift hold is taken and refreshed (per attacker, per row): the daemon repairs nothing
+  meanwhile. Every attacker's project, stand-in and file is removed by its own cleanup.
+
+What a row requires
+- The Realtime container unchanged (id, start time, restart count); every round trip of B echoed
+  within 10 s; B's 95th percentile under the larger of 500 ms and five times its own at rest;
+  Realtime's memory under 80 % of its limit and within 96 MiB an attacker of its size at rest.
+- Controls, counting only connections that log in as Realtime (the project's PostgREST reaches
+  the fake directly too): a fake was reached; after-login rows: a fake was asked after the login.
+- The proxy's own log names the cut for the 1 GiB message and the 64 MiB row (message cap),
+  the flood before login (a message before the login is complete) and the SCRAM iteration
+  count; for the last, no fake receives a client-final message from Realtime.
+- Outcome only (no check of the proxy's part): the endless result (no cut at the 12 MiB
+  byte window was logged in three runs; the cause is not traced, and the window is shown by the
+  proxy's own tests only), the parameter-status flood (under the
+  class's caps of one response, so passed on), the both-ways copy, a server silent before login, a
+  server silent after login.
+- Recorded, not required: Realtime's log volume, writes of its registry database, attackers'
+  sockets ended.
+
+Proven, and owed
+- Proven on a node without its kernel-module limits (`LIMITS=0`), 2026-12-02, with every check
+  above: all nine rows — B loses no round trip, the container is unchanged, memory stays within
+  20 MiB of its size at rest, the proxy's cuts logged (35 to 105 a row) where required.
+  Observed besides: the registry is not written; the others pay in log volume only (at most
+  260 KiB a minute). The five rows after login also ran on a node with its limits, with the
+  same figures.
+- Owed: the four rows before login (`huge`, `flood`, `stall`, `sasl-iter`) once more on a node
+  with its limits.
+- Not covered: Realtime's heap cap. No row sends a well-formed replication stream without end;
+  that needs a further mode of the fake.
+- `make measure-svc` (`test/measure/svc_mem.sh`: N projects with Realtime and Functions, one
+  socket and one call a minute each, the containers' working sets sampled) is written and has
+  not run; its figures in `docs/measurements.md` are open.
+
+For whoever changes it
+- A fake's log is new each row (the container is made again); `fakeSaw` reads it and keeps
+  only connections whose startup names Realtime's login.
+- A reason of the proxy is matched by a fragment (`hostileRow.cut`); change both together.
+- The baseline is taken at the loop's pace (a reading and 200 ms after each round trip).
