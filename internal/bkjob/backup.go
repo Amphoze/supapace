@@ -55,15 +55,16 @@ func Check(ctx context.Context, in jobio.Input) (jobio.CheckJobResult, error) {
 	return jobio.CheckJobResult{OK: true, Push: &p}, nil
 }
 
-// Backup takes a full backup, the spool pushed meanwhile (the tool waits for
-// the backup's last segment), and reads the new set from the tool's info
-// answer: the newest label, checked for its form like everything else taken
+// Backup takes a full backup, or a differential against the newest full set
+// (in.Type), the spool pushed meanwhile (the tool waits for the backup's last
+// segment), and reads the new set from the tool's info answer: the newest
+// set, of the type asked for, checked for its form like everything else taken
 // from it.
 func Backup(ctx context.Context, in jobio.Input) (jobio.BackupResult, error) {
-	if in.Type != "full" {
-		return jobio.BackupResult{}, refuse(CodePgbackrest, "backup type %q: only full", in.Type)
+	if in.Type != "full" && in.Type != "diff" {
+		return jobio.BackupResult{}, refuse(CodePgbackrest, "backup type %q: only full or diff", in.Type)
 	}
-	p, err := withPush(ctx, in, true, "backup", "--type=full")
+	p, err := withPush(ctx, in, true, "backup", "--type="+in.Type)
 	if err != nil {
 		return jobio.BackupResult{}, err
 	}
@@ -81,7 +82,7 @@ func Backup(ctx context.Context, in jobio.Input) (jobio.BackupResult, error) {
 	case exit != 0:
 		return jobio.BackupResult{}, refuse(CodePgbackrest, pre+"info: exit %d: %s", exit, errorLine(out))
 	}
-	r, err := newestSet(in.Stanza, out)
+	r, err := newestSet(in.Stanza, in.Type, out)
 	if err != nil {
 		return jobio.BackupResult{}, refuse(CodePgbackrest, pre+"info: %v", err)
 	}
@@ -226,7 +227,7 @@ func refuse(code, format string, a ...any) error {
 }
 
 var (
-	labelRE = regexp.MustCompile(`^[0-9]{8}-[0-9]{6}F$`)
+	labelRE = regexp.MustCompile(`^[0-9]{8}-[0-9]{6}F(_[0-9]{8}-[0-9]{6}D)?$`) // full, or differential
 	segRE   = regexp.MustCompile(`^[0-9A-F]{24}$`)
 	lsnRE   = regexp.MustCompile(`^[0-9A-F]{1,8}/[0-9A-F]{1,8}$`)
 )
@@ -252,11 +253,16 @@ type infoStanza struct {
 	} `json:"backup"`
 }
 
+// ownTime is the time a label of either form was taken at, as its 15 digits
+// and dash: a differential's label begins with its full's.
+func ownTime(label string) string { return label[max(0, len(label)-16):max(0, len(label)-1)] }
+
 // newestSet reads the newest set of stanza from the tool's info answer (the
-// last line of out that is a JSON array; a warning may precede it). The tool
-// refuses a new label that is not later than the latest, so the newest is
-// the one just taken. Every value is checked for its form.
-func newestSet(stanza, out string) (jobio.BackupResult, error) {
+// last line of out that is a JSON array; a warning may precede it), by the
+// time its label was taken at: the one just taken, which must be of type typ — a full set's
+// label for "full", a differential's against its full for "diff". Every
+// value is checked for its form.
+func newestSet(stanza, typ, out string) (jobio.BackupResult, error) {
 	var doc string
 	for l := range strings.SplitSeq(out, "\n") {
 		if strings.HasPrefix(l, "[") {
@@ -271,16 +277,22 @@ func newestSet(stanza, out string) (jobio.BackupResult, error) {
 		return jobio.BackupResult{}, fmt.Errorf("the answer does not hold one stanza %s with a set", stanza)
 	}
 	sets := info[0].Backup
+	// Every label first: the newest is chosen by a part of it.
+	for _, s := range sets {
+		if !labelRE.MatchString(s.Label) {
+			return jobio.BackupResult{}, fmt.Errorf("a set's label %q is of no form the platform takes", s.Label)
+		}
+	}
 	b := sets[0]
 	for _, s := range sets[1:] {
-		if s.Label > b.Label {
+		if ownTime(s.Label) > ownTime(b.Label) {
 			b = s
 		}
 	}
 	tli, err := strconv.ParseUint(b.Archive.Start[:min(8, len(b.Archive.Start))], 16, 32)
 	switch {
-	case !labelRE.MatchString(b.Label) || b.Type != "full":
-		return jobio.BackupResult{}, fmt.Errorf("the newest set's label %q (%q) is not a full set's", b.Label, b.Type)
+	case !labelRE.MatchString(b.Label) || b.Type != typ || (typ == "diff") != strings.HasSuffix(b.Label, "D"):
+		return jobio.BackupResult{}, fmt.Errorf("the newest set's label %q (%q) is not a %s set's", b.Label, b.Type, typ)
 	case !segRE.MatchString(b.Archive.Start) || !segRE.MatchString(b.Archive.Stop) || err != nil || tli < 1 || tli > 1<<31-1 ||
 		b.Archive.Stop[:8] != b.Archive.Start[:8]:
 		return jobio.BackupResult{}, fmt.Errorf("set %s: segments %q to %q", b.Label, b.Archive.Start, b.Archive.Stop)

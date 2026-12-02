@@ -92,6 +92,9 @@ func TestRepoPath_Table(t *testing.T) {
 		{"backup/" + s + "/backup.history/2026/" + L + ".manifest.gz", HistoryManifest, 0, L},
 		{"backup/" + s + "/" + L + "/backup.manifest", SetManifest, 0, L},
 		{"backup/" + s + "/" + L + "/backup.manifest.copy", SetManifestCopy, 0, L},
+		// A differential against its full: its own directory and history manifest.
+		{"backup/" + s + "/" + L + "_20261120-010000D/backup.manifest", SetManifest, 0, L + "_20261120-010000D"},
+		{"backup/" + s + "/backup.history/2026/" + L + "_20261120-010000D.manifest.gz", HistoryManifest, 0, L + "_20261120-010000D"},
 		{"backup/" + s + "/" + L + "/pg_data/PG_VERSION", SetFile, 0, L},
 		{"backup/" + s + "/" + L + "/pg_data/base/1/1259.zst", SetFile, 0, L},
 		{"backup/" + s + "/" + L + "/pg_data/global/pg_control", SetFile, 0, L},
@@ -133,9 +136,10 @@ func TestRepoPath_Table(t *testing.T) {
 		"backup/" + s + "/backup.history/2026/20261119-120000D.manifest.gz",
 		"backup/" + s + "/latest/backup.manifest",
 		"backup/" + s + "/20261119-120000/backup.manifest",
-		"backup/" + s + "/20261119-120000F_20261119-130000D/backup.manifest",
+		"backup/" + s + "/20261119-120000F_20261119-130000I/backup.manifest", // an incremental: not taken
+		"backup/" + s + "/20261119-120000F_20261119-130000D_x/backup.manifest",
 		"backup/" + s + "/2026111-120000F/backup.manifest",
-		"backup/" + s + "/20261119-120000D/backup.manifest", // only full sets
+		"backup/" + s + "/20261119-120000D/backup.manifest", // a differential names its full
 		"backup/" + s + "/20261119-120000I/pg_data/PG_VERSION",
 		"backup/" + s + "/" + L + "/backup.manifest.gz",
 		"backup/" + s + "/" + L + "/pg_data",

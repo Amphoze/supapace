@@ -14,10 +14,10 @@ import (
 	"github.com/Amphoze/supapace/internal/store"
 )
 
-// tick runs one scheduler tick without the hourly work.
+// tick runs one scheduler tick without the hourly work and the schedule pass.
 func (e *env) tick() {
 	e.t.Helper()
-	e.r.lastHourly = e.clock.Now()
+	e.r.lastHourly, e.r.lastSched, e.r.lastDeadman = e.clock.Now(), e.clock.Now(), e.clock.Now()
 	must(e.t, e.r.tickOnce(context.Background()))
 }
 

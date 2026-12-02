@@ -44,6 +44,7 @@ type BackupSet struct {
 	JobID                                        int64
 	Replicated                                   bool
 	ListedAt                                     *time.Time
+	ExpiredLocalAt                               *time.Time // the local expire removed it from this node's repository
 }
 
 type Timeline struct {
@@ -118,7 +119,7 @@ const maxText = 256
 
 var (
 	segmentRE  = regexp.MustCompile(`^[0-9A-F]{24}$`)
-	setLabelRE = regexp.MustCompile(`^[0-9]{8}-[0-9]{6}F$`)
+	setLabelRE = regexp.MustCompile(`^[0-9]{8}-[0-9]{6}F(_[0-9]{8}-[0-9]{6}D)?$`) // a full set's, or a differential's against its full
 )
 
 // detail caps a text for a detail column: no control or invalid byte, at most
@@ -262,11 +263,11 @@ func (s *Store) RecordSet(ctx context.Context, b BackupSet) error {
 // ListSets returns the subject's sets, oldest first.
 func (s *Store) ListSets(ctx context.Context, subject string) ([]BackupSet, error) {
 	rows, _ := s.pool.Query(ctx, `select subject, label, tli, start_segment, stop_segment, start_lsn::text, stop_lsn::text,
-		start_at, stop_at, job_id, replicated, listed_at from backup_set where subject = $1 order by stop_at, label`, subject)
+		start_at, stop_at, job_id, replicated, listed_at, expired_local_at from backup_set where subject = $1 order by stop_at, label`, subject)
 	sets, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (BackupSet, error) {
 		var b BackupSet
 		err := r.Scan(&b.Subject, &b.Label, &b.TLI, &b.StartSegment, &b.StopSegment, &b.StartLSN, &b.StopLSN,
-			&b.StartAt, &b.StopAt, &b.JobID, &b.Replicated, &b.ListedAt)
+			&b.StartAt, &b.StopAt, &b.JobID, &b.Replicated, &b.ListedAt, &b.ExpiredLocalAt)
 		return b, err
 	})
 	return sets, wrap(err)

@@ -48,7 +48,8 @@ type Input struct {
 	// subject "cp" and kind probe, empty admits none.
 	Timelines      []uint32   `json:"timelines"`
 	MaxEntries     int        `json:"max_entries,omitempty"`     // push
-	Type           string     `json:"type,omitempty"`            // backup
+	Type           string     `json:"type,omitempty"`            // backup: full or diff
+	Keep           int        `json:"keep,omitempty"`            // expire: the full sets kept
 	Set            string     `json:"set,omitempty"`             // restore
 	Mode           string     `json:"mode,omitempty"`            // restore
 	TargetTimeline int        `json:"target_timeline,omitempty"` // restore, standby only

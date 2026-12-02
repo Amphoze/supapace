@@ -55,7 +55,8 @@ type Projects interface {
 // Runner is the job runner. Its unexported timing fields are shortened by tests.
 type Runner struct {
 	st  *store.Store
-	ts  tickStore // st, as the scheduler reads it (a test counts the calls)
+	ts  tickStore  // st, as the scheduler reads it (a test counts the calls)
+	ss  schedStore // st, as the schedule pass reads it
 	ag  Agent
 	pr  Projects
 	kek secrets.KEK
@@ -72,13 +73,17 @@ type Runner struct {
 	retry       time.Duration         // the first pause before a failed record is tried again
 	stopPoll    time.Duration         // stop's re-read of the jobs it waits for
 
-	mu         sync.Mutex
-	decl       offsite.Declaration
-	state      offsite.State
-	handed     bool // SetOffsite was called: until then the state is not known
-	addrs      []netip.AddrPort
-	active     map[int64]*activeJob // running jobs of this process, by id
-	lastHourly time.Time            // the scheduler's goroutine only
+	mu          sync.Mutex
+	decl        offsite.Declaration
+	state       offsite.State
+	handed      bool // SetOffsite was called: until then the state is not known
+	addrs       []netip.AddrPort
+	active      map[int64]*activeJob // running jobs of this process, by id
+	lastHourly  time.Time            // the scheduler's goroutine only
+	lastSched   time.Time            // likewise: the last schedule pass
+	lastDeadman time.Time            // likewise: the last deadman pass
+	cad         Cadence              // a test's; zero: the node's (CadenceOf)
+	started     time.Time            // when Run started: a missed slot waits its stagger after it
 }
 
 // activeJob is a running job: cancel stops it, code is why it was stopped
@@ -91,7 +96,7 @@ type activeJob struct {
 }
 
 func New(st *store.Store, ag Agent, pr Projects, kek secrets.KEK, c nodecfg.Config, p nodecfg.Paths) *Runner {
-	return &Runner{st: st, ts: st, ag: ag, pr: pr, kek: kek, cfg: c, p: p, log: slog.Default(),
+	return &Runner{st: st, ts: st, ss: st, ag: ag, pr: pr, kek: kek, cfg: c, p: p, log: slog.Default(),
 		now: time.Now, idle: time.Second, tick: bklimit.SchedulerTick, recoverPoll: 2 * time.Second, pushWait: func(ctx context.Context) { sleep(ctx, time.Second) },
 		pickDelay: func() time.Duration { return rand.N(2*time.Second + 1) },
 		retry:     time.Second, stopPoll: time.Second,
@@ -116,6 +121,7 @@ func (r *Runner) Start(ctx context.Context) error {
 
 // Run runs the two lanes of two workers each and the scheduler until ctx ends.
 func (r *Runner) Run(ctx context.Context) {
+	r.started = r.now()
 	var wg sync.WaitGroup
 	for _, lane := range []string{"push", "push", "backup", "backup"} {
 		wg.Go(func() { r.lane(ctx, lane) })

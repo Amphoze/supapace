@@ -88,9 +88,16 @@ func (r *Runner) submitRestore(ctx context.Context, ref string, params json.RawM
 	if err != nil {
 		return 0, err
 	}
-	set, ok := chooseSet(sets, t, false)
+	// This node's repository keeps only the sets its expire left: a target
+	// that only an expired set serves is restored from off-site, or refused
+	// from local.
+	set, ok := chooseSet(slices.DeleteFunc(slices.Clone(sets), func(s store.BackupSet) bool { return s.ExpiredLocalAt != nil }), t, false)
+	expired := false
 	if !ok {
-		return 0, window
+		if set, ok = chooseSet(sets, t, false); !ok {
+			return 0, window
+		}
+		expired = true
 	}
 
 	// Source: forced off-site on a node that holds nothing of the project,
@@ -116,6 +123,16 @@ func (r *Runner) submitRestore(ctx context.Context, ref string, params json.RawM
 		}
 		from = "offsite"
 	}
+	if expired {
+		const gone = "this node no longer keeps the backup set this target needs (expired by retention)"
+		switch {
+		case in.From == "local":
+			return 0, fmt.Errorf("%w: %s; restore without --from local", store.ErrConflict, gone)
+		case r.jobs == nil || r.jobs.Offsite() != "declared":
+			return 0, fmt.Errorf("%w: %s, and no off-site store is declared", store.ErrConflict, gone)
+		}
+		from = "offsite"
+	}
 	if from == "offsite" {
 		state := "undeclared"
 		if r.jobs != nil {
@@ -133,6 +150,15 @@ func (r *Runner) submitRestore(ctx context.Context, ref string, params json.RawM
 		}
 		if set, ok = chooseSet(sets, t, true); !ok {
 			return 0, window
+		}
+	}
+	// An expire still running may be removing the set chosen: what it leaves
+	// is recorded only at its end, and it ends before any job of this restore.
+	if from == "local" {
+		if j, ok, err := r.st.LastJob(ctx, ref, "expire"); err != nil {
+			return 0, err
+		} else if ok && j.State == "running" {
+			return 0, fmt.Errorf("%w: an expire of the project's repository is running; submit the restore again when it has ended (within minutes)", store.ErrConflict)
 		}
 	}
 	if hs.QuotaFull {

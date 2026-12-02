@@ -35,6 +35,13 @@ type SubjectSchedule struct {
 	LastPushFailed                     bool // the newest finished push job ended failed; false when there is none
 	SpoolBytes, DiskUsedKB, DiskHardKB int64
 	VerifyOK                           *bool
+	// The schedule's: the full sets not expired locally and the newest one's
+	// stop time; the newest set's stop segment and the newest segment pushed
+	// (the archive has advanced past the set when the second is higher).
+	FullsKept                          int
+	NewestFullStop                     *time.Time
+	NewestSetStopSegment, NewestPushed string
+	FullStops                          []time.Time // the stop times of the full sets not expired locally, oldest first
 }
 
 // Schedule returns one row per backup_state subject, in subject order. The
@@ -50,9 +57,14 @@ func (s *Store) Schedule(ctx context.Context) ([]SubjectSchedule, error) {
 			b.spool_dropped_at, b.canary_at, b.deadman_at,
 			coalesce((select j.state = 'failed' from backup_job j where j.subject = b.subject and j.kind = 'push'
 				and j.state in ('done', 'failed') order by j.finished_at desc nulls last, j.id desc limit 1), false),
-			coalesce(b.spool_bytes, 0), coalesce(b.disk_used_kb, 0), coalesce(b.disk_hard_kb, 0), b.verify_ok
+			coalesce(b.spool_bytes, 0), coalesce(b.disk_used_kb, 0), coalesce(b.disk_hard_kb, 0), b.verify_ok,
+			(select count(*) from backup_set x where x.subject = b.subject and x.expired_local_at is null and x.label !~ 'D$'),
+			(select max(x.stop_at) from backup_set x where x.subject = b.subject and x.expired_local_at is null and x.label !~ 'D$'),
+			coalesce(ns.stop_segment, ''), coalesce(b.newest_segment, ''),
+			coalesce((select array_agg(x.stop_at order by x.stop_at) from backup_set x where x.subject = b.subject
+				and x.expired_local_at is null and x.label !~ 'D$'), '{}')
 		from backup_state b left join project p on p.ref = b.subject
-		left join lateral (select j.finished_at, x.replicated from backup_set x join backup_job j on j.id = x.job_id
+		left join lateral (select j.finished_at, x.replicated, x.stop_segment from backup_set x join backup_job j on j.id = x.job_id
 			where x.subject = b.subject order by j.launch desc nulls last, j.id desc limit 1) ns on true
 		order by b.subject`)
 	if err != nil {
@@ -63,7 +75,8 @@ func (s *Store) Schedule(ctx context.Context) ([]SubjectSchedule, error) {
 		err := r.Scan(&x.Subject, &x.ProjectState, &x.Sets, &x.SetsNotExpiredLocal, &x.FullsToday, &x.NewestSetFinished,
 			&x.NewestSetReplicated, &x.FullDue, &x.OffsitePurge, &x.OffsitePurgeSeenAt, &x.LastPushOK, &x.LastPushLaunched,
 			&x.LastReplOK, &x.LastCheckOK, &x.LastVerifyAt, &x.LastExpireAt, &x.LastOffsiteExpireAt, &x.SpoolDroppedAt,
-			&x.CanaryAt, &x.DeadmanAt, &x.LastPushFailed, &x.SpoolBytes, &x.DiskUsedKB, &x.DiskHardKB, &x.VerifyOK)
+			&x.CanaryAt, &x.DeadmanAt, &x.LastPushFailed, &x.SpoolBytes, &x.DiskUsedKB, &x.DiskHardKB, &x.VerifyOK,
+			&x.FullsKept, &x.NewestFullStop, &x.NewestSetStopSegment, &x.NewestPushed, &x.FullStops)
 		return x, err
 	})
 	return l, wrap(err)

@@ -137,7 +137,11 @@ func FetchMargin(archiveTimeout time.Duration, extra int) time.Duration {
 // window and its lock, the guards of the node's clock, the spool drop and
 // the bound of the fulls a day.
 const (
-	FullEvery          = 24 * time.Hour
+	FullEvery          = 168 * time.Hour  // a full set a week
+	DiffEvery          = 24 * time.Hour   // a differential against it on each day between; a verify without a verdict is asked again after it
+	ScheduleEvery      = time.Minute      // the schedule pass
+	ScheduleStagger    = 30 * time.Minute // after a daemon start, a subject waits up to this, by its name
+	ScheduleRetry      = time.Hour        // a backup or a check that ended without a success is asked again after this
 	CheckEvery         = 24 * time.Hour
 	VerifyEvery        = 168 * time.Hour
 	OffsiteExpireEvery = 24 * time.Hour

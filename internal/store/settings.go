@@ -25,10 +25,17 @@ type ProjectSettings struct {
 	Pooler  *PoolerSettings `json:"pooler,omitempty"`
 	Rate    *RateSettings   `json:"rate,omitempty"`
 	Aud     []string        `json:"aud,omitempty"`
+	Backup  *BackupSettings `json:"backup,omitempty"`
 	Stopped bool            `json:"stopped,omitempty"`
 	// Services: the services the project has enabled; written by the
 	// operation service only.
 	Services ServiceSettings `json:"services,omitzero"`
+}
+
+// BackupSettings: the hour (UTC) of the project's scheduled backups; nil is
+// an hour taken from the ref, so that projects spread over the day.
+type BackupSettings struct {
+	Hour *int `json:"hour,omitempty"`
 }
 
 // ServiceSettings: a nil member is a service that is off.
@@ -161,6 +168,9 @@ func (p ProjectSettings) Validate(c nodecfg.Config, own []netip.Addr, maxConnect
 	if r := p.Rate; r != nil && (r.RPS < 1 || r.RPS > maxRPS || r.Burst < r.RPS || r.Burst > 10*r.RPS) {
 		return fmt.Errorf("%w: rate %d a second with a burst of %d; want 1 to %d, and a burst of the rate to ten times it",
 			ErrConflict, r.RPS, r.Burst, maxRPS)
+	}
+	if b := p.Backup; b != nil && b.Hour != nil && (*b.Hour < 0 || *b.Hour > 23) {
+		return fmt.Errorf("%w: backup hour %d, want 0 to 23 (UTC)", ErrConflict, *b.Hour)
 	}
 	if len(p.Aud) > maxAud {
 		return fmt.Errorf("%w: %d audiences, at most %d", ErrConflict, len(p.Aud), maxAud)

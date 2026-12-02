@@ -35,9 +35,9 @@ var (
 	archiveRE  = regexp.MustCompile(`^[0-9]{2}-[0-9]{1,3}$`)
 	hexDirRE   = regexp.MustCompile(`^[0-9A-F]{16}$`)
 	archSegRE  = regexp.MustCompile(`^([0-9A-F]{24})-[0-9a-f]{40}\.zst$`)
-	setLabelRE = regexp.MustCompile(`^[0-9]{8}-[0-9]{6}F$`)
+	setLabelRE = regexp.MustCompile(`^[0-9]{8}-[0-9]{6}F(_[0-9]{8}-[0-9]{6}D)?$`) // a full set's, or a differential's against its full
 	yearRE     = regexp.MustCompile(`^[0-9]{4}$`)
-	histManRE  = regexp.MustCompile(`^([0-9]{8}-[0-9]{6}F)\.manifest\.gz$`)
+	histManRE  = regexp.MustCompile(`^([0-9]{8}-[0-9]{6}F(_[0-9]{8}-[0-9]{6}D)?)\.manifest\.gz$`)
 	setPathRE  = regexp.MustCompile(`^[A-Za-z0-9_.+/-]{1,512}$`)
 	partialRE  = regexp.MustCompile(`^[0-9A-F]{24}\.partial$`)
 )

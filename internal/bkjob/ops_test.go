@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -33,7 +34,11 @@ func infoDoc(labels ...string) string {
 		if i > 0 {
 			doc += ","
 		}
-		doc += `{"label":"` + l + `","type":"full"}`
+		typ := "full"
+		if strings.HasSuffix(l, "D") {
+			typ = "diff"
+		}
+		doc += `{"label":"` + l + `","type":"` + typ + `"}`
 	}
 	return doc + `]}]` + "\n"
 }
@@ -288,5 +293,39 @@ func TestDropSpool_StopsAtItsBudgetAndReports(t *testing.T) {
 	dropBudget = old
 	if r, err := DropSpool(context.Background(), opsInput("drop-spool"), d); err != nil || r.Removed != 76 || len(spoolNames(t, d)) != 0 {
 		t.Fatalf("control: %+v, %v", r, err)
+	}
+}
+
+// An expire told how many full sets to keep passes the count to the tool; the
+// sets left may be differentials against a kept full; a count out of bounds is
+// refused before the tool runs.
+func TestExpire_KeepAndDifferentials(t *testing.T) {
+	dir := fakeTool(t)
+	diff := "20261128-010000F_20261129-010000D"
+	script(t, dir, map[string]step{"--repo1-retention-full=8": {}, "--output=json": {Out: infoDoc("20261128-010000F", diff)}})
+	in := opsInput("expire")
+	in.Keep = 8
+	r, err := Expire(context.Background(), in)
+	if err != nil || !slices.Equal(r.Remaining, []string{"20261128-010000F", diff}) {
+		t.Fatalf("%+v, %v", r, err)
+	}
+	if cs := calls(t, dir); len(cs) != 2 || !slices.Equal(cs[0].Args, []string{"expire", "--repo1-retention-full=8"}) {
+		t.Fatalf("calls %+v", cs)
+	}
+	for _, k := range []int{-1, 100} {
+		dir := fakeTool(t)
+		in.Keep = k
+		if _, err := Expire(context.Background(), in); codeOf(err) != CodePgbackrest || len(calls(t, dir)) != 0 {
+			t.Errorf("keep %d: %v", k, err)
+		}
+	}
+	// A differential's label on a set the tool calls full, or the reverse, is refused.
+	for _, doc := range []string{`[{"name":"ref-1","backup":[{"label":"` + diff + `","type":"full"}]}]`,
+		`[{"name":"ref-1","backup":[{"label":"20261128-010000F","type":"diff"}]}]`} {
+		dir := fakeTool(t)
+		script(t, dir, map[string]step{"expire": {}, "--output=json": {Out: doc + "\n"}})
+		if _, err := Expire(context.Background(), opsInput("expire")); codeOf(err) != CodePgbackrest {
+			t.Errorf("%s: %v", doc, err)
+		}
 	}
 }

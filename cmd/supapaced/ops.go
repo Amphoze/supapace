@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Amphoze/supapace/internal/agent"
+	"github.com/Amphoze/supapace/internal/backup"
 	"github.com/Amphoze/supapace/internal/bklimit"
 	"github.com/Amphoze/supapace/internal/nodecfg"
 	"github.com/Amphoze/supapace/internal/nodefs"
@@ -568,7 +569,43 @@ func (d *daemon) backupRows(ctx context.Context) []nodecfg.CheckResult {
 	if len(notReady) > 0 {
 		ready.Detail = "no: " + strings.Join(notReady, "; ")
 	}
-	return append(rows, ready, lag, d.cpQuotaRow(ctx), capacity)
+	return append(rows, ready, lag, d.cpQuotaRow(ctx), capacity, d.scheduleRow(ctx))
+}
+
+// scheduleRow names the subjects whose scheduled backups, checks or verifies
+// are overdue (backup.Overdue): the control plane and the active projects
+// with backups. A fact, never a failure.
+func (d *daemon) scheduleRow(ctx context.Context) nodecfg.CheckResult {
+	r := nodecfg.CheckResult{Name: "backup-schedule", OK: true}
+	lister, ok := d.st.(interface {
+		Schedule(context.Context) ([]store.SubjectSchedule, error)
+	})
+	if !ok {
+		r.Detail = "not known"
+		return r
+	}
+	rows, err := lister.Schedule(ctx)
+	if err != nil {
+		r.Detail = "not known: " + pgsock.Sanitize(err.Error(), 256)
+		return r
+	}
+	var late []string
+	served := 0
+	cad := backup.CadenceOf(d.cfg, d.p)
+	for _, x := range rows {
+		if x.Subject != cpSubject && x.ProjectState != "active" {
+			continue
+		}
+		served++
+		if o := cad.Overdue(x.Subject, x, d.now()); len(o) > 0 && len(late) < 32 {
+			late = append(late, x.Subject+" "+strings.Join(o, "+"))
+		}
+	}
+	r.Detail = fmt.Sprintf("%d subjects scheduled, none overdue", served)
+	if len(late) > 0 {
+		r.Detail = fmt.Sprintf("%d subjects scheduled; overdue: %s", served, strings.Join(late, ", "))
+	}
+	return r
 }
 
 // cpFullKB: with less than this free under a quota the control plane is at

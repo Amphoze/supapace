@@ -410,6 +410,8 @@ exit 1): fix it before the next daemon start, which would otherwise flag the nod
 - `docker-firewall-backend`, `drift-hold` — informational, never failing. `drift-hold`
   appears only while the file exists: `present, age Ns: drift check and project repairs
   paused`, or `stale, ignored: age Ns, honoured below 900s`.
+- `backup-schedule` — informational, never failing: the subjects whose scheduled backup,
+  check or verify is overdue (see [the schedule](#backups-the-schedule)).
 - `control-plane-db`, `gateway` — the platform containers run with this daemon's
   configuration (and the gateway at its addresses). They **fail without blocking**: `ok` is
   false and the exit code 1, but the node stays contained; the repair round re-creates them
@@ -440,6 +442,93 @@ remaining drift rows compare the cluster with what the platform expects: `presen
 `source-file`, `hba`, `service-passwords`. **The drift list is advisory**: it describes that
 project only, it is not a security signal, and nothing on the node acts on it after the
 create. Failing host-side rows are repaired by the next repair round (within 60 s).
+
+## Backups: the schedule
+
+A project created with backups (layout 2; the default layout is still 1, and layout 2 is
+taken only with `project create --layout 2` on a development node until the schedule has run
+in service) and the control plane are backed up by the daemon on its own. What runs, and when:
+
+| Kind | When | What it does |
+|---|---|---|
+| push | every 60 s | copies the archived WAL from the spool into the repository |
+| full backup | once a week, at the project's slot | a full set; the create takes the first |
+| differential | on every day between two fulls, at the slot | a set of what changed since the newest full |
+| expire | after a full, once more full sets are kept than the node keeps | removes the oldest full sets with their differentials and the WAL only they need |
+| check | once a day, when something was written since the newest set | proves that archiving works end to end |
+| verify | once a week, when the repository took something since the last | reads the whole repository against its checksums |
+
+- The **slot** is a time of the day (UTC): the project's `backup.hour` and a minute taken from
+  its ref. Without `backup.hour` the hour is taken from the ref too, so that projects spread
+  over the day. The control plane takes a full a week and no differential: its recovery
+  replays its archive from a full set.
+- A backup is taken at the slot only when something was written since the newest set (the
+  archive holds more than one segment past the set's stop segment: the one right after it holds
+  the server's own checkpoint after the backup). A check is taken by the same rule, and
+  a verify only when the repository took something since the last one. A project nobody
+  writes to takes none of these — no set, no check, no verify — and its schedule is not
+  counted late for it; the push that looks for archived segments once a minute is not part of
+  this rule and goes on. What a project writes into that one segment — in the first minutes
+  after a backup — and nothing after is archived and restored from the archive, but brings no
+  new set, the week's full included, until the project writes again. A project asleep (its
+  REST service stopped for idleness) or stopped (`project stop`) keeps its cluster running
+  and is backed up by the same rule; nothing is woken for a backup.
+- A scheduled job runs only for an active project with no open operation; one queued before
+  an operation opened is cancelled when it would start. At most one scheduled job of a
+  project is queued or running at a time, and a backup is tried at most three times a day.
+- Every due time is computed from the store's records (the sets, the last success of each
+  kind, the jobs), never from the daemon's memory: a slot missed while the daemon was down is
+  taken once after it starts, a project's stagger (up to 30 minutes, by its ref) later.
+
+Settings (node file, `/etc/supapace/node.json`; a daemon restart takes them):
+
+- `retention` (default `168h`) — the recovery window the backups guarantee: the node keeps
+  `retention ÷ 1 week`, rounded up, plus one full sets — two at the default — with the
+  differentials and WAL they need. Since a full is taken once a week, the window actually
+  kept is between one and two weeks at the defaults. Extra fulls (the one after every restore,
+  a forced one) never shorten it: every full that stopped inside the window, and the newest
+  one before it, is kept too.
+- `retention_full` (default unset) — the number of full sets kept, instead of the count from
+  `retention` (1 to 99), even when that leaves a window shorter than `retention`.
+- `dev_schedule_day` (development nodes only, unset by default) — a duration from `1m` to
+  `24h` that replaces the schedule's day, for tests: every interval scales with it.
+
+A restore to a point only an expired set covers is taken from the off-site store (refused
+with `--from local`, or when no off-site store is declared); a
+restore from the node's repository is refused while an expire of the project runs, and fails
+with `set_expired`, before the data directory is touched, when its set was expired while it
+waited for its slot. An expire a daemon stop interrupted is run again before any other
+scheduled job of its project.
+
+Per project, a setting that needs no restart:
+
+```
+supapace project settings REF --set backup.hour=3     # 03:mm UTC
+supapace project settings REF --set backup.hour=      # back to the hour from the ref
+```
+
+`project backups REF` shows the schedule under `schedule`: `hour` and `minute` of the slot;
+for `backup` (the newest set, any type, and the type of the next), `full`, `check` and
+`verify` the last success (`last`, null when there was none) and when it is next due
+(`next`; a time not after now is due at the daemon's next pass, once something was written
+since the newest set); `verify_ok` (the last
+verify's verdict), `last_expire`, `fulls_kept` and `keep` (the count the node keeps).
+
+Alerts and notices of the schedule:
+
+- `backup-deadman` (page) — a project's newest set is older than a day and two hours (the
+  control plane's: a week and two hours) although it was written to since. Read
+  `project backups`: the notices name the failing backup (`backup-failed`); fix its cause.
+  The page clears at the next hourly pass after a set is taken.
+- `repository-damaged` (page) — the last verify found the repository damaged: its sets may not
+  restore. The verify job's message is in the daemon's log. Keep a dump of the project's data
+  meanwhile; no command takes a full on demand in this release, the next weekly full does.
+  The page clears at the next verify that passes.
+- `backup-failed` (notice) — a backup job ended failed; the schedule tries again an hour
+  later, at most three times a day.
+
+The node check's `backup-schedule` row names the subjects whose backup, check or verify is
+overdue (`<ref> backup+check`), or says that none is. It never fails.
 
 ## Runbooks
 

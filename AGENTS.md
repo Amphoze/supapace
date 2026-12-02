@@ -5394,7 +5394,8 @@ Job parameters written
   restore: {"set","mode","target_timeline"}; fetch: {"set","to","timeline","extra"}.
 
 Codes of its own
-- Final: invalid_target, push_incomplete, fetch_too_large, set_not_offsite,
+- Final: invalid_target, push_incomplete, fetch_too_large, set_not_offsite, set_expired (T4r: the chosen
+  local set was expired before the slot was taken),
   offsite_not_declared, tablespace, symlink, and internal for a stored job result out of shape.
   Counted: timeline_conflict, timeline_mismatch (notice timeline-mismatch).
 
@@ -10965,3 +10966,64 @@ Owed
   restore's extension pin, the recovery start's removal at boot, the archive binary's partial
   rule, the restore's push loop, and the controls named by the archive, spool, worker,
   repository, replication and restore tests.
+
+### 2026-12-03 — Backups: the schedule
+
+walname, store (migration 6), bkjob, jobio, bklimit, nodecfg, backup (sched.go, record, lanes, jobspec,
+scheduler), saga (restore T4r), adminapi, cmd/supapace, cmd/supapaced, alert, test/reach (test 33),
+docs/operations.md, CI.
+- What runs: a full a week and a differential (pgBackRest `--type=diff`) on each day between two fulls,
+  both at the subject's slot (UTC hour from `backup.hour` or the ref's hash, minute from the hash); an
+  expire once more fulls are kept than the node keeps; a check a day and a verify a week. A verify without
+  a verdict is asked again a day later. The control plane takes fulls only (its recovery replays from a
+  full; recover's label grammar stays full-only).
+- Kept fulls: `retention_full` (node file, 1–99) when set; else ceil(retention ÷ 1 week) + 1, 2 at the
+  default (on a development day the retention and the week both unscaled), raised to every full that
+  stopped inside the retention window plus the newest before it, so that extra fulls (one after every
+  restore, forced ones) never shorten the guaranteed window. The restore drill (test 31) found the need:
+  three restores' fulls expired the create's full and a restore to an early point failed. The expire job
+  gets `--repo1-retention-full=N`, N computed at its launch from the sets then; differentials go with
+  their full.
+- A restore never chooses a set expired on this node (`backup_set.expired_local_at`, now in ListSets): a
+  target only an expired set serves goes off-site by default, and is refused with `--from local` or with
+  no off-site store declared. A local restore is refused while an expire of the project runs; at T4r (the
+  slot held, before the wipe) it reads its set again and fails final `set_expired` if an expire removed it
+  meanwhile. An expire a daemon stop interrupted is the subject's first scheduled job after the start.
+- Due times come from the store only (sets, the last success of each kind, jobs), never from memory: a slot
+  missed while the daemon was down runs once after the start, after the subject's stagger (at most 30 min,
+  by ref hash).
+- Written-since rule: a backup or a check is taken only when the archive's newest pushed segment
+  (`backup_state.newest_segment`) is more than one segment past the newest set's stop segment (log and
+  segment numbers as one count, across timelines; the one segment after a set holds the server's own
+  checkpoint after the backup's switch). A verify is taken only when the repository took something since
+  the last verify. A project nothing writes to takes no set, no check and no verify, and is not counted
+  late; the push that looks for archived segments once a minute is not part of this rule and goes on.
+  Nothing is woken: a project asleep (REST stopped for idleness) or stopped keeps its cluster running and
+  is backed up by the same rule.
+- Worst case of that rule: writes that all land in the one segment after a set, then silence, bring no new
+  set, no check and no weekly full, without bound in time. Nothing is lost: the segment is archived and a
+  restore replays it.
+- Test 33 (one-minute development day) proves the check gating: with nothing written after the full owed at
+  a restart, three minutes pass with no backup and no check. Three minutes are shorter than
+  `archive_timeout`, so it does not prove the one-segment threshold on a node, nor the verify gating; unit
+  tests hold both.
+- Scheduled jobs go through the backup lane, one a subject at a time, only for an active project with no
+  open operation (checked at submit and again at the pick; a queued one is cancelled when an operation has
+  opened). A forced full after a quarantine is recorded as owed before it is submitted: one cancelled at its
+  pick by an open operation is asked again once the project is active with no open operation.
+- An expire is chosen before a due backup (frees space first; also keeps a short development day from
+  giving every pass to a backup).
+- Operator view: `project backups` gains `schedule` (hour, minute; backup last/next/type; full, check and
+  verify last/next; verify_ok; last_expire; fulls_kept; keep). Node check row `backup-schedule`
+  (informational) names subjects whose backup, check or verify is overdue. Page `backup-deadman`: the
+  newest set older than 26 h (the control plane: 7 d + 2 h) although written to since; checked hourly. A
+  failed verify raises the existing page `repository-damaged`.
+- Development only: the node file's `dev_schedule_day` (1m–24h, only with the development marker) scales
+  the day and every interval; test 33 uses 1m.
+- `bklimit.FullEvery` is now 168 h (was 24 h); OffsiteMinNewer and OffsiteHeldByLocal derive from it.
+- Known limits: the count an expire keeps is the store's fulls, not the tool's (a full the tool finished
+  and the daemon never recorded shifts it by one); each pass reads up to 200 operations, the settings and
+  four last jobs a subject; an expire held for an unreplicated repository is queued again every 10 min; the
+  one-minute development day also applies to the control plane and the layout-2 fixtures; the stagger
+  holds after every start, not only after a missed slot. No outbound dead-man ping is sent: the dead-man
+  is the internal page.

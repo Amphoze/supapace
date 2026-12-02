@@ -257,3 +257,40 @@ func TestSubmitRestore_RulesRunBeforeTheStoreCall(t *testing.T) {
 		t.Fatal("submitted")
 	}
 }
+
+// A target only a set expired on this node serves is restored from off-site
+// by default, and refused from local or with no off-site store declared; a
+// target a kept set serves stays local.
+func TestRestoreSubmit_SetExpiredLocallyIsOffsiteOnly(t *testing.T) {
+	x := newRx(t)
+	sql(t, "update backup_set set expired_local_at = now() where subject = $1 and label in ($2, $3)", x.ref, x.sets[0], x.sets[1]) // the oldest two
+	b := x.base.Add(time.Hour).Format(time.RFC3339)                                                                                // B's stop: only A and B serve it
+	x.e.jobs.offsite.Store("undeclared")
+	_, err := x.submit(b, 0, "")
+	wantConflict(t, err, "this node no longer keeps the backup set this target needs (expired by retention), and no off-site store is declared")
+	x.declare()
+	id := x.mustSubmit(b, 0, "")
+	if p := x.params(id); raw(p, "from") != `"offsite"` || raw(p, "set") != `"`+x.sets[1]+`"` {
+		t.Fatalf("defaulted source: %s", x.e.op(id).Params)
+	}
+	sql(t, "update operation set state = 'failed' where id = $1", id)
+	_, err = x.submit(b, 0, "local")
+	wantConflict(t, err, "this node no longer keeps the backup set this target needs (expired by retention); restore without --from local")
+	id = x.mustSubmit("latest", 0, "")
+	if p := x.params(id); raw(p, "from") != `"local"` || raw(p, "set") != `"`+x.sets[2]+`"` {
+		t.Fatalf("a kept set: %s", x.e.op(id).Params)
+	}
+}
+
+// A restore from this node's repository is refused while an expire of it is
+// running — the sets it removes are recorded only at its end — and accepted
+// once it has ended; one from off-site is not held.
+func TestRestoreSubmit_RefusedWhileAnExpireRuns(t *testing.T) {
+	x := newRx(t)
+	sql(t, `insert into backup_job (subject, lane, kind, state, deadline_s, started_at)
+		values ($1, 'backup', 'expire', 'running', 180, now())`, x.ref)
+	_, err := x.submit("latest", 0, "")
+	wantConflict(t, err, "an expire of the project's repository is running; submit the restore again when it has ended (within minutes)")
+	sql(t, "update backup_job set state = 'done', finished_at = now() where subject = $1 and kind = 'expire'", x.ref)
+	x.mustSubmit("latest", 0, "")
+}

@@ -19,11 +19,14 @@ const settingsUsage = `  project settings REF [--set KEY=VALUE]... [--no-wait]
                            pooler.allow_list (comma-separated; refused:
                            network restrictions are not offered), rate.rps,
                            rate.burst (the gateway's requests a second and
-                           burst, given together), or aud (comma-separated
+                           burst, given together), aud (comma-separated
                            audiences one of which a token of the project's
                            issuer must carry; an empty audience list means
-                           no check). An empty VALUE removes the key: it
-                           goes back to its default. TLS is always enforced
+                           no check), backup.hour (0 to 23, UTC: when the
+                           project's scheduled backups start; by default
+                           an hour taken from the ref). An empty VALUE
+                           removes the key: it goes back to its default.
+                           TLS is always enforced
   project stop REF [--no-wait]
                            refuse what comes to the project from outside:
                            the gateway answers project_stopped, the pooler
@@ -41,7 +44,7 @@ const settingsUsage = `  project settings REF [--set KEY=VALUE]... [--no-wait]
 var settingsKeys = map[string]bool{ // true: a list
 	"api.schemas": true, "api.extra_search_path": true, "api.max_rows": false,
 	"pooler.pool_size": false, "pooler.max_clients": false, "pooler.allow_list": true,
-	"rate.rps": false, "rate.burst": false, "aud": true,
+	"rate.rps": false, "rate.burst": false, "aud": true, "backup.hour": false,
 }
 
 // settingsCall registers the flags of a settings command on fs and returns

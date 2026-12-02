@@ -3,6 +3,7 @@ package backup
 import (
 	"context"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/Amphoze/supapace/internal/nodecfg"
@@ -171,6 +172,18 @@ func (r *Runner) admit(ctx context.Context, j store.Job) (bool, error) {
 	}
 	if err != nil {
 		return false, err
+	}
+	if slices.Contains(scheduledKinds, j.Kind) {
+		// A backup, expire, check or verify of no operation: only an active
+		// project with no open operation takes one.
+		if p.State != "active" || !r.pr.Adopted(j.Subject) {
+			return false, nil
+		}
+		ops, err := r.st.ListOperations(ctx, j.Subject)
+		if err != nil {
+			return false, err
+		}
+		return !slices.ContainsFunc(ops, func(o store.Operation) bool { return slices.Contains(openStates, o.State) }), nil
 	}
 	return (p.State == "active" || p.State == "restarting") && r.pr.Adopted(j.Subject), nil
 }

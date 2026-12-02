@@ -135,6 +135,16 @@ func (r *Runner) jobSpec(ctx context.Context, j store.Job, s subject) (agent.Job
 	}
 	switch j.Kind {
 	case "expire":
+		// The count kept is the schedule's at launch, from the sets then.
+		rows, err := r.ss.Schedule(ctx)
+		if err != nil {
+			return agent.JobSpec{}, err
+		}
+		c := r.cadence()
+		in.Keep = nodecfg.KeepFulls(r.cfg, bklimit.FullEvery)
+		if i := slices.IndexFunc(rows, func(x store.SubjectSchedule) bool { return x.Subject == s.name }); i >= 0 {
+			in.Keep = c.KeepFor(r.cfg, rows[i], r.now())
+		}
 		// Never past an unreplicated file: unless the daemon said the off-site
 		// store is undeclared, a complete copy must have been launched after the
 		// newest job that wrote the repository (the store's rule, on its own
@@ -151,7 +161,12 @@ func (r *Runner) jobSpec(ctx context.Context, j store.Job, s subject) (agent.Job
 	case "push":
 		in.MaxEntries = bklimit.PushMaxEntries
 	case "backup":
+		// A scheduled differential names its type; every other backup is full.
 		in.Type = "full"
+		var p struct{ Type string }
+		if json.Unmarshal(j.Params, &p) == nil && p.Type == "diff" && s.name != nodecfg.ControlPlaneSubject {
+			in.Type = "diff"
+		}
 	case "serve":
 		in.MaxAnswers = bklimit.ServeMaxAnswers
 	case "restore":

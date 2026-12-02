@@ -2,6 +2,7 @@ package adminapi
 
 import (
 	"bytes"
+	"context"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -13,7 +14,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Amphoze/supapace/internal/backup"
 	"github.com/Amphoze/supapace/internal/bklimit"
+	"github.com/Amphoze/supapace/internal/nodecfg"
 	"github.com/Amphoze/supapace/internal/pgsock"
 	"github.com/Amphoze/supapace/internal/store"
 )
@@ -198,6 +201,29 @@ type backupsJSON struct {
 	Gaps         []gapJSON         `json:"gaps"`
 	Notices      []noticeJSON      `json:"notices"`
 	Restores     []restoreJSON     `json:"restores"`
+	Schedule     *scheduleJSON     `json:"schedule"`
+}
+
+// scheduleJSON is the schedule of the project's backups: the slot of the day
+// (UTC), and per kind its last success and when it is next due (a time not
+// after now: at the next pass). verify_ok is the last verify's verdict.
+type scheduleJSON struct {
+	Hour       int           `json:"hour"`
+	Minute     int           `json:"minute"`
+	Backup     schedKindJSON `json:"backup"`
+	Full       schedKindJSON `json:"full"`
+	Check      schedKindJSON `json:"check"`
+	Verify     schedKindJSON `json:"verify"`
+	VerifyOK   *bool         `json:"verify_ok"`
+	LastExpire *string       `json:"last_expire"`
+	FullsKept  int           `json:"fulls_kept"`
+	Keep       int           `json:"keep"`
+}
+
+type schedKindJSON struct {
+	Last *string `json:"last"`
+	Next string  `json:"next"`
+	Type string  `json:"type,omitempty"`
 }
 
 // outOfWindowJSON is the error body of a restore target outside the window.
@@ -322,6 +348,9 @@ func (a *api) backups(r *http.Request) (any, error) {
 		repl.BytesToday, repl.ObjectsToday = b.BytesToday, b.ObjectsToday
 	}
 	out.Replication = repl
+	if out.Schedule, err = a.schedule(ctx, ref); err != nil {
+		return nil, err
+	}
 
 	infos, err := a.st.ListInfoVersions(ctx, ref, maxInfoVersions)
 	if err != nil {
@@ -470,4 +499,39 @@ func layoutMember(l *int, dev bool) error {
 		return badRequest("layout: only 1 (without backups) or 2 (with backups) is accepted, and only on a development node")
 	}
 	return nil
+}
+
+// schedule is the project's schedule as the daemon's pass computes it, from
+// the store's records; nil without a row in the schedule (no backup state).
+func (a *api) schedule(ctx context.Context, ref string) (*scheduleJSON, error) {
+	rows, err := a.st.Schedule(ctx)
+	if err != nil {
+		return nil, err
+	}
+	i := slices.IndexFunc(rows, func(x store.SubjectSchedule) bool { return x.Subject == ref })
+	if i < 0 {
+		return nil, nil
+	}
+	x := rows[i]
+	set, err := a.st.GetSettings(ctx, ref)
+	if err != nil {
+		return nil, err
+	}
+	var hour *int
+	if set.Backup != nil {
+		hour = set.Backup.Hour
+	}
+	c, err := nodecfg.Load(a.paths.NodeJSON())
+	if err != nil {
+		c = nodecfg.Defaults() // the default retention: what the daemon runs with without the file
+	}
+	cad := backup.CadenceOf(c, a.paths)
+	at := now()
+	p := cad.PlanOf(ref, x, hour, at, cad.KeepFor(c, x, at))
+	return &scheduleJSON{Hour: p.Hour, Minute: p.Minute,
+		Backup:   schedKindJSON{Last: optStamp(x.NewestSetFinished), Next: stamp(p.NextBackup), Type: p.BackupType},
+		Full:     schedKindJSON{Last: optStamp(x.NewestFullStop), Next: stamp(p.NextFull)},
+		Check:    schedKindJSON{Last: optStamp(x.LastCheckOK), Next: stamp(p.NextCheck)},
+		Verify:   schedKindJSON{Last: optStamp(x.LastVerifyAt), Next: stamp(p.NextVerify)},
+		VerifyOK: x.VerifyOK, LastExpire: optStamp(x.LastExpireAt), FullsKept: x.FullsKept, Keep: p.Keep}, nil
 }

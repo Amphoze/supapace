@@ -195,10 +195,22 @@ func TestPick_JobOfInactiveOrUnadoptedProjectCancelledWithoutLaunch(t *testing.T
 	if len(e.ag.specs) != 0 {
 		t.Fatalf("launched %v", e.ag.specs)
 	}
+	// A job the schedule submits waits for a restart to end: cancelled at pick.
 	id := e.submit(restarting, "check")
 	e.turn("backup")
+	if got := e.job(id); got.State != "failed" || got.Code != "cancelled" {
+		t.Fatalf("a restarting project's check = %+v", got)
+	}
+	// Controls: its push runs, and an active project's check.
+	id = e.submit(restarting, "push")
+	e.turn("push")
 	if got := e.job(id); got.State != "done" {
-		t.Fatalf("a restarting project's job = %+v (control)", got)
+		t.Fatalf("a restarting project's push = %+v (control)", got)
+	}
+	id = e.submit(e.project("active"), "check")
+	e.turn("backup")
+	if got := e.job(id); got.State != "done" {
+		t.Fatalf("an active project's check = %+v (control)", got)
 	}
 }
 
@@ -539,5 +551,25 @@ func TestRun_ReplicateSkippedUnlessDeclared(t *testing.T) {
 	e.turn("push")
 	if len(e.ag.specs) != 1 {
 		t.Fatal("not launched once declared (control)")
+	}
+}
+
+// A scheduled job of an active project is cancelled at its pick while the
+// project has an open operation, and runs once it has none.
+func TestLanes_ScheduledJobWaitsForAnOpenOperation(t *testing.T) {
+	e := newEnv(t)
+	ref := e.project("active")
+	op := e.op(ref, "settings", "running")
+	id := e.submit(ref, "check")
+	e.turn("backup")
+	if got := e.job(id); got.State != "failed" || got.Code != "cancelled" {
+		t.Fatalf("a check picked while an operation is open = %+v", got)
+	}
+	_, err := e.db.Exec(context.Background(), "update operation set state = 'done' where id = $1", op)
+	must(t, err)
+	id = e.submit(ref, "check")
+	e.turn("backup")
+	if got := e.job(id); got.State != "done" {
+		t.Fatalf("a check after the operation ended = %+v (control)", got)
 	}
 }

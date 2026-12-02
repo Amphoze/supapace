@@ -188,6 +188,25 @@ type backupsShape struct {
 		NewTimeline *int    `json:"new_timeline"`
 		FinishedAt  *string `json:"finished_at"`
 	} `json:"restores"`
+	Schedule *struct {
+		Hour, Minute int
+		Backup       struct {
+			Last       *string
+			Next, Type string
+		}
+		Full, Check struct {
+			Last *string
+			Next string
+		}
+		Verify struct {
+			Last *string
+			Next string
+		}
+		VerifyOK   *bool   `json:"verify_ok"`
+		LastExpire *string `json:"last_expire"`
+		FullsKept  int     `json:"fulls_kept"`
+		Keep       int
+	} `json:"schedule"`
 }
 
 // checkGolden decodes b strictly into v, the golden file likewise, and

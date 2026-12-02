@@ -774,7 +774,7 @@ func TestOps_DiskUsage_Layout2IsTheLargerOfBothFilesystems(t *testing.T) {
 
 // ───────── the daemon's node-check rows ─────────
 
-var wrapperRows = []string{"offsite", "escrow", "real-data-ready", "backup-lag", "control-plane-quota", "repo-capacity"}
+var wrapperRows = []string{"offsite", "escrow", "real-data-ready", "backup-lag", "control-plane-quota", "repo-capacity", "backup-schedule"}
 
 func TestNodeCheck_WrapperRowsAreNeverFailing(t *testing.T) {
 	check := func(t *testing.T, w *world) []nodecfg.CheckResult {

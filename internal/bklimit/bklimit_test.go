@@ -177,13 +177,13 @@ func TestConstants_All(t *testing.T) {
 }
 
 // The windows of the off-site expire: one fewer newer full than the window
-// holds days of fulls, never negative.
+// holds fulls, never negative.
 func TestOffsiteMinNewer_Table(t *testing.T) {
 	for _, tc := range []struct {
 		window time.Duration
 		want   int
 	}{
-		{7 * 24 * time.Hour, 6}, {8 * 24 * time.Hour, 7}, {2 * 24 * time.Hour, 1},
+		{7 * FullEvery, 6}, {8*FullEvery + time.Hour, 7}, {2 * FullEvery, 1},
 		{FullEvery, 0}, {FullEvery - time.Second, 0}, {30 * time.Second, 0}, {0, 0},
 	} {
 		if got := OffsiteMinNewer(tc.window); got != tc.want {

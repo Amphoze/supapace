@@ -1396,7 +1396,7 @@ func TestOps_WiresRunnerAndAgent(t *testing.T) {
 	if id, err := o.Abort(ctx, refN(1)); id != 8 || err != nil || w.c.index("Abort:"+refN(1)) < 0 {
 		t.Fatalf("Abort: %d %v", id, err)
 	}
-	if rows := o.NodeCheck(ctx); len(rows) != 7 || rows[0].Name != "nft" || w.c.index("NodeCheck") < 0 {
+	if rows := o.NodeCheck(ctx); len(rows) != 8 || rows[0].Name != "nft" || w.c.index("NodeCheck") < 0 {
 		t.Fatalf("NodeCheck: %v", rows)
 	}
 	o.VerifyProject(ctx, refN(1))

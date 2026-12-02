@@ -353,6 +353,8 @@ var severities = map[string]string{
 	// a subject's record rebuild stopped at its page cap until an operator
 	// continues it: raised as an alert row as well, which is what pages
 	"rebuild-page-cap": "page",
+	// the schedule's: a subject's newest set is overdue although it was written to
+	"backup-deadman": "page",
 	// the fixed form of a row no document can carry
 	"unlisted-code": "page",
 }

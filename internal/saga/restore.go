@@ -371,6 +371,19 @@ func (x *job) restoreHeld(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// The slot is held from T4p: no expire runs now. One that ran between the
+	// submit and the slot may have removed the chosen set; read it again
+	// before anything is wiped.
+	if p.From == "local" && p.Set != "" {
+		sets, err := x.r.st.ListSets(ctx, x.op.Ref)
+		if err != nil {
+			return err
+		}
+		if i := slices.IndexFunc(sets, func(s store.BackupSet) bool { return s.Label == p.Set }); i >= 0 && sets[i].ExpiredLocalAt != nil {
+			return final("set_expired", fmt.Errorf("backup set %s was expired on this node while the restore waited for its slot; "+
+				"submit the restore again", p.Set))
+		}
+	}
 	tls, err := x.r.st.Timelines(ctx, x.op.Ref)
 	if err != nil {
 		return err

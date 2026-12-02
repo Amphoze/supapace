@@ -52,6 +52,25 @@ func TestRestore_LocalTimeTarget_StepOrder(t *testing.T) {
 	}
 }
 
+// An expire that removed the chosen set before the restore took the slot:
+// T4r reads the set again and fails final, before anything is wiped.
+func TestRestore_SetExpiredBeforeTheSlotFailsBeforeTheWipe(t *testing.T) {
+	x := newRx(t)
+	x.ag.setHook(func(ctx context.Context, c call) {
+		if c.Ref == x.ref && c.Method == "StopCluster" {
+			if err := x.e.st.MarkExpiredLocal(ctx, x.ref, []string{x.sets[2]}, time.Now()); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+	op := x.run(x.base.Add(90*time.Minute).Format(time.RFC3339), 0, "")
+	wantCode(t, op, "failed", "set_expired")
+	x.set(func() {})
+	if slices.Contains(x.calls(), "WipeData") {
+		t.Fatalf("wiped: %v", x.calls())
+	}
+}
+
 func TestRestore_Offsite_FetchBeforeWipe(t *testing.T) {
 	x := newRx(t)
 	x.declare()

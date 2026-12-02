@@ -253,10 +253,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Measured on a workstation: about 90 minutes of tests plus 10 of set-up.
+          # Measured on a workstation: about 90 minutes of tests, 30 of the schedule's, 10 of set-up.
           - leg: 1
-            tests: TestReach06_Container|TestReach14_SagaAndIdentity|TestReach20_NoBackupSecret|TestReach21_ArchiveContract|TestReach22_Spool|TestReach23_WorkerConfinement|TestReach24_RepositoryScope|TestReach25_ObjectLock|TestReach26_BackupRole|TestReach28_Quarantine|TestReach49_ImageBump
-            timeout: 210
+            tests: TestReach06_Container|TestReach14_SagaAndIdentity|TestReach20_NoBackupSecret|TestReach21_ArchiveContract|TestReach22_Spool|TestReach23_WorkerConfinement|TestReach24_RepositoryScope|TestReach25_ObjectLock|TestReach26_BackupRole|TestReach28_Quarantine|TestReach33_Schedule|TestReach49_ImageBump
+            timeout: 260
           # Measured on a workstation: about 110 minutes of tests, 20 of drill, 10 of set-up.
           - leg: 2
             tests: TestReach29_Replicator|TestReach30_Restore|TestReach31_RestoreDrill|TestReach32_Switch

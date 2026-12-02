@@ -107,7 +107,8 @@ func TestMigration4_ChangesOnlyWhatItNames(t *testing.T) {
 	before := strings.Split(migrationSchemaText(t, s), "\n")
 	must(t, s.Migrate(context.Background()))
 	after := strings.Split(migrationSchemaText(t, s), "\n")
-	replaced := regexp.MustCompile(`^constraint (operation operation|backup_job backup_job)_kind_check `)
+	// The label check is replaced by migration 6, applied after it.
+	replaced := regexp.MustCompile(`^constraint ((operation operation|backup_job backup_job)_kind_check|backup_set backup_set_label_check) `)
 	had, has := map[string]bool{}, map[string]bool{}
 	for _, l := range before {
 		had[l] = true

@@ -59,7 +59,7 @@ func jobCode(kind, code string) bool {
 
 var (
 	tliKeyRE = regexp.MustCompile(`^[0-9A-F]{8}$`)
-	labelRE  = regexp.MustCompile(`^[0-9]{8}-[0-9]{6}F$`)
+	labelRE  = regexp.MustCompile(`^[0-9]{8}-[0-9]{6}F(_[0-9]{8}-[0-9]{6}D)?$`) // full, or differential
 	lsnRE    = regexp.MustCompile(`^[0-9A-F]{1,8}/[0-9A-F]{1,8}$`)
 	segRE    = regexp.MustCompile(`^[0-9A-F]{24}$`)
 	reasons  = map[string]bool{"timeline": true, "shape": true, "refused-44": true, "refused-45": true, "refused-46": true}
@@ -125,6 +125,16 @@ func (r *Runner) failureNotice(ctx context.Context, j store.Job, code string) {
 		n = "repo-quota-full"
 	case j.Kind == "backup":
 		n = "backup-failed"
+	case j.Kind == "verify" && code == bkjob.CodeDamaged:
+		// The verdict: the repository is damaged. Recorded, and a page.
+		err := r.st.MarkSchedule(ctx, j.Subject, "verify", r.now(), false)
+		if err == nil {
+			err = r.st.RaiseAlert(ctx, j.Subject, "repository-damaged", "page", nil)
+		}
+		if err != nil {
+			r.log.Error("recording a damaged repository", "subject", j.Subject, "err", clean(err.Error()))
+		}
+		n = "repository-damaged"
 	}
 	if n != "" {
 		if err := r.st.Notice(ctx, j.Subject, n, fmt.Sprintf("job %d: %s", j.ID, code)); err != nil {
@@ -139,11 +149,34 @@ func (r *Runner) failureNotice(ctx context.Context, j store.Job, code string) {
 func (r *Runner) recordWorker(ctx context.Context, j store.Job, s subject, v any) error {
 	var push *jobio.PushResult
 	var set *store.BackupSet
+	var mark func() error // the scheduled kind's own record, after the push's
 	switch x := v.(type) {
 	case jobio.PushResult:
 		push = &x
 	case jobio.CheckJobResult:
 		push = x.Push
+		if j.Kind == "check" { // stanza-create answers in the same shape
+			mark = func() error { return r.st.MarkSchedule(ctx, j.Subject, "check", r.now(), true) }
+		}
+	case jobio.VerifyResult:
+		mark = func() error {
+			if err := r.st.MarkSchedule(ctx, j.Subject, "verify", r.now(), true); err != nil {
+				return err
+			}
+			return r.st.ClearAlert(ctx, j.Subject, "repository-damaged")
+		}
+	case jobio.ExpireResult:
+		for _, l := range x.Remaining {
+			if !labelRE.MatchString(l) {
+				return fmt.Errorf("expire: remaining set %.40q is out of shape", l)
+			}
+		}
+		mark = func() error {
+			if err := r.st.MarkExpiredLocal(ctx, j.Subject, x.Remaining, r.now()); err != nil {
+				return err
+			}
+			return r.st.MarkSchedule(ctx, j.Subject, "expire", r.now(), true)
+		}
 	case jobio.RestoreResult:
 		if x.Mode != "none" && x.Mode != "standby" {
 			return fmt.Errorf("restore mode %.16q", x.Mode)
@@ -179,6 +212,11 @@ func (r *Runner) recordWorker(ctx context.Context, j store.Job, s subject, v any
 	switch {
 	case set != nil:
 		err = r.st.RecordSet(ctx, *set)
+		if err == nil && !strings.HasSuffix(set.Label, "D") {
+			err = r.st.SetFullDue(ctx, j.Subject, false) // the full owed is taken
+		}
+	case mark != nil:
+		err = mark()
 	case j.Kind == "stanza-create":
 		err = r.st.MarkStanza(ctx, j.Subject)
 	case j.Kind == "seed":
@@ -251,14 +289,16 @@ func backupSet(j store.Job, b jobio.BackupResult) (store.BackupSet, error) {
 }
 
 // forcedFull queues the subject's one forced full backup of the day (UTC)
-// after a quarantine.
-//
-// ponytail: the day is taken before the job is queued; a failed submit loses
-// that day's forced full (logged). Queue first if that ever matters.
+// after a quarantine, and records the full as owed until a full set is
+// recorded: a job cancelled at its pick (an operation is open), failed or
+// never queued is asked for again by the schedule pass, once the project is
+// active with no open operation.
 func (r *Runner) forcedFull(ctx context.Context, s subject) {
 	ok, err := r.st.MarkForcedFull(ctx, s.name, r.now())
 	if err == nil && ok {
-		_, err = r.submit(ctx, s.name, "backup", s.diskMB, s.repoMB)
+		if err = r.st.SetFullDue(ctx, s.name, true); err == nil {
+			_, err = r.submit(ctx, s.name, "backup", s.diskMB, s.repoMB)
+		}
 	}
 	if err != nil {
 		r.log.Error("queueing a forced full backup", "subject", s.name, "err", clean(err.Error()))

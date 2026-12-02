@@ -74,6 +74,7 @@ type backupsJSON struct {
 	Gaps         []gapJSON     `json:"gaps"`
 	Notices      []noticeJSON  `json:"notices"`
 	Restores     []restoreJSON `json:"restores"`
+	Schedule     *scheduleJSON `json:"schedule,omitempty"`
 }
 
 type setJSON struct {
@@ -631,6 +632,30 @@ func s3KeyNeedles(t testing.TB) []needle {
 
 // workerImage is the image every job container runs.
 const workerImage = nodecfg.WorkerImage
+
+// scheduleJSON is the backups document's schedule: the slot, and per kind
+// its last success and when it is next due.
+type scheduleJSON struct {
+	Hour   int `json:"hour"`
+	Minute int `json:"minute"`
+	Backup struct {
+		Last *string `json:"last"`
+		Next string  `json:"next"`
+		Type string  `json:"type"`
+	} `json:"backup"`
+	Full       lastNextJSON `json:"full"`
+	Check      lastNextJSON `json:"check"`
+	Verify     lastNextJSON `json:"verify"`
+	VerifyOK   *bool        `json:"verify_ok"`
+	LastExpire *string      `json:"last_expire"`
+	FullsKept  int          `json:"fulls_kept"`
+	Keep       int          `json:"keep"`
+}
+
+type lastNextJSON struct {
+	Last *string `json:"last"`
+	Next string  `json:"next"`
+}
 
 // fillScript is a shell script that fills dir to its quota: reach-fill in
 // direct (O_DIRECT) 1 MiB writes, 32 MiB a run, each run ended by an fsync —

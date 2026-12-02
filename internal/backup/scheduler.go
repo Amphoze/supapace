@@ -50,6 +50,14 @@ func (r *Runner) tickOnce(ctx context.Context) error {
 	for _, s := range subs {
 		errs = append(errs, r.schedulePush(ctx, s))
 	}
+	if now := r.now(); now.Sub(r.lastSched) >= bklimit.ScheduleEvery {
+		r.lastSched = now
+		errs = append(errs, r.schedulePass(ctx, subs))
+	}
+	if now := r.now(); now.Sub(r.lastDeadman) >= bklimit.DeadmanEvery {
+		r.lastDeadman = now
+		errs = append(errs, r.deadman(ctx, subs))
+	}
 	return errors.Join(errs...)
 }
 

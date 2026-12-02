@@ -24,41 +24,45 @@ import (
 )
 
 type Config struct {
-	NodeID           string   `json:"node_id"`
-	Domain           string   `json:"domain"`
-	ProjectBlock     string   `json:"project_block"`
-	SlicePrefix      int      `json:"slice_prefix"`
-	PlatformSubnet   string   `json:"platform_subnet"`
-	PlatformIPRange  string   `json:"platform_ip_range"`
-	GatewayIP        string   `json:"gateway_ip"`
-	IngressSubnet    string   `json:"ingress_subnet"`
-	GatewayIngressIP string   `json:"gateway_ingress_ip"`
-	DockerPool       string   `json:"docker_pool"`
-	DockerPoolSize   int      `json:"docker_pool_size"`
-	UIDBase          int      `json:"uid_base"`
-	UIDCount         int      `json:"uid_count"`
-	MemAllocMB       int      `json:"mem_alloc_mb"`
-	PidsAlloc        int      `json:"pids_alloc"`
-	Retention        string   `json:"retention"`
-	Uplinks          []string `json:"uplinks"`
-	Images           Images   `json:"images"`
-	BackupSubnet     string   `json:"backup_subnet"`              // an older node.json without it loads with the default
-	CPDiskQuotaMB    int      `json:"cp_disk_quota_mb,omitempty"` // 0: not set, resolved at use by CPQuotas
-	CPRepoQuotaMB    int      `json:"cp_repo_quota_mb,omitempty"` // likewise
-	StudioDomain     string   `json:"studio_domain,omitempty"`    // the dashboard's domain; empty: no dashboard
-	PoolerLabel      string   `json:"pooler_label,omitempty"`     // the pooler zone <label>.<domain>; empty: no pooler
-	PublicAddrs      []string `json:"public_addrs,omitempty"`     // every IPv4 address under which the outside sees this node
-	NoFlowLimits     bool     `json:"no_flow_limits,omitempty"`   // true: the node has no flow-limit table (init --flow-limits off); absent: it has
-	EgressSubnet     string   `json:"egress_subnet,omitempty"`    // empty: defaultEgressSubnet
-	ProxyMaxConns    int      `json:"proxy_max_conns,omitempty"`  // 0: the default of the pooler's connection arithmetic
-	RestIdleStopS    int      `json:"rest_idle_stop_s,omitempty"` // 0: the REST service is never stopped for idleness
-	OffsiteWindowS   int      `json:"offsite_window_s,omitempty"` // development nodes only; 0: the built-in window
-	RekeySettleS     int      `json:"rekey_settle_s,omitempty"`   // development nodes only; 0: the built-in wait
-	FnIdleStopS      int      `json:"fn_idle_stop_s,omitempty"`   // development nodes only (the dev-mode marker); 0: the built-in idle period of a function runtime
-	EdgeSubnet       string   `json:"edge_subnet,omitempty"`      // the functions network; empty: defaultEdgeSubnet
-	StorageQuotaMB   int      `json:"storage_quota_mb,omitempty"` // every project's objects together; 0: defaultStorageQuotaMB
-	FunctionsDNS     []string `json:"functions_dns,omitempty"`    // the function runtimes' resolvers; empty: DefaultFunctionsDNS
-	OutboundDNS      []string `json:"outbound_dns,omitempty"`     // the resolvers of clusters with the outbound option; empty: such a cluster resolves no names
+	NodeID           string `json:"node_id"`
+	Domain           string `json:"domain"`
+	ProjectBlock     string `json:"project_block"`
+	SlicePrefix      int    `json:"slice_prefix"`
+	PlatformSubnet   string `json:"platform_subnet"`
+	PlatformIPRange  string `json:"platform_ip_range"`
+	GatewayIP        string `json:"gateway_ip"`
+	IngressSubnet    string `json:"ingress_subnet"`
+	GatewayIngressIP string `json:"gateway_ingress_ip"`
+	DockerPool       string `json:"docker_pool"`
+	DockerPoolSize   int    `json:"docker_pool_size"`
+	UIDBase          int    `json:"uid_base"`
+	UIDCount         int    `json:"uid_count"`
+	MemAllocMB       int    `json:"mem_alloc_mb"`
+	PidsAlloc        int    `json:"pids_alloc"`
+	Retention        string `json:"retention"`
+	RetentionFull    int    `json:"retention_full,omitempty"` // 0: from retention (KeepFulls)
+	// DevScheduleDay: on a development node, the backup schedule's day (a
+	// duration, at least 1m): a test sees its weeks in minutes. Ignored elsewhere.
+	DevScheduleDay string   `json:"dev_schedule_day,omitempty"`
+	Uplinks        []string `json:"uplinks"`
+	Images         Images   `json:"images"`
+	BackupSubnet   string   `json:"backup_subnet"`              // an older node.json without it loads with the default
+	CPDiskQuotaMB  int      `json:"cp_disk_quota_mb,omitempty"` // 0: not set, resolved at use by CPQuotas
+	CPRepoQuotaMB  int      `json:"cp_repo_quota_mb,omitempty"` // likewise
+	StudioDomain   string   `json:"studio_domain,omitempty"`    // the dashboard's domain; empty: no dashboard
+	PoolerLabel    string   `json:"pooler_label,omitempty"`     // the pooler zone <label>.<domain>; empty: no pooler
+	PublicAddrs    []string `json:"public_addrs,omitempty"`     // every IPv4 address under which the outside sees this node
+	NoFlowLimits   bool     `json:"no_flow_limits,omitempty"`   // true: the node has no flow-limit table (init --flow-limits off); absent: it has
+	EgressSubnet   string   `json:"egress_subnet,omitempty"`    // empty: defaultEgressSubnet
+	ProxyMaxConns  int      `json:"proxy_max_conns,omitempty"`  // 0: the default of the pooler's connection arithmetic
+	RestIdleStopS  int      `json:"rest_idle_stop_s,omitempty"` // 0: the REST service is never stopped for idleness
+	OffsiteWindowS int      `json:"offsite_window_s,omitempty"` // development nodes only; 0: the built-in window
+	RekeySettleS   int      `json:"rekey_settle_s,omitempty"`   // development nodes only; 0: the built-in wait
+	FnIdleStopS    int      `json:"fn_idle_stop_s,omitempty"`   // development nodes only (the dev-mode marker); 0: the built-in idle period of a function runtime
+	EdgeSubnet     string   `json:"edge_subnet,omitempty"`      // the functions network; empty: defaultEdgeSubnet
+	StorageQuotaMB int      `json:"storage_quota_mb,omitempty"` // every project's objects together; 0: defaultStorageQuotaMB
+	FunctionsDNS   []string `json:"functions_dns,omitempty"`    // the function runtimes' resolvers; empty: DefaultFunctionsDNS
+	OutboundDNS    []string `json:"outbound_dns,omitempty"`     // the resolvers of clusters with the outbound option; empty: such a cluster resolves no names
 }
 
 type Images struct {
@@ -398,6 +402,12 @@ func (c Config) Validate() error {
 	if d, err := time.ParseDuration(c.Retention); err != nil || d <= 0 {
 		bad("retention: %q is not a positive duration", c.Retention)
 	}
+	if d, err := time.ParseDuration(c.DevScheduleDay); c.DevScheduleDay != "" && (err != nil || d < time.Minute || d > 24*time.Hour) {
+		bad("dev_schedule_day: %q, want a duration from 1m to 24h", c.DevScheduleDay)
+	}
+	if c.RetentionFull < 0 || c.RetentionFull > MaxKeepFulls {
+		bad("retention_full: %d, want 1 to %d, or 0 (from retention)", c.RetentionFull, MaxKeepFulls)
+	}
 	for _, u := range c.Uplinks {
 		if u == "" {
 			bad("uplinks: empty interface name")
@@ -674,4 +684,30 @@ func validateResolvers(key string, list []string, nets []netip.Prefix, bad func(
 			}
 		}
 	}
+}
+
+// MaxKeepFulls bounds the full sets a project's repository keeps.
+const MaxKeepFulls = 99
+
+// KeepFulls is how many full sets a repository keeps, with the differentials
+// against them: retention_full when set, else retention ÷ fullEvery rounded
+// up, plus one — the newest full may be younger than the window, so the one
+// before it is kept too. A retention that does not parse (validation refuses
+// it) keeps the default, 2.
+func KeepFulls(c Config, fullEvery time.Duration) int {
+	if c.RetentionFull > 0 {
+		return c.RetentionFull
+	}
+	d, err := time.ParseDuration(c.Retention)
+	if err != nil || d <= 0 || fullEvery <= 0 {
+		return 2
+	}
+	return min(int((d+fullEvery-1)/fullEvery)+1, MaxKeepFulls)
+}
+
+// DevNode reports whether the node is a development node: the dev-mode
+// marker, a regular file beside node.json, exists.
+func DevNode(p Paths) bool {
+	fi, err := os.Lstat(filepath.Join(filepath.Dir(p.NodeJSON()), "dev-mode"))
+	return err == nil && fi.Mode().IsRegular()
 }

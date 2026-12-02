@@ -30,6 +30,8 @@ func TestCLI_SettingsKeysAndOneDocument(t *testing.T) {
 		{[]string{"--set", "aud=", "--set", "api.max_rows=", "--set", "rate.rps="},
 			`{"api":{"max_rows":null},"aud":null,"rate":{"rps":null}}`},
 		{[]string{"--set", "api.max_rows=-1"}, `{"api":{"max_rows":-1}}`},
+		{[]string{"--set", "backup.hour=3"}, `{"backup":{"hour":3}}`},
+		{[]string{"--set", "backup.hour="}, `{"backup":{"hour":null}}`},
 	} {
 		f := newFake(t, reply{202, accepted}, reply{200, final("done")})
 		out, _, code := f.run(t, append([]string{"project", "settings", setRef, "--no-wait"}, c.args...)...)

@@ -589,3 +589,37 @@ func TestBackup_FailureCountsLoopQuarantines(t *testing.T) {
 		t.Fatalf("control: %v", err)
 	}
 }
+
+// A differential is taken with --type=diff and must come back as the newest
+// set, of type diff, under a differential's label; a full set at the top of
+// the answer is refused for a differential, and a differential for a full.
+func TestBackup_Differential(t *testing.T) {
+	diffSet := setNew
+	diffSet[0] = setOld[0] + "_20261118-115255D"
+	diffInfo := func(typ string) string {
+		out := infoJSON(setOld, diffSet)
+		return strings.Replace(out, `"type":"full"}]`, `"type":"`+typ+`"}]`, 1)
+	}
+	l := newBlab(t)
+	l.stanza()
+	l.set("info", bstep{Out: diffInfo("diff")})
+	in := l.input("backup")
+	in.Type = "diff"
+	r, err := Backup(context.Background(), in)
+	if err != nil || r.Label != diffSet[0] {
+		t.Fatalf("Backup = %+v, %v", r, err)
+	}
+	for name, c := range map[string]struct {
+		typ, out string
+	}{"a full answer to a differential": {"diff", infoJSON(setOld, setNew)},
+		"a differential answer to a full": {"full", diffInfo("diff")}} {
+		l := newBlab(t)
+		l.stanza()
+		l.set("info", bstep{Out: c.out})
+		in := l.input("backup")
+		in.Type = c.typ
+		if _, err := Backup(context.Background(), in); failCode(err) != CodePgbackrest {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}

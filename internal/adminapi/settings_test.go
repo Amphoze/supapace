@@ -223,6 +223,8 @@ func TestValidate_Table(t *testing.T) {
 		{`{"aud":[` + long(255) + `]}`, `{"aud":[` + long(256) + `]}`},
 		{`{"aud":["a"]}`, `{"aud":[""]}`},
 		{`{"aud":["a~"]}`, `{"aud":["a\u007f"]}`},
+		{`{"backup":{"hour":23}}`, `{"backup":{"hour":24}}`},
+		{`{"backup":{"hour":0}}`, `{"backup":{"hour":-1}}`},
 	} {
 		calls := len(s.Calls())
 		e.wantCode(t, "PATCH", path, c.refused, 409, "conflict")
