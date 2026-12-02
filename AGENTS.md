@@ -10583,3 +10583,20 @@ Known limits:
   `--network` and `--ip`. Without the exemption the limit experiment ended with no verdict.
 - A flag added to `clusterRunArgs` is either added to `CLUSTER_FLAGS` in `lib-pool.sh` or, when
   it belongs to one network phase only, to that exemption list — in the same change.
+
+### 2026-12-02 — The quota's read-only default in the runbook; the runbook test no longer races a pass
+
+- `docs/operations.md`, "A project at its disk quota": at 90 % of the quota new sessions are
+  read-only by default (`ERROR:  cannot execute INSERT in a read-only transaction`); a default,
+  not an enforcement — a developer deletes data in a read-write transaction (`begin read write;`
+  or `set default_transaction_read_only = off;`); removed below 80 % by the next pass (about a
+  minute, after space was freed or the quota raised); `node check`'s `alerts` row lists
+  `disk-soft` meanwhile.
+- `TestReach13_Quota/block_limit_and_runbook`: after the quota raise it waits, bounded by
+  `passWait`, until a new session is no longer read-only, then inserts. Before, a pass that fell
+  between the fill and the restart set the default and the insert right after the restart failed
+  (reproduced on a node by waiting for `disk-soft` before the restart: the same error; with the
+  wait the sub-test passes and the daemon logs the signal set at 99 % and removed at 49 %).
+- Not changed: a restart that raises the quota does not remove the default at once — no hook
+  from a finished operation to the reconciler exists; the documented behaviour is "within about
+  a minute". `TestReach48_QuotaStops` stays the signal's own test.

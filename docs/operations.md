@@ -446,6 +446,23 @@ REST answers `503` with `PGRST000` ("the database system is not accepting connec
 `project check` answers `ok: false`. In a test it served again after about 8 s with the data
 consistent.
 
+Before that, at 90 % of the quota, the daemon makes new sessions of the project's database
+read-only by default; a write in such a session fails with
+
+```
+ERROR:  cannot execute INSERT in a read-only transaction
+```
+
+(`UPDATE`, `CREATE TABLE` and the rest likewise). It is a default, not an enforcement: a
+direct session that was open before keeps its value (clients of the pooler come back on
+connections that carry the default), and a developer who needs to delete data to make
+room starts a read-write transaction (`begin read write;`, or `set default_transaction_read_only
+= off;` for the session) and drops or deletes as usual — the quota itself stays the hard limit.
+The daemon checks the usage about once a minute (the host's quota accounting) and removes the
+default once the usage is below 80 % of the quota, after space was freed or the quota raised:
+new sessions write again within about a minute. While it is set, `node check`'s `alerts` row
+lists `disk-soft` for the project, and the alert goes to the declared destination.
+
 Look at the usage: `disk_used_bytes` of `project show`, or on the node (uid from `project
 show`; excerpt):
 

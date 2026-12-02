@@ -1070,6 +1070,17 @@ func TestReach13_Quota(t *testing.T) {
 		if q := quotaOf(t, S.UID); q.BlocksHard != int64(2*quotaMB)<<10 {
 			t.Fatalf("after the runbook: block limit %d KiB, want %d", q.BlocksHard, 2*quotaMB<<10)
 		}
+		// While the fill held S at its quota a pass may have made new sessions
+		// read-only (90 %); now below 80 %, a pass removes that within about a
+		// minute. Wait for it, wherever the passes fell.
+		var ro string
+		if !waitUntil(passWait, func() bool {
+			v, err := sqlAs(t, S, "postgres", "show default_transaction_read_only")
+			ro = fmt.Sprint(v, err)
+			return err == nil && v == "off"
+		}) {
+			t.Fatalf("after the runbook new sessions are still read-only by default (%s) after %v", ro, passWait)
+		}
 		mustSQL(t, S, "postgres", "insert into public.reach_q select repeat('x', 1000) from generate_series(1, 1000)")
 	})
 	stopB()
