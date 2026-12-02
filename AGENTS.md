@@ -10653,3 +10653,26 @@ For whoever changes it
   only connections whose startup names Realtime's login.
 - A reason of the proxy is matched by a fragment (`hostileRow.cut`); change both together.
 - The baseline is taken at the loop's pace (a reading and 200 ms after each round trip).
+
+### 2026-12-02 — The reaper: the platform's own directories come from the functions that name them
+
+- On a dashboard node the reaper reported `dash` as `orphan-directory` every pass: the
+  dashboard's data volume (`dashcfg.Paths.DataDir()`, made by `EnsureDashboard` in the projects'
+  filesystem, under its own quota) sits among the project directories the inventory lists, and
+  the reaper explained only `cp`, by name, in all three parents.
+- `internal/reconcile`: `(*Loop).platformEntries` lists the platform's own entries as the paths
+  the platform makes them at — `Paths.CPProjectDir()`, `Paths.RepoDir("cp")`,
+  `dashcfg.Paths.DataDir()` — and a directory is the platform's only at that exact path (`dash`
+  under `repo/` or `platform/projects/`, or `cp` among the rendered directories, is an orphan).
+  The control plane's subject no longer explains a container that is not a job. A new entry the
+  platform makes beside the projects' adds its path there.
+- Checked for the other optional parts (code reading, and a dashboard node for the dashboard):
+  containers — only those with the ref label are listed; Studio, both postgres-meta, the wire
+  proxy, the platform database, the pooler and the shared services carry none, a function
+  runtime carries its project's ref, a job is never an orphan; networks — only `proj-<ref>`,
+  made per project; routes — the file's project entries only (the services' upstreams are
+  file-level members); slices — only the pooler class, written from the live projects; tenants —
+  registered for projects only; directories — at layout 2 the spool, repository and fetch trees
+  are inside `projects/<ref>` and `repo/<ref>`.
+- `TestReaper_ThePlatformsOwnDirectoriesAreNoOrphans`; `TestReach42_ConcurrencyAndReaper`
+  passes on a dashboard node.

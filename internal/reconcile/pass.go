@@ -21,6 +21,7 @@ import (
 
 	"github.com/Amphoze/supapace/internal/agent"
 	"github.com/Amphoze/supapace/internal/alert"
+	"github.com/Amphoze/supapace/internal/dashcfg"
 	"github.com/Amphoze/supapace/internal/nodecfg"
 	"github.com/Amphoze/supapace/internal/pgconf"
 	"github.com/Amphoze/supapace/internal/pgsock"
@@ -284,7 +285,7 @@ func (l *Loop) Pass(ctx context.Context) Report {
 // pooler's tenants. A registry row's ref is unchecked text: compared, never
 // acted on. Nothing is removed, stopped or rewritten.
 func (l *Loop) reap(x *pass, mine []store.Project, inv agent.Inventory, ierr error, tenants []agent.PoolerTenantRow, terr error) {
-	known := map[string]bool{nodecfg.ControlPlaneSubject: true}
+	known := map[string]bool{}
 	slicesOf := map[int]bool{}
 	for _, p := range mine {
 		known[p.Ref] = true
@@ -316,7 +317,18 @@ func (l *Loop) reap(x *pass, mine []store.Project, inv agent.Inventory, ierr err
 		}
 		orphans("orphan-container", ctrs, func(string) bool { return false })
 		orphans("orphan-network", inv.Networks, func(n string) bool { return known[strings.TrimPrefix(n, "proj-")] })
-		orphans("orphan-directory", slices.Concat(inv.ProjectDirs, inv.RepoDirs, inv.RenderDirs), func(n string) bool { return known[n] })
+		own := l.platformEntries()
+		var dirs []string
+		for parent, names := range map[string][]string{l.p.ProjectsDir(): inv.ProjectDirs, l.p.RepoRoot(): inv.RepoDirs,
+			filepath.Dir(l.p.RenderDir("x")): inv.RenderDirs} {
+			for _, n := range names {
+				if !known[n] && !own[filepath.Join(parent, n)] {
+					dirs = append(dirs, n)
+				}
+			}
+		}
+		slices.Sort(dirs)
+		orphans("orphan-directory", dirs, func(string) bool { return false })
 		orphans("orphan-route", inv.RouteRefs, func(r string) bool { return known[r] })
 		var idx []string
 		for i, s := range inv.ProxySlices {
@@ -762,3 +774,17 @@ func names10(n []string) string {
 }
 
 func clean(err error) string { return pgsock.Sanitize(err.Error(), 512) }
+
+// platformEntries are the directories the platform itself keeps beside the
+// projects' in the three parents the inventory lists, named by the functions
+// that name them where they are made: the control plane's directory and
+// repository, and the dashboard's data volume (on a node without a
+// dashboard it is absent, and an entry of that name is the platform's all
+// the same).
+func (l *Loop) platformEntries() map[string]bool {
+	return map[string]bool{
+		l.p.CPProjectDir():                       true,
+		l.p.RepoDir(nodecfg.ControlPlaneSubject): true,
+		dashcfg.PathsFor(l.p).DataDir():          true,
+	}
+}

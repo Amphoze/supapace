@@ -3,6 +3,7 @@ package reconcile
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/Amphoze/supapace/internal/agent"
 	"github.com/Amphoze/supapace/internal/alert"
+	"github.com/Amphoze/supapace/internal/dashcfg"
 	"github.com/Amphoze/supapace/internal/nodecfg"
 	"github.com/Amphoze/supapace/internal/pgconf"
 	"github.com/Amphoze/supapace/internal/routes"
@@ -708,5 +710,40 @@ func TestRekeys_AnUnreadableListJudgesNone(t *testing.T) {
 	w.pass()
 	if len(w.st.submits) != 0 || !slices.Contains(w.st.open(), rf(0)+" rekey-pending") {
 		t.Fatalf("submits %v, open %q", w.st.submits, w.st.open())
+	}
+}
+
+// TestReaper_ThePlatformsOwnDirectoriesAreNoOrphans: the control plane's
+// directory and repository and the dashboard's data volume, each in the
+// parent the platform makes it in, are no orphans; the same names in
+// another parent, and a container of another role carrying the control
+// plane's subject, are.
+func TestReaper_ThePlatformsOwnDirectoriesAreNoOrphans(t *testing.T) {
+	base := func(p string) string { return filepath.Base(p) }
+	w := newWorld(t, 1)
+	w.ag.inv.ProjectDirs = append(w.ag.inv.ProjectDirs, base(w.p.CPProjectDir()), base(dashcfg.PathsFor(w.p).DataDir()))
+	w.ag.inv.RepoDirs = append(w.ag.inv.RepoDirs, base(w.p.RepoDir(nodecfg.ControlPlaneSubject)), rf(0))
+	w.ag.inv.RenderDirs = append(w.ag.inv.RenderDirs, rf(0))
+	w.ag.inv.Containers = append(w.ag.inv.Containers, agent.InvContainer{Name: "job-cp-backup", Ref: "cp", Role: "job"})
+	if r := w.pass(); len(r.Findings) != 0 {
+		t.Fatalf("a node of the platform's own entries: %q", findings(r))
+	}
+	for _, c := range []struct {
+		name string
+		edit func(*agent.Inventory)
+		code string
+	}{
+		{"dash in repo", func(i *agent.Inventory) { i.RepoDirs = append(i.RepoDirs, "dash") }, "orphan-directory"},
+		{"dash among the rendered", func(i *agent.Inventory) { i.RenderDirs = append(i.RenderDirs, "dash") }, "orphan-directory"},
+		{"cp among the rendered", func(i *agent.Inventory) { i.RenderDirs = append(i.RenderDirs, "cp") }, "orphan-directory"},
+		{"a cluster of cp", func(i *agent.Inventory) {
+			i.Containers = append(i.Containers, agent.InvContainer{Name: "pg-cp", Ref: "cp", Role: "cluster"})
+		}, "orphan-container"},
+	} {
+		w := newWorld(t, 1)
+		c.edit(&w.ag.inv)
+		if got := findings(w.pass()); !slices.Equal(got, []string{"node " + c.code}) {
+			t.Errorf("%s: %q, want %s", c.name, got, c.code)
+		}
 	}
 }
