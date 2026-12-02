@@ -608,7 +608,7 @@ jobs:
         run: |
           set -o pipefail
           trap 'make node-down NODE=sp-browsers SP_OFFSITE=0' EXIT
-          make node-bare NODE=sp-browsers SP_OFFSITE=0 NODE_MEM=6
+          make node-bare NODE=sp-browsers SP_OFFSITE=0 NODE_MEM=8
           make browser-test NODE=sp-browsers 2>&1 | tee "$RUNNER_TEMP/browser.log" || { rc=$?
             # What decides an engine crash: the machine, the browser container's limits, the node's
             # (its memory.events counts the OOM kills in the containers it runs), the kernel's log.

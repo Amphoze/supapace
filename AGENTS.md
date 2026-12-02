@@ -10905,3 +10905,11 @@ Corrections to the first report
   under the same load: no failure. The lock as the cause is read from the code's order, not caught.
 - No product change: the operation's own steps write the route before "done", and a writer that
   finds the lock busy is skipped and tried again by the reconciler.
+
+### 2026-12-03 — CI: the bare browser node gets 8 GiB
+
+- One run of `make browser-test` on a runner failed on a single WebKit page load that timed out at
+  45 s (`TestBrowsers_TrustTheNodeCA_SecureContext/unlisted/webkit`, step 38) with the bare node
+  at its 6 GiB limit for the whole run (`memory.events max 2326`, no kill). The same step passed
+  in the two runs before it. CI now starts that node with `NODE_MEM=8`; whether the limit was the
+  cause is not proven. If the timeout comes back with room to spare, the test is the place to look.

@@ -347,7 +347,7 @@ node-proof: build
 	docker exec -e CL_SUPAPACED=$(NODE_BIN)/supapaced $(NODE) $(NODE_BIN)/proof.test -test.v -test.timeout 60m -test.run '$(or $(RUN),^TestNode_)'
 
 # The browser harness's own tests (test/browser), in a node started bare with
-# NODE_MEM=6 (a browser container may take 4 GiB), with the harness's image loaded
+# NODE_MEM=6 or more (a browser container may take 4 GiB; CI gives 8), with the harness's image loaded
 # into it (make browsers).
 browser-test: build
 	CGO_ENABLED=0 $(GO) test -c -tags browser -o $(BIN)/browser.test ./test/browser
