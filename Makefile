@@ -311,8 +311,10 @@ node-down:
 # SUPAPACE_BACKUP, when set, is passed on as set: =1 runs the backup tests (at layout 2) instead
 # of skipping them (reach, reach-dash, reach-reboot).
 backup_env = $(if $(SUPAPACE_BACKUP),--env SUPAPACE_BACKUP=$(SUPAPACE_BACKUP))
-# SUPAPACE_WIPE_NODE=1 lets the wiped-node drill run (alone and last, in an invocation of its own).
-wipe_env = $(if $(SUPAPACE_WIPE_NODE),--env SUPAPACE_WIPE_NODE=$(SUPAPACE_WIPE_NODE))
+# SUPAPACE_WIPE_NODE=1 lets the wiped-node drill run (alone and last, in an invocation of its own);
+# SUPAPACE_MEASURE=1 the measurements of the backup repository (TestMeasure_).
+wipe_env = $(if $(SUPAPACE_WIPE_NODE),--env SUPAPACE_WIPE_NODE=$(SUPAPACE_WIPE_NODE)) \
+	$(if $(SUPAPACE_MEASURE),--env SUPAPACE_MEASURE=$(SUPAPACE_MEASURE))
 # A node with a pooler label is told so (SUPAPACE_POOLER=1), and one with the outside client
 # (SUPAPACE_OUTSIDE=1), and one started with SVC=1 (SUPAPACE_SVC=1): a test that needs any
 # of them then fails instead of skipping.

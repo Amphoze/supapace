@@ -36,7 +36,7 @@ func TestRestore_LocalTimeTarget_StepOrder(t *testing.T) {
 			seq = append(seq, m)
 		}
 	}
-	wantSeq(t, seq, []string{"HostState", "HostState", "SetRoute", "TerminatePoolerTenant", "StopPostgREST", "StopCluster", "WipeData", "Rekey", "StopCluster",
+	wantSeq(t, seq, []string{"HostState", "HostState", "SetRoute", "TerminatePoolerTenant", "StopPostgREST", "Jobs.StopScheduled", "StopCluster", "WipeData", "Rekey", "StopCluster",
 		"EnsureCluster", "VerifyCluster", "EnsurePostgREST", "SetRoute", "ProbeREST", "RemoveFetch"})
 	if p := x.e.project(x.ref); p.State != "active" || x.slot() != "" {
 		t.Fatalf("project %s slot %q", p.State, x.slot())
@@ -68,6 +68,48 @@ func TestRestore_SetExpiredBeforeTheSlotFailsBeforeTheWipe(t *testing.T) {
 	x.set(func() {})
 	if slices.Contains(x.calls(), "WipeData") {
 		t.Fatalf("wiped: %v", x.calls())
+	}
+}
+
+// A restore stops the project's scheduled verify, check or backup before it
+// stops the cluster — it does not wait behind one with the cluster down —
+// and leaves an expire alone. The stopped job ends cancelled.
+func TestRestore_StopsScheduledJobsBeforeTheCluster(t *testing.T) {
+	x := newRx(t)
+	ctx := context.Background()
+	submit := func(lane, kind string) int64 {
+		id, err := x.e.st.SubmitJob(ctx, store.NewJob{Subject: x.ref, Lane: lane, Kind: kind, DeadlineS: 600})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	// Running from its insert: the fixture's lanes would pick a queued one.
+	verify := sqlInt(t, `insert into backup_job (subject, lane, kind, state, deadline_s, started_at)
+		values ($1, 'backup', 'verify', 'running', 600, now()) returning id`, x.ref)
+	// state: 0 queued, 1 running, 2 failed cancelled, 3 anything else
+	state := func(id int64) int64 {
+		return sqlInt(t, `select case when state = 'queued' then 0 when state = 'running' then 1
+			when state = 'failed' and code = 'cancelled' then 2 else 3 end from backup_job where id = $1`, id)
+	}
+	expire := submit("backup", "expire")
+	var order []string
+	x.ag.setHook(func(ctx context.Context, c call) {
+		if c.Ref == x.ref && (c.Method == "StopCluster" || c.Method == "Jobs.StopScheduled") {
+			st := state(verify)
+			x.set(func() { order = append(order, fmt.Sprintf("%s:%d", c.Method, st)) })
+		}
+	})
+	op := x.run(x.base.Add(90*time.Minute).Format(time.RFC3339), 0, "")
+	x.set(func() {})
+	if op.State != "done" {
+		t.Fatalf("%+v", op)
+	}
+	if len(order) < 2 || order[0] != "Jobs.StopScheduled:1" || order[1] != "StopCluster:2" {
+		t.Fatalf("order %v (0 queued, 1 running, 2 cancelled)", order)
+	}
+	if st := state(expire); st == 2 {
+		t.Fatal("the expire was cancelled")
 	}
 }
 

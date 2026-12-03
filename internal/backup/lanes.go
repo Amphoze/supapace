@@ -92,6 +92,14 @@ func (r *Runner) run(ctx context.Context, j store.Job) {
 	if out.state == "failed" && out.code == "" {
 		out.code = "internal" // the store takes no failure without a code
 	}
+	// A job that ended any other way than done may have put something in the
+	// repository before it did: due off-site, whatever it would have said
+	// (one stopped before it ran put nothing).
+	if out.state == "failed" && !stopped && (j.Kind == "push" || j.Kind == "backup" || j.Kind == "stanza-create") {
+		if err := r.st.MarkReplDue(context.WithoutCancel(ctx), j.Subject, r.now()); err != nil {
+			r.log.Warn("marking a replication due", "job", j.ID, "err", clean(err.Error()))
+		}
+	}
 	r.finish(ctx, j, out)
 	if out.state == "failed" {
 		r.log.Warn("backup job failed", "job", j.ID, "subject", j.Subject, "kind", j.Kind, "code", out.code, "message", clean(out.msg))
@@ -163,6 +171,11 @@ func (r *Runner) admit(ctx context.Context, j store.Job) (bool, error) {
 		}
 		return err == nil && op.State == "waiting_job", err
 	}
+	if j.Kind == "expire" || j.Kind == "backup" {
+		if held, err := r.st.ClockHold(ctx); err != nil || held {
+			return false, err // the clock hold: none of no operation
+		}
+	}
 	if j.Subject == nodecfg.ControlPlaneSubject {
 		return true, nil
 	}
@@ -173,17 +186,28 @@ func (r *Runner) admit(ctx context.Context, j store.Job) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if slices.Contains(scheduledKinds, j.Kind) {
-		// A backup, expire, check or verify of no operation: only an active
-		// project with no open operation takes one.
+	if slices.Contains(scheduledKinds, j.Kind) || j.Kind == "drop-spool" {
+		// A backup, expire, check, verify or spool drop of no operation: only
+		// an active project with no open operation takes one (a restore's
+		// submit has read the gaps: no drop records one behind it).
 		if p.State != "active" || !r.pr.Adopted(j.Subject) {
 			return false, nil
 		}
 		ops, err := r.st.ListOperations(ctx, j.Subject)
+		if err != nil || slices.ContainsFunc(ops, func(o store.Operation) bool { return slices.Contains(openStates, o.State) }) {
+			return false, err
+		}
+		if j.Kind != "drop-spool" {
+			return true, nil
+		}
+		// A drop waits its turn in its lane: it runs only while the pushes
+		// still fail, never on a spool they have begun to drain again.
+		rows, err := r.ss.Schedule(ctx)
 		if err != nil {
 			return false, err
 		}
-		return !slices.ContainsFunc(ops, func(o store.Operation) bool { return slices.Contains(openStates, o.State) }), nil
+		i := slices.IndexFunc(rows, func(x store.SubjectSchedule) bool { return x.Subject == j.Subject })
+		return i >= 0 && pushesFail(rows[i], r.now()), nil
 	}
 	return (p.State == "active" || p.State == "restarting") && r.pr.Adopted(j.Subject), nil
 }

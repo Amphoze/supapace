@@ -59,7 +59,7 @@ func (x *job) purgeDir(ctx context.Context) error {
 	if p.UID == nil {
 		return nil // never placed: there is no tree
 	}
-	s, err := bareSpec(p, x.op.Epoch, p.Generation, p.Config)
+	s, err := bareSpec(x.r.cfg, p, x.op.Epoch, p.Generation, p.Config)
 	if err != nil {
 		return err
 	}

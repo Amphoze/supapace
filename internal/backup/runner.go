@@ -82,6 +82,9 @@ type Runner struct {
 	lastHourly  time.Time            // the scheduler's goroutine only
 	lastSched   time.Time            // likewise: the last schedule pass
 	lastDeadman time.Time            // likewise: the last deadman pass
+	lastClock   time.Time            // the last schedule pass's clock reading (wall and monotonic)
+	clockHeld   bool                 // likewise: the clock hold stood at the last schedule pass
+	emptySeen   map[string]time.Time // likewise: when each subject's spool was last recorded empty
 	cad         Cadence              // a test's; zero: the node's (CadenceOf)
 	started     time.Time            // when Run started: a missed slot waits its stagger after it
 }
@@ -96,7 +99,7 @@ type activeJob struct {
 }
 
 func New(st *store.Store, ag Agent, pr Projects, kek secrets.KEK, c nodecfg.Config, p nodecfg.Paths) *Runner {
-	return &Runner{st: st, ts: st, ss: st, ag: ag, pr: pr, kek: kek, cfg: c, p: p, log: slog.Default(),
+	return &Runner{st: st, ts: st, ss: st, ag: ag, pr: pr, kek: kek, cfg: c, p: p, log: slog.Default(), emptySeen: map[string]time.Time{},
 		now: time.Now, idle: time.Second, tick: bklimit.SchedulerTick, recoverPoll: 2 * time.Second, pushWait: func(ctx context.Context) { sleep(ctx, time.Second) },
 		pickDelay: func() time.Duration { return rand.N(2*time.Second + 1) },
 		retry:     time.Second, stopPoll: time.Second,
@@ -251,6 +254,19 @@ func (r *Runner) CancelSubject(ctx context.Context, subject string) error {
 	return r.stop(ctx, running, reread, "cancelled")
 }
 
+// StopScheduled cancels subject's queued scheduled check, verify and backup
+// and stops a running one (never an expire), as Cancel does: a restore does
+// not hold a stopped cluster behind one. A job stopped so ends cancelled, an
+// attempt not counted; the pass asks again once the operation has ended.
+func (r *Runner) StopScheduled(ctx context.Context, subject string) error {
+	reread := func(ctx context.Context) ([]store.Job, error) { return r.st.CancelScheduledJobs(ctx, subject) }
+	running, err := reread(ctx)
+	if err != nil {
+		return err
+	}
+	return r.stop(ctx, running, reread, "cancelled")
+}
+
 // PushNow asks for a push of subject (none is queued while one is queued or
 // running) and, while wait lasts, asks again as long as the last push ended
 // incomplete. Outcomes: ok (a push ended complete), incomplete (the wait
@@ -323,7 +339,7 @@ func (r *Runner) quotas(ctx context.Context, subject string) (disk, repo int, er
 	if err != nil {
 		return 0, 0, err
 	}
-	return p.Config.DiskQuotaMB, p.Config.DiskQuotaMB, nil // the repository quota equals the disk quota
+	return p.Config.DiskQuotaMB, nodecfg.RepoQuotaMB(r.cfg, p.Config.DiskQuotaMB), nil
 }
 
 // submit queues a job no operation owns, in its kind's lane, with its

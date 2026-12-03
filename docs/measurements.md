@@ -216,3 +216,73 @@ the limits and the highest sampled sums of working set and of `anon`, with the n
 |---|---|
 | sum of limits, 28 projects, every service on | still open |
 | highest working set | still open |
+
+## A project's backup repository (`TestMeasure_RepoSize`)
+
+Question: what one project puts in its backup repository for about 1 GiB of table data — a
+full, a differential, the WAL of loading it and a day of forced segments — and whether the default
+`repo_quota_factor` of 2 is enough.
+
+Method: `make node-up SP_OFFSITE=0`, then `make reach SUPAPACE_BACKUP=1 SUPAPACE_MEASURE=1
+REACH_ARGS="-test.run '^TestMeasure_RepoSize\$\$'"`, alone (the object-store stand-in's 2 GiB would
+not hold the load). One project of disk quota 4 GiB on a development day of one minute: an
+idle forced segment switch; three million rows of 128 random hex characters and 128 repeated
+ones, loaded in three pushed parts; a full; every tenth row rewritten; the differential
+against that full. Sizes are the repository's files (compressed, as pgBackRest stores them).
+Run 2026-12-02, the machine above.
+
+| Reading | Value |
+|---|---|
+| database size after the load | 986 MB (940 MiB) |
+| full set | 300 MiB |
+| differential after every tenth row was rewritten | 328 MiB |
+| WAL of the load, as archived | 373 MiB |
+| one idle forced segment, as archived | 119 KiB |
+| a day of such segments (288 at `archive_timeout` 300 s): the ceiling, see below | 34 MiB |
+
+Reading: a full of this data is a third of its size on disk. A differential holds every page
+changed since its full, and rewriting one row in ten touches every page of the table: it is as
+large as the full (larger, by the new row versions). At the defaults (two fulls kept, a
+differential on each of the six other days, the WAL between) a project that rewrites most of its
+pages daily therefore keeps about two fulls and up to six differentials of that size: 8 × 300
+MiB plus its WAL, 2.5 GiB or more for 1 GiB of data — within factor 2 of a disk quota of 2 GiB
+or more, but not of a disk quota that the data fills. **Factor 2 is enough unless a project's
+data nears its disk quota and most of its pages change every day**; such a project meets
+`repo-quota-warn` and, at 95 %, an expire in place of its backup (runbook: "A project's backup
+repository at its quota"), and the remedy is a larger `repo_quota_factor` or a shorter
+retention. A project whose changes touch few pages keeps differentials of those pages only.
+
+The last row is a ceiling, not a measured day: the test forces one segment switch and counts it
+288 times. PostgreSQL switches a segment at `archive_timeout` only when the cluster wrote WAL
+that matters since the last switch, so a cluster nothing writes to archives no segment at all,
+and one written to in every five minutes archives at most this much beyond its own WAL. What
+a project's own services and extensions write while no client does was not measured.
+
+## Backup job containers an hour (`TestMeasure_JobStarts`)
+
+Question: how many backup job containers (push, replicate) a project costs an hour when nothing
+writes to it, when it is asleep, and when it is written to, before and after the daemon skips
+the push of an empty spool and replicates only what is due off-site.
+
+Method: `make node-up` (full mode, with the object-store stand-in), then `make reach
+SUPAPACE_BACKUP=1 SUPAPACE_MEASURE=1 REACH_ARGS="-test.run '^TestMeasure_JobStarts\$\$'"`.
+The fixture pair at layout 2: A untouched, B written to (one row) every 20 s. Two windows of 20
+minutes each, the second with A asleep (`rest_idle_stop_s` 1); job containers started counted
+per project from the engine's events (label `supapace.role=job`), scaled to an hour. Before:
+the schedule's part (i) with its review fixes; after: this release. Run 2026-12-03, the
+machine above.
+
+| Project | Before | After |
+|---|---|---|
+| nothing writes to it | 30 (15 push, 15 replicate) | 0 |
+| asleep | 36 (18 push, 18 replicate) | 0 |
+| written to every 20 s | 36 (18 push, 18 replicate) | 21 (9 push, 12 replicate) |
+
+Reading: before, every subject took a push job each turn of the push lane whether or not its
+spool held an entry, and each done push a replication — the lane, shared by the node's
+subjects, ran a project's push about every 3 to 4 minutes, not every minute. After, a project
+nothing writes to (asleep or not) starts no job at all; one being written to starts a push only
+when a segment is archived and a replication while the off-site store is behind (a replication
+that started before the newest push leaves it behind, so the next tick queues another: hence more
+replications than pushes). The scheduled backup, check and verify jobs are not counted here (a
+day's cadence, none fell in the windows).

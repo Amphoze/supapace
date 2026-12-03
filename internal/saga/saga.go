@@ -44,6 +44,7 @@ type Agent interface {
 	EnsureDir(context.Context, agent.Spec) error                      // create 3
 	SetQuota(context.Context, agent.Spec) error                       // restart R3 (cluster stopped)
 	DiskUsage(context.Context, agent.Spec) (int64, error)             // restart R1
+	QuotaUse(context.Context, int) (agent.QuotaUse, error)            // restart R1 (layout 2)
 	EnsureNetwork(context.Context, agent.Spec) error                  // create 3
 	RemoveNetwork(context.Context, string) error                      // delete D4, abort C6
 	EnsureCluster(context.Context, agent.Spec) error                  // create 4a, 4 (one phase per call; FirstBoot only there); restart R3, R4
@@ -105,6 +106,7 @@ type Agent interface {
 type Jobs interface {
 	Cancel(ctx context.Context, opID int64) error            // abort C0
 	CancelSubject(ctx context.Context, subject string) error // delete D1, purge P1 and P4
+	StopScheduled(ctx context.Context, subject string) error // restore T3: its scheduled check, verify, backup
 	// PushNow asks for push jobs of subject until one is complete or wait is
 	// over: ok, incomplete, timeout or failed; wait 0 asks and returns.
 	PushNow(ctx context.Context, subject string, wait time.Duration) (outcome string, err error) // restart R2, create 12a

@@ -349,7 +349,10 @@ var severities = map[string]string{
 	"unreadable-entry": "warn", "segment-without-history": "warn", "budget-exceeded": "warn",
 	"record-not-in-store": "warn", "restore-shortfall": "warn", "timeline-mismatch": "warn", "quarantine": "warn",
 	"backup-failed": "warn", "offsite-undeclared": "warn", "cp-quota-half": "warn", "repo-space-low": "warn",
-	"repo-quota-full": "warn", "fetch-too-large": "warn", "archive-failing": "warn",
+	"repo-quota-warn": "warn", "fetch-too-large": "warn", "archive-failing": "warn",
+	// a push at the quota is a notice; the schedule pages through the alert
+	// row when an expire did not bring the repository below RepoQuotaFull
+	"repo-quota-full": "page",
 	// a subject's record rebuild stopped at its page cap until an operator
 	// continues it: raised as an alert row as well, which is what pages
 	"rebuild-page-cap": "page",

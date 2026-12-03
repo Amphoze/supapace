@@ -73,7 +73,7 @@ func jobCmd(args []string) int {
 			fmt.Fprintf(stderr, "supapaced job %s: %v\n", in.Kind, err)
 			return 3
 		}
-		v, code = jobio.Failure{Code: e.Code, Message: e.Message}, 1
+		v, code = jobio.Failure{Code: e.Code, Message: e.Message, Spool: e.Spool}, 1
 	}
 	line, err := jobio.MarshalResult(v)
 	if err != nil {

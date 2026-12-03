@@ -94,6 +94,7 @@ func (e *env) backupFixture(t *testing.T, ref string) {
 		SetsComplete: []string{"20261118-104332F"}, Complete: true, BudgetBytes: 1 << 34, BudgetObjects: 32768,
 		At: bkT0.Add(-8 * time.Minute)})
 	must(t, err)
+	must(t, e.st.MarkReplDue(ctx, ref, bkT0)) // the push's three entries, not yet off-site
 	must(t, e.st.Notice(ctx, ref, "unlisted-entry", "an entry no record lists"))
 	e.sql(t, fmt.Sprintf(`update backup_notice set first_at = '%s', last_at = '%s' where subject = '%[3]s';
 		update backup_notice set count = 3 where subject = '%[3]s' and code = 'unlisted-entry'`,
@@ -224,6 +225,7 @@ func TestBackups_Golden(t *testing.T) {
 	e := newEnv(t)
 	withClock(t, bkT0.Add(42*time.Second))
 	e.backupFixture(t, demoRef)
+	e.h = New(e.st, e.kek, offsiteOps{e.ops, "declared"}, "sp.test", e.p) // a replication lag is shown only then
 	b := e.wantOK(t, "GET", "/v1/projects/"+demoRef+"/backups", "", 200)
 	checkGolden(t, "backups", b, &backupsShape{})
 
@@ -387,10 +389,11 @@ func TestBackups_QuotaFromTheStoreOnly(t *testing.T) {
 
 // TestBackups_DeclaredFromOps: replication.declared is the Ops' answer when
 // it has the method, else undeclared; an answer outside the three states is
-// undeclared.
+// undeclared. A replication lag is shown only while a store is declared.
 func TestBackups_DeclaredFromOps(t *testing.T) {
 	e := newEnv(t)
 	e.layout2(t, demoRef)
+	must(t, e.st.MarkReplDue(context.Background(), demoRef, bkT0))
 	for state, want := range map[string]string{"declared": "declared", "partial": "partial", "undeclared": "undeclared",
 		"bogus": "undeclared"} {
 		e.h = New(e.st, e.kek, offsiteOps{e.ops, state}, "sp.test", e.p)
@@ -398,6 +401,9 @@ func TestBackups_DeclaredFromOps(t *testing.T) {
 		strict(t, e.wantOK(t, "GET", "/v1/projects/"+demoRef+"/backups", "", 200), &d)
 		if d.Replication.Declared != want {
 			t.Errorf("%s: %q", state, d.Replication.Declared)
+		}
+		if (d.Replication.LagSeconds == nil) != (want == "undeclared") {
+			t.Errorf("%s: replication lag %v", state, d.Replication.LagSeconds)
 		}
 	}
 }
@@ -451,6 +457,8 @@ func TestRestore_BodyStrict(t *testing.T) {
 		{"from other", `{"to":"latest","from":"remote"}`},
 		{"from empty", `{"to":"latest","from":""}`},
 		{"trailing data", `{"to":"latest"} {}`},
+		{"accept_gap not a segment", `{"to":"latest","accept_gap":"00000001000000000000000g"}`},
+		{"accept_gap with a time", `{"to":"2026-11-18T10:43:32Z","accept_gap":"000000010000000000000008"}`},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			eb := e.wantCode(t, "POST", path, c.body, 400, "bad_request")
@@ -469,7 +477,8 @@ func TestRestore_BodyStrict(t *testing.T) {
 		`{"to":"2026-11-18T10:43:32Z","timeline":2,"from":"offsite"}`: `{"to":"2026-11-18T10:43:32Z","timeline":2,"from":"offsite"}`,
 		`{"to":"2026-11-18T10:43:32.5+05:30","from":"local"}`:         `{"to":"2026-11-18T10:43:32.5+05:30","timeline":0,"from":"local"}`,
 		`{"to":"0/16B3748"}`: `{"to":"lsn:0/16B3748","timeline":0,"from":""}`,
-		`{"to":"lsn:FFFFFFFF/ffffffff","timeline":2147483647}`: `{"to":"lsn:FFFFFFFF/ffffffff","timeline":2147483647,"from":""}`,
+		`{"to":"lsn:FFFFFFFF/ffffffff","timeline":2147483647}`:    `{"to":"lsn:FFFFFFFF/ffffffff","timeline":2147483647,"from":""}`,
+		`{"to":"latest","accept_gap":"000000010000000000000008"}`: `{"to":"latest","timeline":0,"from":"","accept_gap":"000000010000000000000008"}`,
 	} {
 		e.ops.submitErr = errors.New("stop here")
 		e.wantCode(t, "POST", path, body, 500, "internal")
@@ -477,7 +486,7 @@ func TestRestore_BodyStrict(t *testing.T) {
 			t.Errorf("%s: params %s, want %s", body, got, want)
 		}
 	}
-	if calls := e.ops.Calls(); len(calls) != 5 || calls[0] != "submit restore "+demoRef {
+	if calls := e.ops.Calls(); len(calls) != 6 || calls[0] != "submit restore "+demoRef {
 		t.Fatalf("calls %v", calls)
 	}
 }

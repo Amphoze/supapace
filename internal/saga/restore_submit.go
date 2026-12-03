@@ -24,13 +24,19 @@ import (
 // window, which is a *store.WindowError. Nothing is written on a refusal.
 func (r *Runner) submitRestore(ctx context.Context, ref string, params json.RawMessage) (int64, error) {
 	var in struct {
-		To       string `json:"to"`
-		Timeline int    `json:"timeline"`
-		From     string `json:"from"`
+		To        string `json:"to"`
+		Timeline  int    `json:"timeline"`
+		From      string `json:"from"`
+		AcceptGap string `json:"accept_gap"`
 	}
 	// The decoder's text quotes the input: a fixed text instead.
-	if strictJSON(params, &in) != nil || in.Timeline < 0 || in.Timeline > 1<<31-1 || in.From != "" && in.From != "local" && in.From != "offsite" {
-		return 0, fmt.Errorf("%w: restore parameters: want to, a timeline 1 to 2147483647 (0: the newest recorded) and from local or offsite", store.ErrConflict)
+	if strictJSON(params, &in) != nil || in.Timeline < 0 || in.Timeline > 1<<31-1 || in.From != "" && in.From != "local" && in.From != "offsite" ||
+		in.AcceptGap != "" && !segmentRE.MatchString(in.AcceptGap) {
+		return 0, fmt.Errorf("%w: restore parameters: want to, a timeline 1 to 2147483647 (0: the newest recorded), from local or offsite "+
+			"and accept_gap a segment name", store.ErrConflict)
+	}
+	if in.AcceptGap != "" && in.To != "latest" {
+		return 0, fmt.Errorf("%w: --accept-gap is taken with --to latest only", store.ErrConflict)
 	}
 	p, err := r.st.GetProject(ctx, ref)
 	if err != nil {
@@ -152,6 +158,24 @@ func (r *Runner) submitRestore(ctx context.Context, ref string, params json.RawM
 			return 0, window
 		}
 	}
+	// A spool drop that is running records its gap only at its end: after the
+	// check below, were the restore taken now (one still queued is not picked
+	// once this operation is open).
+	if j, ok, err := r.st.LastJob(ctx, ref, "drop-spool"); err != nil {
+		return 0, err
+	} else if ok && j.State == "running" {
+		return 0, fmt.Errorf("%w: a drop of the project's spool is running; submit the restore again when it has ended (within a minute)", store.ErrConflict)
+	}
+	// A spool-drop gap the replay would cross: refused here, before anything
+	// is stopped or wiped (gapCheck).
+	gaps, ats, err := r.st.ListGaps(ctx, ref)
+	if err != nil {
+		return 0, err
+	}
+	accepted, err := gapCheck(gaps, ats, sets, set, follow, t, in.To == "latest", in.AcceptGap)
+	if err != nil {
+		return 0, err
+	}
 	// An expire still running may be removing the set chosen: what it leaves
 	// is recorded only at its end, and it ends before any job of this restore.
 	if from == "local" {
@@ -190,12 +214,24 @@ func (r *Runner) submitRestore(ctx context.Context, ref string, params json.RawM
 		return 0, fmt.Errorf("%w: replication is paused for the project's daily upload budget until %s; a restore replicates "+
 			"before it wipes: submit it again after then", store.ErrConflict, bs.ReplPausedUntil.UTC().Format(time.RFC3339))
 	}
-	out, err := json.Marshal(map[string]any{"to": in.To, "timeline": in.Timeline, "from": from, "set": set.Label,
-		"set_start_segment": set.StartSegment})
+	kv := map[string]any{"to": in.To, "timeline": in.Timeline, "from": from, "set": set.Label, "set_start_segment": set.StartSegment}
+	if accepted != "" {
+		kv["accept_gap"] = accepted
+	}
+	out, err := json.Marshal(kv)
 	if err != nil {
 		return 0, err
 	}
 	id, _, err := r.st.SubmitRestore(ctx, ref, out)
+	if err == nil && accepted != "" {
+		// The operator's acceptance is kept with the project's notices and in the log.
+		d := fmt.Sprintf("restore operation %d accepted the gap from segment %s (the operator, through the admin socket): "+
+			"it ends at the gap", id, accepted)
+		r.log.Warn("restore accepts a spool-drop gap", "op", id, "ref", ref, "gap", accepted)
+		if nerr := r.st.Notice(ctx, ref, "restore-shortfall", d); nerr != nil {
+			r.log.Error("recording a notice", "ref", ref, "err", r.text(nerr))
+		}
+	}
 	return id, err
 }
 

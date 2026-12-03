@@ -7,6 +7,8 @@ import (
 	"os/exec"
 	"slices"
 	"strings"
+
+	"github.com/Amphoze/supapace/internal/jobio"
 )
 
 // Tool is the one program a job runs. Tests substitute a fake.
@@ -57,8 +59,12 @@ func (t *tail) Write(p []byte) (int, error) {
 }
 
 // Error is a job program's failure: a code of its kind and a message of at
-// most 256 bytes. The job prints it as its result and exits 1.
-type Error struct{ Code, Message string }
+// most 256 bytes; a push's carries the spool figures of its listing, when it
+// got that far. The job prints it as its result and exits 1.
+type Error struct {
+	Code, Message string
+	Spool         *jobio.SpoolFigures
+}
 
 func (e *Error) Error() string { return e.Code + ": " + e.Message }
 

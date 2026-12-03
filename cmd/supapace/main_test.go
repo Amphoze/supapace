@@ -136,6 +136,7 @@ func TestCLI_Requests(t *testing.T) {
 		{[]string{"op", "show", "12"}, request{"GET", "/v1/operations/12", ""}},
 		{[]string{"op", "retry", "12", "--no-wait"}, request{"POST", "/v1/operations/12/retry", ""}},
 		{[]string{"node", "check"}, request{"GET", "/v1/node/check", ""}},
+		{[]string{"node", "lift-clock-hold"}, request{"POST", "/v1/node/clock-hold/lift", ""}},
 		{[]string{"project", "show", "../../v1/node/check"}, request{"GET", "/v1/projects/..%2F..%2Fv1%2Fnode%2Fcheck", ""}},
 	} {
 		f := newFake(t, reply{202, accepted})

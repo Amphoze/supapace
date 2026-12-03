@@ -162,6 +162,8 @@ func TestValidate_Rejects(t *testing.T) {
 		"dev_schedule_day short":             func(c *Config) { c.DevScheduleDay = "30s" },
 		"dev_schedule_day long":              func(c *Config) { c.DevScheduleDay = "25h" },
 		"dev_schedule_day bad":               func(c *Config) { c.DevScheduleDay = "a day" },
+		"repo_quota_factor neg":              func(c *Config) { c.RepoQuotaFactor = -1 },
+		"repo_quota_factor 9":                func(c *Config) { c.RepoQuotaFactor = 9 },
 		"image tag only":                     func(c *Config) { c.Images.Postgres = "supabase/postgres:17.6.1.166" },
 		"image short digest":                 func(c *Config) { c.Images.PostgREST = "postgrest/postgrest@sha256:abc" },
 		"image upper digest":                 func(c *Config) { c.Images.ControlPlane = "postgres@sha256:" + strings.Repeat("A", 64) },

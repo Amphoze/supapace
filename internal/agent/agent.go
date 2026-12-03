@@ -86,7 +86,7 @@ type Spec struct {
 	FirstBoot bool
 	// Backups. Layout 0 or 1 renders the cluster as before them.
 	Layout      int
-	RepoQuotaMB int    // equals DiskQuotaMB
+	RepoQuotaMB int    // repo_quota_factor × DiskQuotaMB (nodecfg.RepoQuotaMB)
 	Stanza      string // "<ref>-<incarnation>"
 	StanzaPass  string `json:"-"` // the stanza's cipher passphrase; never printed
 	OpsSpec            // the operability fields (spec_ops.go)

@@ -388,3 +388,70 @@ func TestRestart_SupersededFailureCarriesNoNote(t *testing.T) {
 		t.Fatalf("superseded %s", brief(op))
 	}
 }
+
+// A layout-2 restart whose repository quota (the factor, 2 by default, times
+// the disk quota) would shrink below the repository's usage plus the headroom
+// is refused at R1 as quota_below_usage; the bound is accepted.
+func TestRestart_RepoQuotaBelowUsageRefusedAtR1(t *testing.T) {
+	e := newEnv(t)
+	e.lanes(nil)
+	ref := e.activeWith(layout2)
+	e.ag.repoHardKB.Store(16384 << 10)
+	e.ag.repoUsed.Store(3001 << 20)
+	r := e.runner()
+	cfg := layout2
+	cfg.DiskQuotaMB = 1628
+	id := e.restart(r, ref, cfg)
+	stop := e.start(r)
+	op := e.waitState(id, "failed")
+	want := fmt.Sprintf("quota_below_usage: the repository quota of 3256 MiB (repo_quota_factor 2 × disk_quota_mb 1628) is below "+
+		"the project's repository usage of 3001 MiB plus %d MiB; the smallest accepted disk_quota_mb is 1629", store.QuotaHeadroomMB)
+	if op.LastError != want {
+		t.Fatalf("op %s", brief(op))
+	}
+	if p := e.project(ref); p.State != "active" || p.Config.DiskQuotaMB != layout2.DiskQuotaMB {
+		t.Fatalf("project %+v", p)
+	}
+	stop()
+
+	e.ag.reset()
+	cfg.DiskQuotaMB = 1629
+	id = e.restart(r, ref, cfg)
+	stop = e.start(r)
+	e.waitState(id, "done")
+	stop()
+
+	// A quota that grows is never refused, even one below the usage plus the
+	// headroom: 3260 MiB over the 3258 set now, the usage 3200 MiB.
+	e.ag.reset()
+	e.ag.repoHardKB.Store(3258 << 10)
+	e.ag.repoUsed.Store(3200 << 20)
+	cfg.DiskQuotaMB = 1630
+	id = e.restart(r, ref, cfg)
+	e.start(r)
+	e.waitState(id, "done")
+}
+
+// A rollback is never refused at its R1: a layout-2 restart to a larger disk
+// quota whose new cluster does not start rolls back to the smaller repository
+// quota although the usage is above it less the headroom.
+func TestRestart_RollbackNotRefusedAtR1ByTheRepoQuota(t *testing.T) {
+	e := newEnv(t)
+	e.lanes(nil)
+	ref := e.activeWith(layout2)
+	e.ag.repoHardKB.Store(32768 << 10) // the forward restart's quota, set at its R3
+	e.ag.repoUsed.Store(16284 << 20)   // 16384 MiB is below it plus the headroom
+	cfg := layout2
+	cfg.DiskQuotaMB = 16384
+	failStart(e, func(c call) bool { return c.Quota == 16384 })
+	r := e.runner()
+	id := e.restart(r, ref, cfg)
+	e.start(r)
+	op := e.waitState(id, "aborted")
+	if !strings.HasPrefix(op.LastError, "rolled_back: ") {
+		t.Fatalf("op %s", brief(op))
+	}
+	if p := e.project(ref); p.State != "active" || p.Config.DiskQuotaMB != layout2.DiskQuotaMB {
+		t.Fatalf("project %+v", p)
+	}
+}

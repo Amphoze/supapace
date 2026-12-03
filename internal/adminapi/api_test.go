@@ -1804,3 +1804,29 @@ func TestAPI_CreateRefusedWhenTheProxyIsFull(t *testing.T) {
 	must(t, e.st.SetNodeAllocs(context.Background(), 128+72+72, 1<<40))
 	e.create(t, "free0000000000000000")
 }
+
+// The operator's lift of a clock hold: {"lifted": false} with none standing;
+// after a hold, true, the hold gone and the page clock-jump cleared.
+func TestAPI_LiftClockHold(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	var out struct {
+		Lifted bool `json:"lifted"`
+	}
+	strict(t, e.wantOK(t, "POST", "/v1/node/clock-hold/lift", "", 200), &out)
+	if out.Lifted {
+		t.Fatal("lifted with no hold")
+	}
+	if err := e.st.HoldClock(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.st.RaiseAlert(ctx, "node", "clock-jump", "page", nil); err != nil {
+		t.Fatal(err)
+	}
+	strict(t, e.wantOK(t, "POST", "/v1/node/clock-hold/lift", "", 200), &out)
+	held, err := e.st.ClockHold(ctx)
+	as, err2 := e.st.OpenAlerts(ctx, "node")
+	if !out.Lifted || held || err != nil || err2 != nil || len(as) != 0 {
+		t.Fatalf("lifted %v, held %v, alerts %+v, %v %v", out.Lifted, held, as, err, err2)
+	}
+}

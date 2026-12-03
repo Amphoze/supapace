@@ -192,7 +192,8 @@ func (x *job) checkBase(ctx context.Context) error {
 
 // R1: a changed disk quota checked against the project's usage (the user
 // quota's accounting, a host-side figure; it may have grown since the admin
-// API checked it), then the candidate configuration checked in a task
+// API checked it), a shrinking repository quota against the repository's
+// usage, then the candidate configuration checked in a task
 // container; nothing live is touched. A roll-forward restores the previous
 // quota unchecked.
 func (x *job) prevalidate(ctx context.Context) error {
@@ -204,13 +205,30 @@ func (x *job) prevalidate(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	below := func(err error) error {
+		return final("quota_below_usage", errors.New(strings.TrimPrefix(err.Error(), store.ErrQuotaBelowUsage.Error()+": ")))
+	}
 	if rp.RollbackGen == 0 && rp.Next.DiskQuotaMB != rp.Prev.DiskQuotaMB {
 		used, err := x.r.ag.DiskUsage(ctx, s)
 		if err != nil {
 			return err
 		}
 		if err := store.CheckQuota(rp.Next.DiskQuotaMB, used); err != nil {
-			return final("quota_below_usage", errors.New(strings.TrimPrefix(err.Error(), store.ErrQuotaBelowUsage.Error()+": ")))
+			return below(err)
+		}
+	}
+	// The repository quota (repo_quota_factor × the disk quota) is checked
+	// when it would shrink below the one set now: a new disk quota or a new
+	// factor in the node file. A quota that grows, or stays, is never refused.
+	if rp.RollbackGen == 0 && s.Layout == 2 {
+		u, err := x.r.ag.QuotaUse(ctx, s.UID)
+		if err != nil {
+			return err
+		}
+		if int64(s.RepoQuotaMB)<<10 < u.RepoHardKB {
+			if err := store.CheckRepoQuota(s.DiskQuotaMB, s.RepoQuotaMB/max(s.DiskQuotaMB, 1), u.RepoUsedKB<<10); err != nil {
+				return below(err)
+			}
 		}
 	}
 	return x.r.ag.Prevalidate(ctx, s)

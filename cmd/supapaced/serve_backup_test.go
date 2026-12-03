@@ -1111,10 +1111,12 @@ func TestNodeCheck_RepoCapacityNamesAnOvercommit(t *testing.T) {
 		return rowOf(t, (ops{w.d}).NodeCheck(context.Background()), "repo-capacity")
 	}
 	_, cp := nodecfg.CPQuotas(w.d.cfg, w.d.p) // the control plane's repository quota on this node
+	// The store's figures are disk quotas: the repository's are twice them
+	// (repo_quota_factor's default).
 	w.st.quotaSum, w.st.quotaMax = 3*8192, 8192
-	total := int64(3*8192 + cp + 2*8192)
+	total := int64(3*16384 + cp + 2*16384)
 	w.ag.repoSize, w.ag.repoFree = total, 1234
-	want := fmt.Sprintf("quotas %d MiB (projects %d, control plane %d, replicator %d) on a filesystem of %d MiB, 1234 MiB free", total, 3*8192, cp, 2*8192, total)
+	want := fmt.Sprintf("quotas %d MiB (projects %d, control plane %d, replicator %d) on a filesystem of %d MiB, 1234 MiB free", total, 3*16384, cp, 2*16384, total)
 	if got := row(); got != want {
 		t.Fatalf("a filesystem exactly as large as the quotas:\n got %q\nwant %q", got, want)
 	}
@@ -1258,8 +1260,13 @@ func TestNodeCheck_BackupLagCountsSubjectsThatNeverCompleted(t *testing.T) {
 	if got := lagRow(t, w2); !strings.Contains(got, "; 2 subjects never pushed, 0 never replicated;") {
 		t.Fatalf("a restarted daemon past the threshold: %q", got)
 	}
-	// The store's own two counts lead the row.
+	// The store's own two counts lead the row; the replication's only while a
+	// store is declared.
 	w.st.lagPush, w.st.lagRepl = 3, 1
+	if got := lagRow(t, w); !strings.HasPrefix(got, "3 subjects over the push threshold (300s), 0 over the replication threshold (600s); ") {
+		t.Fatalf("the lag counts, undeclared: %q", got)
+	}
+	f.set(func(f *offsiteFake) { f.state = offsite.StateDeclared })
 	if got := lagRow(t, w); !strings.HasPrefix(got, "3 subjects over the push threshold (300s), 1 over the replication threshold (600s); ") {
 		t.Fatalf("the lag counts: %q", got)
 	}

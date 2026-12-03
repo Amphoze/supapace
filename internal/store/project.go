@@ -366,6 +366,22 @@ func CheckQuota(quotaMB int, usedBytes int64) error {
 		"the smallest accepted value is %d", ErrQuotaBelowUsage, quotaMB, usedMB, QuotaHeadroomMB, least)
 }
 
+// CheckRepoQuota is CheckQuota's analogue for a layout-2 project's
+// repository quota of repoMB MiB (factor times its disk quota of diskMB):
+// refused unless it is at least the repository's usage, rounded up to MiB,
+// plus QuotaHeadroomMB, the room of the next pushes. The error names the
+// figures and the smallest disk quota accepted at that factor.
+func CheckRepoQuota(diskMB, factor int, repoUsedBytes int64) error {
+	usedMB := (repoUsedBytes + 1<<20 - 1) >> 20
+	least := usedMB + QuotaHeadroomMB
+	if factor <= 0 || int64(diskMB)*int64(factor) >= least {
+		return nil
+	}
+	return fmt.Errorf("%w: the repository quota of %d MiB (repo_quota_factor %d × disk_quota_mb %d) is below the project's "+
+		"repository usage of %d MiB plus %d MiB; the smallest accepted disk_quota_mb is %d", ErrQuotaBelowUsage,
+		diskMB*factor, factor, diskMB, usedMB, QuotaHeadroomMB, (least+int64(factor)-1)/int64(factor))
+}
+
 // CheckAdmission answers whether a new project whose cluster has clusterMemMB
 // would be admitted now, by the rule Place applies, also counting projects not
 // placed yet, at the connection share conns (ProjectShare of its

@@ -579,6 +579,14 @@ func TestInterruptJobs(t *testing.T) {
 	if n != 2 {
 		t.Fatalf("interrupted %d jobs, want 2", n)
 	}
+	// What an interrupted backup or push left in the repository is due off-site;
+	// a job that was only queued left nothing.
+	if due := count(t, s, "select count(*) from backup_state where repl_due_since is not null and subject = 'cp'"); due != 1 {
+		t.Fatalf("the interrupted backup's subject: %d rows due, want 1", due)
+	}
+	if due := count(t, s, "select count(*) from backup_state where repl_due_since is not null and subject = '"+jobSubj(9)+"'"); due != 0 {
+		t.Fatalf("a subject whose job was only queued is due (%d)", due)
+	}
 	wantAttempts(t, s, op, "pending", 0, "earlier: e")
 	if st, code := jobState(t, s, free); st != "failed" || code != "interrupted" {
 		t.Fatalf("unowned job %s %s", st, code)
@@ -759,6 +767,31 @@ func TestCancelSubjectJobs_EverySubmitter(t *testing.T) {
 		}
 	}
 	for id, want := range map[int64]string{running: "running", cp: "queued", cpOwned: "queued"} {
+		if st, _ := jobState(t, s, id); st != want {
+			t.Fatalf("job %d is %s, want %s", id, st, want)
+		}
+	}
+}
+
+func TestCancelScheduledJobs_NeverAnOperationsJobNorAnExpire(t *testing.T) {
+	s := newStore(t, testConfig())
+	ctx := context.Background()
+	r, op := runningOp(t, s, 1)
+	scheduled := submitJ(t, s, backupJ(r))
+	check := submitJ(t, s, NewJob{Subject: r, Lane: "backup", Kind: "check", DeadlineS: 120})
+	expire := submitJ(t, s, NewJob{Subject: r, Lane: "backup", Kind: "expire", DeadlineS: 120})
+	owned := addJob(t, s, r, op, "queued")
+	sqlExec(t, s, "update backup_job set lane = 'backup', kind = 'backup' where id = $1", owned) // the operation's backup
+	sqlExec(t, s, "update backup_job set state = 'running', started_at = now() where id = $1", check)
+	got, err := s.CancelScheduledJobs(ctx, r)
+	must(t, err)
+	if len(got) != 1 || got[0].ID != check {
+		t.Fatalf("returned %+v, want job %d", got, check)
+	}
+	if st, code := jobState(t, s, scheduled); st != "failed" || code != "cancelled" {
+		t.Fatalf("the scheduled backup is %s %s", st, code)
+	}
+	for id, want := range map[int64]string{check: "running", expire: "queued", owned: "queued"} {
 		if st, _ := jobState(t, s, id); st != want {
 			t.Fatalf("job %d is %s, want %s", id, st, want)
 		}

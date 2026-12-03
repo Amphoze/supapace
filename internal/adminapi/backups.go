@@ -45,6 +45,9 @@ const (
 // lsnRE is a WAL position, with or without its "lsn:" prefix.
 var lsnRE = regexp.MustCompile(`^(lsn:)?[0-9A-Fa-f]{1,8}/[0-9A-Fa-f]{1,8}$`)
 
+// segmentName is a WAL segment's file name.
+var segmentName = regexp.MustCompile(`^[0-9A-F]{24}$`)
+
 // layoutOf is a configuration's layout: 0 is 1.
 func layoutOf(c store.ProjectConfig) int { return max(c.Layout, 1) }
 
@@ -340,7 +343,16 @@ func (a *api) backups(r *http.Request) (any, error) {
 	}
 	// The repository's quota is the disk quota in this release.
 	bytesBudget, objectsBudget := bklimit.Budgets(p.Config.DiskQuotaMB, p.Config.UploadMBPerDay, p.Config.UploadObjectsPerDay)
-	repl := &replicationJSON{Declared: a.offsite(), LastOK: optStamp(b.LastReplOK), LagSeconds: lag(b.LastReplOK),
+	// The lag is how long the repository has held something the off-site
+	// store has not: 0 once a replication took everything.
+	rlag := lag(b.ReplDueSince)
+	if rlag == nil && b.LastReplOK != nil {
+		rlag = new(int64)
+	}
+	if a.offsite() == "undeclared" {
+		rlag = nil // nothing is replicated to no store: no lag
+	}
+	repl := &replicationJSON{Declared: a.offsite(), LastOK: optStamp(b.LastReplOK), LagSeconds: rlag,
 		PausedUntil: optStamp(b.ReplPausedUntil), Rebuilding: b.RebuildPages > 0 || b.RebuildKeyMarker != "",
 		BytesBudget: bytesBudget, ObjectsBudget: objectsBudget, ObjectsRecorded: recorded}
 	// The counters are of their UTC day; another day's are not today's.
@@ -415,9 +427,10 @@ func (a *api) restore(r *http.Request) (any, error) {
 		return nil, err
 	}
 	var req struct {
-		To       *string `json:"to"`
-		Timeline *int64  `json:"timeline"`
-		From     *string `json:"from"`
+		To        *string `json:"to"`
+		Timeline  *int64  `json:"timeline"`
+		From      *string `json:"from"`
+		AcceptGap *string `json:"accept_gap"`
 	}
 	if err := decode(r, &req); err != nil {
 		return nil, err
@@ -431,9 +444,10 @@ func (a *api) restore(r *http.Request) (any, error) {
 			"(2026-11-18T10:43:32Z) or a WAL position (0/16B3748)")
 	}
 	params := struct {
-		To       string `json:"to"`
-		Timeline int64  `json:"timeline"`
-		From     string `json:"from"`
+		To        string `json:"to"`
+		Timeline  int64  `json:"timeline"`
+		From      string `json:"from"`
+		AcceptGap string `json:"accept_gap,omitempty"`
 	}{To: to}
 	if req.Timeline != nil {
 		if *req.Timeline < 1 || *req.Timeline > maxTimeline {
@@ -446,6 +460,12 @@ func (a *api) restore(r *http.Request) (any, error) {
 			return nil, badRequest("from must be local or offsite; omit it for the default")
 		}
 		params.From = *req.From
+	}
+	if req.AcceptGap != nil {
+		if !segmentName.MatchString(*req.AcceptGap) || to != "latest" {
+			return nil, badRequest("accept_gap must be a segment name (24 hexadecimal digits) and to latest")
+		}
+		params.AcceptGap = *req.AcceptGap
 	}
 	b, err := json.Marshal(params)
 	if err != nil {

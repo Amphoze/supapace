@@ -357,6 +357,42 @@ func TestJobio_ImportsOnlyStdlib(t *testing.T) {
 
 // The counts a job promises are bounds here, where its line becomes a value
 // the daemon keeps. Each bound has its control at the bound itself.
+// A failed push's spool figures are kept only for a push and only valid;
+// figures that fail are dropped — the failure stands, nothing reads as zero.
+func TestParseResult_FailedPushSpoolFigures(t *testing.T) {
+	at := time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
+	good := SpoolFigures{Entries: 3, Bytes: 3 << 24, Oldest: &at}
+	b, err := MarshalResult(Failure{Code: "repository_quota", Message: "m", Spool: &good})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, f, err := ParseResult("push", b); err != nil || f == nil || f.Spool == nil || f.Spool.Bytes != 3<<24 || !f.Spool.Oldest.Equal(at) {
+		t.Fatalf("push: %+v %v", f, err)
+	}
+	if _, f, err := ParseResult("check", b); err != nil || f == nil || f.Spool != nil {
+		t.Fatalf("check: %+v %v", f, err)
+	}
+	for name, spool := range map[string]string{
+		"negative entries":         `{"entries":-1,"bytes":0,"oldest":null}`,
+		"above 1 GiB an entry":     `{"entries":1,"bytes":1073741825,"oldest":"2026-12-02T10:00:00Z"}`,
+		"entries above 2^31-1":     `{"entries":2147483648,"bytes":0,"oldest":"2026-12-02T10:00:00Z"}`,
+		"no oldest with entries":   `{"entries":1,"bytes":1,"oldest":null}`,
+		"an oldest with no entry":  `{"entries":0,"bytes":0,"oldest":"2026-12-02T10:00:00Z"}`,
+		"a string":                 `"lots"`,
+		"an unknown member":        `{"entries":1,"bytes":1,"oldest":"2026-12-02T10:00:00Z","x":1}`,
+		"bytes not a whole number": `{"entries":1,"bytes":1.5,"oldest":"2026-12-02T10:00:00Z"}`,
+	} {
+		line := `{"ok":false,"code":"repository_quota","message":"m","spool":` + spool + `}`
+		if _, f, err := ParseResult("push", []byte(line)); err != nil || f == nil || f.Code != "repository_quota" || f.Spool != nil {
+			t.Errorf("%s: %+v %v", name, f, err)
+		}
+	} // A duplicated member refuses the whole document, as anywhere in a result.
+	line := `{"ok":false,"code":"repository_quota","message":"m","spool":{"entries":1,"entries":1,"bytes":1,"oldest":"2026-12-02T10:00:00Z"}}`
+	if _, _, err := ParseResult("push", []byte(line)); err == nil {
+		t.Error("a duplicated member in the figures was accepted")
+	}
+}
+
 func TestParseResult_CountBounds(t *testing.T) {
 	if pushMaxEntries != bklimit.PushMaxEntries || rebuildPageRows != bklimit.RebuildPageRows {
 		t.Fatal("a count bound differs from its bklimit constant")

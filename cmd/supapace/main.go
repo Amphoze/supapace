@@ -149,7 +149,7 @@ Projects:
                            reported them. Times are UTC. A project without
                            backups (layout 1) answers with empty lists
   project restore REF --to TARGET [--timeline N] [--from local|offsite]
-                  [--no-wait]
+                  [--accept-gap SEGMENT] [--no-wait]
       --to TARGET          latest (the end of the archive), a time in RFC
                            3339 with its offset (2026-11-18T10:43:32Z), or a
                            WAL position (0/16B3748); it must lie in the
@@ -160,6 +160,11 @@ Projects:
                            (default) or from the off-site store; a backup
                            older than the project's seeding from the
                            off-site store is read from there only
+      --accept-gap SEGMENT with --to latest: restore up to a spool-drop gap
+                           of the archive, named by its first segment as
+                           the refusal of a plain restore names it; what was
+                           written after the gap, up to the next backup set,
+                           is not in the restore
       The project's data is replaced; the project is unavailable while it
       is restoring. Changes made after the target are no longer in the
       project. To return to the state before the restore: project restore
@@ -316,6 +321,8 @@ Dashboard (a node with a studio domain):
 
 Node:
   node check
+  node lift-clock-hold     after a clock jump (page clock-jump): the clock is
+                           right again; expires and scheduled backups resume
   node logs --container C [--tail N]
                            the newest N lines (1 to 1000, default 100) of a
                            shared container of the node; C is one of
@@ -459,7 +466,7 @@ var arity = map[string][2]int{
 	"project create": {0, 0}, "project list": {0, 0}, "project show": {1, 1}, "project keys": {1, 1},
 	"project check": {1, 1}, "project restart": {1, 1}, "project delete": {1, 1}, "project purge": {1, 1},
 	"project abort": {1, 1}, "project backups": {1, 1}, "project restore": {1, 1}, "op list": {0, 1},
-	"op show": {1, 1}, "op retry": {1, 1}, "node check": {0, 0},
+	"op show": {1, 1}, "op retry": {1, 1}, "node check": {0, 0}, "node lift-clock-hold": {0, 0},
 	"member add": {1, 1}, "member set-role": {1, 1}, "member remove": {1, 1}, "member list": {1, 1}, "member clean-jobs": {1, 1},
 	"dashboard issuer set": {0, 0}, "dashboard issuer show": {0, 0}, "dashboard revoke": {2, 2}, "dashboard show": {0, 0},
 	"project rotate-key": {1, 1}, "project audit": {1, 1},
@@ -514,7 +521,7 @@ func parse(args []string) (c call, err error) {
 	}
 	var name, jwks, ref string
 	var quota, uploadMB, uploadObj, layout, timeline *int
-	var to, from string
+	var to, from, acceptGap string
 	// intFlag reads an integer flag into *p.
 	intFlag := func(name string, p **int) {
 		fs.Func(name, "", func(s string) error {
@@ -569,6 +576,7 @@ func parse(args []string) (c call, err error) {
 		})
 		intFlag("timeline", &timeline)
 		fs.StringVar(&from, "from", "", "")
+		fs.StringVar(&acceptGap, "accept-gap", "", "")
 	case "project list":
 		fs.Var(&states, "state", "")
 	}
@@ -721,10 +729,11 @@ func parse(args []string) (c call, err error) {
 			return call{}, usagef("project restore: --to is required")
 		}
 		body := struct {
-			To       string `json:"to"`
-			Timeline *int   `json:"timeline,omitempty"`
-			From     string `json:"from,omitempty"`
-		}{to, timeline, from}
+			To        string `json:"to"`
+			Timeline  *int   `json:"timeline,omitempty"`
+			From      string `json:"from,omitempty"`
+			AcceptGap string `json:"accept_gap,omitempty"`
+		}{to, timeline, from, acceptGap}
 		return call{method: "POST", path: project + "/restore", body: body, wait: wait("done")}, nil
 	case "project delete":
 		return call{method: "DELETE", path: project, wait: wait("done")}, nil
@@ -741,6 +750,8 @@ func parse(args []string) (c call, err error) {
 		return call{method: "GET", path: "/v1/operations/" + arg, notes: opNotes}, nil
 	case "op retry":
 		return call{method: "POST", path: "/v1/operations/" + arg + "/retry", wait: wait("done")}, nil
+	case "node lift-clock-hold":
+		return call{method: "POST", path: "/v1/node/clock-hold/lift"}, nil
 	}
 	return call{method: "GET", path: "/v1/node/check", check: true}, nil // node check
 }

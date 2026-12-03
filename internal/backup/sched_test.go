@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -108,6 +109,22 @@ func TestSchedule_DueKind(t *testing.T) {
 		"a verify a week after the last": {"p", func(x *store.SubjectSchedule) {
 			x.NewestSetFinished, x.LastVerifyAt = tp(now), tp(now.Add(-7*day))
 		}, none, "verify", ""},
+		"at the repository's full mark: an expire, kept count or not": {"p", func(x *store.SubjectSchedule) {
+			x.RepoUsedKB, x.RepoHardKB = 95, 100
+		}, none, "expire", ""},
+		"at the full mark an hour after an expire: an expire again": {"p", func(x *store.SubjectSchedule) {
+			x.RepoUsedKB, x.RepoHardKB = 99, 100
+		}, func(k string) (store.Job, bool) {
+			return store.Job{State: "done", CreatedAt: now.Add(-time.Hour)}, k == "expire"
+		}, "expire", ""},
+		"at the full mark after an expire: no backup": {"p", func(x *store.SubjectSchedule) {
+			x.RepoUsedKB, x.RepoHardKB = 95, 100
+		}, func(k string) (store.Job, bool) {
+			return store.Job{State: "done", CreatedAt: now.Add(-30 * time.Minute)}, k == "expire"
+		}, "", ""},
+		"below the full mark: the backup": {"p", func(x *store.SubjectSchedule) {
+			x.RepoUsedKB, x.RepoHardKB = 94, 100
+		}, none, "backup", "diff"},
 		"nothing written since the set: no check": {"p", func(x *store.SubjectSchedule) {
 			x.NewestSetFinished, x.LastCheckOK, x.NewestPushed = tp(now), tp(now.Add(-2*day)), x.NewestSetStopSegment
 		}, none, "", ""},
@@ -136,6 +153,30 @@ func TestSchedule_DueKind(t *testing.T) {
 		if kind, typ := day24.dueKind(subj, x, slot, now, 2, c.last); kind != c.kind || typ != c.typ {
 			t.Errorf("%s: %q %q, want %q %q", name, kind, typ, c.kind, c.typ)
 		}
+	}
+	// Under the clock hold no expire or backup is due; a check or verify is.
+	held := day24
+	held.Held = true
+	for name, edit := range map[string]func(*store.SubjectSchedule){
+		"a backup and a check due": func(x *store.SubjectSchedule) { x.LastCheckOK = tp(now.Add(-day)) },
+		"an expire and a check due": func(x *store.SubjectSchedule) {
+			x.FullsKept, x.NewestSetFinished, x.LastCheckOK = 3, tp(now), tp(now.Add(-day))
+		},
+	} {
+		x := base()
+		edit(&x)
+		if kind, _ := held.dueKind("bk000000000000000001", x, slot, now, 2, none); kind != "check" {
+			t.Errorf("held, %s: %q, want check", name, kind)
+		}
+		if kind, _ := day24.dueKind("bk000000000000000001", x, slot, now, 2, none); kind == "check" || kind == "" {
+			t.Errorf("not held, %s: %q", name, kind)
+		}
+	}
+	held.Held = true
+	if kind, _ := held.dueKind("bk000000000000000001", base(), slot, now, 2, func(k string) (store.Job, bool) {
+		return store.Job{State: "failed", Code: "interrupted", CreatedAt: now.Add(-time.Minute)}, k == "expire"
+	}); kind == "expire" {
+		t.Error("held: an interrupted expire submitted")
 	}
 	// Control: nothing at all is due once everything is fresh.
 	x := base()
@@ -449,6 +490,93 @@ func TestSchedule_KeepForTheWindow(t *testing.T) {
 	}
 }
 
+// The quota alerts: warn from 80 %; full from 95 % only on a quota report
+// taken after the last expire ended; full-failing once the day's tries are
+// used up and the last backup failed.
+func TestSchedule_AlertsOf(t *testing.T) {
+	now := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
+	before, after := now.Add(-time.Hour), now.Add(-time.Minute)
+	failed, done := &store.Job{State: "failed"}, &store.Job{State: "done"}
+	for name, c := range map[string]struct {
+		used, fulls          int64
+		quotaAt, expireEnded *time.Time
+		last                 *store.Job
+		warn, full, failing  bool
+	}{
+		"79 %":                               {used: 79},
+		"80 %: warn":                         {used: 80, warn: true},
+		"95 %, no expire ended yet":          {used: 95, quotaAt: &after, warn: true},
+		"95 %, reported before the expire":   {used: 95, quotaAt: &before, expireEnded: &after, warn: true},
+		"95 %, reported after the expire":    {used: 95, quotaAt: &after, expireEnded: &before, warn: true, full: true},
+		"no report":                          {used: 0},
+		"three failed backups today":         {fulls: 3, last: failed, failing: true},
+		"three backups today, the last done": {fulls: 3, last: done},
+		"two failed backups today: one more": {fulls: 2, last: failed},
+	} {
+		x := store.SubjectSchedule{RepoUsedKB: c.used, RepoHardKB: 100, QuotaAt: c.quotaAt, FullsToday: int(c.fulls)}
+		if c.used == 0 {
+			x.RepoHardKB = 0
+		}
+		w, f, fl := day24.alertsOf(x, c.expireEnded, c.last)
+		if w != c.warn || f != c.full || fl != c.failing {
+			t.Errorf("%s: warn %v full %v failing %v", name, w, f, fl)
+		}
+	}
+}
+
+// The deadman pass raises and clears the quota alerts from the store's
+// records: the page, with its notice, after an expire that left the
+// repository full; nothing once the report is below the marks.
+func TestSchedule_RepoQuotaFullPagesAfterAnExpire(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	ref := e.project("active")
+	e.backupSetOf(ref, "20261118-104332F", 1, "000000010000000000000004", nil)
+	id := e.submit(ref, "expire")
+	at := e.clock.Now()
+	_, err := e.db.Exec(ctx, "update backup_job set state = 'done', started_at = $2, finished_at = $2 where id = $1", id, at.Add(-time.Minute))
+	must(t, err)
+	report := func(usedKB int64) {
+		t.Helper()
+		_, err := e.db.Exec(ctx, "update backup_state set repo_used_kb = $2, repo_hard_kb = 1048576, quota_at = $3 where subject = $1",
+			ref, usedKB, at)
+		must(t, err)
+	}
+	codes := func() []string {
+		t.Helper()
+		as, err := e.st.OpenAlerts(ctx, ref)
+		must(t, err)
+		var cs []string
+		for _, a := range as {
+			cs = append(cs, a.Code+" "+a.Severity)
+		}
+		slices.Sort(cs)
+		return cs
+	}
+	subs, _ := e.r.served(ctx)
+	report(1048576 * 96 / 100)
+	must(t, e.r.deadman(ctx, subs))
+	if got := codes(); !slices.Equal(got, []string{"repo-quota-full page", "repo-quota-warn warn"}) {
+		t.Fatalf("at 96 %%: %v", got)
+	}
+	ns, err := e.st.ListNotices(ctx, ref)
+	must(t, err)
+	if len(ns) != 1 || ns[0].Code != "repo-quota-full" || !strings.Contains(ns[0].Detail, "raise disk_quota_mb") ||
+		!strings.Contains(ns[0].Detail, "repo_quota_factor") || !strings.Contains(ns[0].Detail, "lower retention") {
+		t.Fatalf("notices %+v", ns)
+	}
+	report(1048576 * 85 / 100)
+	must(t, e.r.deadman(ctx, subs))
+	if got := codes(); !slices.Equal(got, []string{"repo-quota-warn warn"}) {
+		t.Fatalf("at 85 %%: %v", got)
+	}
+	report(1048576 / 2)
+	must(t, e.r.deadman(ctx, subs))
+	if got := codes(); len(got) != 0 {
+		t.Fatalf("at 50 %%: %v", got)
+	}
+}
+
 // A forced full that an open operation cancels at its pick stays owed: the
 // pass takes it once the operation has ended. Without the full owed nothing
 // would ask for it again that day.
@@ -594,5 +722,143 @@ func TestSchedule_ControlPlaneBackupIsLaunchedFull(t *testing.T) {
 	must(t, err)
 	if in, _ := jobio.ParseInput(sp.Input); in.Type != "full" {
 		t.Fatalf("the control plane's backup is launched as %q", in.Type)
+	}
+}
+
+// A cancelled backup (an operation opened, a restore stopped it) is no
+// attempt: not counted in the day's tries, asked again at once, and no
+// full-failing page however many there were.
+func TestSchedule_CancelledBackupsAreNoAttempts(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	ref := e.project("active")
+	for range 4 {
+		id := e.submit(ref, "backup")
+		_, err := e.db.Exec(ctx, "update backup_job set state = 'failed', code = 'cancelled', finished_at = now() where id = $1", id)
+		must(t, err)
+	}
+	failed := e.submit(ref, "backup")
+	_, err := e.db.Exec(ctx, "update backup_job set state = 'failed', code = 'pgbackrest', finished_at = now() where id = $1", failed)
+	must(t, err)
+	rows, err := e.st.Schedule(ctx)
+	must(t, err)
+	i := slices.IndexFunc(rows, func(x store.SubjectSchedule) bool { return x.Subject == ref })
+	if i < 0 || rows[i].FullsToday != 1 {
+		t.Fatalf("fulls today %+v, want 1 (the failed one)", rows[i])
+	}
+	last := store.Job{State: "failed", Code: "cancelled"}
+	x := rows[i]
+	x.FullsToday = day24.tries()
+	if _, _, failing := day24.alertsOf(x, nil, &last); failing {
+		t.Fatal("full-failing after a cancelled backup")
+	}
+}
+
+// A wall clock that steps more than ClockLate against the monotonic clock
+// holds the node: the page clock-jump, no expire and no scheduled backup —
+// none submitted, a queued one cancelled at its pick — while a check still
+// runs; it stands until the operator's lift. Controls: a step of ClockLate
+// or less holds nothing; a daemon down for two days is no jump.
+func TestSchedule_ClockStepHoldsUntilLifted(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	step := time.Duration(0)
+	old := clockStep
+	clockStep = func(time.Time, time.Time) time.Duration { return step }
+	t.Cleanup(func() { clockStep = old })
+	ref := e.project("active")
+	must(t, e.st.SetFullDue(ctx, ref, true))
+	held := func() bool {
+		h, err := e.st.ClockHold(ctx)
+		must(t, err)
+		return h
+	}
+	now := e.clock.Now()
+	must(t, e.r.clockCheck(ctx, now))
+	must(t, e.r.clockCheck(ctx, now.Add(48*time.Hour))) // down for two days: the wall and monotonic clocks agree
+	step = bklimit.ClockLate
+	must(t, e.r.clockCheck(ctx, now.Add(48*time.Hour+time.Minute)))
+	if held() {
+		t.Fatal("held without a jump (control)")
+	}
+	step = bklimit.ClockLate + time.Second
+	must(t, e.r.clockCheck(ctx, now.Add(49*time.Hour)))
+	as, err := e.st.OpenAlerts(ctx, "node")
+	must(t, err)
+	if !held() || len(as) != 1 || as[0].Code != "clock-jump" || as[0].Severity != "page" {
+		t.Fatalf("held %v, alerts %+v", held(), as)
+	}
+	step = 0
+	e.pass()
+	if n := e.jobs(ref, "backup"); n != 0 {
+		t.Fatalf("%d backups while held", n)
+	}
+	id := e.submit(ref, "backup")
+	e.turn("backup")
+	if j := e.job(id); j.Code != "cancelled" {
+		t.Fatalf("a queued backup while held: %+v", j)
+	}
+	if lifted, err := e.st.LiftClockHold(ctx, e.clock.Now()); err != nil || !lifted {
+		t.Fatalf("lift %v %v", lifted, err)
+	}
+	e.pass()
+	if n := e.jobs(ref, "backup"); n != 2 {
+		t.Fatalf("%d backups after the lift, want the cancelled one and the full owed", n)
+	}
+}
+
+// A pass earlier than the last recorded one is a jump too.
+func TestSchedule_ClockBackHolds(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	now := e.clock.Now()
+	must(t, e.r.clockCheck(ctx, now))
+	e.r.lastClock = time.Time{} // a new process
+	must(t, e.r.clockCheck(ctx, now.Add(-2*time.Minute)))
+	if h, err := e.st.ClockHold(ctx); err != nil || !h {
+		t.Fatalf("held %v, %v", h, err)
+	}
+	if as, err := e.st.OpenAlerts(ctx, "node"); err != nil || len(as) != 1 || as[0].Code != "clock-jump" {
+		t.Fatalf("alerts %+v, %v: a step back pages as a step ahead does", as, err)
+	}
+}
+
+// The operator sets the clock right and lifts within one pass: the step back
+// to the right time, read by the next pass, is theirs and holds nothing.
+// Control: a step in a later pass holds again.
+func TestSchedule_ClockSetRightAndLiftedStaysLifted(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	step := time.Duration(0)
+	old := clockStep
+	clockStep = func(time.Time, time.Time) time.Duration { return step }
+	t.Cleanup(func() { clockStep = old })
+	held := func() bool {
+		h, err := e.st.ClockHold(ctx)
+		must(t, err)
+		return h
+	}
+	now := e.clock.Now()
+	must(t, e.r.clockCheck(ctx, now))
+	step = 2 * time.Hour // the clock jumps two hours ahead
+	must(t, e.r.clockCheck(ctx, now.Add(2*time.Hour+time.Minute)))
+	if !held() {
+		t.Fatal("not held at the jump")
+	}
+	// Set right, then lifted, before the next pass.
+	if lifted, err := e.st.LiftClockHold(ctx, now.Add(90*time.Second)); err != nil || !lifted {
+		t.Fatalf("lift %v %v", lifted, err)
+	}
+	step = -2 * time.Hour
+	must(t, e.r.clockCheck(ctx, now.Add(2*time.Minute)))
+	if held() {
+		t.Fatal("held again by the operator's own correction")
+	}
+	step = 0
+	must(t, e.r.clockCheck(ctx, now.Add(3*time.Minute)))
+	step = -2 * time.Hour
+	must(t, e.r.clockCheck(ctx, now.Add(4*time.Minute)))
+	if !held() {
+		t.Fatal("a later step did not hold (control)")
 	}
 }

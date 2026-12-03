@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -25,14 +26,14 @@ const maxRunKeys = 2000
 // SubjectSchedule is what the schedule pass reads of one subject.
 type SubjectSchedule struct {
 	Subject, ProjectState                 string // ProjectState "" for cp
-	Sets, SetsNotExpiredLocal, FullsToday int    // FullsToday: backup jobs of the subject created this UTC day
+	Sets, SetsNotExpiredLocal, FullsToday int    // FullsToday: backup jobs of the subject created this UTC day, but cancelled ones
 	NewestSetFinished                     *time.Time
 	NewestSetReplicated                   bool
 	FullDue, OffsitePurge                 bool
 	OffsitePurgeSeenAt                    *time.Time
 	LastPushOK, LastPushLaunched, LastReplOK, LastCheckOK, LastVerifyAt, LastExpireAt, LastOffsiteExpireAt,
 	SpoolDroppedAt, CanaryAt, DeadmanAt *time.Time
-	LastPushFailed                     bool // the newest finished push job ended failed; false when there is none
+	LastPushFailed                     bool // the newest push job that ran to its own end failed (not one stopped); false when there is none
 	SpoolBytes, DiskUsedKB, DiskHardKB int64
 	VerifyOK                           *bool
 	// The schedule's: the full sets not expired locally and the newest one's
@@ -42,6 +43,10 @@ type SubjectSchedule struct {
 	NewestFullStop                     *time.Time
 	NewestSetStopSegment, NewestPushed string
 	FullStops                          []time.Time // the stop times of the full sets not expired locally, oldest first
+	// The repository's use and quota in KiB at the last quota report (0
+	// when none was reported), and that report's time.
+	RepoUsedKB, RepoHardKB int64
+	QuotaAt                *time.Time
 }
 
 // Schedule returns one row per backup_state subject, in subject order. The
@@ -50,19 +55,22 @@ func (s *Store) Schedule(ctx context.Context) ([]SubjectSchedule, error) {
 	rows, err := s.pool.Query(ctx, `select b.subject, coalesce(p.state, ''),
 			(select count(*) from backup_set x where x.subject = b.subject),
 			(select count(*) from backup_set x where x.subject = b.subject and x.expired_local_at is null),
-			(select count(*) from backup_job j where j.subject = b.subject and j.kind = 'backup' and j.created_at >= date_trunc('day', now(), 'UTC')),
+			(select count(*) from backup_job j where j.subject = b.subject and j.kind = 'backup' and j.created_at >= date_trunc('day', now(), 'UTC')
+				and j.code is distinct from 'cancelled'),
 			ns.finished_at, coalesce(ns.replicated, false), b.full_due, b.offsite_purge, b.offsite_purge_seen_at,
 			b.last_push_ok, (select max(j.started_at) from backup_job j where j.subject = b.subject and j.kind = 'push'),
 			b.last_repl_ok, b.last_check_ok, b.last_verify_at, b.last_expire_at, b.last_offsite_expire_at,
 			b.spool_dropped_at, b.canary_at, b.deadman_at,
 			coalesce((select j.state = 'failed' from backup_job j where j.subject = b.subject and j.kind = 'push'
-				and j.state in ('done', 'failed') order by j.finished_at desc nulls last, j.id desc limit 1), false),
+				and j.state in ('done', 'failed') and coalesce(j.code, '') not in ('cancelled', 'interrupted')
+				order by j.finished_at desc nulls last, j.id desc limit 1), false),
 			coalesce(b.spool_bytes, 0), coalesce(b.disk_used_kb, 0), coalesce(b.disk_hard_kb, 0), b.verify_ok,
 			(select count(*) from backup_set x where x.subject = b.subject and x.expired_local_at is null and x.label !~ 'D$'),
 			(select max(x.stop_at) from backup_set x where x.subject = b.subject and x.expired_local_at is null and x.label !~ 'D$'),
 			coalesce(ns.stop_segment, ''), coalesce(b.newest_segment, ''),
 			coalesce((select array_agg(x.stop_at order by x.stop_at) from backup_set x where x.subject = b.subject
-				and x.expired_local_at is null and x.label !~ 'D$'), '{}')
+				and x.expired_local_at is null and x.label !~ 'D$'), '{}'),
+			coalesce(b.repo_used_kb, 0), coalesce(b.repo_hard_kb, 0), b.quota_at
 		from backup_state b left join project p on p.ref = b.subject
 		left join lateral (select j.finished_at, x.replicated, x.stop_segment from backup_set x join backup_job j on j.id = x.job_id
 			where x.subject = b.subject order by j.launch desc nulls last, j.id desc limit 1) ns on true
@@ -76,7 +84,8 @@ func (s *Store) Schedule(ctx context.Context) ([]SubjectSchedule, error) {
 			&x.NewestSetReplicated, &x.FullDue, &x.OffsitePurge, &x.OffsitePurgeSeenAt, &x.LastPushOK, &x.LastPushLaunched,
 			&x.LastReplOK, &x.LastCheckOK, &x.LastVerifyAt, &x.LastExpireAt, &x.LastOffsiteExpireAt, &x.SpoolDroppedAt,
 			&x.CanaryAt, &x.DeadmanAt, &x.LastPushFailed, &x.SpoolBytes, &x.DiskUsedKB, &x.DiskHardKB, &x.VerifyOK,
-			&x.FullsKept, &x.NewestFullStop, &x.NewestSetStopSegment, &x.NewestPushed, &x.FullStops)
+			&x.FullsKept, &x.NewestFullStop, &x.NewestSetStopSegment, &x.NewestPushed, &x.FullStops,
+			&x.RepoUsedKB, &x.RepoHardKB, &x.QuotaAt)
 		return x, err
 	})
 	return l, wrap(err)
@@ -267,7 +276,6 @@ func (s *Store) OffsiteExpirePlan(ctx context.Context, subject, stanza string, w
 			}
 		}
 		staying := map[string]bool{}
-		var keep *int64
 		for i, x := range sets {
 			older := i != anchor && !after(x.launch, a.launch)
 			if older && !x.local && !isBase[x.label] {
@@ -277,6 +285,15 @@ func (s *Store) OffsiteExpirePlan(ctx context.Context, subject, stanza string, w
 				plan.HeldByLocal++
 			}
 			staying[x.label] = true
+			if full, _, diff := strings.Cut(x.label, "_"); diff {
+				staying[full] = true // a differential is restored with its full
+			}
+		}
+		var keep *int64
+		for _, x := range sets {
+			if !staying[x.label] {
+				continue
+			}
 			if x.launch == nil {
 				return nil // launched before the numbers existed: nothing is planned
 			}
@@ -313,38 +330,41 @@ func (s *Store) OffsiteExpirePlan(ctx context.Context, subject, stanza string, w
 	return plan, nil
 }
 
-// RecordPass records a schedule pass at now. A pass more than late after the
-// previous one, or earlier than it, is a jump: it sets the clock hold until
-// now + hold. A node's first pass sets the hold and is no jump. holdUntil is
-// the hold this pass set, nil when it set none.
-func (s *Store) RecordPass(ctx context.Context, now time.Time, late, hold time.Duration) (jumped bool, holdUntil *time.Time, err error) {
-	if late <= 0 || hold <= 0 {
-		return false, nil, fmt.Errorf("%w: late %v, hold %v", ErrConflict, late, hold)
-	}
+// RecordPass records a schedule pass at now. jumped: now is earlier than the
+// previous recorded pass — the wall clock stepped back; a daemon that was
+// down, however long, is no jump. A jump sets the clock hold (HoldClock).
+func (s *Store) RecordPass(ctx context.Context, now time.Time) (jumped bool, err error) {
 	err = s.tx(ctx, func(tx pgx.Tx) error {
 		var prev *time.Time
 		if err := tx.QueryRow(ctx, "select pass_at from node order by id limit 1 for update").Scan(&prev); err != nil {
 			return err
 		}
-		jumped = prev != nil && (now.After(prev.Add(late)) || now.Before(*prev))
-		if prev == nil || jumped {
-			until := now.Add(hold)
-			holdUntil = &until
-		}
-		_, err := tx.Exec(ctx, "update node set pass_at = $1, clock_hold_until = coalesce($2, clock_hold_until)", now, holdUntil)
+		jumped = prev != nil && now.Before(*prev)
+		_, err := tx.Exec(ctx, `update node set pass_at = $1,
+			clock_hold_until = case when $2 then 'infinity' else clock_hold_until end`, now, jumped)
 		return err
 	})
-	if err != nil {
-		return false, nil, err
-	}
-	return jumped, holdUntil, nil
+	return jumped, err
 }
 
-// ClockHold reports whether the clock hold stands at now.
-func (s *Store) ClockHold(ctx context.Context, now time.Time) (bool, error) {
+// HoldClock sets the clock hold: it stands until LiftClockHold.
+func (s *Store) HoldClock(ctx context.Context) error {
+	_, err := s.pool.Exec(ctx, "update node set clock_hold_until = 'infinity'")
+	return wrap(err)
+}
+
+// ClockHold reports whether the clock hold stands.
+func (s *Store) ClockHold(ctx context.Context) (bool, error) {
 	var held bool
-	err := s.pool.QueryRow(ctx, "select coalesce(bool_or(clock_hold_until > $1), false) from node", now).Scan(&held)
+	err := s.pool.QueryRow(ctx, "select coalesce(bool_or(clock_hold_until is not null), false) from node").Scan(&held)
 	return held, wrap(err)
+}
+
+// LiftClockHold lifts the clock hold; lifted is false when none stood. The
+// pass time is reset to now, so that the clock then read is the new reference.
+func (s *Store) LiftClockHold(ctx context.Context, now time.Time) (lifted bool, err error) {
+	tag, err := s.pool.Exec(ctx, "update node set clock_hold_until = null, pass_at = $1 where clock_hold_until is not null", now)
+	return err == nil && tag.RowsAffected() > 0, wrap(err)
 }
 
 // UnrecordedRow is a listed current key the record did not hold, with its

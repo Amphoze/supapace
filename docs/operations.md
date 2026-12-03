@@ -451,7 +451,7 @@ in service) and the control plane are backed up by the daemon on its own. What r
 
 | Kind | When | What it does |
 |---|---|---|
-| push | every 60 s | copies the archived WAL from the spool into the repository |
+| push | every 60 s, when the spool holds an entry | copies the archived WAL from the spool into the repository |
 | full backup | once a week, at the project's slot | a full set; the create takes the first |
 | differential | on every day between two fulls, at the slot | a set of what changed since the newest full |
 | expire | after a full, once more full sets are kept than the node keeps | removes the oldest full sets with their differentials and the WAL only they need |
@@ -467,8 +467,20 @@ in service) and the control plane are backed up by the daemon on its own. What r
   the server's own checkpoint after the backup). A check is taken by the same rule, and
   a verify only when the repository took something since the last one. A project nobody
   writes to takes none of these — no set, no check, no verify — and its schedule is not
-  counted late for it; the push that looks for archived segments once a minute is not part of
-  this rule and goes on. What a project writes into that one segment — in the first minutes
+  counted late for it. Nor does it take a push or a replication: at each scheduler pass (5 s) the daemon
+  reads the names in the project's spool (no file is opened) and starts a push job only when
+  there is one; a spool it sees empty is recorded, once a minute, as a push that found nothing
+  (the push time moves on, so no push lag is shown). A replication job is started after a push that pushed something, a backup
+  or the stanza's creation, and on the minute while the off-site store is behind (a replication
+  that failed, stopped at a cap or waited for the upload budget); never after a push of nothing.
+  The replication lag shown (`project backups`, `replication.lag_seconds`) is how long the
+  repository has held something the off-site store has not, 0 when it holds nothing more;
+  with no off-site store declared none is shown, and `node check` counts none over the
+  replication threshold.
+  A spool the daemon cannot read, or that is not a plain directory, is pushed as before.
+  A project that writes and whose segments do not reach the repository keeps an entry in its
+  spool: its push job runs every minute, and the push lag, the spool drop and the dead-man
+  page see it as before. What a project writes into that one segment — in the first minutes
   after a backup — and nothing after is archived and restored from the archive, but brings no
   new set, the week's full included, until the project writes again. A project asleep (its
   REST service stopped for idleness) or stopped (`project stop`) keeps its cluster running
@@ -487,18 +499,38 @@ Settings (node file, `/etc/supapace/node.json`; a daemon restart takes them):
   differentials and WAL they need. Since a full is taken once a week, the window actually
   kept is between one and two weeks at the defaults. Extra fulls (the one after every restore,
   a forced one) never shorten it: every full that stopped inside the window, and the newest
-  one before it, is kept too.
+  one before it, is kept too; what bounds the repository's growth is its quota, with an
+  expire first at 95 % of it (runbook: "A project's backup repository at its quota").
 - `retention_full` (default unset) — the number of full sets kept, instead of the count from
   `retention` (1 to 99), even when that leaves a window shorter than `retention`.
 - `dev_schedule_day` (development nodes only, unset by default) — a duration from `1m` to
   `24h` that replaces the schedule's day, for tests: every interval scales with it.
+- `repo_quota_factor` (default `2`, 1 to 8) — a project's repository quota is this many times
+  its disk quota. A project takes a new factor at its next restart (the daemon reads it at
+  its own restart; until the project's, `project backups` shows the old quota); a restart whose
+  repository quota would shrink below the repository's usage plus 256 MiB is refused
+  (`quota_below_usage`, naming the smallest `disk_quota_mb` accepted at the factor).
+
+**Off-site, nothing expires yet.** The expire above removes sets from the node's repository
+only; the off-site store keeps every set and every WAL segment ever copied to it until an
+off-site expiry exists (it does not in this release). Its cost grows by about one full a week
+for each project with backups, plus that week's differentials and WAL; nothing on the node
+depends on it — no quota, no schedule, no alert counts what the bucket holds. A restore from
+off-site fetches only the chosen set (and, for a differential, the full it names) with the WAL
+it needs, so a growing bucket does not grow a restore. **Do not set a bucket lifecycle rule
+that removes or expires objects by age**: no such rule is proven to keep the full a kept
+differential needs, and removing one makes that differential, and every point in time after
+it up to the next full, impossible to restore from off-site.
 
 A restore to a point only an expired set covers is taken from the off-site store (refused
 with `--from local`, or when no off-site store is declared); a
 restore from the node's repository is refused while an expire of the project runs, and fails
 with `set_expired`, before the data directory is touched, when its set was expired while it
 waited for its slot. An expire a daemon stop interrupted is run again before any other
-scheduled job of its project.
+scheduled job of its project. A restore stops the project's running scheduled check, verify
+or backup before it stops the cluster (an expire is let finish); a job stopped so ends
+`cancelled`, is no failed attempt and pages nothing, and is asked for again once the restore
+has ended.
 
 Per project, a setting that needs no restart:
 
@@ -526,6 +558,43 @@ Alerts and notices of the schedule:
   The page clears at the next verify that passes.
 - `backup-failed` (notice) — a backup job ended failed; the schedule tries again an hour
   later, at most three times a day.
+- `full-failing` (page) — the day's three backup jobs were taken and the last failed; none
+  is submitted until the next day (UTC). The notices name the failures; the usual cause is
+  a full repository (below). The page clears the next day, or at a backup that ends done.
+- `spool-dropped` (page) — the project's disk was at 70 % of its quota, its spool of
+  archived WAL held at least 10 % of it (as the last push listed it — a failed push reports
+  its listing too), and its pushes were failing (the newest push failed, or none ran for 15
+  minutes), so the daemon removed the WAL segments from the spool (never a
+  history file or a backup label) to keep the database writable. The archive has a gap there:
+  `project backups` lists it under `gaps` (cause `spool-drop`); no backup set taken before it
+  reaches a point inside or after it (its WAL is gone). A restore whose replay would cross the
+  gap is refused before anything stops; the refusal names the gap (its first and last
+  segment and the drop's time), the stop time of the newest set before it (a time the restore
+  certainly reaches), the stop time of the oldest set after it if one exists, and the line
+  that restores up to the gap: `project restore REF --to latest --accept-gap FIRST`. That
+  opt-in is taken only with `--to latest`, only naming the gap the replay meets, and only
+  from a set that stops before the gap (a set whose own WAL was dropped reaches nothing); it is
+  kept as a `restore-shortfall` notice. Such a restore ends at the gap by itself: its result's
+  `shortfall` names the last segment replayed and `accepted_gap`; what was written after the
+  gap, up to the next set, is not in it. Otherwise restore to the time the refusal names, or
+  wait for the full that is taken at once (within the day's three tries; none while the
+  repository is at 95 % of its quota) and restore from it. At most one drop a
+  project in six hours, and four on the node an hour. Fix why the pushes failed (usually a
+  full repository, below); the page clears when a full set is taken.
+- `repo-quota-warn` (warn) and `repo-quota-full` (page) — the project's repository at 80 %
+  and at 95 % of its quota; see the runbook "A project's backup repository at its quota".
+- `clock-jump` (page, subject `node`, figure `step_s`) — the node's wall clock stepped more
+  than an hour against its monotonic clock while the daemon ran, or read earlier than the last
+  schedule pass (a daemon that was merely down, however long, is no jump). The node is then
+  held: no expire and no scheduled backup runs on it (one queued is cancelled when it would
+  start; checks, verifies, pushes and operations go on), because a set labelled by a clock
+  ahead makes the tool refuse every later set until that time, and an expire would count its
+  window from the wrong day. The hold does not end by itself. Set the clock right (check the
+  time source), then run `supapace node lift-clock-hold`: it lifts the hold, clears the page,
+  and takes the clock then read as the new reference; the schedule resumes at the next pass.
+  A machine suspended or paused for more than an hour reads as a jump too (the monotonic
+  clock does not run meanwhile), and so does a clock that reads earlier at the daemon's start
+  than at its last pass, by however little: confirm the clock, then lift.
 
 The node check's `backup-schedule` row names the subjects whose backup, check or verify is
 overdue (`<ref> backup+check`), or says that none is. It never fails.
@@ -592,6 +661,36 @@ more space: give it at least its usage plus 1280 MiB. A restart to less (the bou
 can fail at its stop/start step and roll back to the old quota, which is below the usage: the
 project is then left `restarting` with its newest restart `failed`, and the way out is a new
 restart with a sufficient quota (`project restart REF --set disk_quota_mb=…`).
+
+### A project's backup repository at its quota
+
+A layout-2 project's repository (its sets and archived WAL) has its own quota on the
+repository filesystem: `repo_quota_factor` (default 2) times its disk quota. `project backups
+REF` shows the use under `quota` (`repo_used_mb`, `repo_quota_mb`). The daemon compares the
+two at each push's quota report (a push that fails at the quota, and an expire, report too):
+
+- From 80 %: alert `repo-quota-warn` (warn). It clears below 80 %.
+- From 95 %: no scheduled backup is submitted (a backup would fail at the quota and leave
+  partial files); an expire runs first, which removes what retention no longer needs. If
+  a quota report after that expire still says 95 % or more, the page `repo-quota-full` is
+  raised, and its notice says what to do. It clears below 95 %, and the schedule takes its
+  backups again.
+- At 100 % pushes fail (`repository_quota`, notice `repo-quota-full`): archived WAL stays
+  in the project's spool, on its disk quota, until there is room.
+
+The remedies, one of:
+
+```sh
+supapace project restart REF --set disk_quota_mb=16384   # the repository quota grows with it
+```
+
+or a larger `repo_quota_factor` in the node file (then a daemon restart, and a restart of
+the project, which applies it), or a shorter `retention` (or `retention_full`) in the node
+file, so that the next expire keeps fewer full sets. Expiry keeps every full that stopped
+inside the retention window plus the newest one before it; the quota, with the expire first
+at 95 %, is what bounds the repository's growth. A busy project needs room for two fulls,
+up to six differentials and up to two weeks of WAL at the defaults; docs/measurements.md has
+the measured sizes.
 
 ### The daemon restarts or is upgraded
 

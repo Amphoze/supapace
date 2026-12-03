@@ -90,6 +90,18 @@ func (r *Runner) record(ctx context.Context, j store.Job, s subject, res agent.J
 		return failed("crashed", "the job claimed a code its kind does not end with: "+fail.Code)
 	case fail != nil:
 		r.failureNotice(ctx, j, fail.Code)
+		// A failed push's own listing (ParseResult kept it only valid): the
+		// spool a drop is decided on keeps growing while the pushes fail.
+		if f := fail.Spool; j.Kind == "push" && f != nil {
+			if err := r.st.RecordSpoolFigures(ctx, j.Subject, f.Entries, f.Bytes, f.Oldest); err != nil {
+				r.log.Warn("recording a failed push's spool figures", "job", j.ID, "err", err)
+			}
+		}
+		// The host's own quota report (nothing of the job's): a repository
+		// that filled since the last push that passed is seen at its mark.
+		if j.Kind == "push" && fail.Code == "repository_quota" {
+			r.recordQuota(ctx, j, s)
+		}
 		return failed(fail.Code, fail.Message)
 	}
 	var stored json.RawMessage
@@ -177,6 +189,19 @@ func (r *Runner) recordWorker(ctx context.Context, j store.Job, s subject, v any
 			}
 			return r.st.MarkSchedule(ctx, j.Subject, "expire", r.now(), true)
 		}
+	case jobio.DropResult:
+		if x.Removed < 0 || !spoolName(x.First, walname.Segment) || !spoolName(x.Last, walname.Segment) ||
+			(x.Removed > 0) != (x.First != "") || x.First > x.Last {
+			return fmt.Errorf("drop-spool: %d removed from %.40q to %.40q is out of shape", x.Removed, x.First, x.Last)
+		}
+		// A drop that removed segments leaves a gap: a page, and a full owed
+		// (the schedule takes it at once, within its tries of the day).
+		mark = func() error {
+			if err := r.st.RecordSpoolDrop(ctx, j.Subject, x.Removed, x.First, x.Last, r.now()); err != nil || x.Removed == 0 {
+				return err
+			}
+			return r.st.RaiseAlert(ctx, j.Subject, "spool-dropped", "page", map[string]int64{"segments": int64(x.Removed)})
+		}
 	case jobio.RestoreResult:
 		if x.Mode != "none" && x.Mode != "standby" {
 			return fmt.Errorf("restore mode %.16q", x.Mode)
@@ -214,6 +239,10 @@ func (r *Runner) recordWorker(ctx context.Context, j store.Job, s subject, v any
 		err = r.st.RecordSet(ctx, *set)
 		if err == nil && !strings.HasSuffix(set.Label, "D") {
 			err = r.st.SetFullDue(ctx, j.Subject, false) // the full owed is taken
+			// A spool drop's page: the full after its gap is taken.
+			if err == nil {
+				err = r.st.ClearAlert(ctx, j.Subject, "spool-dropped")
+			}
 		}
 	case mark != nil:
 		err = mark()
@@ -222,13 +251,34 @@ func (r *Runner) recordWorker(ctx context.Context, j store.Job, s subject, v any
 	case j.Kind == "seed":
 		err = r.st.SetSeeded(ctx, j.Subject, r.now())
 	}
+	// What an expire freed: no push of an idle project would read it, and the
+	// schedule and a restore's submit decide on the last report.
+	if err == nil && j.Kind == "expire" {
+		r.recordQuota(ctx, j, s)
+	}
 	if err == nil && len(pr.Gaps) > 0 {
 		r.forcedFull(ctx, s)
+	}
+	// What the repository took is due off-site: a pushed entry, a set, the
+	// stanza's files, an expire's index of what it kept.
+	if err == nil && (pr.Pushed > 0 || set != nil || j.Kind == "stanza-create" || j.Kind == "expire") {
+		err = r.st.MarkReplDue(ctx, j.Subject, r.now())
 	}
 	if err == nil && (j.Kind == "push" || j.Kind == "backup") {
 		r.queueReplicate(ctx, s)
 	}
 	return err
+}
+
+// recordQuota records the host's quota report of s read now; a failure is
+// logged, not the job's.
+func (r *Runner) recordQuota(ctx context.Context, j store.Job, s subject) {
+	if q, err := r.ag.QuotaUse(ctx, s.uid); err != nil {
+		r.log.Error("reading quota use", "subject", s.name, "err", clean(err.Error()))
+	} else if err := r.st.RecordQuota(ctx, j.Subject, store.QuotaUse{DiskUsedKB: q.DiskUsedKB, DiskHardKB: q.DiskHardKB,
+		RepoUsedKB: q.RepoUsedKB, RepoHardKB: q.RepoHardKB}, r.now()); err != nil {
+		r.log.Warn("recording a quota report", "job", j.ID, "err", err)
+	}
 }
 
 // pushRecord checks every member of a push result that is stored — the job's
@@ -330,8 +380,12 @@ func (r *Runner) queueReplicate(ctx context.Context, s subject) {
 	if r.Offsite() != "declared" {
 		return
 	}
-	if bs, err := r.st.GetBackupState(ctx, s.name); err == nil && bs.ReplPausedUntil != nil && r.now().Before(*bs.ReplPausedUntil) {
-		return // paused for its budget: the first push after the pause queues it
+	// Not when the off-site store holds what the repository holds, nor while
+	// paused for its budget (the first push tick after the pause queues it).
+	// A state that cannot be read queues it.
+	if bs, err := r.st.GetBackupState(ctx, s.name); err == nil && (bs.ReplDueSince == nil && bs.LastReplOK != nil ||
+		bs.ReplPausedUntil != nil && r.now().Before(*bs.ReplPausedUntil)) {
+		return
 	}
 	j, ok, err := r.ts.LastJob(ctx, s.name, "replicate")
 	if err == nil && !(ok && busy(j)) {

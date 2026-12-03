@@ -64,17 +64,16 @@ func (a *Agent) SetQuota(ctx context.Context, s Spec) error {
 }
 
 // DiskUsage returns the bytes the project uid's user quota charges: a
-// host-side fact, never a figure the cluster reports. At layout 2 it is the
-// larger of the uid's use of the projects filesystem and of the repository
-// filesystem: the repository quota follows the disk quota, so a disk quota
-// below either is too small.
+// host-side fact, never a figure the cluster reports: the uid's use of the
+// projects filesystem. The repository filesystem has its own quota
+// (repo_quota_factor times the disk quota), read by QuotaUse.
 func (a *Agent) DiskUsage(ctx context.Context, s Spec) (int64, error) {
 	if err := checkRef(s.Ref); err != nil {
 		return 0, err
 	}
 	if s.Layout == 2 {
 		u, err := a.QuotaUse(ctx, s.UID)
-		return max(u.DiskUsedKB, u.RepoUsedKB) << 10, err
+		return u.DiskUsedKB << 10, err
 	}
 	return diskUsage(ctx, a.p, s.UID)
 }

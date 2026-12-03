@@ -168,7 +168,8 @@ func TestCodes_SeverityTable(t *testing.T) {
 		"offsite-marker-unexpected offsite-purge-refused rekey-pending pooler-memory pooler-ended orphan-tenant " +
 		"tenant-row-drift allow-list-node-address io-limits-failed " +
 		"rebuild-page-cap " + // a backup notice too; it pages through its alert row
-		"backup-deadman"
+		"backup-deadman " +
+		"repo-quota-full" // a backup notice too (a push at the quota); it pages through its alert row
 	warn := "test schedule-stale-list schedule-set-mismatch disk-half disk-soft pusher-lag replication-lag " +
 		"expire-held canary-failed offsite-expire-undeclared offsite-expire-failed offsite-unrecorded " +
 		"offsite-retention-exceeded offsite-purge-pending orphan-container orphan-network orphan-directory " +
@@ -177,7 +178,7 @@ func TestCodes_SeverityTable(t *testing.T) {
 		// the backup notices, passed through by code
 		"unlisted-entry history-rewritten offsite-differs walk-truncated unreadable-entry segment-without-history " +
 		"budget-exceeded record-not-in-store restore-shortfall timeline-mismatch quarantine backup-failed " +
-		"offsite-undeclared cp-quota-half repo-space-low repo-quota-full fetch-too-large archive-failing"
+		"offsite-undeclared cp-quota-half repo-space-low repo-quota-warn fetch-too-large archive-failing"
 	page += " unlisted-code"
 	want := map[string]string{}
 	for sev, list := range map[string]string{"page": page, "warn": warn} {

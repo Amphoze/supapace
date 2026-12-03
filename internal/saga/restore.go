@@ -91,8 +91,9 @@ type restoreParams struct {
 	Times        map[string]int    `json:"times"`
 	Clock        *stepClock        `json:"clock"`
 	Decided      *decision         `json:"decided"`
-	Wiped        bool              `json:"wiped"`    // T5 has begun: the data directory is no longer the one before
-	Switched     string            `json:"switched"` // why the source became the off-site store, the first time
+	Wiped        bool              `json:"wiped"`      // T5 has begun: the data directory is no longer the one before
+	Switched     string            `json:"switched"`   // why the source became the off-site store, the first time
+	AcceptGap    string            `json:"accept_gap"` // the operator's: the restore ends at this spool-drop gap
 }
 
 // stepClock is when the step that waits (parked or later) was entered.
@@ -265,12 +266,18 @@ func (x *job) restoreDrain(ctx context.Context) error {
 // is nothing to stop, push or wipe.
 func firstReplacedPass(p restoreParams) bool { return p.Replaced && !p.T7Started }
 
-// T3: the cluster stopped and removed, whatever its start kind (a recovery
-// start an earlier pass left included).
+// T3: the project's scheduled check, verify or backup stopped (an expire is
+// let finish: T4p's slot waits for it), then the cluster stopped and removed,
+// whatever its start kind (a recovery start an earlier pass left included).
 func (x *job) restoreStop(ctx context.Context) error {
 	p, err := x.rp()
 	if err != nil || firstReplacedPass(p) {
 		return err
+	}
+	if x.r.jobs != nil {
+		if err := x.r.jobs.StopScheduled(ctx, x.op.Ref); err != nil {
+			return err
+		}
 	}
 	return x.r.ag.StopCluster(ctx, x.op.Ref)
 }
@@ -855,10 +862,16 @@ func (x *job) shortfall(ctx context.Context, p restoreParams, served bool, reach
 	if reached == "" && got > 0 {
 		got--
 	}
-	if got >= exp {
+	if got >= exp && p.AcceptGap == "" {
 		return nil, nil
 	}
-	sf := map[string]any{"expected": expected, "reached": reached, "segments": exp - got}
+	sf := map[string]any{"expected": expected, "reached": reached, "segments": exp - min(got, exp)}
+	if p.AcceptGap != "" { // said whatever the figures: the push record never held the gap's segments
+		sf["accepted_gap"] = p.AcceptGap
+		x.notice(ctx, "restore-shortfall", fmt.Sprintf("the restore ended at the accepted gap from segment %s: replayed through segment %q; "+
+			"what was written after it, up to the next set, is not in this restore", p.AcceptGap, reached))
+		return sf, nil
+	}
 	x.notice(ctx, "restore-shortfall", fmt.Sprintf("the recovery replayed through segment %q; the repository held segments through %s: %d segments not replayed",
 		reached, expected, exp-got))
 	return sf, nil

@@ -23,7 +23,7 @@ type BackupState struct {
 	Incarnation                                                string
 	StanzaCreated                                              bool
 	LastPushOK, LastReplOK, SpoolOldest, ReplPausedUntil       *time.Time
-	SeededAt, QuotaAt                                          *time.Time
+	SeededAt, QuotaAt, ReplDueSince                            *time.Time
 	SpoolEntries                                               *int
 	SpoolBytes, DiskUsedKB, DiskHardKB, RepoUsedKB, RepoHardKB *int64
 	NewestSegment                                              string
@@ -101,7 +101,8 @@ type Uploads struct {
 	BudgetBytes   int64
 	BudgetObjects int
 	At            time.Time
-	Launch        int64 // the launch number of the job whose result this is (Job.Launch)
+	Started       time.Time // when the job started: what was due before it is replicated by a complete one
+	Launch        int64     // the launch number of the job whose result this is (Job.Launch)
 }
 
 type ListingPage struct {
@@ -176,7 +177,7 @@ func (s *Store) EnsureBackupState(ctx context.Context, subject string) error {
 const stateCols = `subject, incarnation, stanza_created, last_push_ok, last_repl_ok, spool_oldest, repl_paused_until, seeded_at, quota_at,
 	spool_entries, spool_bytes, disk_used_kb, disk_hard_kb, repo_used_kb, repo_hard_kb, coalesce(newest_segment, ''),
 	forced_full_day, budget_day, bytes_today, objects_today, rebuild_epoch, rebuild_key_marker, rebuild_version_marker,
-	rebuild_pages, offsite_purge`
+	rebuild_pages, offsite_purge, repl_due_since`
 
 func (s *Store) GetBackupState(ctx context.Context, subject string) (BackupState, error) {
 	var b BackupState
@@ -184,8 +185,14 @@ func (s *Store) GetBackupState(ctx context.Context, subject string) (BackupState
 		&b.Subject, &b.Incarnation, &b.StanzaCreated, &b.LastPushOK, &b.LastReplOK, &b.SpoolOldest, &b.ReplPausedUntil, &b.SeededAt,
 		&b.QuotaAt, &b.SpoolEntries, &b.SpoolBytes, &b.DiskUsedKB, &b.DiskHardKB, &b.RepoUsedKB, &b.RepoHardKB, &b.NewestSegment,
 		&b.ForcedFullDay, &b.BudgetDay, &b.BytesToday, &b.ObjectsToday, &b.RebuildEpoch, &b.RebuildKeyMarker,
-		&b.RebuildVersionMarker, &b.RebuildPages, &b.OffsitePurge)
+		&b.RebuildVersionMarker, &b.RebuildPages, &b.OffsitePurge, &b.ReplDueSince)
 	return b, wrap(err)
+}
+
+// MarkReplDue records that the subject's repository took something at at
+// that the off-site store has not; an earlier time already recorded stays.
+func (s *Store) MarkReplDue(ctx context.Context, subject string, at time.Time) error {
+	return s.updateOne(ctx, "update backup_state set repl_due_since = coalesce(repl_due_since, $2) where subject = $1", subject, at)
 }
 
 // MarkStanza records that the stanza exists and, for a project, timeline 1.
@@ -206,6 +213,26 @@ func (s *Store) MarkStanza(ctx context.Context, subject string) error {
 		return err
 	})
 }
+
+// RecordSpoolFigures records the spool figures a failed push listed, and
+// nothing else of it.
+func (s *Store) RecordSpoolFigures(ctx context.Context, subject string, entries int, bytes int64, oldest *time.Time) error {
+	tag, err := s.pool.Exec(ctx, `update backup_state set spool_entries = $2, spool_bytes = $3, spool_oldest = $4
+		where subject = $1`, subject, entries, bytes, oldest)
+	if err == nil && tag.RowsAffected() == 0 {
+		err = ErrNotFound
+	}
+	return err
+}
+
+// RecordQuota records a quota report of the host read at at, and nothing else.
+func (s *Store) RecordQuota(ctx context.Context, subject string, q QuotaUse, at time.Time) error {
+	_, err := s.pool.Exec(ctx, quotaSQL, subject, q.DiskUsedKB, q.DiskHardKB, q.RepoUsedKB, q.RepoHardKB, at)
+	return wrap(err)
+}
+
+const quotaSQL = `update backup_state set disk_used_kb = $2, disk_hard_kb = $3, repo_used_kb = $4, repo_hard_kb = $5,
+	quota_at = $6 where subject = $1`
 
 // RecordPush records what a push job reported: the push time only when the
 // job was complete, the spool figures, the newest segment when one was
@@ -229,8 +256,7 @@ func (s *Store) RecordPush(ctx context.Context, subject string, r PushRecord) er
 			return ErrNotFound
 		}
 		if q := r.Quota; q != nil {
-			if _, err := tx.Exec(ctx, `update backup_state set disk_used_kb = $2, disk_hard_kb = $3, repo_used_kb = $4, repo_hard_kb = $5,
-				quota_at = $6 where subject = $1`, subject, q.DiskUsedKB, q.DiskHardKB, q.RepoUsedKB, q.RepoHardKB, r.At); err != nil {
+			if _, err := tx.Exec(ctx, quotaSQL, subject, q.DiskUsedKB, q.DiskHardKB, q.RepoUsedKB, q.RepoHardKB, r.At); err != nil {
 				return err
 			}
 		}
@@ -244,6 +270,32 @@ func (s *Store) RecordPush(ctx context.Context, subject string, r PushRecord) er
 			}
 		}
 		return nil
+	})
+}
+
+// RecordSpoolDrop records what a spool drop job reported, in one
+// transaction: the drop's time and, when it removed segments, a gap with
+// cause spool-drop from the first to the last (notice spool-dropped) and a full
+// owed.
+func (s *Store) RecordSpoolDrop(ctx context.Context, subject string, removed int, first, last string, at time.Time) error {
+	return s.tx(ctx, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `update backup_state set spool_dropped_at = $2, full_due = full_due or $3 where subject = $1`,
+			subject, at, removed > 0)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return ErrNotFound
+		}
+		if removed == 0 {
+			return nil
+		}
+		d := fmt.Sprintf("%d segments dropped from the spool", removed)
+		if _, err := tx.Exec(ctx, `insert into backup_gap (subject, cause, first_segment, last_segment, detail, at)
+			values ($1, 'spool-drop', $2, $3, $4, $5)`, subject, detail(first), detail(last), d, at); err != nil {
+			return err
+		}
+		return notice(ctx, tx, subject, "spool-dropped", d)
 	})
 }
 
@@ -293,6 +345,10 @@ func (s *Store) MarkForcedFull(ctx context.Context, subject string, day time.Tim
 func (s *Store) RecordUploads(ctx context.Context, subject string, u Uploads) (overBudget bool, err error) {
 	if u.Launch <= 0 {
 		return false, ErrNoLaunch
+	}
+	started := u.Started
+	if started.IsZero() {
+		started = u.At
 	}
 	if len(u.Rows) > bklimit.ReplMaxFiles || len(u.Info) > 4 || len(u.SetsComplete) > bklimit.ReplMaxFiles {
 		return false, fmt.Errorf("store: %d rows, %d info versions, %d sets: above the job's caps", len(u.Rows), len(u.Info), len(u.SetsComplete))
@@ -368,10 +424,11 @@ func (s *Store) RecordUploads(ctx context.Context, subject string, u Uploads) (o
 				budget_day = greatest(budget_day, $2::date),
 				bytes_today = case when budget_day is null or budget_day < $2::date then 0 else bytes_today end + $3,
 				objects_today = case when budget_day is null or budget_day < $2::date then 0 else objects_today end + $4,
-				last_repl_ok = case when $5 then $6 else last_repl_ok end
+				last_repl_ok = case when $5 then $6 else last_repl_ok end,
+				repl_due_since = case when $5 and repl_due_since <= $9 then null else repl_due_since end
 			where subject = $1
 			returning ($7::bigint > 0 and bytes_today > $7::bigint) or ($8::bigint > 0 and objects_today > $8::bigint)`,
-			subject, day, bytes, len(u.Rows), u.Complete, u.At, u.BudgetBytes, u.BudgetObjects).Scan(&overBudget)
+			subject, day, bytes, len(u.Rows), u.Complete, u.At, u.BudgetBytes, u.BudgetObjects, started).Scan(&overBudget)
 	})
 	return overBudget, err
 }
@@ -802,20 +859,22 @@ func (s *Store) SetOffsitePurge(ctx context.Context, subject string) error {
 	return s.updateOne(ctx, "update backup_state set offsite_purge = true where subject = $1", subject)
 }
 
-// LagCounts counts the subjects whose last complete push, and last complete
-// replication, is older than push and repl. A subject is counted while its
-// backups are expected to run — the control plane, and every project that is
-// active or restarting — and only once it has such a time.
+// LagCounts counts the subjects whose last complete push is older than push,
+// and those whose repository has held something the off-site store has not
+// for longer than repl. A subject is counted while its backups are expected
+// to run — the control plane, and every project that is active or
+// restarting — and only once it has such a time.
 func (s *Store) LagCounts(ctx context.Context, push, repl time.Duration) (overPush, overRepl int, err error) {
 	err = s.pool.QueryRow(ctx, `select count(*) filter (where b.last_push_ok < now() - make_interval(secs => $1)),
-			count(*) filter (where b.last_repl_ok < now() - make_interval(secs => $2))
+			count(*) filter (where b.repl_due_since < now() - make_interval(secs => $2))
 		from backup_state b left join project p on p.ref = b.subject
 		where b.subject = 'cp' or p.state in ('active', 'restarting')`, push.Seconds(), repl.Seconds()).Scan(&overPush, &overRepl)
 	return overPush, overRepl, wrap(err)
 }
 
-// RepoQuotaTotals sums, and takes the largest of, the repository quotas (the
-// disk quota) of the projects that are neither purged nor aborted.
+// RepoQuotaTotals sums, and takes the largest of, the disk quotas of the
+// projects that are neither purged nor aborted; times repo_quota_factor
+// (nodecfg.RepoFactor) they are the repository quotas.
 func (s *Store) RepoQuotaTotals(ctx context.Context) (sumMB int64, maxMB int, err error) {
 	err = s.pool.QueryRow(ctx, `select coalesce(sum((config->>'disk_quota_mb')::bigint), 0), coalesce(max((config->>'disk_quota_mb')::integer), 0)
 		from project where state not in ('purged', 'aborted')`).Scan(&sumMB, &maxMB)

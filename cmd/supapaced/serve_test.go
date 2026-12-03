@@ -569,6 +569,7 @@ func (j *fakeJobs) handed() (offsite.State, []netip.AddrPort, int) {
 }
 func (j *fakeJobs) Cancel(context.Context, int64) error         { return nil }
 func (j *fakeJobs) CancelSubject(context.Context, string) error { return nil }
+func (j *fakeJobs) StopScheduled(context.Context, string) error { return nil }
 func (j *fakeJobs) PushNow(context.Context, string, time.Duration) (string, error) {
 	return "timeout", nil
 }

@@ -495,6 +495,29 @@ func TestPush_Refused44_45_46Quarantined_OthersFailJob(t *testing.T) {
 	}
 }
 
+// A push that fails after its listing carries the listing's spool figures,
+// every entry counted (also those above the pass's cap); one that fails
+// before it (the spool cannot be opened) carries none.
+func TestPush_FailureCarriesTheListingsSpoolFigures(t *testing.T) {
+	l := newLab(t)
+	script(t, l.tool, map[string]step{"*": {Exit: 104, Out: "repo1: [122] Quota exceeded\nERROR: [104]: archive-push\n"}})
+	l.put("000000010000000000000001", "s")
+	l.put("000000010000000000000002", "s")
+	l.put("000000010000000000000003", "s")
+	_, err := Push(context.Background(), l.input(1), l.spool) // a cap of one entry
+	var e *Error
+	if !errors.As(err, &e) || e.Code != CodeRepositoryQuota || e.Spool == nil {
+		t.Fatalf("%v", err)
+	}
+	if f := *e.Spool; f.Entries != 3 || f.Bytes != 3*segmentMin || f.Oldest == nil || !f.Valid() {
+		t.Fatalf("figures %+v", f)
+	}
+	_, err = Push(context.Background(), l.input(1), filepath.Join(l.spool, "missing"))
+	if !errors.As(err, &e) || e.Code != CodeSpool || e.Spool != nil {
+		t.Fatalf("before the listing: %v %+v", err, e)
+	}
+}
+
 func TestPush_Exit104NamingAQuotaErrorIsRepositoryQuota(t *testing.T) {
 	l := newLab(t)
 	script(t, l.tool, map[string]step{"*": {Exit: 104, Out: "repo1: [FileWriteError] unable to write '/repo/x.pgbackrest.tmp': [122] Quota exceeded\nERROR: [104]: archive-push command encountered error(s)\n"}})

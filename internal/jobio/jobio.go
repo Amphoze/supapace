@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"regexp"
 	"strconv"
 	"time"
@@ -444,15 +445,37 @@ type RecoverResult struct {
 	Serve    *ServeResult `json:"serve"`
 }
 
-// Failure is an "ok":false document: a code and a message of at most 256 bytes.
-type Failure struct{ Code, Message string }
+// Failure is an "ok":false document: a code and a message of at most 256
+// bytes. A failed push may add the spool figures of its own listing (Spool);
+// ParseResult keeps them only for a push, and only when they pass
+// SpoolFigures.Valid — else they are dropped, never read as zeros.
+type Failure struct {
+	Code, Message string
+	Spool         *SpoolFigures
+}
+
+// SpoolFigures are a push's listing of the spool: its entries, their bytes and
+// the oldest entry's time (null with no entry).
+type SpoolFigures struct {
+	Entries int        `json:"entries"`
+	Bytes   int64      `json:"bytes"`
+	Oldest  *time.Time `json:"oldest"`
+}
+
+// Valid: entries 0 to 2^31-1, bytes 0 to 1 GiB an entry (the largest WAL
+// segment), an oldest time exactly when there is an entry.
+func (f SpoolFigures) Valid() bool {
+	return f.Entries >= 0 && f.Entries <= math.MaxInt32 && f.Bytes >= 0 && f.Bytes <= int64(f.Entries)<<30 &&
+		(f.Oldest == nil) == (f.Entries == 0)
+}
 
 var codeRE = regexp.MustCompile(`^[a-z0-9_-]{1,64}$`)
 
 type failureWire struct {
-	OK      bool   `json:"ok"`
-	Code    string `json:"code"`
-	Message string `json:"message"`
+	OK      bool            `json:"ok"`
+	Code    string          `json:"code"`
+	Message string          `json:"message"`
+	Spool   json.RawMessage `json:"spool,omitempty"`
 }
 
 func (f Failure) check() error {
@@ -466,7 +489,15 @@ func (f Failure) MarshalJSON() ([]byte, error) {
 	if err := f.check(); err != nil {
 		return nil, err
 	}
-	return json.Marshal(failureWire{Code: f.Code, Message: f.Message})
+	w := failureWire{Code: f.Code, Message: f.Message}
+	if f.Spool != nil {
+		b, err := json.Marshal(f.Spool)
+		if err != nil {
+			return nil, err
+		}
+		w.Spool = b
+	}
+	return json.Marshal(w)
 }
 
 // MarshalResult encodes v as the job's one result line: no newline inside, a
@@ -510,6 +541,10 @@ func ParseResult(kind string, line []byte) (v any, fail *Failure, err error) {
 		fl := Failure{Code: f.Code, Message: f.Message}
 		if err := fl.check(); err != nil {
 			return nil, nil, err
+		}
+		var sf SpoolFigures
+		if kind == "push" && len(f.Spool) > 0 && strict(f.Spool, &sf) == nil && sf.Valid() {
+			fl.Spool = &sf
 		}
 		return nil, &fl, nil
 	}

@@ -84,7 +84,7 @@ func TestCreate_Step3EnsuresRepoDirAndBackupState(t *testing.T) {
 	wantSeq(t, e.ag.methods(ref)[:3], []string{"EnsureDir", "EnsureRepoDir", "EnsureNetwork"})
 	e.ag.locked(func() {
 		for _, s := range e.ag.specs {
-			if s.Layout != 2 || s.RepoQuotaMB != 8192 {
+			if s.Layout != 2 || s.RepoQuotaMB != 16384 {
 				t.Fatalf("spec layout %d repository quota %d", s.Layout, s.RepoQuotaMB)
 			}
 		}
@@ -372,14 +372,14 @@ func TestCreate_Layout2Spec(t *testing.T) {
 	e.waitState(id, "done")
 	s, err := e.runner().SpecFor(context.Background(), ref)
 	must(t, err)
-	if s.Layout != 2 || s.RepoQuotaMB != 8192 || s.Stanza != ref+"-1" || s.StanzaPass != e.secret(ref, "backup.cipher_pass") {
+	if s.Layout != 2 || s.RepoQuotaMB != 16384 || s.Stanza != ref+"-1" || s.StanzaPass != e.secret(ref, "backup.cipher_pass") {
 		t.Fatalf("spec layout %d quota %d stanza %q, passphrase set %v", s.Layout, s.RepoQuotaMB, s.Stanza, s.StanzaPass != "")
 	}
 	// Layout 1: the repository quota is filled, no stanza.
 	ref1 := e.active()
 	s, err = e.runner().SpecFor(context.Background(), ref1)
 	must(t, err)
-	if s.Layout != 0 || s.RepoQuotaMB != 8192 || s.Stanza != "" || s.StanzaPass != "" {
+	if s.Layout != 0 || s.RepoQuotaMB != 16384 || s.Stanza != "" || s.StanzaPass != "" {
 		t.Fatalf("layout-1 spec layout %d quota %d stanza %q", s.Layout, s.RepoQuotaMB, s.Stanza)
 	}
 }

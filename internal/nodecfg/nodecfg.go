@@ -43,26 +43,29 @@ type Config struct {
 	RetentionFull    int    `json:"retention_full,omitempty"` // 0: from retention (KeepFulls)
 	// DevScheduleDay: on a development node, the backup schedule's day (a
 	// duration, at least 1m): a test sees its weeks in minutes. Ignored elsewhere.
-	DevScheduleDay string   `json:"dev_schedule_day,omitempty"`
-	Uplinks        []string `json:"uplinks"`
-	Images         Images   `json:"images"`
-	BackupSubnet   string   `json:"backup_subnet"`              // an older node.json without it loads with the default
-	CPDiskQuotaMB  int      `json:"cp_disk_quota_mb,omitempty"` // 0: not set, resolved at use by CPQuotas
-	CPRepoQuotaMB  int      `json:"cp_repo_quota_mb,omitempty"` // likewise
-	StudioDomain   string   `json:"studio_domain,omitempty"`    // the dashboard's domain; empty: no dashboard
-	PoolerLabel    string   `json:"pooler_label,omitempty"`     // the pooler zone <label>.<domain>; empty: no pooler
-	PublicAddrs    []string `json:"public_addrs,omitempty"`     // every IPv4 address under which the outside sees this node
-	NoFlowLimits   bool     `json:"no_flow_limits,omitempty"`   // true: the node has no flow-limit table (init --flow-limits off); absent: it has
-	EgressSubnet   string   `json:"egress_subnet,omitempty"`    // empty: defaultEgressSubnet
-	ProxyMaxConns  int      `json:"proxy_max_conns,omitempty"`  // 0: the default of the pooler's connection arithmetic
-	RestIdleStopS  int      `json:"rest_idle_stop_s,omitempty"` // 0: the REST service is never stopped for idleness
-	OffsiteWindowS int      `json:"offsite_window_s,omitempty"` // development nodes only; 0: the built-in window
-	RekeySettleS   int      `json:"rekey_settle_s,omitempty"`   // development nodes only; 0: the built-in wait
-	FnIdleStopS    int      `json:"fn_idle_stop_s,omitempty"`   // development nodes only (the dev-mode marker); 0: the built-in idle period of a function runtime
-	EdgeSubnet     string   `json:"edge_subnet,omitempty"`      // the functions network; empty: defaultEdgeSubnet
-	StorageQuotaMB int      `json:"storage_quota_mb,omitempty"` // every project's objects together; 0: defaultStorageQuotaMB
-	FunctionsDNS   []string `json:"functions_dns,omitempty"`    // the function runtimes' resolvers; empty: DefaultFunctionsDNS
-	OutboundDNS    []string `json:"outbound_dns,omitempty"`     // the resolvers of clusters with the outbound option; empty: such a cluster resolves no names
+	DevScheduleDay string `json:"dev_schedule_day,omitempty"`
+	// RepoQuotaFactor: a layout-2 project's repository quota is this many
+	// times its disk quota, 1 to 8; 0 (absent): DefaultRepoQuotaFactor.
+	RepoQuotaFactor int      `json:"repo_quota_factor,omitempty"`
+	Uplinks         []string `json:"uplinks"`
+	Images          Images   `json:"images"`
+	BackupSubnet    string   `json:"backup_subnet"`              // an older node.json without it loads with the default
+	CPDiskQuotaMB   int      `json:"cp_disk_quota_mb,omitempty"` // 0: not set, resolved at use by CPQuotas
+	CPRepoQuotaMB   int      `json:"cp_repo_quota_mb,omitempty"` // likewise
+	StudioDomain    string   `json:"studio_domain,omitempty"`    // the dashboard's domain; empty: no dashboard
+	PoolerLabel     string   `json:"pooler_label,omitempty"`     // the pooler zone <label>.<domain>; empty: no pooler
+	PublicAddrs     []string `json:"public_addrs,omitempty"`     // every IPv4 address under which the outside sees this node
+	NoFlowLimits    bool     `json:"no_flow_limits,omitempty"`   // true: the node has no flow-limit table (init --flow-limits off); absent: it has
+	EgressSubnet    string   `json:"egress_subnet,omitempty"`    // empty: defaultEgressSubnet
+	ProxyMaxConns   int      `json:"proxy_max_conns,omitempty"`  // 0: the default of the pooler's connection arithmetic
+	RestIdleStopS   int      `json:"rest_idle_stop_s,omitempty"` // 0: the REST service is never stopped for idleness
+	OffsiteWindowS  int      `json:"offsite_window_s,omitempty"` // development nodes only; 0: the built-in window
+	RekeySettleS    int      `json:"rekey_settle_s,omitempty"`   // development nodes only; 0: the built-in wait
+	FnIdleStopS     int      `json:"fn_idle_stop_s,omitempty"`   // development nodes only (the dev-mode marker); 0: the built-in idle period of a function runtime
+	EdgeSubnet      string   `json:"edge_subnet,omitempty"`      // the functions network; empty: defaultEdgeSubnet
+	StorageQuotaMB  int      `json:"storage_quota_mb,omitempty"` // every project's objects together; 0: defaultStorageQuotaMB
+	FunctionsDNS    []string `json:"functions_dns,omitempty"`    // the function runtimes' resolvers; empty: DefaultFunctionsDNS
+	OutboundDNS     []string `json:"outbound_dns,omitempty"`     // the resolvers of clusters with the outbound option; empty: such a cluster resolves no names
 }
 
 type Images struct {
@@ -405,6 +408,9 @@ func (c Config) Validate() error {
 	if d, err := time.ParseDuration(c.DevScheduleDay); c.DevScheduleDay != "" && (err != nil || d < time.Minute || d > 24*time.Hour) {
 		bad("dev_schedule_day: %q, want a duration from 1m to 24h", c.DevScheduleDay)
 	}
+	if c.RepoQuotaFactor < 0 || c.RepoQuotaFactor > MaxRepoQuotaFactor {
+		bad("repo_quota_factor: %d, want 1 to %d, or 0 (the default, %d)", c.RepoQuotaFactor, MaxRepoQuotaFactor, DefaultRepoQuotaFactor)
+	}
 	if c.RetentionFull < 0 || c.RetentionFull > MaxKeepFulls {
 		bad("retention_full: %d, want 1 to %d, or 0 (from retention)", c.RetentionFull, MaxKeepFulls)
 	}
@@ -704,6 +710,23 @@ func KeepFulls(c Config, fullEvery time.Duration) int {
 	}
 	return min(int((d+fullEvery-1)/fullEvery)+1, MaxKeepFulls)
 }
+
+// DefaultRepoQuotaFactor and MaxRepoQuotaFactor bound repo_quota_factor.
+const DefaultRepoQuotaFactor, MaxRepoQuotaFactor = 2, 8
+
+// RepoFactor is repo_quota_factor, resolved: DefaultRepoQuotaFactor when
+// absent.
+func RepoFactor(c Config) int {
+	if c.RepoQuotaFactor <= 0 {
+		return DefaultRepoQuotaFactor
+	}
+	return c.RepoQuotaFactor
+}
+
+// RepoQuotaMB is the repository quota of a layout-2 project whose disk quota
+// is diskMB: repo_quota_factor times it. A project's stored quota follows at
+// its next create or restart.
+func RepoQuotaMB(c Config, diskMB int) int { return RepoFactor(c) * diskMB }
 
 // DevNode reports whether the node is a development node: the dev-mode
 // marker, a regular file beside node.json, exists.

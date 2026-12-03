@@ -288,8 +288,12 @@ func (r *Runner) recordCopy(ctx context.Context, j store.Job, v jobio.ReplResult
 			return nil, err
 		}
 	}
+	started := now
+	if j.StartedAt != nil {
+		started = *j.StartedAt
+	}
 	over, err := r.st.RecordUploads(ctx, j.Subject, store.Uploads{Rows: rows, Info: info, SetsComplete: v.SetsComplete,
-		Complete: complete, BudgetBytes: bb, BudgetObjects: bo, At: now, Launch: j.Launch})
+		Complete: complete, BudgetBytes: bb, BudgetObjects: bo, At: now, Started: started, Launch: j.Launch})
 	if err != nil {
 		return nil, err
 	}

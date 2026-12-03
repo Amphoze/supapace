@@ -109,9 +109,8 @@ func (o ops) NodeCheck(ctx context.Context) []nodecfg.CheckResult {
 
 func (o ops) ContainmentOK() bool { return !o.d.ag.ContainmentFailed() }
 
-// DiskUsage reads the uid's user-quota accounting: on the projects mount,
-// and for a project at layout 2 the larger of that and its use of the
-// repository filesystem (the repository quota follows the disk quota).
+// DiskUsage reads the uid's user-quota accounting on the projects mount (at
+// layout 2 from the quota report, which also has the repository's).
 func (o ops) DiskUsage(ctx context.Context, uid int) (int64, error) {
 	ps, err := o.d.st.ListProjects(ctx)
 	if err != nil {
@@ -530,6 +529,8 @@ func (d *daemon) backupRows(ctx context.Context) []nodecfg.CheckResult {
 		notReady = append(notReady, "repository capacity not known")
 	default:
 		_, cp := nodecfg.CPQuotas(d.cfg, d.p)
+		f := nodecfg.RepoFactor(d.cfg)
+		sum, largest = sum*int64(f), largest*f
 		total := sum + int64(cp) + 2*int64(largest)
 		capacity.Detail = fmt.Sprintf("quotas %d MiB (projects %d, control plane %d, replicator %d) on a filesystem of %d MiB, %d MiB free",
 			total, sum, cp, 2*largest, size, free)
@@ -543,6 +544,9 @@ func (d *daemon) backupRows(ctx context.Context) []nodecfg.CheckResult {
 	lag := row("backup-lag", "%s", "not known")
 	ps, perr := d.st.ListProjects(ctx)
 	overPush, overRepl, lerr := d.st.LagCounts(ctx, bklimit.PushLagShown, bklimit.ReplLagShown)
+	if _, st, _ := d.declaration(); st == string(offsite.StateUndeclared) {
+		overRepl = 0 // nothing is replicated to no store: no lag
+	}
 	if err := errors.Join(perr, lerr); err != nil {
 		lag.Detail = unknown(err)
 		notReady = append(notReady, "the projects' layout not known")

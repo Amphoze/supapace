@@ -11062,3 +11062,96 @@ docs/operations.md, CI.
 - The drill now switches B's WAL and waits for its push and replication before the restore is
   parked, and after B's restore reads `pg_proc` for the function before it asks the gateway, so a
   miss names its place (the data, or PostgREST's schema cache).
+
+### 2026-12-03 — Backups: the repository quota, the spool drop, restores, the clock, off-site restores
+
+nodecfg, saga (restart R1, create, restore T3, the restore's submit and its gap rule), store, agent, jobio, bkjob (push), backup (sched, record,
+scheduler, lanes, runner, fetchplan), alert, bklimit, adminapi, cmd/supapace, cmd/supapaced, test/reach
+(tests 34, 35, TestMeasure_RepoSize, TestMeasure_JobStarts), docs/operations.md, docs/measurements.md, Makefile,
+CI.
+- `repo_quota_factor` (node file, 1–8, default 2): a project's repository quota is factor × disk_quota_mb
+  (the replicator's fetch area twice that). A restart (R1) that would put the repository quota below the
+  repository's use plus 256 MiB is refused (`quota_below_usage`, naming the smallest disk_quota_mb
+  accepted at the factor).
+- At 80 % of the repository quota `repo-quota-warn`; at 95 % an expire is taken in place of the backup,
+  and `repo-quota-full` (page; its notice names the remedies) once an expire has ended and a later quota
+  report is still at 95 %. A push that fails at the repository quota records the host's quota reading, so
+  both rules engage when the repository fills between two pushes. A changed factor applies at the
+  daemon's restart, the filesystem quota at the project's. `full-failing` (page) when the day's last try of a backup failed. Runbook "A
+  project's backup repository at its quota". At 95 % the forced full after a quarantine also waits behind
+  the expire.
+- Spool drop: disk at 70 %, the spool at 10 % of the disk quota or more, pushes failing (the newest push
+  that ran to its own end failed, or none ran for 15 minutes of the daemon's own run: a daemon start is no
+  failing push); at most one a project in 6 h and four a node an hour. A queued drop is judged again at
+  its pick: once pushes pass it ends cancelled and removes nothing. Recorded as a gap (cause `spool-drop`), notice and page
+  `spool-dropped`, a full owed; the page clears with the next full. A failed push's result carries its
+  listing's spool figures (entries, bytes, oldest: optional members, bounded, dropped when invalid, never
+  read as zero), and the runner records those alone from a failed push, so the drop fires in the cascade a
+  full repository starts (test 35). The spool figure is bounded before it is scaled.
+- A restore whose replay would cross a spool-drop gap (latest, a target after the chosen set's stop, any
+  target of a set whose own WAL was dropped) is refused before anything stops, naming the gap and the
+  drop's time, the stop of the newest set before it (certainly reached), the stop of the oldest set after
+  it, and the opt-in `project restore REF --to latest --accept-gap FIRST` (API `accept_gap`). The opt-in
+  is taken only with latest, only for the gap the replay meets, from a set that stops before it; it is
+  kept as a `restore-shortfall` notice; the restore ends at the gap and its result's `shortfall` names the
+  last segment replayed and `accepted_gap`. A gap is on a replay's way only when its own timeline (the
+  segment name's) is the chosen set's or a later one up to the timeline followed: after a restore that
+  ended at or before a gap, the sets of the timeline it started lie past the gap's numbers but are not
+  refused. A restore is refused (conflict) while a drop of the project's spool runs, and a drop is picked
+  only for an active project with no open operation, so no gap is recorded behind a restore's check.
+  Open: commit times per pushed segment would name an exact reachable time at a gap; a set of the gap's
+  own timeline restored along a later timeline that forked before the gap is still refused for the
+  minutes between the earlier restore's end and its own full's stop (needs the fork position).
+- A restore stops the project's running scheduled check, verify or backup at T3, before the cluster (never
+  an expire); the job ends `cancelled`, is no failed attempt, pages nothing, and is asked again at once
+  after the restore.
+- Clock: a wall-clock step of more than ClockLate against the monotonic clock while the daemon runs, or a
+  wall time earlier than the last recorded schedule pass, holds the node: no expire and no scheduled
+  backup is submitted (checks and verifies go on), one queued is cancelled at its pick, and the page
+  `clock-jump` (figure `step_s`) is raised. A daemon that was down, however long, is no jump. The hold ends only with `supapace node
+  lift-clock-hold` (POST /v1/node/clock-hold/lift), which clears the page and takes the clock then read as
+  the new reference; the pass after a lift does not judge the step, so a lift right after the clock is set
+  right stays (a step back is still caught).
+- The dead-man pass (with the quota alerts) scales with a development day.
+- Store schema 7 (migration_7.sql): `backup_state.repl_due_since`; existing rows due once. Migration 6
+  is as on master; a store at 6 migrating to 7 is unit-tested.
+- Off-site: a restore's fetch plan holds the chosen set's files and those of the full a differential names,
+  no other set's (it took every set recorded before the chosen one, which a weekly full makes grow past the
+  repository quota: `fetch_too_large`). The off-site expire plan keeps the full a staying differential
+  names (unit level; no job runs the plan). Off-site keeps every set until an off-site expiry exists; the
+  docs say what that costs, that nothing on the node depends on it, and that no bucket lifecycle rule
+  expiring by age may be set.
+- Measured (`TestMeasure_RepoSize`, alone, on a node without the object-store stand-in, whose 2 GiB tmpfs
+  cannot hold the load): 940 MiB of rows; a full 300 MiB; a differential after every tenth row was
+  rewritten 328 MiB (every page touched); the load's WAL 373 MiB; a forced switch 119 KiB. Factor 2 holds
+  unless a project's data nears its disk quota and most pages change daily (docs/measurements.md).
+
+- Proven on a full-mode node with the stand-in: tests 34 (warn at 874 of 1024 MiB; an expire, then
+  repo-quota-full at 1002 MiB; no backup at 95 %) and 35 (a gap of 8 segments, page spool-dropped; the
+  restore to latest refused naming the gap; with `--accept-gap` the restore ended done, replay through the
+  segment before the gap, the rows pushed before it present: a replay ending at a dropped segment ends
+  cleanly; then rows written on the timeline that restore started were pushed, a restore to latest with no
+  opt-in was taken and replayed them, and a restore to the stop of the newest set before the gap along
+  timeline 1 was taken too).
+- Idle cost: before a push the daemon reads one name of the subject's spool (opened without following a
+  link, nothing in it opened) at each 5 s pass; a spool seen empty is recorded, once a minute, as a push
+  that found nothing and starts no job container; a spool that cannot be read or is no plain directory is
+  pushed. A replication starts only while `backup_state.repl_due_since` is set (by a push that pushed
+  something, a set, a stanza, a done expire, and a push, backup or stanza-create that ended failed or
+  interrupted, not one stopped before it ran; cleared by a complete replication that started after it); a
+  failed, capped or paused one stays due and is queued again once a minute. A done expire records the
+  host's quota report. The replication lag is the age of repl_due_since, shown (and counted by
+  `node check`) only while an off-site store is declared. Lag, spool-drop and
+  dead-man rules are unchanged: a project whose pushes fail keeps a spool entry. Job starts an hour
+  (TestMeasure_JobStarts, 20-minute windows on a full-mode node with the stand-in), before → after: a
+  project nothing writes to 30 → 0, the same project asleep 36 → 0, a project written to every 20 s
+  36 → 21 (9 pushes, 12 replications). The once-a-minute record of an empty spool changed no job start
+  (the empty path starts none either way, and the measured replications all passed): the table holds. After a push job that did not end done the next tick runs a job
+  whatever the spool holds, so a failed push's figures (its quota reading) are replaced by a job's own.
+- Owed: the off-site expiry job (its credential, the worker job, the runner's record, the schedule rows, a
+  node test).
+- Released schema files are pinned: `internal/store/released_test.go` holds the sha256 of `schema.sql` and
+  of every migration through 7. A schema change is a new migration, and its hash is added there with it;
+  a hash already there is never changed.
+- A gap's refusal reads both ends of the gap (`internal/saga/restore_gap.go`): a gap whose two ends name
+  different timelines is still a gap.

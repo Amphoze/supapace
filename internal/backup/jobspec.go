@@ -98,7 +98,7 @@ func (r *Runner) subjectOf(ctx context.Context, name string) (subject, error) {
 		admitted = append(admitted, uint32(t.TLI))
 	}
 	return subject{name: name, uid: sp.UID, gid: sp.GID, stanza: sp.Stanza, pass: sp.StanzaPass,
-		diskMB: sp.DiskQuotaMB, repoMB: sp.DiskQuotaMB, spec: sp, admitted: admitted}, nil
+		diskMB: sp.DiskQuotaMB, repoMB: nodecfg.RepoQuotaMB(r.cfg, sp.DiskQuotaMB), spec: sp, admitted: admitted}, nil
 }
 
 // stanzaAdmits gives the job that makes a project's stanza the timeline the

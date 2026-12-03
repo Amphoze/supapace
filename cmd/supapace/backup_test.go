@@ -23,6 +23,8 @@ func TestCLI_RestoreFlags(t *testing.T) {
 		{[]string{"project", "restore", bkRef, "--to", "2026-11-18T10:43:32Z", "--timeline", "2", "--from", "offsite", "--no-wait"},
 			`{"to":"2026-11-18T10:43:32Z","timeline":2,"from":"offsite"}`},
 		{[]string{"project", "restore", bkRef, "--from", "local", "--to", "latest", "--no-wait"}, `{"to":"latest","from":"local"}`},
+		{[]string{"project", "restore", bkRef, "--to", "latest", "--accept-gap", "000000010000000000000008", "--no-wait"},
+			`{"to":"latest","accept_gap":"000000010000000000000008"}`},
 		// The API refuses these with bad_request; the CLI passes what it can read.
 		{[]string{"project", "restore", bkRef, "--to", "now", "--timeline", "0", "--from", "remote", "--no-wait"},
 			`{"to":"now","timeline":0,"from":"remote"}`},

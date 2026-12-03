@@ -247,6 +247,13 @@ func (s *Store) InterruptJobs(ctx context.Context) (n int, err error) {
 		if err != nil {
 			return err
 		}
+		// What an interrupted job put in the repository before the stop is due
+		// off-site: its own record of it was never written, or only in part.
+		if _, err := tx.Exec(ctx, `update backup_state set repl_due_since = coalesce(repl_due_since, now()) where subject in (
+			select subject from backup_job where code = 'interrupted' and finished_at = now()
+				and kind in ('push', 'backup', 'stanza-create'))`); err != nil {
+			return err
+		}
 		n = len(ops)
 		for _, j := range ops {
 			if j.OpID != 0 {
@@ -284,6 +291,12 @@ func (s *Store) CancelJobs(ctx context.Context, opID int64) (running []Job, err 
 // (cancelJobs).
 func (s *Store) CancelSubjectJobs(ctx context.Context, subject string) (running []Job, err error) {
 	return s.cancelJobs(ctx, "subject = $1", subject)
+}
+
+// CancelScheduledJobs cancels subject's scheduled check, verify and backup
+// jobs — never an expire, nor a job of an operation (cancelJobs).
+func (s *Store) CancelScheduledJobs(ctx context.Context, subject string) (running []Job, err error) {
+	return s.cancelJobs(ctx, "subject = $1 and op_id is null and kind in ('check', 'verify', 'backup')", subject)
 }
 
 // LastJob is the newest job of subject and kind, in any state.

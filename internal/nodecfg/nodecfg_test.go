@@ -730,3 +730,20 @@ func TestValidate_OutboundDNS(t *testing.T) {
 		t.Errorf("a resolver in the backup network accepted: %v", err)
 	}
 }
+
+// The repository quota is the factor times the disk quota; absent, twice;
+// every factor from 1 to 8 validates.
+func TestRepoQuotaMB_FactorTimesDisk(t *testing.T) {
+	c := Default("sp.test")
+	c.MemAllocMB, c.PidsAlloc = 1, 1
+	for f, want := range map[int]int{0: 2048, 1: 1024, 2: 2048, 8: 8192} {
+		d := c
+		d.RepoQuotaFactor = f
+		if got := RepoQuotaMB(d, 1024); got != want {
+			t.Errorf("factor %d: RepoQuotaMB = %d, want %d", f, got, want)
+		}
+		if err := d.Validate(); err != nil {
+			t.Errorf("factor %d: %v", f, err)
+		}
+	}
+}

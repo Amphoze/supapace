@@ -4,7 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"os"
+	"path/filepath"
 	"slices"
+	"syscall"
+	"time"
 
 	"github.com/Amphoze/supapace/internal/bklimit"
 	"github.com/Amphoze/supapace/internal/nodecfg"
@@ -52,13 +57,60 @@ func (r *Runner) tickOnce(ctx context.Context) error {
 	}
 	if now := r.now(); now.Sub(r.lastSched) >= bklimit.ScheduleEvery {
 		r.lastSched = now
-		errs = append(errs, r.schedulePass(ctx, subs))
+		errs = append(errs, r.clockCheck(ctx, now), r.schedulePass(ctx, subs))
 	}
-	if now := r.now(); now.Sub(r.lastDeadman) >= bklimit.DeadmanEvery {
+	// The deadman pass (with the quota alerts) scales with a development
+	// node's day, as every interval of the schedule does.
+	if now := r.now(); now.Sub(r.lastDeadman) >= r.cadence().Of(bklimit.DeadmanEvery) {
 		r.lastDeadman = now
 		errs = append(errs, r.deadman(ctx, subs))
 	}
 	return errors.Join(errs...)
+}
+
+// clockStep is how far the wall clock moved against the monotonic clock from
+// prev to now (0 when either reading has no monotonic part). A variable for
+// the tests: no time value can be made with the two clocks apart.
+var clockStep = func(prev, now time.Time) time.Duration {
+	return now.Round(0).Sub(prev.Round(0)) - now.Sub(prev)
+}
+
+// clockCheck records the pass and holds the node's clock — no expire and no
+// scheduled backup until an operator lifts it — when the wall clock stepped
+// more than ClockLate against the monotonic clock since the last pass of this
+// process, or now is earlier than the last recorded pass. A set labelled by a
+// clock ahead would make the tool refuse every later set, and an expire would
+// count the window from it. A daemon that was down, however long, is no jump.
+// Nor is the step of the pass after a lift: the operator set the clock right
+// and the lift took it as the reference (a step back after the lift is still
+// caught, by the recorded pass).
+func (r *Runner) clockCheck(ctx context.Context, now time.Time) error {
+	var step time.Duration
+	if prev := r.lastClock; !prev.IsZero() {
+		step = clockStep(prev, now)
+	}
+	r.lastClock = now
+	held, err := r.st.ClockHold(ctx)
+	if err != nil {
+		return err
+	}
+	if r.clockHeld && !held {
+		step = 0
+	}
+	r.clockHeld = held
+	back, err := r.st.RecordPass(ctx, now)
+	if err != nil {
+		return err
+	}
+	if !back && step.Abs() <= bklimit.ClockLate {
+		return nil
+	}
+	if err := r.st.HoldClock(ctx); err != nil {
+		return err
+	}
+	r.clockHeld = true
+	r.log.Error("the clock jumped: expires and scheduled backups held until 'supapace node lift-clock-hold'", "step", step)
+	return r.st.RaiseAlert(ctx, "node", "clock-jump", "page", map[string]int64{"step_s": int64(step / time.Second)})
 }
 
 // served lists the subjects the scheduler serves: the control plane once its
@@ -100,7 +152,11 @@ func (r *Runner) served(ctx context.Context) ([]subject, []error) {
 		if ok, err := r.stanza(ctx, p.Ref); err != nil {
 			errs = append(errs, err)
 		} else if ok {
-			subs = append(subs, subject{name: p.Ref, diskMB: p.Config.DiskQuotaMB, repoMB: p.Config.DiskQuotaMB})
+			sub := subject{name: p.Ref, diskMB: p.Config.DiskQuotaMB, repoMB: nodecfg.RepoQuotaMB(r.cfg, p.Config.DiskQuotaMB)}
+			if p.UID != nil {
+				sub.uid = *p.UID
+			}
+			subs = append(subs, sub)
 		}
 	}
 	return subs, errs
@@ -131,17 +187,55 @@ func (r *Runner) openOp(ctx context.Context, ref, kind string) (bool, error) {
 
 func busy(j store.Job) bool { return j.State == "queued" || j.State == "running" }
 
-// schedulePush queues a push when none is queued or running and the last
-// was created 60 s ago or more.
+// schedulePush queues a push when none is queued or running, the last was
+// created 60 s ago or more, and the subject's spool holds an entry. A spool
+// seen empty is what a push that found nothing records: everything archived
+// was pushed (the push time, no spool figures), and no job is started; a
+// replication still due is queued then. A spool that cannot be read is
+// pushed: the push job looks; so is any spool after a push job that did not
+// end done, whose figures (the repository quota's among them) a job's own
+// report must replace.
 func (r *Runner) schedulePush(ctx context.Context, s subject) error {
 	last, ok, err := r.ts.LastJob(ctx, s.name, "push")
 	if err != nil {
 		return err
 	}
-	if !ok || !busy(last) && r.now().Sub(last.CreatedAt) >= bklimit.PushInterval {
-		_, err = r.submit(ctx, s.name, "push", s.diskMB, s.repoMB)
+	if ok && (busy(last) || r.now().Sub(last.CreatedAt) < bklimit.PushInterval) {
+		return nil
 	}
+	dir := r.p.ProjectDir(s.name)
+	if s.name == nodecfg.ControlPlaneSubject {
+		dir = r.p.CPProjectDir()
+	}
+	if ok && last.State == "done" && spoolEmpty(filepath.Join(dir, "spool")) {
+		// Recorded once a push interval, as a job would have been, not every tick.
+		if at, seen := r.emptySeen[s.name]; seen && r.now().Sub(at) < bklimit.PushInterval {
+			return nil
+		}
+		r.emptySeen[s.name] = r.now()
+		if err := r.st.RecordPush(ctx, s.name, store.PushRecord{Complete: true, At: r.now()}); err != nil {
+			return err
+		}
+		r.queueReplicate(ctx, s)
+		return nil
+	}
+	_, err = r.submit(ctx, s.name, "push", s.diskMB, s.repoMB)
 	return err
+}
+
+// spoolEmpty reports whether dir is a directory with no entry at all. It is
+// opened without following a link and only a name is read; nothing in it is
+// opened or trusted. Anything else (absent, a link, unreadable, an entry of
+// any name) is not empty.
+func spoolEmpty(dir string) bool {
+	fd, err := syscall.Open(dir, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return false
+	}
+	d := os.NewFile(uintptr(fd), dir)
+	defer d.Close()
+	names, err := d.Readdirnames(1)
+	return len(names) == 0 && err == io.EOF
 }
 
 // hourly prunes finished job rows (repeating while a delete removes its

@@ -3,7 +3,9 @@ package backup
 import (
 	"context"
 	"errors"
+	"fmt"
 	"hash/fnv"
+	"math"
 	"slices"
 	"strconv"
 	"time"
@@ -28,7 +30,10 @@ import (
 // minutes (Cadence).
 
 // Cadence is the schedule's day.
-type Cadence struct{ Day time.Duration }
+type Cadence struct {
+	Day  time.Duration
+	Held bool // the clock hold (clockCheck): no expire or backup is due, the other kinds are
+}
 
 // CadenceOf is the node's: dev_schedule_day on a development node, else 24 h.
 func CadenceOf(c nodecfg.Config, p nodecfg.Paths) Cadence {
@@ -179,6 +184,32 @@ func (c Cadence) KeepFor(cfg nodecfg.Config, x store.SubjectSchedule, now time.T
 // since: t is nil or at least d before now.
 func since(t *time.Time, d time.Duration, now time.Time) bool { return t == nil || now.Sub(*t) >= d }
 
+// tries is how many backup jobs a subject is submitted a UTC day:
+// FullAttemptsPerDay a schedule's day.
+func (c Cadence) tries() int { return bklimit.FullAttemptsPerDay * int(max(1, 24*time.Hour/c.Day)) }
+
+// repoPct is the repository's use in per cent of its quota at the last
+// quota report; 0 when none was reported.
+func repoPct(x store.SubjectSchedule) int64 {
+	if x.RepoHardKB <= 0 {
+		return 0
+	}
+	return x.RepoUsedKB * 100 / x.RepoHardKB
+}
+
+// alertsOf says which of the schedule's quota alerts x raises: warn from
+// RepoQuotaWarn; full from RepoQuotaFull once a quota report taken after
+// the subject's last expire ended (expireEnded; nil: none ended) still says
+// so; failing when the day's backup jobs are used up and the last ended
+// failed (lastBackup; nil: none).
+func (c Cadence) alertsOf(x store.SubjectSchedule, expireEnded *time.Time, lastBackup *store.Job) (warn, full, failing bool) {
+	pct := repoPct(x)
+	warn = pct >= bklimit.RepoQuotaWarn
+	full = pct >= bklimit.RepoQuotaFull && expireEnded != nil && x.QuotaAt != nil && x.QuotaAt.After(*expireEnded)
+	failing = x.FullsToday >= c.tries() && lastBackup != nil && lastBackup.State == "failed" && lastBackup.Code != "cancelled"
+	return warn, full, failing
+}
+
 // dueKind is the one kind the pass would submit for x at now, with the backup
 // type for a backup ("" nothing). keep is the full sets kept; last gives the
 // subject's last job of a kind (ok false: none).
@@ -189,23 +220,27 @@ func (c Cadence) dueKind(name string, x store.SubjectSchedule, slot, now time.Ti
 			return "", "" // one at a time: the next pass looks again
 		}
 	}
+	// A job cancelled (an operation opened, or a restore stopped it) was no
+	// attempt: asked again at once.
 	retry := func(kind string, d time.Duration) bool {
 		j, ok := last(kind)
-		return !ok || now.Sub(j.CreatedAt) >= c.Of(d)
+		return !ok || j.Code == "cancelled" || now.Sub(j.CreatedAt) >= c.Of(d)
 	}
 	// An expire a daemon stop interrupted, before anything else: until one is
 	// recorded the store names sets the repository may no longer hold.
-	if j, ok := last("expire"); ok && j.State == "failed" && j.Code == "interrupted" {
+	if j, ok := last("expire"); ok && j.State == "failed" && j.Code == "interrupted" && !c.Held {
 		return "expire", ""
 	}
 	// An expire first: it frees the space the next backup takes, and a short
-	// development day would otherwise give every pass to a backup.
-	if x.FullsKept > keep && retry("expire", bklimit.ExpireHeldAfter) {
+	// development day would otherwise give every pass to a backup. A
+	// repository at RepoQuotaFull takes an expire an hour, kept count or not,
+	// and no backup: one would fail at the quota.
+	full := repoPct(x) >= bklimit.RepoQuotaFull
+	if !c.Held && (x.FullsKept > keep && retry("expire", bklimit.ExpireHeldAfter) || full && retry("expire", bklimit.ScheduleRetry)) {
 		return "expire", ""
 	}
 	// At most FullAttemptsPerDay a (real) day, and an hour apart.
-	tries := bklimit.FullAttemptsPerDay * int(max(1, 24*time.Hour/c.Day))
-	if t := c.backupDue(name, x, slot); t != "" && x.FullsToday < tries && retry("backup", bklimit.ScheduleRetry) {
+	if t := c.backupDue(name, x, slot); t != "" && !c.Held && !full && x.FullsToday < c.tries() && retry("backup", bklimit.ScheduleRetry) {
 		return "backup", t
 	}
 	switch {
@@ -235,7 +270,11 @@ func (r *Runner) schedulePass(ctx context.Context, subs []subject) error {
 		byName[x.Subject] = x
 	}
 	now, c := r.now(), r.cadence()
+	if c.Held, err = r.st.ClockHold(ctx); err != nil {
+		return err
+	}
 	var errs []error
+	dropped := false // one spool drop a pass
 	for _, s := range subs {
 		x, ok := byName[s.name]
 		if !ok {
@@ -243,6 +282,11 @@ func (r *Runner) schedulePass(ctx context.Context, subs []subject) error {
 		}
 		if s.name != nodecfg.ControlPlaneSubject && x.ProjectState != "active" {
 			continue
+		}
+		if !dropped && s.name != nodecfg.ControlPlaneSubject {
+			var err error
+			dropped, err = r.spoolDrop(ctx, s, x, now)
+			errs = append(errs, err)
 		}
 		if now.Before(r.started.Add(c.stagger(s.name))) {
 			continue
@@ -421,7 +465,101 @@ func (r *Runner) deadman(ctx context.Context, subs []subject) error {
 		} else {
 			errs = append(errs, r.st.ClearAlert(ctx, x.Subject, "backup-deadman"))
 		}
-		errs = append(errs, r.st.MarkSchedule(ctx, x.Subject, "deadman", now, true))
+		errs = append(errs, r.quotaAlerts(ctx, c, x), r.st.MarkSchedule(ctx, x.Subject, "deadman", now, true))
 	}
 	return errors.Join(errs...)
+}
+
+// quotaAlerts raises or clears the subject's repo-quota-warn,
+// repo-quota-full (with a notice that names the remedies) and full-failing
+// by alertsOf.
+func (r *Runner) quotaAlerts(ctx context.Context, c Cadence, x store.SubjectSchedule) error {
+	var expireEnded *time.Time
+	var lastBackup *store.Job
+	if j, ok, err := r.ss.LastJob(ctx, x.Subject, "expire"); err != nil {
+		return err
+	} else if ok && j.State != "queued" && j.State != "running" {
+		expireEnded = j.FinishedAt
+	}
+	if j, ok, err := r.ss.LastJob(ctx, x.Subject, "backup"); err != nil {
+		return err
+	} else if ok {
+		lastBackup = &j
+	}
+	warn, full, failing := c.alertsOf(x, expireEnded, lastBackup)
+	figs := map[string]int64{"used_mb": x.RepoUsedKB >> 10, "quota_mb": x.RepoHardKB >> 10, "pct": repoPct(x)}
+	set := func(on bool, code, sev string, figs map[string]int64) error {
+		if on {
+			return r.st.RaiseAlert(ctx, x.Subject, code, sev, figs)
+		}
+		return r.st.ClearAlert(ctx, x.Subject, code)
+	}
+	errs := []error{set(warn, "repo-quota-warn", "warn", figs), set(full, "repo-quota-full", "page", figs),
+		set(failing, "full-failing", "page", map[string]int64{"tries": int64(x.FullsToday)})}
+	if full {
+		errs = append(errs, r.st.Notice(ctx, x.Subject, "repo-quota-full", fmt.Sprintf(
+			"the repository holds %d of %d MiB after an expire; no backup is taken until it is below %d %%: "+
+				"raise disk_quota_mb (project restart) or repo_quota_factor (node file; the daemon's restart, then the project's), or lower retention",
+			x.RepoUsedKB>>10, x.RepoHardKB>>10, bklimit.RepoQuotaFull)))
+	}
+	return errors.Join(errs...)
+}
+
+// pushesFail is D11's third condition: the subject's newest finished push
+// job failed, or none was launched for SpoolDropLag. A subject with no
+// finished push job is never dropped (disk-half and pusher-lag report it).
+// ponytail: fleet-pusher-lag (a stalled lane, the node's failure, under
+// which no drop is made) is raised by nothing yet; read it here once it is.
+func pushesFail(x store.SubjectSchedule, now time.Time) bool {
+	if x.LastPushOK == nil && !x.LastPushFailed {
+		return false
+	}
+	return x.LastPushFailed || x.LastPushLaunched == nil || now.Sub(*x.LastPushLaunched) >= bklimit.SpoolDropLag
+}
+
+// dropDue is D11's rule on a quota report of the projects filesystem (KiB):
+// the disk at SpoolDropAt % of its quota, the subject's own spool at least
+// SpoolDropShare % of it, its pushes failing, and no drop of it submitted
+// for SpoolDropEvery (lastDrop: when its last drop-spool job was created,
+// nil: none).
+func dropDue(x store.SubjectSchedule, usedKB, hardKB int64, lastDrop *time.Time, now time.Time) bool {
+	return hardKB > 0 && usedKB*100 >= bklimit.SpoolDropAt*hardKB && min(x.SpoolBytes, math.MaxInt64/100)*100 >= bklimit.SpoolDropShare*hardKB<<10 &&
+		pushesFail(x, now) && since(lastDrop, bklimit.SpoolDropEvery, now)
+}
+
+// spoolDrop submits the subject's spool drop when dropDue holds on a quota
+// report read now, and fewer than SpoolDropPerHour drops were submitted on
+// the node in the last hour. The cheap conditions are read first.
+func (r *Runner) spoolDrop(ctx context.Context, s subject, x store.SubjectSchedule, now time.Time) (bool, error) {
+	if s.uid == 0 || !pushesFail(x, now) || x.SpoolBytes == 0 {
+		return false, nil
+	}
+	// A daemon that was down launched nothing: the lag says nothing of the
+	// pushes until this process has had SpoolDropLag to launch one.
+	if !x.LastPushFailed && now.Sub(r.started) < bklimit.SpoolDropLag {
+		return false, nil
+	}
+	var lastDrop *time.Time
+	if j, ok, err := r.ss.LastJob(ctx, s.name, "drop-spool"); err != nil {
+		return false, err
+	} else if ok && j.Code != "cancelled" { // one refused at its pick dropped nothing
+		lastDrop = &j.CreatedAt
+	}
+	if !since(lastDrop, bklimit.SpoolDropEvery, now) {
+		return false, nil
+	}
+	q, err := r.ag.QuotaUse(ctx, s.uid)
+	if err != nil {
+		return false, err
+	}
+	if !dropDue(x, q.DiskUsedKB, q.DiskHardKB, lastDrop, now) {
+		return false, nil
+	}
+	if n, err := r.st.DropsSince(ctx, now.Add(-time.Hour)); err != nil || n >= bklimit.SpoolDropPerHour {
+		return false, err
+	}
+	if err := r.submitScheduled(ctx, s, "drop-spool", ""); err != nil {
+		return false, err
+	}
+	return true, nil
 }

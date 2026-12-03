@@ -172,7 +172,7 @@ func (x *job) purgeRepo(ctx context.Context) error {
 	if err != nil || p.UID == nil {
 		return err
 	}
-	s, err := bareSpec(p, x.op.Epoch, p.Generation, p.Config)
+	s, err := bareSpec(x.r.cfg, p, x.op.Epoch, p.Generation, p.Config)
 	if err != nil {
 		return err
 	}

@@ -98,7 +98,7 @@ func TestPlan_SetByLabelFromRecord(t *testing.T) {
 	}
 	pl2, err := e.planOf(ref, "20261119-104332F", "latest", 0, nil)
 	must(t, err)
-	if !has(pl2, theirs) || !has(pl2, mine) {
+	if !has(pl2, theirs) || has(pl2, mine) { // a full: its own files alone
 		t.Fatalf("plan of the later set: %q", keysOf(pl2))
 	}
 	// A label the record does not hold, and a set not listed off-site, are refused.
@@ -129,16 +129,41 @@ func TestPlan_InfoAsOfListedAt(t *testing.T) {
 	}
 }
 
-func TestPlan_OtherSetsListedThen(t *testing.T) {
+// An off-site restore plans the chosen set's files and those of the full a
+// differential names — no other set's, whenever recorded (the record of a
+// schedule holds weeks of them). Control: the full's own plan holds none of
+// the differential's.
+func TestPlan_TheSetAndTheFullItsDifferentialNames(t *testing.T) {
 	e := newEnv(t)
 	ref, st := e.plannedProject()
-	before, after := setKey(st, "20261117-104332F", "backup.manifest"), setKey(st, "20261117-104332F", "pg_data/base/2")
-	e.object(ref, before, 1, h32(1), "a", listed)
-	e.object(ref, after, 1, h32(2), "b", listed.Add(time.Second))
-	hm := "backup/" + st + "/backup.history/2026/20261117-104332F.manifest.gz"
-	e.object(ref, hm, 1, h32(3), "c", listed.Add(-time.Second))
-	if pl := e.mustPlan(ref, "latest", 0, nil); !has(pl, before) || !has(pl, hm) || has(pl, after) {
-		t.Fatalf("plan %q", keysOf(pl))
+	diff := planSet + "_20261119-104332D"
+	later := listed.Add(time.Hour)
+	e.backupSetOf(ref, diff, 1, "000000010000000000000009", &later)
+	older := "20261111-104332F"
+	keys := map[string]string{
+		"full":      setKey(st, planSet, "backup.manifest"),
+		"full data": setKey(st, planSet, "pg_data/base/1"),
+		"diff":      setKey(st, diff, "backup.manifest"),
+		"diff data": setKey(st, diff, "pg_data/base/2"),
+		"older":     setKey(st, older, "backup.manifest"),
+		"older hm":  "backup/" + st + "/backup.history/2026/" + older + ".manifest.gz",
+		"newer":     setKey(st, "20261125-104332F", "backup.manifest"),
+	}
+	n := byte(0)
+	for _, k := range keys {
+		n++
+		e.object(ref, k, 1, h32(n), "v", listed.Add(-time.Minute))
+	}
+	pl, err := e.planOf(ref, diff, "latest", 0, nil)
+	must(t, err)
+	for name, k := range keys {
+		if want := name == "full" || name == "full data" || name == "diff" || name == "diff data"; has(pl, k) != want {
+			t.Errorf("plan of the differential: %s planned %v, want %v", name, has(pl, k), want)
+		}
+	}
+	pl = e.mustPlan(ref, "latest", 0, nil)
+	if !has(pl, keys["full"]) || has(pl, keys["diff"]) || has(pl, keys["older"]) {
+		t.Fatalf("plan of the full: %q", keysOf(pl))
 	}
 }
 
@@ -345,7 +370,7 @@ func TestPlan_RefusesAboveRepoQuota(t *testing.T) {
 	e := newEnv(t)
 	e.declare()
 	ref, st := e.plannedProject()
-	e.object(ref, setKey(st, planSet, "pg_data/base/1"), 8192<<20, h32(1), "v", listed)
+	e.object(ref, setKey(st, planSet, "pg_data/base/1"), 16384<<20, h32(1), "v", listed)
 	e.object(ref, segKey(st, 1, 4), 1, h32(2), "v", listed)
 	got := e.fetch(ref, fetchParamsJSON)
 	ns, err := e.st.ListNotices(context.Background(), ref)
@@ -353,7 +378,7 @@ func TestPlan_RefusesAboveRepoQuota(t *testing.T) {
 	if got.Code != "fetch_too_large" || len(e.ag.specs) != 0 || len(ns) != 1 || ns[0].Code != "fetch-too-large" {
 		t.Fatalf("job %+v, launches %d, notices %+v", got, len(e.ag.specs), ns)
 	}
-	if slices.Contains(e.ag.called(), "SetReplicatorQuota 16384") {
+	if slices.Contains(e.ag.called(), "SetReplicatorQuota 32768") {
 		t.Fatal("the replicator's quota was set for a refused plan")
 	}
 	// Control: the same plan without its last byte fits.
@@ -376,7 +401,7 @@ func TestFetchLaunch_SetsReplicatorQuotaFirst_MaxBytesIsTheRepoQuota(t *testing.
 		t.Fatalf("job %+v", got)
 	}
 	calls := e.ag.called()
-	q, run := slices.Index(calls, "SetReplicatorQuota 32768"), slices.Index(calls, "RunJob "+ref+" fetch")
+	q, run := slices.Index(calls, "SetReplicatorQuota 65536"), slices.Index(calls, "RunJob "+ref+" fetch")
 	if q < 0 || run < 0 || q > run {
 		t.Fatalf("calls %q", calls)
 	}
@@ -385,7 +410,7 @@ func TestFetchLaunch_SetsReplicatorQuotaFirst_MaxBytesIsTheRepoQuota(t *testing.
 	must(t, err)
 	var rows []jobio.PlanRow
 	must(t, jobio.ReadPlan(bytes.NewReader(s.Files["plan"]), func(r jobio.PlanRow) error { rows = append(rows, r); return nil }))
-	if in.MaxBytes != 8192<<20 || in.Repl != nil || in.ListCurrent || len(rows) != 1 || rows[0].Key != segKey(st, 1, 4) ||
+	if in.MaxBytes != 16384<<20 || in.Repl != nil || in.ListCurrent || len(rows) != 1 || rows[0].Key != segKey(st, 1, 4) ||
 		string(s.Cred) != "PR\npr-secret" {
 		t.Fatalf("input %+v, plan %+v", in, rows)
 	}
@@ -491,7 +516,7 @@ func TestPlan_InfoRowsCountTheirBound(t *testing.T) {
 	e := newEnv(t)
 	ref, st := e.plannedProject()
 	e.infoVersion(ref, "backup.info", "v", 1, listed)
-	e.object(ref, setKey(st, planSet, "pg_data/base/1"), 8192<<20-bklimit.SmallMax+1, h32(2), "v", listed)
+	e.object(ref, setKey(st, planSet, "pg_data/base/1"), 16384<<20-bklimit.SmallMax+1, h32(2), "v", listed)
 	_, err := e.planOf(ref, planSet, "latest", 0, nil)
 	if codeOf(err) != "fetch_too_large" {
 		t.Fatalf("plan over the quota by its info file: %v", err)
@@ -526,7 +551,7 @@ func TestFetchRecord_BytesBoundedByTheLimit(t *testing.T) {
 	e.declare()
 	ref, st := e.plannedProject()
 	e.object(ref, segKey(st, 1, 4), 1, h32(1), "v", listed)
-	for b, want := range map[int64]string{8192<<20 + 1: "failed", 8192 << 20: "done"} {
+	for b, want := range map[int64]string{16384<<20 + 1: "failed", 16384 << 20: "done"} {
 		e.ag.setScript("fetch", func(context.Context, agent.JobSpec) (agent.JobResult, error) {
 			return agent.JobResult{Result: line(jobio.FetchResult{OK: true, Files: 1, Bytes: b})}, nil
 		})

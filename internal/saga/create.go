@@ -19,6 +19,7 @@ import (
 	"github.com/Amphoze/supapace/internal/bootstrap"
 	"github.com/Amphoze/supapace/internal/dashcfg"
 	"github.com/Amphoze/supapace/internal/jwtx"
+	"github.com/Amphoze/supapace/internal/nodecfg"
 	"github.com/Amphoze/supapace/internal/pgsock"
 	"github.com/Amphoze/supapace/internal/poolcfg"
 	"github.com/Amphoze/supapace/internal/secrets"
@@ -199,7 +200,7 @@ func keyRow(ref string, k jwtx.Key) (store.KeyRow, error) {
 // password whenever its secret exists), the SCRAM salts of the platform's
 // roles, and the keys stored so far.
 func (r *Runner) spec(ctx context.Context, p store.Project, epoch, gen int64, cfg store.ProjectConfig) (agent.Spec, error) {
-	s, err := bareSpec(p, epoch, gen, cfg)
+	s, err := bareSpec(r.cfg, p, epoch, gen, cfg)
 	if err != nil {
 		return s, err
 	}
@@ -282,13 +283,13 @@ func (r *Runner) spec(ctx context.Context, p store.Project, epoch, gen int64, cf
 
 // bareSpec is the spec without secrets or keys: enough to stop, remove and
 // purge, which must work after the keys are destroyed.
-func bareSpec(p store.Project, epoch, gen int64, cfg store.ProjectConfig) (agent.Spec, error) {
+func bareSpec(nc nodecfg.Config, p store.Project, epoch, gen int64, cfg store.ProjectConfig) (agent.Spec, error) {
 	if p.UID == nil {
 		return agent.Spec{}, fmt.Errorf("project %s is not placed", p.Ref)
 	}
 	s := agent.Spec{Ref: p.Ref, Epoch: epoch, Generation: gen, UID: *p.UID, GID: *p.UID,
 		DiskQuotaMB: cfg.DiskQuotaMB, MemMB: cfg.MemMB, Pids: clusterPids, GUC: cfg.GUC, UserRoles: p.UserRoles,
-		Layout: cfg.Layout, RepoQuotaMB: cfg.DiskQuotaMB}
+		Layout: cfg.Layout, RepoQuotaMB: nodecfg.RepoQuotaMB(nc, cfg.DiskQuotaMB)}
 	s.IO = ioLimits(cfg)
 	s.Image, s.ImageVersion, s.Outbound = cfg.Image, cfg.ImageVersion, cfg.Outbound
 	if p.SubnetIndex != nil {

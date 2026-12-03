@@ -199,6 +199,8 @@ type fakeAgent struct {
 	inflight, maxInflight atomic.Int32
 
 	used atomic.Int64 // bytes DiskUsage reports
+	// the repository's bytes used and hard limit in KiB QuotaUse reports
+	repoUsed, repoHardKB atomic.Int64
 
 	roLogins []string // the read-only password of each SetReadOnlyLogin call that took effect
 
@@ -273,6 +275,12 @@ func (f *fakeAgent) EnsureDir(ctx context.Context, s agent.Spec) error {
 
 func (f *fakeAgent) SetQuota(ctx context.Context, s agent.Spec) error {
 	return f.enter(ctx, sc("SetQuota", s), &s)
+}
+
+// QuotaUse is not recorded among the calls: the sequences of the restart
+// tests stay as they were.
+func (f *fakeAgent) QuotaUse(ctx context.Context, uid int) (agent.QuotaUse, error) {
+	return agent.QuotaUse{RepoUsedKB: f.repoUsed.Load() >> 10, RepoHardKB: f.repoHardKB.Load()}, nil
 }
 
 func (f *fakeAgent) DiskUsage(ctx context.Context, s agent.Spec) (int64, error) {
@@ -655,6 +663,14 @@ func (f *fakeJobs) CancelSubject(ctx context.Context, subject string) error {
 		return err
 	}
 	running, err := f.st.CancelSubjectJobs(ctx, subject)
+	return f.cancel(ctx, running, err)
+}
+
+func (f *fakeJobs) StopScheduled(ctx context.Context, subject string) error {
+	if err := f.ag.enter(ctx, call{Method: "Jobs.StopScheduled", Ref: subject}, nil); err != nil {
+		return err
+	}
+	running, err := f.st.CancelScheduledJobs(ctx, subject)
 	return f.cancel(ctx, running, err)
 }
 

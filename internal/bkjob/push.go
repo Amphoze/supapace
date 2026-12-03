@@ -72,7 +72,19 @@ type candidate struct {
 // Names outside the pattern are counted and left, except the archive binary's
 // old temporaries, which are removed (at most 1,024 a pass) without being
 // opened. newest and histories are read from the repository when the job ends.
+//
+// A failure after the listing carries the listing's spool figures, so that a
+// spool growing behind failing pushes is still seen.
 func Push(ctx context.Context, in jobio.Input, spool string) (jobio.PushResult, error) {
+	var fig *jobio.SpoolFigures
+	res, err := push(ctx, in, spool, &fig)
+	if e := (*Error)(nil); errors.As(err, &e) {
+		e.Spool = fig
+	}
+	return res, err
+}
+
+func push(ctx context.Context, in jobio.Input, spool string, fig **jobio.SpoolFigures) (jobio.PushResult, error) {
 	res := jobio.PushResult{OK: true, Quarantined: []jobio.Quarantined{}}
 	d, err := os.Open(spool)
 	if err != nil {
@@ -126,6 +138,16 @@ func Push(ctx context.Context, in jobio.Input, spool string) (jobio.PushResult, 
 		}
 	}
 	cands = keepLowest(cands, limit, &res)
+	f := jobio.SpoolFigures{Entries: res.SpoolEntries + len(cands), Bytes: res.SpoolBytes, Oldest: res.SpoolOldest}
+	for _, c := range cands {
+		f.Bytes += c.size
+		if f.Oldest == nil || c.mtime.Before(*f.Oldest) {
+			f.Oldest = &c.mtime
+		}
+	}
+	if f.Valid() {
+		*fig = &f
+	}
 	if listed != nil {
 		listed()
 	}

@@ -309,6 +309,17 @@ func TestOffsiteExpirePlan_ForgedReportedFieldsChangeNothing(t *testing.T) {
 	}
 }
 
+// A staying differential keeps the full it names, however old: set 4 made a
+// differential of set 1 moves the keep number down to set 1's job. Control:
+// the plan without it (set 4 a full) is sets 0 to 2.
+func TestOffsiteExpirePlan_AStayingDifferentialKeepsItsFull(t *testing.T) {
+	s := newStore(t, testConfig())
+	f := newPlanFix(t, s)
+	wantPlan(t, f.plan(t, f.now, 7*day, 6, 2000), f.keysOf(0, 1, 2), f.labels[3], bLaunch(3))
+	sqlExec(t, s, "update backup_set set label = $1 where label = $2", f.labels[1]+"_20261105-130000D", f.labels[4])
+	wantPlan(t, f.plan(t, f.now, 7*day, 6, 2000), f.keysOf(0), f.labels[3], bLaunch(1))
+}
+
 func TestOffsiteExpirePlan_AnchorIsReplicated(t *testing.T) {
 	s := newStore(t, testConfig())
 	f := newPlanFix(t, s)
@@ -565,49 +576,48 @@ func TestRecordUploads_AMarkedNameCreatedAgainIsBudgetedAndNumbered(t *testing.T
 
 // --- the clock's guard ---
 
-func TestRecordPass_LateOrEarlierPassSetsTheHold(t *testing.T) {
+func TestRecordPass_EarlierPassSetsTheHoldUntilLifted(t *testing.T) {
 	ctx := context.Background()
 	t0 := time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC)
-	for _, tc := range []struct {
-		name         string
-		next         time.Duration
-		jumped, hold bool
+	s := newStore(t, testConfig())
+	for _, c := range []struct {
+		at     time.Time
+		jumped bool
 	}{
-		{"61 minutes late", 61 * time.Minute, true, true},
-		{"a minute before the previous", -time.Minute, true, true},
-		{"five minutes on", 5 * time.Minute, false, false},
+		{t0, false},                     // the first pass ever
+		{t0.Add(48 * time.Hour), false}, // a daemon down for two days: no jump
+		{t0.Add(47 * time.Hour), true},  // an hour before the previous pass
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			s := newStore(t, testConfig())
-			// The first pass ever: the hold, and not jumped.
-			jumped, until, err := s.RecordPass(ctx, t0, time.Hour, 24*time.Hour)
-			must(t, err)
-			if jumped || until == nil || !until.Equal(t0.Add(24*time.Hour)) {
-				t.Fatalf("first pass: jumped %v, hold %v", jumped, until)
-			}
-			sqlExec(t, s, "update node set clock_hold_until = null")
-			now := t0.Add(tc.next)
-			jumped, until, err = s.RecordPass(ctx, now, time.Hour, 24*time.Hour)
-			must(t, err)
-			if jumped != tc.jumped || (until != nil) != tc.hold || tc.hold && !until.Equal(now.Add(24*time.Hour)) {
-				t.Fatalf("jumped %v, hold %v", jumped, until)
-			}
-			held, err := s.ClockHold(ctx, now)
-			must(t, err)
-			if held != tc.hold {
-				t.Fatalf("ClockHold %v", held)
-			}
-			if tc.hold {
-				if held, _ := s.ClockHold(ctx, now.Add(24*time.Hour)); held {
-					t.Fatal("the hold stands at its end")
-				}
-			}
-			var pass time.Time
-			must(t, s.pool.QueryRow(ctx, "select pass_at from node").Scan(&pass))
-			if !pass.Equal(now) {
-				t.Fatalf("pass_at %v", pass)
-			}
-		})
+		jumped, err := s.RecordPass(ctx, c.at)
+		must(t, err)
+		held, err := s.ClockHold(ctx)
+		must(t, err)
+		if jumped != c.jumped || held != c.jumped {
+			t.Fatalf("pass at %v: jumped %v, held %v", c.at, jumped, held)
+		}
+	}
+	// It stands through later passes, and only the lift ends it.
+	_, err := s.RecordPass(ctx, t0.Add(49*time.Hour))
+	must(t, err)
+	if held, _ := s.ClockHold(ctx); !held {
+		t.Fatal("the hold ended without its lift")
+	}
+	if lifted, err := s.LiftClockHold(ctx, t0.Add(10*time.Hour)); err != nil || !lifted {
+		t.Fatalf("lift: %v %v", lifted, err)
+	}
+	if held, _ := s.ClockHold(ctx); held {
+		t.Fatal("held after the lift")
+	}
+	// The lift's time is the new reference: a pass after it is no jump.
+	if jumped, err := s.RecordPass(ctx, t0.Add(11*time.Hour)); err != nil || jumped {
+		t.Fatalf("after the lift: jumped %v, %v", jumped, err)
+	}
+	if lifted, _ := s.LiftClockHold(ctx, t0); lifted {
+		t.Fatal("lifted a hold that did not stand")
+	}
+	must(t, s.HoldClock(ctx))
+	if held, _ := s.ClockHold(ctx); !held {
+		t.Fatal("HoldClock set no hold")
 	}
 }
 

@@ -331,3 +331,26 @@ func TestObjectRows_TakeTheLaunchOfTheJobThatRecordedThem(t *testing.T) {
 		}
 	}
 }
+
+// A database at version 6 (as released: no column for what is due off-site)
+// takes the column from migration 7, and its rows are due once.
+func TestMigrate_V6ToV7(t *testing.T) {
+	s := v1Store(t)
+	for _, name := range migrations[:5] {
+		b, err := migrationFiles.ReadFile(name)
+		must(t, err)
+		sqlExec(t, s, string(b))
+	}
+	sqlExec(t, s, "update cp_meta set schema_ver = 6")
+	sqlExec(t, s, "insert into backup_state (subject) values ('cp')")
+	col := "select count(*) from information_schema.columns where table_name = 'backup_state' and column_name = 'repl_due_since'"
+	if count(t, s, col) != 0 {
+		t.Fatal("version 6 already has the column: a database at that version would never take it")
+	}
+	must(t, s.Migrate(context.Background()))
+	bs, err := s.GetBackupState(context.Background(), "cp")
+	must(t, err)
+	if schemaVer(t, s) != schemaVersion || bs.ReplDueSince == nil {
+		t.Fatalf("version %d, due since %v", schemaVer(t, s), bs.ReplDueSince)
+	}
+}

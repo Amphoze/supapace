@@ -170,6 +170,8 @@ const (
 	SpoolDropPerHour   = 4
 	FullAttemptsPerDay = 3
 	ExpireHeldAfter    = 600 * time.Second
+	RepoQuotaWarn      = 80 // per cent of the repository quota: repo-quota-warn
+	RepoQuotaFull      = 95 // per cent of the repository quota: no scheduled backup, an expire first, then repo-quota-full
 )
 
 // OffsiteMinNewer is how many newer fulls a set needs before the off-site

@@ -1196,25 +1196,33 @@ func TestLagCounts(t *testing.T) {
 	old, fresh := now.Add(-20*time.Minute), now.Add(-time.Minute)
 	must(t, s.EnsureBackupState(ctx, "cp"))
 	must(t, s.RecordPush(ctx, "cp", PushRecord{Complete: true, At: old}))
-	a, _ := bsProject(t, s, 1) // push old, replication fresh
+	a, _ := bsProject(t, s, 1) // push old, due since long, replicated now
 	must(t, s.RecordPush(ctx, a, PushRecord{Complete: true, At: old}))
+	must(t, s.MarkReplDue(ctx, a, old))
 	bsUpload(t, s, a, Uploads{Launch: 1, Complete: true, At: fresh})
-	b, _ := bsProject(t, s, 2) // both fresh
+	b, _ := bsProject(t, s, 2) // push fresh, due fresh
 	must(t, s.RecordPush(ctx, b, PushRecord{Complete: true, At: fresh}))
-	bsUpload(t, s, b, Uploads{Launch: 1, Complete: true, At: fresh})
-	c, _ := bsProject(t, s, 3) // replication old, never a complete push
-	bsUpload(t, s, c, Uploads{Launch: 1, Complete: true, At: old})
-	d, _ := bsProject(t, s, 4) // old, but deleted: not expected to push
+	must(t, s.MarkReplDue(ctx, b, fresh))
+	c, _ := bsProject(t, s, 3) // due since long, never a complete push
+	must(t, s.MarkReplDue(ctx, c, old))
+	must(t, s.MarkReplDue(ctx, c, fresh)) // the first time stays
+	d, _ := bsProject(t, s, 4)            // old, but deleted: not expected to push
 	must(t, s.RecordPush(ctx, d, PushRecord{Complete: true, At: old}))
-	bsUpload(t, s, d, Uploads{Launch: 1, Complete: true, At: old})
+	must(t, s.MarkReplDue(ctx, d, old))
 	sqlExec(t, s, "update project set state = 'deleted' where ref = $1", d)
 	e, _ := bsProject(t, s, 5) // restarting counts
 	must(t, s.RecordPush(ctx, e, PushRecord{Complete: true, At: old}))
 	sqlExec(t, s, "update project set state = 'restarting' where ref = $1", e)
+	f, _ := bsProject(t, s, 6) // a complete replication that started before it was due: still due
+	must(t, s.MarkReplDue(ctx, f, old))
+	bsUpload(t, s, f, Uploads{Launch: 1, Complete: true, At: fresh, Started: old.Add(-time.Minute)})
+	g, _ := bsProject(t, s, 7) // an incomplete one: still due
+	must(t, s.MarkReplDue(ctx, g, old))
+	bsUpload(t, s, g, Uploads{Launch: 1, At: fresh})
 
 	p, r, err := s.LagCounts(ctx, bklimit.PushLagShown, bklimit.ReplLagShown)
-	if err != nil || p != 3 || r != 1 {
-		t.Fatalf("LagCounts = %d, %d, %v; want 3 (cp, a, e) and 1 (c)", p, r, err)
+	if err != nil || p != 3 || r != 3 {
+		t.Fatalf("LagCounts = %d, %d, %v; want 3 (cp, a, e) and 3 (c, f, g)", p, r, err)
 	}
 	if p, r, _ := s.LagCounts(ctx, time.Hour, time.Hour); p != 0 || r != 0 {
 		t.Fatalf("LagCounts(1h) = %d, %d", p, r)

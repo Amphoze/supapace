@@ -181,6 +181,7 @@ func New(st *store.Store, kek secrets.KEK, ops Ops, domain string, p nodecfg.Pat
 	m.HandleFunc("GET /v1/operations/{id}", read(a.showOperation))
 	m.HandleFunc("POST /v1/operations/{id}/retry", a.mutation(a.retry))
 	m.HandleFunc("GET /v1/node/check", read(a.nodeCheck))
+	m.HandleFunc("POST /v1/node/clock-hold/lift", read(a.liftClockHold))
 	m.HandleFunc("GET /v1/projects/{ref}/logs", read(a.projectLogs))
 	m.HandleFunc("GET /v1/node/logs", read(a.nodeLogs))
 	a.settingsRoutes(m)
@@ -1104,6 +1105,20 @@ func (a *api) retry(r *http.Request) (any, error) {
 		return nil, err
 	}
 	return mutationJSON{o.Ref, id}, nil
+}
+
+// liftClockHold lifts the clock hold a clock jump set (expires and scheduled
+// backups resume) and clears the page clock-jump: {"lifted": false} when no
+// hold stood.
+func (a *api) liftClockHold(r *http.Request) (any, error) {
+	lifted, err := a.st.LiftClockHold(r.Context(), time.Now())
+	if err == nil {
+		err = a.st.ClearAlert(r.Context(), "node", "clock-jump")
+	}
+	if err != nil {
+		return nil, err
+	}
+	return map[string]bool{"lifted": lifted}, nil
 }
 
 func (a *api) nodeCheck(r *http.Request) (any, error) {

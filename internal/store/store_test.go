@@ -2227,3 +2227,23 @@ func TestCheckQuota_Bound(t *testing.T) {
 		t.Fatalf("empty project: %v", err)
 	}
 }
+
+// The repository's bound is the factor times the disk quota against the
+// repository's usage plus the headroom; the message names the smallest disk
+// quota at that factor (rounded up).
+func TestCheckRepoQuota_Bound(t *testing.T) {
+	used := int64(3000<<20 + 1) // 3001 MiB rounded up; plus the headroom 3257: at factor 2, a disk quota of 1629
+	if err := CheckRepoQuota(1629, 2, used); err != nil {
+		t.Fatalf("at the bound: %v", err)
+	}
+	err := CheckRepoQuota(1628, 2, used)
+	if !errors.Is(err, ErrQuotaBelowUsage) {
+		t.Fatalf("below the bound: %v", err)
+	}
+	for _, s := range []string{"repository quota of 3256 MiB", "repo_quota_factor 2", "usage of 3001 MiB",
+		"smallest accepted disk_quota_mb is 1629"} {
+		if !strings.Contains(err.Error(), s) {
+			t.Errorf("message %q lacks %q", err, s)
+		}
+	}
+}

@@ -119,8 +119,7 @@ func (p *plan) add(key, version string, sum []byte, size int64) {
 
 // fetchPlan builds the plan of a restore from the off-site record, by the
 // record's own times only, never the object store's clock:
-//   - the set's files, and every other set's files recorded at or before the
-//     set's listed_at;
+//   - the set's files, and those of the full a differential names;
 //   - each info file at its newest recorded version at or before listed_at;
 //   - the history of every admitted timeline the record holds one for, in
 //     whatever state — without an abandoned timeline's history the next
@@ -155,6 +154,7 @@ func (r *Runner) fetchPlan(ctx context.Context, s subject, gucs map[string]strin
 		return pl, jobErr("internal", "backup set "+p.Set+" is not completely off-site")
 	}
 	set, listed := sets[i], *sets[i].ListedAt
+	full, _, _ := strings.Cut(set.Label, "_") // a differential's label begins with its full's
 	start := set.StartSegment[8:]
 	var cut *time.Time
 	if !t.latest && t.pos == "" {
@@ -187,8 +187,8 @@ func (r *Runner) fetchPlan(ctx context.Context, s subject, gucs map[string]strin
 			default:
 				pl.add(o.Key, o.VersionID, o.SHA256, o.Size)
 			}
-		default: // a set's file
-			if label == set.Label || !o.UploadedAt.After(listed) {
+		default: // a set's file: of the set and of the full a differential names, no other set's
+			if label == set.Label || label == full {
 				pl.add(o.Key, o.VersionID, o.SHA256, o.Size)
 			}
 		}
@@ -277,7 +277,7 @@ func buildFetchJob(ctx context.Context, r *Runner, j store.Job, in *jobio.Input,
 	if err != nil {
 		return err
 	}
-	if err := r.ag.SetReplicatorQuota(ctx, 2*maxMB); err != nil {
+	if err := r.ag.SetReplicatorQuota(ctx, 2*nodecfg.RepoQuotaMB(r.cfg, maxMB)); err != nil {
 		return err
 	}
 	in.MaxBytes = int64(s.repoMB) << 20

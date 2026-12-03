@@ -927,10 +927,11 @@ func TestQuotaUse_EndsWithItsContext(t *testing.T) {
 	}
 }
 
-// TestDiskUsage_Layout2IsTheLargerOfBothFilesystems: a repository fuller
-// than the data directory gives the repository's figure; a data directory
-// fuller, the data's; layout 1 reads the projects filesystem only.
-func TestDiskUsage_Layout2IsTheLargerOfBothFilesystems(t *testing.T) {
+// TestDiskUsage_Layout2IsTheProjectsFilesystem: at layout 2 the figure is
+// the projects filesystem's from the quota report, whatever the repository
+// holds (it has its own quota, repo_quota_factor times the disk quota);
+// layout 1 reads the projects filesystem only.
+func TestDiskUsage_Layout2IsTheProjectsFilesystem(t *testing.T) {
 	a, f, s, _, h := l2Setup(t)
 	defer swap(&diskUsage, func(ctx context.Context, p nodecfg.Paths, uid int) (int64, error) {
 		f.record(fmt.Sprintf("diskUsage %d", uid))
@@ -938,12 +939,8 @@ func TestDiskUsage_Layout2IsTheLargerOfBothFilesystems(t *testing.T) {
 	})()
 	h.usage[a.p.ProjectsDir()] = [2]int64{100, 8192 << 10}
 	h.usage[a.p.RepoRoot()] = [2]int64{300, 4096 << 10}
-	if got, err := a.DiskUsage(context.Background(), s); err != nil || got != 300<<10 {
-		t.Fatalf("repository fuller: %d %v", got, err)
-	}
-	h.usage[a.p.RepoRoot()] = [2]int64{50, 4096 << 10}
 	if got, err := a.DiskUsage(context.Background(), s); err != nil || got != 100<<10 {
-		t.Fatalf("data fuller: %d %v", got, err)
+		t.Fatalf("repository fuller: %d %v", got, err)
 	}
 	h.usageErr[a.p.RepoRoot()] = errors.New("quota tool failed")
 	if _, err := a.DiskUsage(context.Background(), s); err == nil {
