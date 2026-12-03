@@ -675,8 +675,15 @@ func TestReach27_WipedNode(t *testing.T) {
 	// fails (cp_not_replicated), so the wipe follows within that bound; the
 	// daemon's restart at the failpoint kills B's paused push, which changes
 	// nothing recovered — the recovered point predates it.
-	C2, c2Op := wnCreate(t, false)
-	_, resumeC2 := catchJob(t, C2.Ref, "backup", 10*time.Minute)
+	var C2 Project
+	var c2Op int64
+	_, resumeC2 := catchJob(t, "backup", 10*time.Minute, func() string {
+		if C2.Ref != "" {
+			t.Fatalf("C2's backup job ended before it could be paused")
+		}
+		C2, c2Op = wnCreate(t, false)
+		return C2.Ref
+	})
 	C1, _ := wnCreate(t, true)
 	if _, err := sqlAs(t, C1, "postgres", "create table public.reach_recovery(tag text primary key); insert into public.reach_recovery values ('c1')"); err != nil {
 		t.Fatal(err)
@@ -697,13 +704,19 @@ func TestReach27_WipedNode(t *testing.T) {
 	wnWaitReplicated(t, B.Ref, at)
 
 	// ── B: a restore parked on a held push ──
-	out, code := cli(t, "project", "restore", B.Ref, "--to", "latest", "--no-wait")
-	var bm mutationJSON
-	if json.Unmarshal([]byte(out), &bm) != nil || bm.OperationID == 0 || code != 0 {
-		t.Fatalf("restore %s: exit %d", B.Ref, code)
-	}
-	bRestore := bm.OperationID
-	catchJob(t, B.Ref, "push", 5*time.Minute)
+	var bRestore int64
+	catchJob(t, "push", 5*time.Minute, func() string {
+		if bRestore != 0 {
+			t.Fatalf("the push of B's restore ended before it could be paused")
+		}
+		out, code := cli(t, "project", "restore", B.Ref, "--to", "latest", "--no-wait")
+		var bm mutationJSON
+		if json.Unmarshal([]byte(out), &bm) != nil || bm.OperationID == 0 || code != 0 {
+			t.Fatalf("restore %s: exit %d", B.Ref, code)
+		}
+		bRestore = bm.OperationID
+		return B.Ref
+	})
 
 	// Everything above is in the control plane's segment switched here, and
 	// that segment is off-site before the stand-in is paused.

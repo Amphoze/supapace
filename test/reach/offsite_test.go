@@ -321,16 +321,13 @@ func TestReach24_RepositoryScope(t *testing.T) {
 		}
 	}
 
-	switchWAL(t, A)
-	job, resume := catchJob(t, A.Ref, "push", 3*time.Minute)
+	// A push of one segment ends before a pause: a dozen keep it busy.
+	job, resume := catchJob(t, "push", 3*time.Minute, switches(t, A, 12))
 	bOut(job)
 	resume()
 
 	// Several segments: a copy of one new file ends before the pause arrives.
-	for range 12 {
-		switchWAL(t, A)
-	}
-	job, resume = catchJob(t, A.Ref, "replicate", replWait)
+	job, resume = catchJob(t, "replicate", replWait, switches(t, A, 12))
 	bOut(job)
 	cred, err := os.ReadFile(containerMounts(t, job)["/cred"].Source)
 	resume()

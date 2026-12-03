@@ -11272,3 +11272,24 @@ cmd/supapaced (recover), test/reach (test 27), docs/node-install.md.
 
 - The `svc` job's browser step runs `TestDash26_FunctionsPages_Browser` beside `TestDash23` and `TestDash25`,
   and fails unless each of the three passed.
+
+### 2026-12-03 — Reach tests: catching a short job
+
+test/reach (backup_test.go catchJob and its six callers: tests 20, 23, 24, 27).
+- `catchJob(t, kind, within, trigger func() string)`: the trigger starts (or leads to) the job and returns
+  the ref. Docker's event stream is read with `--since` a time taken before the trigger runs, so no start
+  after the trigger is missed however late the stream attaches. A job that ended before the pause arrived
+  is passed over and the trigger runs again (an idle project starts no push of its own); a trigger that
+  cannot run twice (the drill's create and restore) fails the test on its second run. The failure counts the
+  jobs that started and ended before the pause.
+- Test 24's push and its replication, test 20's push and test 23's replication catch after a dozen switched
+  segments (several seconds of work for the push and the copy after it).
+- Why test 24 failed at 90078a4 (measured there, three runs): after test 24's one switch the first push
+  started about 3 s later, long after the old subscription was in place, ran about 150 ms, and the pause
+  arrived 55 ms after its start: caught, on that margin. Each later push of the idle project (every
+  minute, at +1 m and +2 m) ran about 42 ms against a pause 44 ms after the start: never caught. Within the
+  3 minutes only those three pushes start. A runner where the first push is shorter, or the pause slower,
+  misses all three. Not a product fault: the pushes ran on time. The CI log holds only the test's line; it
+  cannot show the job starts, their lengths or the pause attempts.
+- Proven on a full-mode node with the stand-in: test 24 five times in a row, tests 20 and 23 once, all
+  passing. Test 27's two catch sites changed in call form only (vet).

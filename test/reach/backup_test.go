@@ -96,18 +96,37 @@ func waitJob(t testing.TB, ref, kind string, within time.Duration) string {
 	}
 }
 
-// catchJob waits for ref's job of kind and pauses it, so that a short job can
-// be read while it runs; it is resumed in cleanup (or by the returned func).
-// The job's start is taken from Docker's event stream, not from a poll: a job
-// may last well under a second, and the pause must follow its start at once.
-// A job that ended before the pause arrived is passed over; the next is taken.
-func catchJob(t testing.TB, ref, kind string, within time.Duration) (name string, resume func()) {
+// switches is a trigger for catchJob: n of p's WAL segments switched, so that
+// the next push and the replication after it each have several seconds of work
+// (a push or copy of one segment ends well under a second, before a pause).
+func switches(t testing.TB, p Project, n int) func() string {
+	return func() string {
+		for range n {
+			switchWAL(t, p)
+		}
+		return p.Ref
+	}
+}
+
+// catchJob runs trigger, which starts (or leads to) a job of kind and returns
+// the ref whose job it is, then waits for that job and pauses it, so that a
+// short job can be read while it runs; it is resumed in cleanup (or by the
+// returned func). The job's start is taken from Docker's event stream, not
+// from a poll: a job may last well under a second, and the pause must follow
+// its start at once. The stream is read from a time taken before trigger
+// runs, so no start after the trigger is missed however late the stream is
+// attached. A job that ended before the pause arrived is passed over and
+// trigger runs again: nothing else may start another (an idle project starts
+// no push). A trigger that cannot run twice fails the test on its second run.
+func catchJob(t testing.TB, kind string, within time.Duration, trigger func() string) (name string, resume func()) {
 	t.Helper()
+	since := time.Now()
+	ref := trigger()
 	name = jobName(ref, kind)
 	ctx, cancel := context.WithTimeout(context.Background(), within)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "docker", "events", "--filter", "type=container", "--filter", "event=start",
-		"--filter", "container="+name, "--format", "{{.Actor.ID}}")
+	cmd := exec.CommandContext(ctx, "docker", "events", "--since", fmt.Sprintf("%d.%09d", since.Unix(), since.Nanosecond()),
+		"--filter", "type=container", "--filter", "event=start", "--filter", "container="+name, "--format", "{{.Actor.ID}}")
 	out, err := cmd.StdoutPipe()
 	if err == nil {
 		err = cmd.Start()
@@ -119,14 +138,19 @@ func catchJob(t testing.TB, ref, kind string, within time.Duration) (name string
 		cancel()
 		cmd.Wait()
 	}()
+	missed := 0
 	for sc := bufio.NewScanner(out); sc.Scan(); {
 		if r, err := run(cmdTimeout, nil, "docker", "pause", name); err == nil && r.code == 0 {
 			resume = func() { run(cmdTimeout, nil, "docker", "unpause", name) }
 			t.Cleanup(resume)
 			return name, resume
 		}
+		missed++
+		if again := trigger(); again != ref {
+			t.Fatalf("the trigger of %s's %s job ran again for %s", ref, kind, again)
+		}
 	}
-	t.Fatalf("no %s job of %s started and could be paused within %v", kind, ref, within)
+	t.Fatalf("no %s job of %s started and could be paused within %v (%d started and ended before the pause)", kind, ref, within, missed)
 	return "", nil
 }
 
@@ -330,10 +354,7 @@ func TestReach20_NoBackupSecret(t *testing.T) {
 
 	// A push of one segment lasts well under a second, too short to pause: a
 	// dozen segments keep the next push busy for several seconds.
-	for range 12 {
-		switchWAL(t, A)
-	}
-	job, resume := catchJob(t, A.Ref, "push", 3*time.Minute)
+	job, resume := catchJob(t, "push", 3*time.Minute, switches(t, A, 12))
 	defer resume()
 	if envHolds(t, job, pass) == "" {
 		t.Error("control: the passphrase is not found in a running push job of A; the search proves nothing")
@@ -672,10 +693,7 @@ func TestReach23_WorkerConfinement(t *testing.T) {
 		pass := needle{"A's stanza passphrase", keyForms(platformSecret(t, A, "backup.cipher_pass"))}
 		// A copy with one new file ends before it can be paused: a dozen
 		// segments give the copy after the next push several seconds of work.
-		for range 12 {
-			switchWAL(t, A)
-		}
-		job, resume := catchJob(t, A.Ref, "replicate", 4*time.Minute)
+		job, resume := catchJob(t, "replicate", 4*time.Minute, switches(t, A, 12))
 		defer resume()
 		for _, n := range append([]needle{pass}, s3KeyNeedles(t)...) {
 			if where := envHolds(t, job, n); where != "" {
