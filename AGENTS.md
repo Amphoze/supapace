@@ -11267,3 +11267,8 @@ cmd/supapaced (recover), test/reach (test 27), docs/node-install.md.
   - The shape of a 500 answer.
   - No test holds the order of the read-only refusal against the tester's token allowance.
   - The running count is kept per dashboard server process; the image runs one.
+
+### 2026-12-03 — CI: the services job runs the Edge Functions pages' browser test
+
+- The `svc` job's browser step runs `TestDash26_FunctionsPages_Browser` beside `TestDash23` and `TestDash25`,
+  and fails unless each of the three passed.

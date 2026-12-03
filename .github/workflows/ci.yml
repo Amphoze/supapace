@@ -16,7 +16,8 @@
 #   svc         the services: a node started DASH=1 SVC=1 (the three service images
 #               loaded) and the services' suite tests (TestReach70 to TestReach89), then
 #               the dashboard's tests that need a service and a browser engine: the
-#               browser door (TestDash23) and the Realtime inspector (TestDash25)
+#               browser door (TestDash23), the Realtime inspector (TestDash25) and the
+#               Edge Functions pages (TestDash26)
 #   lab-limits  by dispatch and on master only: the connection-limit experiment, the
 #               ruleset package's own node tests and the suite's reboot run, on a
 #               runner that has loaded the limit table's kernel modules. On a dispatch
@@ -817,8 +818,8 @@ jobs:
       - name: the dashboard's service tests in a browser
         run: |
           set -o pipefail
-          make reach-dash DASH=1 SVC=1 REACH_ARGS="-test.run '^(TestDash23_|TestDash25_)' -test.timeout 60m" 2>&1 | tee "$RUNNER_TEMP/reach-dash.log"
-          for t in TestDash23_Door_Browser TestDash25_RealtimeInspector_Browser; do
+          make reach-dash DASH=1 SVC=1 REACH_ARGS="-test.run '^(TestDash23_|TestDash25_|TestDash26_)' -test.timeout 60m" 2>&1 | tee "$RUNNER_TEMP/reach-dash.log"
+          for t in TestDash23_Door_Browser TestDash25_RealtimeInspector_Browser TestDash26_FunctionsPages_Browser; do
             grep -q -- "^--- PASS: $t " "$RUNNER_TEMP/reach-dash.log" || { echo "$t did not pass" >&2; exit 1; }
           done
       - name: Node logs
