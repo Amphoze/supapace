@@ -88,7 +88,9 @@ func TestDash22_WalkTwo_Browser(t *testing.T) {
 				add(map[string]any{"op": "goto", "url": origin + "/project/" + A.Ref})
 				add(map[string]any{"op": "wait", "url": origin + "/project/" + A.Ref})
 				add(map[string]any{"op": "errors"})
-				add(map[string]any{"op": "eval", "expr": "history.back(), true"})
+				// Back after the eval has returned: a Back inside it may destroy the context the
+				// result is read from (Chromium), and the step fails though the page is fine.
+				add(map[string]any{"op": "eval", "expr": "setTimeout(() => history.back(), 0), true"})
 				add(map[string]any{"op": "wait", "contains": sql})
 				add(map[string]any{"op": "pause", "ms": 12000})
 				back = add(map[string]any{"op": "eval", "expr": where})
@@ -144,7 +146,10 @@ func TestDash22_WalkTwo_Browser(t *testing.T) {
 			add(map[string]any{"op": "click", "selector": `header button:has(.sr-only:text-is("Account"))`})
 			add(map[string]any{"op": "click", "selector": "text=Log out"})
 			add(map[string]any{"op": "wait", "contains": "/-/auth/signed-out"})
-			add(map[string]any{"op": "eval", "expr": "history.back(), true"})
+			// Back after the eval has returned (see unsaved_query), then the address it lands on
+			// loaded: the editor's, answered by the gateway's signed-out page.
+			add(map[string]any{"op": "eval", "expr": "setTimeout(() => history.back(), 0), true"})
+			add(map[string]any{"op": "wait", "contains": origin + "/project/" + A.Ref + "/editor"})
 			add(map[string]any{"op": "pause", "ms": 4000})
 			after := add(map[string]any{"op": "eval", "expr": "[location.href, document.body ? document.body.innerText : '']"})
 			v := dashWalkRun(t, engine, A.Ref, dashOwnerA, s)

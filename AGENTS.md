@@ -11571,3 +11571,28 @@ Open
   - The pins tests in pgconf start with the extension pins.
   - `TestReadOnlyJobs_SecondEndingEndsASessionOpenedAfterTheFirst` now holds the pass at its lock. A test trigger on the table would now fail the check.
 - **After the first cut of this entry:** the job-table check also requires that the session holds the exclusive lock on the relation it read, so the relation checked, locked and deleted from is one. The constants test also reads a statement given as a literal, a schema-qualified cast and a schema-qualified operator. `TestReach30_Restore/rekey_on_restored_content` now asserts that a restored settings file asking for the password check is read as off, from the command line, at the recovery start and at the serving start. On upgrade each project's cluster is re-created once, because its configuration label changes. The Realtime guard is set by one query (`sqlRealtimeGuard`), which has its row in the table of names outside the catalog.
+
+### 2026-12-03 — TestDelete_ServiceLeftoversGo reads after the purge
+
+- The test failed about 1 run in 8 when run alone. A delete queues its purge at its end, and the
+  purge runs on its own. The test read the fake agent's calls while the purge might be running. It
+  checked every recorded spec of the project for the service members, so a purge that had reached
+  PurgeDir and PurgeRepo failed it ("a Disable without every member"). Those calls carry no service
+  member, rightly: the settings are cleared by then.
+- The fake agent records the method of each spec (`specOf`, beside `specs`; cleared by `reset`).
+  The test takes the purge from `e.deleted` and waits for it. It then checks the Disable calls
+  only, in full: the delete's `Ds` and the purge's `Ps`, each with every member.
+- Product unchanged.
+
+### 2026-12-03 — the dashboard walk's Back runs after the eval returns
+
+- `TestDash22_WalkTwo_Browser`: in `unsaved_query` and `back_after_log_out`, Back was called inside
+  an eval (`history.back(), true`). Chromium may destroy the page context before the eval's
+  result is read: "Execution context was destroyed", with nothing wrong with the page. Both now
+  use `setTimeout(() => history.back(), 0), true`, as `dash_browser_test.go` does.
+- `back_after_log_out` then waits for the editor's address to load, and only then reads the page.
+  A Back that never navigates now fails at that wait. Before, it would read the signed-out page
+  and pass. The content assertions are unchanged.
+- `TestDash26_FunctionsPages_Browser`: the copied cURL's control removed only the snippet's `apikey`
+  line and expected 401. The project's key opens a function from the `Authorization` line alone,
+  so the answer was 200. The control now removes both key lines and expects the refusal.

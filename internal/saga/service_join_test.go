@@ -155,7 +155,10 @@ func withoutFunctions(s store.ProjectSettings) store.ProjectSettings {
 // A delete, and the purge after it, undo what a project's services left:
 // every Disable with its member present (also of services the settings show
 // off), the node side made without the project, then no admission, no
-// recorded fact and no services in the store.
+// recorded fact and no services in the store. The purge is queued at the
+// delete's end and runs on its own: it is waited for before anything is
+// read, so that its calls (Ps's Disables, and calls that carry no service
+// member, such as PurgeDir) are all there or, before, none.
 func TestDelete_ServiceLeftoversGo(t *testing.T) {
 	e := newSvcEnv(t)
 	ctx := context.Background()
@@ -167,25 +170,24 @@ func TestDelete_ServiceLeftoversGo(t *testing.T) {
 	must(t, e.st.SetStorageSignKID(ctx, ref, "kid"))
 	must(t, e.st.SetFunctionsAsleep(ctx, ref, true))
 	e.ag.reset()
-	del := e.deleteOf(r, ref)
+	del, purge := e.deleted(r, ref)
 	if !slices.Contains(e.steps(del), "Ds") {
 		t.Fatalf("delete steps %v", e.steps(del))
 	}
+	e.waitState(purge, "done")
 	var disabled []string
 	e.ag.locked(func() {
-		for i, c := range e.ag.calls {
-			_ = i
-			if strings.HasPrefix(c.Method, "Disable") {
-				disabled = append(disabled, c.Method)
-			}
-		}
-		for _, s := range e.ag.specs {
-			if s.Ref == ref && (s.Storage == nil || s.Realtime == nil || s.Functions == nil) {
-				t.Errorf("a Disable without every member: %+v", s.SvcSpec)
+		for i, s := range e.ag.specs {
+			if m := e.ag.specOf[i]; s.Ref == ref && strings.HasPrefix(m, "Disable") {
+				disabled = append(disabled, m)
+				if s.Storage == nil || s.Realtime == nil || s.Functions == nil {
+					t.Errorf("%s without every member: %+v", m, s.SvcSpec)
+				}
 			}
 		}
 	})
-	if len(disabled) < 2 || !slices.Equal(disabled[:2], []string{"DisableStorage", "DisableFunctions"}) || slices.Contains(e.ag.methods(ref), "RemoveRealtimeTenant") { // then Ps, once the purge runs; no Realtime call for a project that never had it
+	// Ds, then Ps; no Realtime call for a project that never had it.
+	if !slices.Equal(disabled, []string{"DisableStorage", "DisableFunctions", "DisableStorage", "DisableFunctions"}) || slices.Contains(e.ag.methods(ref), "RemoveRealtimeTenant") {
 		t.Errorf("disabled %v", disabled)
 	}
 	if calls := e.svcCalls(); !slices.Contains(calls, "EnsureServices") {

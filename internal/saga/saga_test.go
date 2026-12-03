@@ -192,6 +192,7 @@ type fakeAgent struct {
 	route        map[string]routes.Project
 	routeGen     int64
 	specs        []agent.Spec
+	specOf       []string // the method of each of specs
 
 	failed atomic.Bool
 	err    func(c call) error
@@ -242,6 +243,7 @@ func (f *fakeAgent) enter(ctx context.Context, c call, s *agent.Spec) error {
 	f.calls = append(f.calls, c)
 	if s != nil {
 		f.specs = append(f.specs, *s)
+		f.specOf = append(f.specOf, c.Method)
 	}
 	hook, errf := f.hook, f.err
 	f.mu.Unlock()
@@ -621,7 +623,7 @@ func (f *fakeAgent) callsOf(ref, method string) []call {
 
 func (f *fakeAgent) reset() {
 	f.mu.Lock()
-	f.calls, f.specs, f.registered, f.logins = nil, nil, nil, nil
+	f.calls, f.specs, f.specOf, f.registered, f.logins = nil, nil, nil, nil, nil
 	f.mu.Unlock()
 }
 

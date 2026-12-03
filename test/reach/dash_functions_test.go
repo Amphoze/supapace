@@ -92,8 +92,8 @@ const dashFnSettingsPage = `({ curl: [...document.querySelectorAll('pre, code')]
 
 // dashFnRunCopiedCurl sends the request a copy of the page's cURL snippet makes, with the project's
 // anon key put where the snippet names it: its method, address, headers and body, through the
-// gateway. The snippet's own headers are enough (200); without its apikey line the gateway refuses
-// the request, so the line is what makes the copy work.
+// gateway. The snippet's own headers are enough (200). The project's key opens a function from
+// either of the snippet's two lines, so the control takes both away: the gateway then refuses.
 func dashFnRunCopiedCurl(t *testing.T, S Project, curl string) {
 	t.Helper()
 	m := regexp.MustCompile(`^curl -L -X (\w+) '([^']+)'`).FindStringSubmatch(strings.TrimSpace(curl))
@@ -120,8 +120,9 @@ func dashFnRunCopiedCurl(t *testing.T, S Project, curl string) {
 		t.Errorf("the copied cURL: %s, want 200", describe(resp))
 	}
 	h.Del("apikey")
+	h.Del("Authorization")
 	if resp := gatewayDo(t, S, m[1], u.RequestURI(), h, body); resp.StatusCode != 401 {
-		t.Errorf("control: without its apikey line: %d, want 401", resp.StatusCode)
+		t.Errorf("control: without its key lines: %d, want 401", resp.StatusCode)
 	}
 }
 
