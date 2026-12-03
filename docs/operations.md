@@ -592,7 +592,8 @@ the set the restore starts from ends at that set's consistent point. A set's sto
 to the second, so a time inside the second a set stopped in is restored from the set before
 it, replayed forward; with no set before it, the restore is refused at once, naming the set's
 stop, and the next second unless a spool-drop gap refuses it, as the times that can certainly be
-reached.
+reached (a set whose own WAL a gap holds is not named: the refusal then gives the times the
+backups cover, from the stop of the oldest set that can be reached to the last push).
 
 Per project, a setting that needs no restart:
 

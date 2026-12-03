@@ -126,8 +126,14 @@ func (r *Runner) submitRestore(ctx context.Context, ref string, params json.RawM
 			return (s.ExpiredLocalAt != nil || preSeed(s)) && (in.From == "local" || offState != "declared" || !s.Replicated || s.ListedAt == nil)
 		})
 	}
-	if len(named) > 0 {
-		window.From = named[0].StopAt
+	// A spool drop that is running records its gap only at its end, before its
+	// job ends: refused here, before the gaps are read, so that a drop found
+	// ended has its gap in what is read (one still queued is not picked once
+	// this operation is open).
+	if j, ok, err := r.st.LastJob(ctx, ref, "drop-spool"); err != nil {
+		return 0, err
+	} else if ok && j.State == "running" {
+		return 0, fmt.Errorf("%w: a drop of the project's spool is running; submit the restore again when it has ended (within a minute)", store.ErrConflict)
 	}
 	gaps, ats, err := r.st.ListGaps(ctx, ref)
 	if err != nil {
@@ -137,6 +143,10 @@ func (r *Runner) submitRestore(ctx context.Context, ref string, params json.RawM
 	clear := func(s store.BackupSet, at time.Time) bool {
 		_, err := gapCheck(gaps, ats, named, s, follow, pgconf.RecoveryTarget{Time: at}, false, "")
 		return err == nil
+	}
+	// The window starts at the oldest set whose stop is a target taken.
+	if i := slices.IndexFunc(named, func(s store.BackupSet) bool { return clear(s, s.StopAt) }); i >= 0 {
+		window.From = named[i].StopAt
 	}
 	if !t.Time.IsZero() && t.Time.After(time.Now()) {
 		return 0, window
@@ -183,14 +193,6 @@ func (r *Runner) submitRestore(ctx context.Context, ref string, params json.RawM
 		if set, ok = chooseSet(offsite, t); !ok {
 			return 0, unserved(t, window, clear, offsite)
 		}
-	}
-	// A spool drop that is running records its gap only at its end: after the
-	// check below, were the restore taken now (one still queued is not picked
-	// once this operation is open).
-	if j, ok, err := r.st.LastJob(ctx, ref, "drop-spool"); err != nil {
-		return 0, err
-	} else if ok && j.State == "running" {
-		return 0, fmt.Errorf("%w: a drop of the project's spool is running; submit the restore again when it has ended (within a minute)", store.ErrConflict)
 	}
 	// A spool-drop gap the replay would cross (gaps, read above): refused
 	// here, before anything is stopped or wiped (gapCheck).

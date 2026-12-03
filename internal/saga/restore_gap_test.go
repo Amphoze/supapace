@@ -169,6 +169,9 @@ func TestRestoreSubmit_RefusedWhileASpoolDropRuns(t *testing.T) {
 		values ($1, 'backup', 'drop-spool', 'running', 60, now())`, x.ref)
 	_, err := x.submit("latest", 0, "")
 	wantConflict(t, err, "a drop of the project's spool is running")
+	// Before the gaps are read, so before any refusal that follows them.
+	_, err = x.submit(x.base.Add(-time.Minute).Format(time.RFC3339), 0, "")
+	wantConflict(t, err, "a drop of the project's spool is running")
 	sql(t, "update backup_job set state = 'done', finished_at = now() where kind = 'drop-spool'")
 	x.mustSubmit("latest", 0, "")
 }

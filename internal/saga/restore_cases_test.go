@@ -271,7 +271,8 @@ var (
 // same source, for every refusal a probe of each set's stop second, the times
 // around the sets, before them, in the future and latest draws: locally, off-site
 // with every set there, off-site with the oldest not there, local falling to
-// off-site for an expired set, and around a spool-drop gap locally and off-site.
+// off-site for an expired set, around a spool-drop gap locally and off-site, and
+// with a gap inside the oldest set.
 func TestRestoreSubmit_WhatARefusalOffersIsAccepted(t *testing.T) {
 	x := newRx(t)
 	stops := func() (ts []time.Time) {
@@ -345,6 +346,8 @@ func TestRestoreSubmit_WhatARefusalOffersIsAccepted(t *testing.T) {
 	probe("a gap between B and C", "")
 	sql(t, "update backup_set set listed_at = null where subject = $1 and label <> $2", x.ref, x.sets[1])
 	probe("a gap between B and C, B alone off-site", "offsite")
+	x.gap("000000010000000000000003", "000000010000000000000003") // A's stop segment
+	probe("a gap inside the oldest set too", "")
 	if offered < 10 {
 		t.Fatalf("control: %d offers read", offered)
 	}
