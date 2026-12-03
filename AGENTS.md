@@ -11048,3 +11048,17 @@ docs/operations.md, CI.
   removed, renewal past 300 s, per-source socket cap 32, early broadcast, key rotation, policies, read_only;
   no JWT in browser storage or in the gateway, Realtime and Studio logs).
 - Owed for parity: the inspector's role picker (acting as another role or user).
+
+### 2026-12-03 — The wiped-node drill takes B's fixture functions off-site before the wipe
+
+- On a runner test 27 failed after B's restore from off-site: `whoami()` was not in B. Not a
+  product fault: the fixture's functions are written after B's create (so after its full) and sat
+  in a segment the cluster switches only at `archive_timeout` (300 s) or at a stop. The drill
+  waited for A's, the create's and the control plane's segments to be off-site, never for B's. On
+  a slow host the 300 s switch came first and a scheduled push and replication carried the
+  segment; a fast runner reached B's stop inside the 300 s, the restore's own push archived the
+  segment with the stand-in already paused, and the wipe followed two seconds later. The restore
+  from off-site then correctly returned everything the store held.
+- The drill now switches B's WAL and waits for its push and replication before the restore is
+  parked, and after B's restore reads `pg_proc` for the function before it asks the gateway, so a
+  miss names its place (the data, or PostgREST's schema cache).

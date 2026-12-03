@@ -669,6 +669,16 @@ func TestReach27_WipedNode(t *testing.T) {
 	at, _ = time.Parse(time.RFC3339Nano, *pushed.Push.LastOK)
 	wnWaitReplicated(t, C1.Ref, at)
 
+	// B's fixture functions were written after its create's backup, into a
+	// segment its cluster switches only at archive_timeout (300 s) or at a
+	// stop: on a fast run the restore below stops it before then, and the
+	// segment is pushed but never off-site before the wipe. Off-site first,
+	// so that B's restore from the object store has them.
+	switchWAL(t, B)
+	pushed = waitPush(t, B.Ref)
+	at, _ = time.Parse(time.RFC3339Nano, *pushed.Push.LastOK)
+	wnWaitReplicated(t, B.Ref, at)
+
 	// ── B: a restore parked on a held push ──
 	out, code := cli(t, "project", "restore", B.Ref, "--to", "latest", "--no-wait")
 	var bm mutationJSON
@@ -1211,6 +1221,11 @@ func TestReach27_WipedNode(t *testing.T) {
 
 	wnRestore(t, B.Ref, 45*time.Minute, "--to", "latest", "--from", "offsite")
 	wnRebuilt(t, st, B.Ref, newEpoch, 1)
+	// The function in the restored database, before the gateway is asked: a
+	// miss here is the data, one only below is the schema cache.
+	if got := mustSQL(t, B, "postgres", "select count(*) from pg_proc where proname = 'whoami' and pronamespace = 'public'::regnamespace"); got != "1" {
+		t.Errorf("B after the restore: whoami() is not in the database")
+	}
 	waitServed(t, B)
 	step = wnStep(t, "B restored", step)
 
