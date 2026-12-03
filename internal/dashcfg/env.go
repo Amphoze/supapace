@@ -33,6 +33,7 @@ func fixedEnv(a Addrs, node string, l LimitSet) [][2]string {
 		{"SUPAPACE_NODE_ID", node},
 		{"SUPAPACE_PGCAP", fmt.Sprintf("%s:%d:%d", a.Pgcap, a.MetaPortLo, a.MetaPortHi)},
 		{"SUPAPACE_PGMETA", fmt.Sprintf("http://%s:%d,http://%s:%d", a.PgMeta0, PgMetaPort, a.PgMeta1, PgMetaPort)},
+		{"SUPAPACE_PLATFORM", fmt.Sprintf("%s:%d", a.Gateway, GatewayPort)},
 	}
 }
 
@@ -53,7 +54,8 @@ func StudioEnv(a Addrs, node string, l LimitSet, imageEnv map[string]string) ([]
 	if err := l.Check(); err != nil {
 		return nil, err
 	}
-	if node == "" || !a.Pgcap.IsValid() || !a.PgMeta0.IsValid() || !a.PgMeta1.IsValid() || a.MetaPortLo < 1 {
+	if node == "" || !a.Pgcap.IsValid() || !a.PgMeta0.IsValid() || !a.PgMeta1.IsValid() || a.MetaPortLo < 1 ||
+		!a.Gateway.IsValid() {
 		return nil, errors.New("studio env: no node id or a dashboard address missing")
 	}
 	var env []string

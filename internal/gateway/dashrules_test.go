@@ -120,6 +120,12 @@ func TestDashRealtimeAddress_OnlyTheDoor(t *testing.T) {
 			e.dexpect(t, m+" "+p, r, 404, "not_found")
 		}
 	}
+	// the door is a GET: any other method on its address is refused, an upgrade asked or not
+	for _, m := range allMethods[1:] {
+		r := e.as(t, rawReq(m, dhostA, "/realtime/v1/websocket?apikey=k"), refA, subOwnerA)
+		r.Header.Set("Upgrade", "websocket")
+		e.dexpect(t, m+" with an upgrade", r, 404, "not_found")
+	}
 	// without a session too: the rule comes before rule 5
 	e.dexpect(t, "no session", rawReq("POST", dhostA, "/realtime/v1/api/broadcast?apikey=k"), 404, "not_found")
 	// pages of the same words are not under it

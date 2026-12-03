@@ -23,6 +23,9 @@ type auditT struct {
 		Login     string `json:"login"`
 		Kind      string `json:"kind"`
 		SQLSHA256 string `json:"sql_sha256"`
+		Slug      string `json:"slug"`
+		Method    string `json:"method"`
+		Status    string `json:"status"`
 	} `json:"records"`
 	Skipped   int  `json:"skipped"`
 	Truncated bool `json:"truncated"`
@@ -71,6 +74,20 @@ func TestAudit_FileIsUntrusted(t *testing.T) {
 		a.Records[0].Kind != "query" || a.Records[0].Login != "supabase_developer" || a.Records[0].T != "2026-11-19T10:00:00.000Z" {
 		t.Fatalf("%+v", a)
 	}
+	// The functions' tester's two records: its function's name, the method, the outcome's status.
+	fn := `{"t":"2026-11-19T10:00:00.000Z","ref":"` + demoRef + `","iss":"i","sub":"fn","role":"developer","login":"service_role",` +
+		`"kind":"function_test","slug":"hello","method":"POST"}` + "\n"
+	result := strings.Replace(strings.Replace(fn, `"function_test"`, `"function_result"`, 1), `"method":"POST"}`, `"method":"POST","status":"200"}`, 1)
+	write("audit.log", auditLine("c")+fn+result)
+	if a := e.audit(t, ""); subs(a) != "a,b,c,fn,fn" || a.Skipped != 0 || a.Records[3].Slug != "hello" || a.Records[3].Method != "POST" ||
+		a.Records[3].Status != "" || a.Records[4].Kind != "function_result" || a.Records[4].Status != "200" {
+		t.Fatalf("%+v", a)
+	}
+	write("audit.log", strings.Replace(fn, `"POST"`, `7`, 1)+strings.Replace(fn, `"method":"POST"`, `"status":200`, 1))
+	if a := e.audit(t, ""); subs(a) != "a,b" || a.Skipped != 2 {
+		t.Fatalf("a record with a member that is not a string: %+v", a)
+	}
+	write("audit.log", auditLine("c")+auditLine("d")+auditLine("e"))
 	// tail keeps the newest.
 	if a := e.audit(t, "?tail=2"); subs(a) != "d,e" || !a.Truncated {
 		t.Fatalf("%+v", a)

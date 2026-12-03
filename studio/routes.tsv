@@ -32,7 +32,7 @@ api	/api/check-cname	GET	deleted	n	never
 api	/api/cli-release-version	GET	deleted	n	never
 api	/api/connect/	GET	served	n	-
 api	/api/content/graphql	POST	deleted	n	never
-api	/api/edge-functions/test	POST	deleted	n	P1
+api	/api/edge-functions/test	POST	served	n	-
 api	/api/enabled-features-overrides	GET	served	n	-
 api	/api/generate-attachment-url	POST	deleted	n	never
 api	/api/get-deployment-commit	GET	deleted	n	never
@@ -116,9 +116,10 @@ api	/api/v1/projects/$ref/api-keys/$id	GET	served	y	-
 api	/api/v1/projects/$ref/config/auth/signing-keys/	GET	served	y	-
 api	/api/v1/projects/$ref/config/auth/signing-keys/legacy	GET	deleted	y	never
 api	/api/v1/projects/$ref/database/migrations	GET,POST	served	y	-
-api	/api/v1/projects/$ref/functions/	GET	deleted	y	P1
-api	/api/v1/projects/$ref/functions/$slug/	GET	deleted	y	P1
+api	/api/v1/projects/$ref/functions/	GET	served	y	-
+api	/api/v1/projects/$ref/functions/$slug/	GET	served	y	-
 api	/api/v1/projects/$ref/functions/$slug/body	GET	deleted	y	P1
+api	/api/v1/projects/$ref/secrets	GET	served	y	-
 api	/api/v1/projects/$ref/types/typescript	GET	served	y	-
 # Page routes (all served; what a page shows is a matter of the patches, not of this table):
 page	/	-	served	n	-

@@ -92,10 +92,15 @@ func (d *Dashboard) rules(w http.ResponseWriter, r *http.Request, dt *dashTable,
 		r.Method == http.MethodGet && query == "reveal=true" && (keys == "" || keys[0] == '/' && !strings.Contains(keys[1:], "/")) {
 		dr.Purpose = "reveal"
 	}
-	// The token purpose: a member's POST of the project's temporary key route, spelled exactly
-	// (its query is the page's and is not read); the dashboard socket issues a token under it alone.
+	// The token purposes, under which alone the dashboard socket issues a token, each route
+	// spelled exactly (the query is the page's and is not read): "token", a member's POST of the
+	// project's temporary key route; "test", a member's POST of the functions' tester, whose
+	// server adds the token itself and whose tokens are counted apart.
 	if r.Method == http.MethodPost && raw == "/api/platform/projects/"+dr.Ref+"/api-keys/temporary" {
 		dr.Purpose = "token"
+	}
+	if r.Method == http.MethodPost && raw == "/api/edge-functions/test" {
+		dr.Purpose = "test"
 	}
 	// 10. No upgrade but the browser door's; the body within its cap.
 	if len(headerValues(r.Header, "Upgrade")) > 0 && !doorEntry(r, raw) {

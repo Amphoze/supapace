@@ -73,6 +73,7 @@ func TestLimits_CheckRefusesEachBrokenNesting(t *testing.T) {
 		{"row d = row c", func(l *LimitSet) { l.ProxyWindowBytes = int64(l.MetaResultMB) << 20 }},
 		{"row e at 320 KiB/s = row 1", func(l *LimitSet) { l.TransferMS = int(l.StudioResultBytes * 1000 / (320 << 10)) }},
 		{"the proxy's pool one below both instances' connections", func(l *LimitSet) { l.Proxy.RefusalsMax = 2*l.Proxy.ConnsPerPeer - 1 }},
+		{"a person's tests one above the node's", func(l *LimitSet) { l.TestsPerPerson = l.TestsOnNode + 1 }},
 		{"disk + memory cache + row 2 + row 6 = slice hold", func(l *LimitSet) {
 			l.SliceHoldSecs = l.ResolveDiskDays*86400 + l.ResolveMemorySecs + (l.StudioHeaderMS+l.ProxyWallMS)/1000
 		}},
@@ -108,14 +109,14 @@ func TestLimits_StudioJSON(t *testing.T) {
 	const want = `{"socket_call_ms":1000,"slot_wait_ms":10000,"meta_call_ms":57000,"handover_ms":32000,` +
 		`"result_bytes":8388608,"instance_calls":4,"project_calls":2,"project_waiting":32,"parser_slots":1,` +
 		`"resolve_memory_s":60,"resolve_disk_days":7,"snippet_bytes":67108864,"snippet_entries":2000,` +
-		`"audit_file_bytes":8388608,"meta_body_bytes":3145728}`
+		`"audit_file_bytes":8388608,"meta_body_bytes":3145728,"tests_per_person":4,"tests_on_node":48}`
 	if got := Limits.StudioJSON(); got != want {
 		t.Fatalf("StudioJSON =\n%s\nwant\n%s", got, want)
 	}
 	// The body bound Studio is given is the one postgres-meta is given: one figure, rendered twice.
 	l := Limits
 	l.MetaBodyMB = 4
-	if got := l.StudioJSON(); !strings.HasSuffix(got, `,"meta_body_bytes":4194304}`) {
+	if got := l.StudioJSON(); !strings.Contains(got, `,"meta_body_bytes":4194304,`) {
 		t.Errorf("with postgres-meta's body limit at 4 MiB, StudioJSON ends %q", got[len(got)-40:])
 	}
 	if env := strings.Join(PgMetaEnv(l), " "); !strings.Contains(env, "PG_META_MAX_BODY_LIMIT_MB=4") {
@@ -154,13 +155,14 @@ func TestStudioEnv_IsTheFixedSetPlusWhatTheImageMayDeclare(t *testing.T) {
 		"SUPAPACE_NODE_ID=local",
 		"SUPAPACE_PGCAP=10.212.0.6:20000:21023",
 		"SUPAPACE_PGMETA=http://10.212.0.4:8080,http://10.212.0.5:8080",
+		"SUPAPACE_PLATFORM=10.212.0.2:8443",
 	}
 	if !slices.Equal(env, want) {
 		t.Fatalf("StudioEnv =\n%s\nwant\n%s", strings.Join(env, "\n"), strings.Join(want, "\n"))
 	}
 	// The fixed names are each present once, and are exactly FixedEnvNames.
 	fixed := FixedEnvNames()
-	if len(fixed) != 8 {
+	if len(fixed) != 9 {
 		t.Fatalf("fixed names %v", fixed)
 	}
 	for _, n := range fixed {
@@ -210,6 +212,7 @@ func TestStudioEnv_IsTheFixedSetPlusWhatTheImageMayDeclare(t *testing.T) {
 	for i, zero := range []func(*Addrs){
 		func(z *Addrs) { z.Pgcap = netip.Addr{} }, func(z *Addrs) { z.PgMeta0 = netip.Addr{} },
 		func(z *Addrs) { z.PgMeta1 = netip.Addr{} }, func(z *Addrs) { z.MetaPortLo, z.MetaPortHi = 0, 0 },
+		func(z *Addrs) { z.Gateway = netip.Addr{} },
 	} {
 		z := a
 		zero(&z)
@@ -222,7 +225,7 @@ func TestStudioEnv_IsTheFixedSetPlusWhatTheImageMayDeclare(t *testing.T) {
 	}
 	// SUPAPACE_LIMITS is valid JSON.
 	var m map[string]int64
-	if err := json.Unmarshal([]byte(Limits.StudioJSON()), &m); err != nil || len(m) != 15 {
+	if err := json.Unmarshal([]byte(Limits.StudioJSON()), &m); err != nil || len(m) != 17 {
 		t.Fatalf("StudioJSON: %v %d", err, len(m))
 	}
 }

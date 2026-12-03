@@ -111,6 +111,25 @@ func (d dashProjects) Keys(ctx context.Context, ref string) (anon, service strin
 	return anon, service, public, nil
 }
 
+// Functions: ref's deployed functions at their newest versions, and the names
+// of its functions' environment.
+func (d dashProjects) Functions(ctx context.Context, ref string) ([]dashsock.Function, []string, error) {
+	fs, err := d.r.st.ListFunctions(ctx, ref)
+	if err != nil {
+		return nil, nil, err
+	}
+	_, names, err := d.r.FunctionEnvNames(ctx, ref)
+	if err != nil {
+		return nil, nil, err
+	}
+	out := make([]dashsock.Function, 0, len(fs))
+	for _, f := range fs {
+		out = append(out, dashsock.Function{Slug: f.Slug, Version: f.Version, VerifyJWT: f.VerifyJWT,
+			CreatedAt: f.CreatedAt.UTC().Format(time.RFC3339)})
+	}
+	return out, names, nil
+}
+
 // ServiceToken: a service_role token of ref signed with its current
 // service_role key, as the stored keys are signed; a rotation replaces the key
 // and its key id, so a token issued before it is refused after it. The

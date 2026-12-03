@@ -13,33 +13,42 @@ import (
 // the page asked for.
 const TokenTTL = 300 * time.Second
 
-// Tokens per member and project: tokenBurst at once, then one every perToken.
+// Tokens per member and project: tokenBurst at once, then one every perToken; the functions'
+// tester's (purpose "test"), counted apart: testBurst at once, then one every perTest, and
+// refused under a code of their own.
 const (
 	perToken   = 10 * time.Second
 	tokenBurst = 6 * perToken
+	perTest    = time.Second
+	testBurst  = 20 * perTest
 )
 
 // token issues a service_role token of the assertion's project to an owner
 // or developer, only under an assertion the gateway made for the token route
-// (purpose "token") and only while a service that needs one is on. The role
+// (purpose "token") or the functions' tester (purpose "test"), and only while
+// a service that needs one is on (for the tester, Functions). The role
 // is read with the signing key, in one snapshot. Each issue is logged once,
 // without the token.
 func (s *Server) token(ctx context.Context, w http.ResponseWriter, a dashtok.Assertion, f Facts) {
 	switch {
-	case a.Purpose != "token":
+	case a.Purpose != "token" && a.Purpose != "test":
 		refuse(w, http.StatusForbidden, "not_allowed")
 		return
 	case RoleClass(a.Role) != "rw":
 		refuse(w, http.StatusForbidden, "read_only")
 		return
-	case !f.Services.Storage && !f.Services.Realtime && !f.Services.Functions:
+	case !f.Services.Functions && (a.Purpose == "test" || !f.Services.Storage && !f.Services.Realtime):
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusConflict)
 		w.Write([]byte(`{"code":"no_service","message":"No service of this project that needs a token is enabled."}`))
 		return
 	}
-	if !s.take(s.tokens, a.Ref+"\x00"+a.Iss+"\x00"+a.Sub, perToken, tokenBurst) {
-		refuse(w, http.StatusTooManyRequests, "rate_limited")
+	bucket, per, burst, spent := s.tokens, perToken, tokenBurst, "rate_limited"
+	if a.Purpose == "test" {
+		bucket, per, burst, spent = s.tests, perTest, testBurst, "tests_limited"
+	}
+	if !s.take(bucket, a.Ref+"\x00"+a.Iss+"\x00"+a.Sub, per, burst) {
+		refuse(w, http.StatusTooManyRequests, spent)
 		return
 	}
 	iat := s.now()

@@ -279,3 +279,70 @@ func TestToken_RoleReadWithTheKey(t *testing.T) {
 		t.Fatalf("control: %d %s", st, b)
 	}
 }
+
+// TestToken_TheTestersOwnAllowance: the functions' tester's tokens (purpose
+// "test") are counted apart from the page's: twenty at once, then one a
+// second, per member and project; neither allowance draws on the other. The
+// tester's needs Functions on.
+func TestToken_TheTestersOwnAllowance(t *testing.T) {
+	if perTest != time.Second || testBurst != 20*time.Second || perToken != 10*time.Second || tokenBurst != 60*time.Second {
+		t.Fatalf("the allowances are pinned: tests %v/%v, tokens %v/%v", testBurst, perTest, tokenBurst, perToken)
+	}
+	r := tokenRig(t)
+	test := func(ref, sub, role string) (int, []byte) {
+		t.Helper()
+		return r.call("/v1/token", r.assertion(ref, sub, role, "test"))
+	}
+	// Functions off: no token for the tester, whatever else is on
+	if st, b := test(refA, "dev-1", dashcfg.RoleDeveloper); st != 409 || !strings.Contains(string(b), `"code":"no_service"`) {
+		t.Fatalf("Functions off: %d %s, want 409 no_service", st, b)
+	}
+	r.f.mu.Lock()
+	fa := r.f.facts[refA]
+	fa.Services.Functions = true
+	r.f.facts[refA] = fa
+	r.f.mu.Unlock()
+
+	// the page's six spent first: the tester's twenty are all there
+	for i := range 6 {
+		if st, b, _ := r.token(refA, "dev-1", dashcfg.RoleDeveloper); st != 200 {
+			t.Fatalf("page token %d: %d %s", i, st, b)
+		}
+	}
+	for i := range 20 {
+		if st, b := test(refA, "dev-1", dashcfg.RoleDeveloper); st != 200 {
+			t.Fatalf("test %d: %d %s", i+1, st, b)
+		}
+	}
+	st, b := test(refA, "dev-1", dashcfg.RoleDeveloper)
+	wantRefusal(t, st, b, 429, "tests_limited")
+	// another member of the project is not held back; nor the same member's page after its own wait
+	if st, b := test(refA, "owner-1", dashcfg.RoleOwner); st != 200 {
+		t.Fatalf("another member's test: %d %s", st, b)
+	}
+	r.advance(perTest)
+	if st, b := test(refA, "dev-1", dashcfg.RoleDeveloper); st != 200 {
+		t.Fatalf("after %v: %d %s", perTest, st, b)
+	}
+	st, b, _ = r.token(refA, "dev-1", dashcfg.RoleDeveloper)
+	wantRefusal(t, st, b, 429, "rate_limited") // the page's six are still spent: 1 s gave it nothing
+	r.advance(perToken)
+	if st, b, _ := r.token(refA, "dev-1", dashcfg.RoleDeveloper); st != 200 {
+		t.Fatalf("the page's token after %v: %d %s", perToken, st, b)
+	}
+	// and the other way: the owner's tester's allowance spent leaves its page its six
+	spent := 0
+	for st, _ := test(refA, "owner-1", dashcfg.RoleOwner); st == 200; st, _ = test(refA, "owner-1", dashcfg.RoleOwner) {
+		if spent++; spent > 20 {
+			t.Fatal("the tester's allowance does not end")
+		}
+	}
+	for i := range 6 {
+		if st, b, _ := r.token(refA, "owner-1", dashcfg.RoleOwner); st != 200 {
+			t.Fatalf("page token %d after the tester's twenty: %d %s", i, st, b)
+		}
+	}
+	if n := len(issued(t, r.logs.String())); n != 6+20+1+1+1+spent+6 {
+		t.Errorf("%d issue lines, want one per token", n)
+	}
+}

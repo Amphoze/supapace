@@ -376,8 +376,10 @@ func TestReach86_DashboardDoors(t *testing.T) {
 			}
 		}
 		for _, name := range []string{dashcfg.StudioName, gatewayName} {
-			if out, _ := exec.Command("docker", "logs", "--since", since.UTC().Format(time.RFC3339), name).CombinedOutput(); strings.Contains(string(out), tok) ||
-				strings.Contains(string(out), "realtime/v1/api") {
+			out, err := exec.Command("docker", "logs", "--since", since.UTC().Format(time.RFC3339), name).CombinedOutput()
+			if err != nil {
+				t.Errorf("the log of %s: %v: %s", name, err, brief(string(out)))
+			} else if strings.Contains(string(out), tok) || strings.Contains(string(out), "realtime/v1/api") {
 				t.Errorf("the log of %s names a refused Realtime address", name)
 			}
 		}

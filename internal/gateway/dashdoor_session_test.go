@@ -243,7 +243,20 @@ func TestDashRules_TokenPurpose(t *testing.T) {
 	if dr := e.passes(t, "the token route", e.as(t, rawReq("POST", dhostA, route+"?authorization_exp=3600"), refA, subOwnerA)); dr.Purpose != "token" {
 		t.Errorf("the token route: purpose %q", dr.Purpose)
 	}
+	// the functions' tester: its server asks the token, the page never sees it; counted apart
+	if dr := e.passes(t, "the tester", e.as(t, rawReq("POST", dhostA, "/api/edge-functions/test?x=1"), refA, subOwnerA)); dr.Purpose != "test" {
+		t.Errorf("the tester: purpose %q", dr.Purpose)
+	}
+	// the router's other spellings of the tester's path are refused here, so they get no token
+	for _, p := range []string{"/api/edge-functions/test/", "/api/edge-functions/test%20"} {
+		e.dexpect(t, "the tester as "+p, e.as(t, rawReq("POST", dhostA, p), refA, subOwnerA), 400, "bad_request")
+	}
+	e.dexpect(t, "the tester, read_only", e.as(t, rawReq("POST", dhostA, "/api/edge-functions/test"), refA, subROA), 403, "read_only")
 	for _, r := range []*http.Request{
+		rawReq("GET", dhostA, "/api/edge-functions/test"),
+		rawReq("POST", dhostA, "/api/edge-functions/Test"),
+		rawReq("POST", dhostA, "/api/edge-functions/test/x"),
+		rawReq("POST", dhostA, "/api/edge-functions"),
 		rawReq("GET", dhostA, route),
 		rawReq("POST", dhostA, route+"/x"),
 		rawReq("POST", dhostA, "/api/platform/projects/"+refA+"/api-keys"),
@@ -251,8 +264,8 @@ func TestDashRules_TokenPurpose(t *testing.T) {
 		rawReq("POST", dhostA, "/api/v1/projects/"+refA+"/api-keys/temporary"),
 		rawReq("GET", dhostA, "/api/v1/projects/"+refA+"/api-keys?reveal=true"),
 	} {
-		if dr := e.passes(t, r.Method+" "+r.RequestURI, e.as(t, r, refA, subOwnerA)); dr.Purpose == "token" {
-			t.Errorf("%s %s: purpose token", r.Method, r.RequestURI)
+		if dr := e.passes(t, r.Method+" "+r.RequestURI, e.as(t, r, refA, subOwnerA)); dr.Purpose == "token" || dr.Purpose == "test" {
+			t.Errorf("%s %s: purpose %s", r.Method, r.RequestURI, dr.Purpose)
 		}
 	}
 }

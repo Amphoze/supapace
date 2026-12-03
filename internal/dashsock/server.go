@@ -50,6 +50,9 @@ type Projects interface {
 	// (iss, sub) whose role is role. The role and the key are read together,
 	// in one snapshot: ErrNotMember when the member's role there is not role.
 	ServiceToken(ctx context.Context, ref, iss, sub, role string, iat, exp time.Time) (string, error)
+	// Functions is ref's deployed functions, each at its newest version, and
+	// the names of its functions' environment (never a value).
+	Functions(ctx context.Context, ref string) ([]Function, []string, error)
 }
 
 // ErrNotHere is what Projects.Facts returns for a project that is unknown, not
@@ -98,6 +101,7 @@ type Server struct {
 	mu      sync.Mutex
 	buckets map[string]*bucket // per ref, every request
 	tokens  map[string]*bucket // per ref and member, the tokens issued
+	tests   map[string]*bucket // per ref and member, the tester's tokens issued
 }
 
 type bucket struct {
@@ -110,7 +114,7 @@ type bucket struct {
 // a zero address is answered unavailable.
 func NewServer(pub ed25519.PublicKey, node, baseDomain string, a dashcfg.Addrs, m Members, p Projects) *Server {
 	return &Server{pub: pub, node: node, base: baseDomain, addrs: a, members: m, projects: p,
-		now: time.Now, peerUID: socketPeerUID, maxConns: maxConns, buckets: map[string]*bucket{}, tokens: map[string]*bucket{}}
+		now: time.Now, peerUID: socketPeerUID, maxConns: maxConns, buckets: map[string]*bucket{}, tokens: map[string]*bucket{}, tests: map[string]*bucket{}}
 }
 
 // Listen creates SocketDir (root, group StudioUID, 0750), removes a stale socket
@@ -244,7 +248,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch r.RequestURI {
-	case "/v1/resolve", "/v1/keys", "/v1/token":
+	case "/v1/resolve", "/v1/keys", "/v1/token", "/v1/functions":
 	default:
 		refuse(w, http.StatusNotFound, "not_found")
 		return
@@ -304,6 +308,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.resolve(ctx, w, a, f)
 	case "/v1/keys":
 		s.keys(ctx, w, a)
+	case "/v1/functions":
+		s.functions(ctx, w, a, f)
 	default:
 		s.token(ctx, w, a, f)
 	}
@@ -377,6 +383,26 @@ func (s *Server) keys(ctx context.Context, w http.ResponseWriter, a dashtok.Asse
 		ans.ServiceRoleKey = service
 		s.log().Info("dashboard service key released", "ref", a.Ref, "iss", a.Iss, "sub", a.Sub)
 	}
+	answer(w, http.StatusOK, ans)
+}
+
+// functions answers the project's functions and its environment's names to
+// any member, while Functions is on.
+func (s *Server) functions(ctx context.Context, w http.ResponseWriter, a dashtok.Assertion, f Facts) {
+	if !f.Services.Functions {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusConflict)
+		w.Write([]byte(`{"code":"no_service","message":"Functions is not enabled for this project."}`))
+		return
+	}
+	fns, names, err := s.projects.Functions(ctx, a.Ref)
+	if err != nil {
+		s.unavailable(w, a, "functions")
+		return
+	}
+	ans := FunctionsAnswer{Functions: []Function{}, SecretNames: []string{}}
+	ans.Functions = append(ans.Functions, fns...)
+	ans.SecretNames = append(ans.SecretNames, names...)
 	answer(w, http.StatusOK, ans)
 }
 

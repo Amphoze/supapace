@@ -812,7 +812,9 @@ The guide for developers is `docs/functions.md`. For the operator:
 - While a service that needs one — Storage, Realtime or Edge Functions — is on for a project, an owner or a
   developer signed in to the project's dashboard can obtain a `service_role` token of that project, valid for
   300 s; the dashboard's pages of that service use it. It can be asked for again (six at once, then one every
-  10 s, per member and project). A read-only member is given none; with no such service on the request is
+  10 s, per member and project). The functions' tester asks one per test, on an allowance of its own (twenty
+  at once, then one a second, per member and project, with Edge Functions on); neither allowance draws on the
+  other. A read-only member is given none; with no such service on the request is
   refused (409).
 - For its 300 s the token is a credential of the project's API as the service key is. It ends at its expiry and
   with a rotation of the service key (`project rotate-key`, or a member change that rotates).
@@ -837,6 +839,44 @@ The guide for developers is `docs/functions.md`. For the operator:
   developer; the Settings page is not.
 - Not yet: acting as another role or user in the inspector to try policies (the hosted dashboard's role
   picker). Meanwhile a client of the project with that user's key and session tries them.
+
+### The Edge Functions pages
+
+- With Edge Functions on, every member sees the project's functions (name, version, URL, whether a request
+  needs the project's key) and the names of their environment's variables; no value is shown, to anyone.
+- An owner or a developer can test a function: the dashboard's server sends one request to one of the
+  project's functions, to the gateway's platform address under the project's own host name, as `service_role`
+  with the token above, which it adds itself and never sends to the page (a request that sets `Authorization`
+  or `apikey` is refused). The method is one of GET, POST, PUT, DELETE, PATCH, HEAD and OPTIONS; the body is at
+  most 64 KiB, the response at most 1 MiB, the whole call at most 60 s; a redirect is shown, not followed; of
+  the response's headers only `Cache-Control`, `Content-Language`, `Content-Length`, `Content-Type`, `Date`,
+  `ETag`, `Last-Modified`, `Location`, `Retry-After`, `sb-error-code` and `Vary` are shown. The call counts
+  against the function's limits as any other caller's, and before them against the dashboard's own: at most 32
+  of a project's dashboard requests at once, and the control plane's rate for the project. A 429 from the
+  tester may be the dashboard's limit, not the function's; a burst of tests meets it well before a function's
+  64 at once (see [measurements](measurements.md#the-functions-tester-at-once)). Tests that are running count
+  apart: at most 4 of one person (whatever the project) and 48 on the node, since each holds a connection from
+  the dashboard's one address to the gateway, which closes that address's connections past 64; another test is
+  refused at once, 429 `tests_busy` ("Too many tests running"), before a token is asked or anything is
+  recorded, and the sheet shows it with its status. Each test asks a new token on
+  the tester's own allowance above: after twenty in a row a member's next test is refused 429 ("Too many
+  tests") until a second has passed, the other members of the project and the member's own pages are not held
+  back, and each test is one `dashboard token issued` line. The sheet shows any 429 with its status and says to
+  wait a moment. The function is called as `service_role`, so row level security does not apply to what it does
+  with that token; a function that echoes its request's headers shows the token to the member, who as an owner
+  or a developer can obtain one anyway. Each call is on the
+  dashboard's statement record twice, with the member, the role, the function's name and the method: kind
+  `function_test` before the request leaves (if it cannot be written, nothing is sent), and kind
+  `function_result`, with the status, after its answer or its failure; never the path below the function, the
+  query, a header or the body. If the second record cannot be written the answer is refused 503
+  `audit_unavailable`, and the function has run all the same. A read-only member is not
+  offered the tester and is refused it.
+- Not in the dashboard yet; each page shows that it is not available, and the command line does it:
+  - deploying a function: `supapace functions deploy REF NAME --bundle FILE`;
+  - deleting one: `supapace functions delete REF NAME`;
+  - setting or removing a secret: `supapace functions env set REF NAME=VALUE` and `env unset REF NAME`;
+  - a function's code: the node keeps only the deployed bundle, so the source stays in your own repository;
+  - a function's logs and invocations: `supapace project logs REF --container functions`.
 
 ## Logs
 

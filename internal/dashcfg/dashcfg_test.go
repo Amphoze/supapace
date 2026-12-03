@@ -45,6 +45,7 @@ func TestFor_DefaultNode(t *testing.T) {
 		Studio: ip("10.212.0.3"), PgMeta0: ip("10.212.0.4"), PgMeta1: ip("10.212.0.5"), Pgcap: ip("10.212.0.6"),
 		MetaPortLo: 20000, MetaPortHi: 21023,
 		RestLo: ip("10.212.0.16"), RestHi: ip("10.212.4.15"),
+		Gateway: ip("10.212.0.2"),
 	}
 	if a != want {
 		t.Fatalf("For = %+v\nwant  %+v", a, want)
@@ -74,9 +75,9 @@ func TestStatic_RefusedMembersAreZero_NoPortAbove65535(t *testing.T) {
 		want func(Addrs) Addrs // def with exactly the refused members zeroed
 	}{
 		{"gateway at studio", func(c *nodecfg.Config) { c.GatewayIP = "10.212.0.3" },
-			func(a Addrs) Addrs { a.Studio = netip.Addr{}; return a }},
+			func(a Addrs) Addrs { a.Studio, a.Gateway = netip.Addr{}, ip("10.212.0.3"); return a }},
 		{"gateway at pgcap", func(c *nodecfg.Config) { c.GatewayIP = "10.212.0.6" },
-			func(a Addrs) Addrs { a.Pgcap = netip.Addr{}; return a }},
+			func(a Addrs) Addrs { a.Pgcap, a.Gateway = netip.Addr{}, ip("10.212.0.6"); return a }},
 		{"allocation range over all four", func(c *nodecfg.Config) { c.PlatformIPRange = "10.212.0.0/29" },
 			func(a Addrs) Addrs {
 				a.Studio, a.PgMeta0, a.PgMeta1, a.Pgcap = netip.Addr{}, netip.Addr{}, netip.Addr{}, netip.Addr{}

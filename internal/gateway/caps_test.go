@@ -17,6 +17,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/Amphoze/supapace/internal/dashcfg"
 )
 
 // holdUpstream routes every upstream dial of e to a server that blocks
@@ -645,5 +647,13 @@ func TestForward_SiblingSafeHeaders(t *testing.T) {
 	w := e.do(req("GET", hostA, "/rest/v1/t", nil))
 	if w.Code != 401 || w.Header().Get("Content-Security-Policy") != "sandbox" || w.Header().Get("X-Content-Type-Options") != "nosniff" {
 		t.Errorf("gateway's own 401: %d %v", w.Code, w.Header())
+	}
+}
+
+// Studio's functions' tests come from its one address, one connection each for up to a minute:
+// the node's running tests leave room under that address's connection cap.
+func TestCaps_StudiosTestsUnderTheSourceCap(t *testing.T) {
+	if n := dashcfg.Limits.TestsOnNode; n >= MaxConnsPerSource {
+		t.Fatalf("%d tests running on the node reach the %d connections of one source", n, MaxConnsPerSource)
 	}
 }

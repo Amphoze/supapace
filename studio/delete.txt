@@ -37,7 +37,6 @@ apps/studio/routes/api/scoped-access-token-permissions.ts
 apps/studio/routes/api/status-page.ts
 apps/studio/routes/api/v1/projects/$ref/config/auth/signing-keys/legacy.ts
 # Returning in a later phase:
-apps/studio/routes/api/edge-functions/test.ts
 apps/studio/routes/api/platform/projects/$ref/analytics/endpoints/$name.ts
 apps/studio/routes/api/platform/projects/$ref/analytics/log-drains.ts
 apps/studio/routes/api/platform/projects/$ref/analytics/log-drains/$uuid.ts
@@ -59,5 +58,3 @@ apps/studio/routes/api/platform/storage/$ref/vector-buckets/$id/indexes/$indexNa
 apps/studio/routes/api/platform/storage/$ref/vector-buckets/$id/indexes/index.ts
 apps/studio/routes/api/platform/storage/$ref/vector-buckets/index.ts
 apps/studio/routes/api/v1/projects/$ref/functions/$slug/body.ts
-apps/studio/routes/api/v1/projects/$ref/functions/$slug/index.ts
-apps/studio/routes/api/v1/projects/$ref/functions/index.ts

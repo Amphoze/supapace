@@ -330,6 +330,9 @@ func (noProjects) Keys(context.Context, string) (string, string, []jwtx.Key, err
 func (noProjects) ServiceToken(context.Context, string, string, string, string, time.Time, time.Time) (string, error) {
 	return "", errors.New("none")
 }
+func (noProjects) Functions(context.Context, string) ([]dashsock.Function, []string, error) {
+	return nil, nil, errors.New("none")
+}
 
 // dashWorld is a world whose agent, store, runner and backend have the
 // dashboard's capabilities, on a node with a studio domain.

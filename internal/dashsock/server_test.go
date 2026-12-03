@@ -67,6 +67,15 @@ type fakeStore struct {
 	failWith  string // the method that fails, with an error text holding a secret
 	nilPubKey bool
 	signRole  map[[3]string]string // the role the signing reads, where it differs from members
+	fns       []Function
+	envNames  []string
+}
+
+func (f *fakeStore) Functions(ctx context.Context, ref string) ([]Function, []string, error) {
+	if err := f.enter(ctx, "Functions", ref); err != nil {
+		return nil, nil, err
+	}
+	return f.fns, f.envNames, nil
 }
 
 func (f *fakeStore) enter(ctx context.Context, m, ref string) error {

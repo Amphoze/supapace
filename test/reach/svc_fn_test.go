@@ -23,7 +23,7 @@ import (
 	"github.com/Amphoze/supapace/internal/svccfg"
 )
 
-// fnSource is the test's function: ?t=env, hdrs, fetch&url=, dns&n=, and a
+// fnSource is the test's function: ?t=env, hdrs, fetch&url=, dns&n=, sleep&ms=, and a
 // WebSocket echo.
 const fnSource = `
 async function attempt(f) {
@@ -38,6 +38,7 @@ const T = {
   hdrs: (_u, req) => [...req.headers.keys()],
   fetch: async (u) => { const r = await fetch(u.searchParams.get("url"), { signal: AbortSignal.timeout(8000) }); await r.body?.cancel(); return String(r.status); },
   dns: (u) => Deno.resolveDns(u.searchParams.get("n"), "A"),
+  sleep: async (u) => { await new Promise((ok) => setTimeout(ok, Math.min(Number(u.searchParams.get("ms")) || 0, 28000))); return "slept"; },
 };
 Deno.serve(async (req) => {
   if (req.headers.get("upgrade") === "websocket") {

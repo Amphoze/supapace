@@ -19,14 +19,17 @@ type LimitSet struct {
 	// the caps
 	GatewayDashNode, GatewayDashProject, StudioConns, HeaderBytes, SignInBodyBytes int // gateway
 	InstanceCalls, ProjectCalls, ProjectWaiting, ParserSlots                       int // Studio
-	ResolveMemorySecs, ResolveDiskDays                                             int
-	SnippetBytes                                                                   int64
-	SnippetEntries                                                                 int
-	AuditFileBytes                                                                 int64
-	StudioVolumeMB                                                                 int // stores
-	StudioMemMB, PgMetaMemMB, PgcapMemMB                                           int // memory limits
-	SliceHoldSecs                                                                  int // how long a purged project's slice is held; not a member of StudioJSON
-	Proxy                                                                          ProxyLimits
+	// The functions' tests running at once, per person (node-wide) and on the node: each holds a
+	// connection from Studio's one address to the gateway for up to a minute.
+	TestsPerPerson, TestsOnNode          int
+	ResolveMemorySecs, ResolveDiskDays   int
+	SnippetBytes                         int64
+	SnippetEntries                       int
+	AuditFileBytes                       int64
+	StudioVolumeMB                       int // stores
+	StudioMemMB, PgMetaMemMB, PgcapMemMB int // memory limits
+	SliceHoldSecs                        int // how long a purged project's slice is held; not a member of StudioJSON
+	Proxy                                ProxyLimits
 	// The service classes realtime and storage, and the number of placed
 	// projects the proxy's ceiling is sized for with them.
 	RealtimeProxy, StorageProxy SvcClassLimits
@@ -64,6 +67,7 @@ var Limits = LimitSet{
 
 	GatewayDashNode: 256, GatewayDashProject: 32, StudioConns: 256, HeaderBytes: 32 * kib, SignInBodyBytes: 16 * kib,
 	InstanceCalls: 4, ProjectCalls: 2, ProjectWaiting: 32, ParserSlots: 1,
+	TestsPerPerson: 4, TestsOnNode: 48,
 	ResolveMemorySecs: 60, ResolveDiskDays: 7,
 	SnippetBytes: 64 * mib, SnippetEntries: 2000, AuditFileBytes: 8 * mib, StudioVolumeMB: 4096,
 	StudioMemMB: 896, PgMetaMemMB: 768, PgcapMemMB: 640,
@@ -114,6 +118,7 @@ func (l LimitSet) Check() error {
 	// Every connection the two postgres-meta instances may open can wait for its
 	// first bytes at the same moment.
 	need(l.Proxy.RefusalsMax >= 2*l.Proxy.ConnsPerPeer, "the proxy's pool holds both instances' connections at once")
+	need(l.TestsPerPerson <= l.TestsOnNode, "a person's tests running <= the node's")
 	return errors.Join(errs...)
 }
 
@@ -136,8 +141,10 @@ func (l LimitSet) StudioJSON() string {
 		SnippetEntries    int   `json:"snippet_entries"`
 		AuditFileBytes    int64 `json:"audit_file_bytes"`
 		MetaBodyBytes     int   `json:"meta_body_bytes"`
+		TestsPerPerson    int   `json:"tests_per_person"`
+		TestsOnNode       int   `json:"tests_on_node"`
 	}{l.SocketCallMS, l.SlotWaitMS, l.MetaCallMS, l.StudioHandoverMS, l.StudioResultBytes, l.InstanceCalls,
 		l.ProjectCalls, l.ProjectWaiting, l.ParserSlots, l.ResolveMemorySecs, l.ResolveDiskDays, l.SnippetBytes,
-		l.SnippetEntries, l.AuditFileBytes, l.MetaBodyMB * mib})
+		l.SnippetEntries, l.AuditFileBytes, l.MetaBodyMB * mib, l.TestsPerPerson, l.TestsOnNode})
 	return string(b)
 }

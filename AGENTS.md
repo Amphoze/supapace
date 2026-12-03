@@ -11185,3 +11185,85 @@ cmd/supapaced (recover), test/reach (test 27), docs/node-install.md.
   rebooted; the install guide says to run that init with the same flag straight after recover. Test 27
   with the limits off asserts it (after recover: check exit 3, no limit table loaded; after init: check
   exit 0). Proven: test 27 with LIMITS=0 passing (1297 s).
+
+### 2026-12-03 — The dashboard's Edge Functions pages
+
+- **Shown, with Edge Functions on, to every member:**
+  - the functions' list: name, version, URL, and whether a request needs the project's key;
+  - a function's settings;
+  - the names of the functions' environment variables. No value is shown to anyone.
+- **Hidden.** A function's Code tab, Download and Delete are left out. Typed addresses of the hidden pages show the notice "Not available on this platform yet". The guard on `/functions/new` matches that page alone, so a function named `new` opens; its code page stays guarded. `docs/operations.md` names the command for each:
+  - deploying: `supapace functions deploy REF NAME --bundle FILE`;
+  - deleting: `supapace functions delete REF NAME`;
+  - setting or removing a secret: `supapace functions env set REF NAME=VALUE` and `env unset REF NAME`;
+  - a function's code: the node keeps only the deployed bundle;
+  - logs and invocations: `supapace project logs REF --container functions`.
+- **The dashboard socket's `GET /v1/functions`:**
+  - The answer is `{"functions":[{"slug","version","verify_jwt","created_at"}],"secret_names":[...]}`, for any member while Functions is on, and 409 `no_service` otherwise. Nothing of it is kept.
+  - Studio checks the names with the store's own rules: the name pattern, and at most 64 KiB in all (the store's environment byte bound). There is no count limit.
+  - Studio reads this one answer up to 4 × 64 KiB + 16 KiB; the other socket answers keep the default bound.
+- **The tester** is `POST /api/edge-functions/test`, for owners and developers. A read-only member is not offered it, and the gateway refuses it to them.
+  - **Destination:** one request to one of the project's functions. It is sent to the gateway's platform address (`SUPAPACE_PLATFORM`, the gateway's address on port 8443), with Host and SNI set to the project's own host name. The certificate is checked against the node's CA, mounted read-only at `/etc/node-ca`.
+  - **Function name:** taken from the project's function list. A name the project does not have is refused 404 before anything else is done.
+  - **Methods:** GET, POST, PUT, DELETE, PATCH, HEAD and OPTIONS. The path is normalized.
+  - **Sizes and deadline:** a request body of at most 64 KiB, a response of at most 1 MiB, and 60 s for the whole call.
+  - **Redirects** are shown, not followed.
+  - **Headers:** a request that sets `Authorization` or `apikey` is refused. Only these response headers are shown: `Cache-Control`, `Content-Language`, `Content-Length`, `Content-Type`, `Date`, `ETag`, `Last-Modified`, `Location`, `Retry-After`, `sb-error-code` and `Vary`.
+  - **Token:** the function is called as `service_role`, with a 300 s token that the server adds and never sends to the page. Row level security therefore does not apply to what the function does with it, and a function that echoes its request headers shows the token to the member, who as an owner or developer can obtain one anyway.
+  - **Records:** each call is on the dashboard's statement record twice, with the member, the role, the function's name and the method.
+    - `function_test` is written before the request leaves. If it cannot be written, nothing is sent.
+    - `function_result` is written after the answer or the failure, with the status. If it cannot be written, the answer is refused 503 `audit_unavailable`, and the function has run all the same.
+    - The path below the function, the query, the headers and the body are never recorded.
+  - **The token allowance:**
+    - The gateway gives the tester's route, spelled exactly, the assertion purpose `test`. The temporary-key route keeps `token`.
+    - The socket issues tester tokens from an allowance of their own: 20 at once, then one a second, per member and project, with Edge Functions on. Past it the answer is 429 `tests_limited`, and the sheet says "Too many tests: 20 at once, then one a second".
+    - The pages' allowance (six, then one per 10 s, shared with the Realtime inspector) is separate; neither draws on the other.
+    - The page shows any other 429 with its status.
+  - **The running-test bounds:**
+    - The dashboard's server runs at most 4 tests at once per person (whatever the project) and 48 on the node. Past either, it answers 429 `tests_busy` at once, before a token is asked or a record written, and the sheet says "Too many tests running".
+    - The count is released however the call ends.
+    - The two figures are in the dashboard's limits table, which Studio receives as `tests_per_person` and `tests_on_node` in `SUPAPACE_LIMITS`.
+    - Why 48: every test holds a connection from the dashboard's one address to the gateway for up to 60 s, and the gateway closes an address's connections past 64. 48 < 64 keeps the tests under that cap. A check refuses a per-person figure above the node's.
+  - **The dashboard's own limits** apply before the function's: 32 dashboard requests at once per project, and the control plane's rate for the project. A function's 64 requests at once cannot be reached through the tester.
+- **Tests:**
+  - Studio unit tests:
+    - the tester's checks, the send cases (deadline, oversize, redirect, certificate options, no timer left behind), and the order of token, records and dial;
+    - the records' fields;
+    - the socket's names bound (more than 5000 names taken, one byte over refused) and a 5000-name page;
+    - the guard;
+    - the 429 display;
+    - the running-test bounds: a person's 5th refused while another person is served, the 49th refused, and the count released on every way a call ends.
+  - Go unit tests:
+    - `TestFunctions_ListAndNames`, `TestDashProjects_Functions`;
+    - `TestToken_TheTestersOwnAllowance` (both allowances pinned; the 21st refused; the two independent);
+    - `TestDashRules_TokenPurpose`;
+    - `TestLimits_StudioJSON`, `TestLimits_CheckRefusesEachBrokenNesting`, `TestCaps_StudiosTestsUnderTheSourceCap`;
+    - the audit reader's two-record case.
+  - Browser `TestDash26_FunctionsPages_Browser`, in three engines:
+    - the pages, the notices and the tester's route cases;
+    - read_only refused;
+    - one `function_test` and one `function_result` per served call;
+    - the allowance, from the sheet;
+    - 66 calls at once;
+    - one person's four slow tests holding the 5th while another member is served;
+    - no JWT and no secret value in the gateway, Studio or runtime logs.
+- **Measured** (`docs/measurements.md`, "The functions' tester at once"), 66 calls at once from eleven developers of one project, each to a function that answers after 3 s. Two runs:
+
+  | Outcome | Calls |
+  |---|---|
+  | served | 19 and 19 |
+  | refused by the gateway's 32 dashboard requests per project | 34 and 34 |
+  | refused `tests_busy` | 6 and 5 |
+  | refused by the control plane's rate | 7 and 8 |
+
+  - In the sheet, 21 quick Sends: 20 served, the 21st shown as 429. With slower Sends, about one more is served per second they take.
+- **Open:**
+  - Owed for parity: deploying, deleting, setting or removing a secret, the code view, logs and invocations in the dashboard.
+  - At more than about 30 tests a second from one project, the control plane's per-project rate is met before the tester's allowance. The page then shows that rate's refusal, not the tester's message.
+  - Limits keyed by source on the functions route.
+  - Whether a key in the query reaches a function.
+  - A tester-path case with a trailing slash.
+  - The sheet's cases for an empty list and for header and query rows.
+  - The shape of a 500 answer.
+  - No test holds the order of the read-only refusal against the tester's token allowance.
+  - The running count is kept per dashboard server process; the image runs one.

@@ -47,6 +47,9 @@ const (
 	studioSockMount = "/run/dash"
 	studioKeysMount = "/etc/dash"
 	studioDataMount = "/var/lib/dash"
+	// the node CA's copy the function runtimes read (empty on a node without
+	// one): the tester's calls to the gateway trust it besides the system roots
+	studioCAMount = "/etc/node-ca"
 )
 
 // labelStudioEnv is the Studio image's label that declares what it needs of
@@ -341,6 +344,8 @@ func (a *Agent) ensureDashFiles() error {
 		{a.p.GatewayDir(), 0o755, -1, -1},
 		{d.GatewayDash(), 0o755, -1, -1},
 		{d.GatewayStudioTLS(), 0o755, -1, -1},
+		{a.edgeDir(), 0o755, -1, -1},
+		{filepath.Join(a.edgeDir(), "ca"), 0o755, -1, -1},
 	} {
 		if err := ensureDir(dir.path, dir.mode, dir.uid, dir.gid); err != nil {
 			return err
@@ -725,7 +730,8 @@ func (a *Agent) dashConfig(ctx context.Context, ad dashcfg.Addrs, name string) (
 			a.dashHardening(), []string{"--memory", mem, "--memory-swap", mem, "--pids-limit", "256", "--tmpfs", "/tmp",
 				"--network", platformNet, "--ip", ad.Studio.String(),
 				"-v", d.SocketDir() + ":" + studioSockMount + ":ro", "-v", d.StudioKeys() + ":" + studioKeysMount + ":ro",
-				"-v", d.DataDir() + ":" + studioDataMount, "--label", labelRole + "=studio"})
+				"-v", d.DataDir() + ":" + studioDataMount, "-v", filepath.Join(a.edgeDir(), "ca") + ":" + studioCAMount + ":ro",
+				"--label", labelRole + "=studio"})
 		for _, e := range env {
 			opts = append(opts, "-e", e)
 		}

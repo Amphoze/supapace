@@ -650,7 +650,7 @@ func TestStudioArgs_Recorded(t *testing.T) {
 		}
 	}
 	wantMounts := map[string]string{"/run/dash": x.d.SocketDir() + " ro", "/etc/dash": x.d.StudioKeys() + " ro",
-		"/var/lib/dash": x.d.DataDir() + " rw"}
+		"/var/lib/dash": x.d.DataDir() + " rw", "/etc/node-ca": filepath.Join(x.a.edgeDir(), "ca") + " ro"}
 	if got := mounts(args); !maps.Equal(got, wantMounts) {
 		t.Errorf("mounts %v, want %v", got, wantMounts)
 	}

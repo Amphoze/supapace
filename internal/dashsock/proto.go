@@ -40,6 +40,23 @@ type TokenAnswer struct {
 	ExpiresAt string `json:"expires_at"`
 }
 
+// FunctionsAnswer is the answer to POST /v1/functions: the project's deployed
+// functions, each at its newest version, sorted by slug, and the names of the
+// variables of its functions' environment, sorted. No value is ever answered.
+type FunctionsAnswer struct {
+	Functions   []Function `json:"functions"`
+	SecretNames []string   `json:"secret_names"`
+}
+
+// Function is one deployed function: its newest version and when that was
+// deployed (RFC 3339, UTC).
+type Function struct {
+	Slug      string `json:"slug"`
+	Version   int64  `json:"version"`
+	VerifyJWT bool   `json:"verify_jwt"`
+	CreatedAt string `json:"created_at"`
+}
+
 // DataAPI is what the project's PostgREST is configured with; MaxRows is null
 // while it sets none.
 type DataAPI struct {

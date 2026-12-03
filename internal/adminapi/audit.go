@@ -41,6 +41,9 @@ type auditRecord struct {
 	Login     string `json:"login"`
 	Kind      string `json:"kind"`
 	SQLSHA256 string `json:"sql_sha256,omitempty"`
+	Slug      string `json:"slug,omitempty"`   // the functions' tester's records
+	Method    string `json:"method,omitempty"` // the functions' tester's records
+	Status    string `json:"status,omitempty"` // the tester's outcome record
 }
 
 type auditJSON struct {
@@ -211,7 +214,7 @@ func readTail(dirfd int, ref, name string, budget int64) (b []byte, cut bool, er
 }
 
 // parseAudit reads one record: a JSON object of exactly the record's
-// members, each a string (sql_sha256 optional), none repeated, at most
+// members, each a string (sql_sha256, slug, method and status optional), none repeated, at most
 // auditMaxLine bytes. Every text is cleaned.
 func parseAudit(line []byte) (auditRecord, bool) {
 	if len(line) > auditMaxLine || !bytes.HasPrefix(line, []byte("{")) {
@@ -220,6 +223,7 @@ func parseAudit(line []byte) (auditRecord, bool) {
 	var v struct {
 		T, Ref, Iss, Sub, Role, Login, Kind *string
 		SQLSHA256                           *string `json:"sql_sha256"`
+		Slug, Method, Status                *string
 	}
 	dec := json.NewDecoder(bytes.NewReader(line))
 	dec.DisallowUnknownFields()
@@ -243,5 +247,6 @@ func parseAudit(line []byte) (auditRecord, bool) {
 		}
 		return pgsock.Sanitize(*p, auditField)
 	}
-	return auditRecord{c(v.T), c(v.Ref), c(v.Iss), c(v.Sub), c(v.Role), c(v.Login), c(v.Kind), c(v.SQLSHA256)}, true
+	return auditRecord{c(v.T), c(v.Ref), c(v.Iss), c(v.Sub), c(v.Role), c(v.Login), c(v.Kind), c(v.SQLSHA256),
+		c(v.Slug), c(v.Method), c(v.Status)}, true
 }

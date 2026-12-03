@@ -56,10 +56,9 @@ func TestDash23_Door_Browser(t *testing.T) {
 	S := scratchServed(t)
 	realtimeOn(t, S)
 	const sub = "reach-door-browser"
-	addMember(t, S.Ref, sub, dashcfg.RoleOwner)
-	if dashRole(t, B.Ref, issuer(t).Iss, sub) == "" {
-		addMember(t, B.Ref, sub, dashcfg.RoleOwner)
-	}
+	// served on both before the first engine's first page, not only added
+	dashMemberLive(t, S.Ref, sub, dashcfg.RoleOwner)
+	dashMemberLive(t, B.Ref, sub, dashcfg.RoleOwner)
 	studio := needDash(t)
 	sOrigin, bOrigin := "https://"+S.Ref+"."+studio, "https://"+B.Ref+"."+studio
 	// another site: a page of the test issuer's host (the project's API host answers with a

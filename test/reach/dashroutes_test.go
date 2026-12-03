@@ -7,7 +7,7 @@ package reach
 // holds it against the file. A route a later patch hides is answered 401 all
 // the same without a valid assertion.
 var dashServedAPI = [][2]string{
-	{"GET", "/api/connect/"}, {"GET", "/api/enabled-features-overrides"}, {"GET", "/api/get-ip-address"},
+	{"GET", "/api/connect/"}, {"POST", "/api/edge-functions/test"}, {"GET", "/api/enabled-features-overrides"}, {"GET", "/api/get-ip-address"},
 	{"GET", "/api/get-utc-time"}, {"POST", "/api/parse-query"}, {"GET", "/api/platform/database/$ref/pooling"},
 	{"GET", "/api/platform/deployment-mode"}, {"GET", "/api/platform/organizations/"}, {"POST", "/api/platform/pg-meta/$ref/query/"},
 	{"GET", "/api/platform/profile/"}, {"GET", "/api/platform/projects/"}, {"GET", "/api/platform/projects/$ref/"},
@@ -21,6 +21,7 @@ var dashServedAPI = [][2]string{
 	{"GET", "/api/platform/props/org/$slug"}, {"GET", "/api/platform/props/project/$ref/"},
 	{"GET", "/api/platform/props/project/$ref/api"}, {"GET", "/api/v1/projects/$ref/api-keys"},
 	{"GET", "/api/v1/projects/$ref/api-keys/$id"}, {"GET", "/api/v1/projects/$ref/config/auth/signing-keys/"},
-	{"GET", "/api/v1/projects/$ref/database/migrations"}, {"GET", "/api/v1/projects/$ref/types/typescript"},
+	{"GET", "/api/v1/projects/$ref/database/migrations"},
+	{"GET", "/api/v1/projects/$ref/functions/"}, {"GET", "/api/v1/projects/$ref/functions/$slug/"}, {"GET", "/api/v1/projects/$ref/secrets"}, {"GET", "/api/v1/projects/$ref/types/typescript"},
 	{"GET", "/_serverFn/13355c4bebdb166d8b90dd1232f8a7ed9810ba1819821acf01f1db6947e845ee"},
 }

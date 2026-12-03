@@ -1,0 +1,199 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Amphoze <184834775+Amphoze@users.noreply.github.com>
+Date: Thu, 19 Nov 2026 00:00:00 +0000
+Subject: [PATCH 66/66] functions: the tester's record names the function, the
+ method and the status
+
+The tester writes two records: function_test, with the function's name and
+the method, before the request leaves; function_result, with the status,
+after its answer or its failure. Neither keeps the path below the function,
+the query, a header or the body.
+---
+ apps/studio/lib/api/self-hosted/audit.test.ts | 24 +++++++++++++++++
+ apps/studio/lib/api/self-hosted/audit.ts      | 27 ++++++++++++-------
+ .../api/self-hosted/edge-functions.test.ts    | 13 +++++++++
+ .../lib/api/self-hosted/edge-functions.ts     | 23 +++++++++++++---
+ 4 files changed, 74 insertions(+), 13 deletions(-)
+
+diff --git a/apps/studio/lib/api/self-hosted/audit.test.ts b/apps/studio/lib/api/self-hosted/audit.test.ts
+index 07044bb8..46e6d2a2 100644
+--- a/apps/studio/lib/api/self-hosted/audit.test.ts
++++ b/apps/studio/lib/api/self-hosted/audit.test.ts
+@@ -117,6 +117,28 @@ describe('api/self-hosted/audit', () => {
+     }
+   )
+ 
++  it("writes the tester's two records with the function's name, the method and the status", async () => {
++    const { writeAudit } = await load()
++    const base = { ref: ref(1), iss: 'i', sub: 's', role: 'developer', login: 'service_role' }
++    await writeAudit({ ...base, kind: 'function_test', slug: 'hello', method: 'POST' })
++    await writeAudit({
++      ...base,
++      kind: 'function_result',
++      slug: 'hello',
++      method: 'POST',
++      status: '200',
++    })
++    expect(lines(1).map((line) => Object.keys(JSON.parse(line)))).toEqual([
++      ['t', 'ref', 'iss', 'sub', 'role', 'login', 'kind', 'slug', 'method'],
++      ['t', 'ref', 'iss', 'sub', 'role', 'login', 'kind', 'slug', 'method', 'status'],
++    ])
++    expect(JSON.parse(lines(1)[1])).toMatchObject({
++      kind: 'function_result',
++      slug: 'hello',
++      status: '200',
++    })
++  })
++
+   it('refuses a record its reader would not take, and one that names no project', async () => {
+     const { writeAudit } = await load()
+     const good = {
+@@ -136,6 +158,8 @@ describe('api/self-hosted/audit', () => {
+       { ...good, iss: { a: 1 } },
+       { ...good, iss: undefined },
+       { ...good, sql_sha256: 7 },
++      { ...good, slug: 7 },
++      { ...good, status: 200 },
+       { ...good, ref: '../../../outside' },
+       { ...good, ref: `${ref(1)}/..` },
+       { ...good, ref: ref(1).toUpperCase() },
+diff --git a/apps/studio/lib/api/self-hosted/audit.ts b/apps/studio/lib/api/self-hosted/audit.ts
+index 19e033f6..a2b6c798 100644
+--- a/apps/studio/lib/api/self-hosted/audit.ts
++++ b/apps/studio/lib/api/self-hosted/audit.ts
+@@ -1,13 +1,16 @@
+ // SPDX-License-Identifier: Apache-2.0
+ // The dashboard's record of what it sends to a project: one line per statement, type generation
+-// or call of the functions' tester, in a file of the project on the server's data volume, written
++// or call of the functions' tester and its outcome, in a file of the project on the server's data volume, written
+ // and flushed before the request leaves. A request that is not on record is not sent: when the
+ // line cannot be written, the caller is refused.
+ //
+ // A line is one JSON object, its members in this order, each a text:
+-//   {"t","ref","iss","sub","role","login","kind","sql_sha256"}
+-// `t` is the time in UTC with milliseconds; `kind` is `query`, `typegen` or `function_test`;
+-// `sql_sha256` is the hex SHA-256 of the statement's text and is absent for the other two. JSON
++//   {"t","ref","iss","sub","role","login","kind","sql_sha256","slug","method","status"}
++// `t` is the time in UTC with milliseconds; `kind` is `query`, `typegen`, `function_test` (written
++// before the tester's request leaves) or `function_result` (after its answer, or its failure);
++// `sql_sha256` is the hex SHA-256 of a statement's text, present for `query` alone; `slug` (a name
++// of the project's list of functions) and `method` are present for the tester's two, `status` (the
++// function's status, or the tester's own refusal's, in digits) for `function_result` alone. JSON
+ // leaves no line end, no control byte and no quote of a value unescaped, so a value cannot end its
+ // line or forge a member. The file is `<data>/<ref>/audit.log`; before a line would take it past
+ // `audit_file_bytes` it becomes `audit.log.1`, replacing the one before.
+@@ -25,8 +28,11 @@ export type AuditRecord = {
+   sub: string
+   role: string
+   login: string
+-  kind: 'query' | 'typegen' | 'function_test'
++  kind: 'query' | 'typegen' | 'function_test' | 'function_result'
+   sql_sha256?: string
++  slug?: string
++  method?: string
++  status?: string
+ }
+ 
+ /** A line, without its line end, is at most this long: what the audit's reader takes for a record. */
+@@ -83,7 +89,7 @@ const tails = new Map<string, Promise<void>>()
+  * audit_unavailable` when it is not on the volume: the caller sends nothing then.
+  */
+ export async function writeAudit(record: AuditRecord): Promise<void> {
+-  const { ref, iss, sub, role, login, kind, sql_sha256 } = record
++  const { ref, iss, sub, role, login, kind, sql_sha256, slug, method, status } = record
+   const data = process.env.SUPAPACE_DASH_DATA
+   const line = Buffer.from(
+     JSON.stringify({
+@@ -95,11 +101,14 @@ export async function writeAudit(record: AuditRecord): Promise<void> {
+       login,
+       kind,
+       sql_sha256,
++      slug,
++      method,
++      status,
+     }) + '\n'
+   )
+-  const texts = [ref, iss, sub, role, login, kind, sql_sha256 ?? ''].every(
+-    (s) => typeof s === 'string'
+-  )
++  const texts =
++    [ref, iss, sub, role, login, kind].every((s) => typeof s === 'string') &&
++    [sql_sha256, slug, method, status].every((s) => s === undefined || typeof s === 'string')
+   if (!texts || !REF.test(ref) || !data || !isAbsolute(data) || line.length - 1 > MAX_LINE_BYTES) {
+     throw unavailable()
+   }
+diff --git a/apps/studio/lib/api/self-hosted/edge-functions.test.ts b/apps/studio/lib/api/self-hosted/edge-functions.test.ts
+index e96441f5..bd4567e3 100644
+--- a/apps/studio/lib/api/self-hosted/edge-functions.test.ts
++++ b/apps/studio/lib/api/self-hosted/edge-functions.test.ts
+@@ -11,6 +11,7 @@ import {
+   platformAddress,
+   send,
+   shownHeaders,
++  testerRecord,
+   type TesterRequest,
+ } from './edge-functions'
+ 
+@@ -104,6 +105,18 @@ describe('checkTesterRequest', () => {
+   })
+ })
+ 
++describe('testerRecord', () => {
++  it("keeps the function's name and the method: no path below it, query, header or body", () => {
++    const req = checkTesterRequest({
++      url: '/functions/v1/hello/below/it?q=secret-query',
++      method: 'PUT',
++      headers: { 'X-Note': 'secret-header' },
++      body: 'secret-body',
++    })
++    expect(testerRecord(req)).toEqual({ slug: 'hello', method: 'PUT' })
++  })
++})
++
+ describe('platformAddress', () => {
+   it('reads <address>:<port> and refuses anything else', () => {
+     expect(platformAddress('10.212.0.2:8443')).toEqual({ host: '10.212.0.2', port: 8443 })
+diff --git a/apps/studio/lib/api/self-hosted/edge-functions.ts b/apps/studio/lib/api/self-hosted/edge-functions.ts
+index 23841268..7021f432 100644
+--- a/apps/studio/lib/api/self-hosted/edge-functions.ts
++++ b/apps/studio/lib/api/self-hosted/edge-functions.ts
+@@ -292,6 +292,11 @@ export async function projectSecretNames(): Promise<{ name: string }[]> {
+  * a token asked of the control plane (an owner's or a developer's, under the tester's purpose),
+  * the audit line written, and then the request sent to the project's own host name.
+  */
++/** What the record keeps of a tester's request: the function's name and the method, nothing else. */
++export function testerRecord(req: TesterRequest) {
++  return { slug: req.slug, method: req.method }
++}
++
+ export async function testFunction(input: unknown): Promise<TesterAnswer> {
+   const req = checkTesterRequest(input)
+   const { ctx, assertion } = requestAssertion()
+@@ -301,13 +306,23 @@ export async function testFunction(input: unknown): Promise<TesterAnswer> {
+   }
+   const host = new URL(ctx.api_url).host
+   const { token: bearer } = await token(assertion)
+-  await writeAudit({
++  const record = {
+     ref: ctx.ref,
+     iss: ctx.principal.iss,
+     sub: ctx.principal.sub,
+     role: ctx.role,
+     login: 'service_role',
+-    kind: 'function_test',
+-  })
+-  return send(req, host, bearer)
++    ...testerRecord(req),
++  }
++  await writeAudit({ ...record, kind: 'function_test' })
++  let answer: TesterAnswer
++  try {
++    answer = await send(req, host, bearer)
++  } catch (error) {
++    const status = error instanceof ProjectError ? error.status : 502
++    await writeAudit({ ...record, kind: 'function_result', status: String(status) })
++    throw error
++  }
++  await writeAudit({ ...record, kind: 'function_result', status: String(answer.status) })
++  return answer
+ }

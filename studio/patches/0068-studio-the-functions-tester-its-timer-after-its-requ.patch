@@ -1,0 +1,235 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Amphoze <184834775+Amphoze@users.noreply.github.com>
+Date: Thu, 19 Nov 2026 00:00:00 +0000
+Subject: [PATCH 68/69] studio: the functions' tester, its timer after its
+ request and the order of its steps under test
+
+---
+ .../api/self-hosted/edge-functions.test.ts    | 159 +++++++++++++++++-
+ .../lib/api/self-hosted/edge-functions.ts     |  10 +-
+ 2 files changed, 163 insertions(+), 6 deletions(-)
+
+diff --git a/apps/studio/lib/api/self-hosted/edge-functions.test.ts b/apps/studio/lib/api/self-hosted/edge-functions.test.ts
+index bd4567e3..9f042c88 100644
+--- a/apps/studio/lib/api/self-hosted/edge-functions.test.ts
++++ b/apps/studio/lib/api/self-hosted/edge-functions.test.ts
+@@ -1,9 +1,11 @@
+ // SPDX-License-Identifier: Apache-2.0
+ // The functions' tester: what the page may ask, what is sent and what is shown of the answer.
+ import { createServer, request as plainRequest, type Server } from 'node:http'
+-import type { AddressInfo } from 'node:net'
+-import { afterEach, describe, expect, it } from 'vitest'
++import { createServer as createListener, type AddressInfo } from 'node:net'
++import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+ 
++import { writeAudit } from './audit'
++import { functions, token } from './dash-socket'
+ import {
+   checkTesterRequest,
+   MAX_REQUEST_BODY_BYTES,
+@@ -12,8 +14,18 @@ import {
+   send,
+   shownHeaders,
+   testerRecord,
++  testFunction,
+   type TesterRequest,
+ } from './edge-functions'
++import { runWithProject } from './project-context'
++
++// the control plane and the record stand in for testFunction's cases; the rest is as it is
++vi.mock('./audit', () => ({ writeAudit: vi.fn() }))
++vi.mock('./dash-socket', async (original) => ({
++  ...(await original<typeof import('./dash-socket')>()),
++  functions: vi.fn(),
++  token: vi.fn(),
++}))
+ 
+ const ok = { url: 'https://x/functions/v1/hello', method: 'POST', body: '{}', headers: {} }
+ 
+@@ -202,11 +214,63 @@ describe('send', () => {
+     await expect(go(to)).rejects.toMatchObject({ status: 502, code: 'response_too_large' })
+   })
+ 
++  it('refuses it while it is read: a response that never ends is not waited for', async () => {
++    const to = await listen((_r, res) => {
++      const chunk = Buffer.alloc(64 * 1024, 97)
++      const more = () => {
++        while (res.write(chunk));
++      }
++      res.on('error', () => {})
++      res.on('drain', more)
++      more()
++    })
++    await expect(go(to, 2000)).rejects.toMatchObject({ status: 502, code: 'response_too_large' })
++  })
++
+   it('ends at the deadline', async () => {
+     const to = await listen(() => {})
+     await expect(go(to, 200)).rejects.toMatchObject({ status: 504, code: 'function_timeout' })
+   })
+ 
++  it('ends at the deadline when the headers came and the body does not end', async () => {
++    const to = await listen((_r, res) => {
++      res.writeHead(200, { 'Content-Type': 'text/plain' })
++      res.write('a part')
++    })
++    await expect(go(to, 200)).rejects.toMatchObject({ status: 504, code: 'function_timeout' })
++  })
++
++  it('dials the given address and checks the project host’s certificate against the given roots', async () => {
++    const to = await listen((_r, res) => res.end('ok'))
++    let options: any
++    const watched = ((o: any) => plainRequest((options = o))) as never
++    await send(req, 'abcdefghijklmnopqrst.example.test', 'the-token', to, ['the-roots'], watched)
++    expect(options).toMatchObject({
++      host: to.host,
++      port: to.port,
++      servername: 'abcdefghijklmnopqrst.example.test',
++      ca: ['the-roots'],
++      agent: false,
++    })
++    // verification is the transport's default: nothing turns it off or replaces its check
++    expect(options.rejectUnauthorized).toBeUndefined()
++    expect(options.checkServerIdentity).toBeUndefined()
++  })
++
++  it('leaves no timer behind when the request cannot be made', async () => {
++    vi.useFakeTimers()
++    try {
++      const thrown = (() => {
++        throw new TypeError('no request')
++      }) as never
++      const to = { host: '127.0.0.1', port: 1 }
++      await expect(send(req, 'h.example.test', 'the-token', to, [], thrown)).rejects.toThrow('no request')
++      expect(vi.getTimerCount()).toBe(0)
++    } finally {
++      vi.useRealTimers()
++    }
++  })
++
+   it('says a function could not be reached, without the address', async () => {
+     const to = await listen(() => {})
+     server!.close()
+@@ -216,3 +280,94 @@ describe('send', () => {
+     expect(e.message).not.toContain('127.0.0.1')
+   })
+ })
++
++describe('testFunction', () => {
++  const REF = 'abcdefghijklmnopqrst'
++  const context = {
++    ref: REF,
++    api_url: `https://${REF}.example.test`,
++    principal: { iss: 'https://issuer.example.test', sub: 'u-1', name: 'U' },
++    role: 'developer',
++    purpose: 'token',
++    assertion: `v1.${REF}.s`,
++  }
++  const call = (input: unknown) => runWithProject(context as never, () => testFunction(input))
++
++  // the platform address of these cases: a listener that counts what is dialled and answers nothing
++  let listener: ReturnType<typeof createListener>
++  let dialled = 0
++  let order: string[] = []
++  const platform = process.env.SUPAPACE_PLATFORM
++  beforeEach(async () => {
++    dialled = 0
++    order = []
++    listener = createListener((socket) => {
++      dialled++
++      socket.destroy()
++    })
++    await new Promise<void>((done) => listener.listen(0, '127.0.0.1', done))
++    process.env.SUPAPACE_PLATFORM = `127.0.0.1:${(listener.address() as AddressInfo).port}`
++    vi.mocked(functions).mockReset().mockResolvedValue({
++      functions: [{ slug: 'hello', version: 1, verify_jwt: true, created_at: '2026-12-01T00:00:00Z' }],
++      secret_names: [],
++    })
++    vi.mocked(token).mockReset().mockImplementation(async () => {
++      order.push('token')
++      return { token: 'the-token', expires_at: '2026-12-01T00:05:00Z' }
++    })
++    vi.mocked(writeAudit).mockReset().mockImplementation(async (record) => {
++      order.push(`record ${record.kind}`)
++    })
++  })
++  afterEach(async () => {
++    if (platform === undefined) delete process.env.SUPAPACE_PLATFORM
++    else process.env.SUPAPACE_PLATFORM = platform
++    await new Promise<void>((done) => listener.close(() => done()))
++  })
++
++  it('sends to no function the project does not list: no token, no record, nothing dialled', async () => {
++    const unlisted = call({ ...ok, url: '/functions/v1/other' })
++    await expect(unlisted).rejects.toMatchObject({ status: 404, code: 'not_found' })
++    expect(order).toEqual([])
++    expect(dialled).toBe(0)
++  })
++
++  it('asks the member’s token, records the call, and only then dials the platform address', async () => {
++    await expect(call(ok)).rejects.toMatchObject({ status: 502, code: 'function_unreachable' })
++    expect(order).toEqual(['token', 'record function_test', 'record function_result'])
++    const asked = vi.mocked(token).mock.calls[0][0]
++    expect(asked).toMatchObject({ ref: REF, sub: 'u-1', role: 'developer', purpose: 'token' })
++    expect(writeAudit).toHaveBeenNthCalledWith(1, {
++      ref: REF,
++      iss: 'https://issuer.example.test',
++      sub: 'u-1',
++      role: 'developer',
++      login: 'service_role',
++      kind: 'function_test',
++      slug: 'hello',
++      method: 'POST',
++    })
++    // after the call, its outcome: here the tester's own refusal, the function not reached
++    expect(writeAudit).toHaveBeenLastCalledWith({
++      ref: REF,
++      iss: 'https://issuer.example.test',
++      sub: 'u-1',
++      role: 'developer',
++      login: 'service_role',
++      kind: 'function_result',
++      slug: 'hello',
++      method: 'POST',
++      status: '502',
++    })
++    expect(dialled).toBe(1)
++  })
++
++  it('sends nothing when no token is given or the record cannot be written', async () => {
++    vi.mocked(writeAudit).mockRejectedValueOnce(new Error('no record'))
++    await expect(call(ok)).rejects.toThrow('no record')
++    vi.mocked(token).mockRejectedValueOnce(new Error('no token'))
++    await expect(call(ok)).rejects.toThrow('no token')
++    expect(vi.mocked(writeAudit)).toHaveBeenCalledTimes(1)
++    expect(dialled).toBe(0)
++  })
++})
+diff --git a/apps/studio/lib/api/self-hosted/edge-functions.ts b/apps/studio/lib/api/self-hosted/edge-functions.ts
+index 7021f432..ad85e8cd 100644
+--- a/apps/studio/lib/api/self-hosted/edge-functions.ts
++++ b/apps/studio/lib/api/self-hosted/edge-functions.ts
+@@ -191,10 +191,8 @@ export function send(
+       if (error) fail(error)
+       else done(answer!)
+     }
+-    const timer = setTimeout(
+-      () => finish(new ProjectError(504, 'function_timeout', 'The function did not answer within 60 s')),
+-      deadline
+-    )
++    // the request is made before its timer is set: were its making to throw, no timer would be
++    // left to end, later, a request that does not exist
+     const out = transport({
+       host: to.host,
+       port: to.port,
+@@ -212,6 +210,10 @@ export function send(
+         ...(req.body !== undefined ? { 'Content-Length': Buffer.byteLength(req.body) } : {}),
+       },
+     })
++    const timer = setTimeout(
++      () => finish(new ProjectError(504, 'function_timeout', 'The function did not answer within 60 s')),
++      deadline
++    )
+     out.on('response', (res) => {
+       const chunks: Buffer[] = []
+       let size = 0

@@ -1,0 +1,312 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Amphoze <184834775+Amphoze@users.noreply.github.com>
+Date: Thu, 19 Nov 2026 00:00:00 +0000
+Subject: [PATCH 70/70] studio: the functions' tests running at once are
+ bounded per person and on the node
+
+---
+ .../api/self-hosted/edge-functions.test.ts    | 139 ++++++++++++++++++
+ .../lib/api/self-hosted/edge-functions.ts     |  70 ++++++++-
+ .../studio/lib/api/self-hosted/limits.test.ts |   2 +
+ apps/studio/lib/api/self-hosted/limits.ts     |   2 +
+ 4 files changed, 206 insertions(+), 7 deletions(-)
+
+diff --git a/apps/studio/lib/api/self-hosted/edge-functions.test.ts b/apps/studio/lib/api/self-hosted/edge-functions.test.ts
+index f5fda7e4..404e8d02 100644
+--- a/apps/studio/lib/api/self-hosted/edge-functions.test.ts
++++ b/apps/studio/lib/api/self-hosted/edge-functions.test.ts
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: Apache-2.0
+ // The functions' tester: what the page may ask, what is sent and what is shown of the answer.
++import { readFileSync } from 'node:fs'
+ import { createServer, request as plainRequest, type Server } from 'node:http'
+ import { createServer as createListener, type AddressInfo } from 'node:net'
+ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+@@ -14,6 +15,7 @@ import {
+   send,
+   shownHeaders,
+   testerRecord,
++  runningTests,
+   testFunction,
+   TESTS_ALLOWANCE,
+   type TesterRequest,
+@@ -28,6 +30,12 @@ vi.mock('./dash-socket', async (original) => ({
+   token: vi.fn(),
+ }))
+ 
++// the bounds the control plane renders, among them the running tests' (4 per person, 48 in all)
++process.env.SUPAPACE_LIMITS = readFileSync(
++  new URL('../../../../../vectors/limits.json', import.meta.url),
++  'utf8'
++).trim()
++
+ const ok = { url: 'https://x/functions/v1/hello', method: 'POST', body: '{}', headers: {} }
+ 
+ async function refused(input: unknown) {
+@@ -383,3 +391,134 @@ describe('testFunction', () => {
+     expect(dialled).toBe(0)
+   })
+ })
++
++describe('the running tests', () => {
++  const REF = 'abcdefghijklmnopqrst'
++  const ISS = 'https://issuer.example.test'
++  const as = (sub: string, ref = REF) => ({
++    ref,
++    api_url: `https://${ref}.example.test`,
++    principal: { iss: ISS, sub, name: 'U' },
++    role: 'developer',
++    purpose: 'test',
++    assertion: `v1.${ref}.s`,
++  })
++  const run = (sub: string, sender: typeof send, ref = REF) =>
++    runWithProject(as(sub, ref) as never, () => testFunction(ok, sender))
++
++  // a sender that holds each test until the case lets it end
++  let ends: Array<() => void> = []
++  const held: typeof send = () =>
++    new Promise((done) => ends.push(() => done({ status: 200, headers: {}, body: '' })))
++  const until = async (n: number) => {
++    for (let i = 0; i < 100 && ends.length < n; i++) await new Promise((r) => setTimeout(r, 1))
++    expect(ends.length).toBe(n)
++  }
++  const endAll = async (running: Promise<unknown>[]) => {
++    ends.forEach((end) => end())
++    await Promise.allSettled(running)
++    ends = []
++  }
++
++  beforeEach(() => {
++    ends = []
++    vi.mocked(functions).mockReset().mockResolvedValue({
++      functions: [{ slug: 'hello', version: 1, verify_jwt: true, created_at: '2026-12-01T00:00:00Z' }],
++      secret_names: [],
++    })
++    vi.mocked(token).mockReset().mockResolvedValue({ token: 'the-token', expires_at: '2026-12-01T00:05:00Z' })
++    vi.mocked(writeAudit).mockReset().mockResolvedValue(undefined)
++  })
++  afterEach(() => expect(runningTests(ISS, 'u-1')).toEqual({ node: 0, person: 0 }))
++
++  it('refuses a person’s fifth at once, in any of their projects, while another person is served', async () => {
++    const running = [0, 1, 2, 3].map((i) => run('u-1', held, i % 2 ? REF : 'bcdefghijklmnopqrst0'))
++    await until(4)
++    expect(runningTests(ISS, 'u-1')).toEqual({ node: 4, person: 4 })
++    vi.mocked(token).mockClear()
++    vi.mocked(writeAudit).mockClear()
++    await expect(run('u-1', held)).rejects.toMatchObject({
++      status: 429,
++      code: 'tests_busy',
++      message: 'Too many tests running: 4 per person, 48 in all. Wait for one to finish.',
++    })
++    // refused before a token is asked or a record written
++    expect(token).not.toHaveBeenCalled()
++    expect(writeAudit).not.toHaveBeenCalled()
++    const other = run('u-2', held)
++    await until(5)
++    ends[4]()
++    await expect(other).resolves.toMatchObject({ status: 200 })
++    // one of the four ends: the person's next is served
++    ends[0]()
++    await running[0]
++    const next = run('u-1', held)
++    await until(6)
++    ends[5]()
++    await expect(next).resolves.toMatchObject({ status: 200 })
++    await endAll(running)
++  })
++
++  it('refuses the forty-ninth on the node', async () => {
++    const running = Array.from({ length: 48 }, (_, i) => run(`p-${i % 12}`, held))
++    await until(48)
++    expect(runningTests(ISS, 'p-0')).toEqual({ node: 48, person: 4 })
++    await expect(run('u-1', held)).rejects.toMatchObject({ status: 429, code: 'tests_busy' })
++    await endAll(running)
++    expect(runningTests(ISS, 'p-0')).toEqual({ node: 0, person: 0 })
++  })
++
++  describe('releases the count on every end of the request', () => {
++    let server: Server | undefined
++    afterEach(() => new Promise<void>((done) => (server ? server.close(() => done()) : done())))
++    const over = (handler: Parameters<typeof createServer>[1], deadline?: number) => {
++      server = createServer(handler)
++      return new Promise<typeof send>((ready) =>
++        server!.listen(0, '127.0.0.1', () => {
++          const to = { host: '127.0.0.1', port: (server!.address() as AddressInfo).port }
++          ready((req, host, bearer) => send(req, host, bearer, to, [], plainRequest as never, deadline))
++        })
++      )
++    }
++    const ended = async (sender: typeof send, want: object) => {
++      const result = run('u-1', sender).then(
++        (answer) => answer,
++        (error) => error
++      )
++      await expect(result).resolves.toMatchObject(want)
++      expect(runningTests(ISS, 'u-1')).toEqual({ node: 0, person: 0 })
++    }
++
++    it('an answer', async () => {
++      await ended(await over((_r, res) => res.end('ok')), { status: 200, body: 'ok' })
++    })
++    it('the deadline', async () => {
++      await ended(await over(() => {}, 100), { status: 504, code: 'function_timeout' })
++    })
++    it('a response too long', async () => {
++      const big = Buffer.alloc(MAX_RESPONSE_BODY_BYTES + 1, 97)
++      await ended(await over((_r, res) => res.end(big)), { status: 502, code: 'response_too_large' })
++    })
++    it('a redirect, shown and not followed', async () => {
++      const redirect = await over((_r, res) => {
++        res.writeHead(302, { Location: '/elsewhere' })
++        res.end()
++      })
++      await ended(redirect, { status: 302, headers: { location: '/elsewhere' } })
++    })
++    it('a request that cannot be made', async () => {
++      const thrown = (() => {
++        throw new TypeError('no request')
++      }) as never
++      const sender: typeof send = (req, host, bearer) =>
++        send(req, host, bearer, { host: '127.0.0.1', port: 1 }, [], thrown)
++      await ended(sender, { message: 'no request' })
++    })
++    it('a token or a record refused before the request', async () => {
++      vi.mocked(token).mockRejectedValueOnce(new Error('no token'))
++      await ended(held, { message: 'no token' })
++      vi.mocked(writeAudit).mockRejectedValueOnce(new Error('no record'))
++      await ended(held, { message: 'no record' })
++    })
++  })
++})
+diff --git a/apps/studio/lib/api/self-hosted/edge-functions.ts b/apps/studio/lib/api/self-hosted/edge-functions.ts
+index 35d29f45..71ded69c 100644
+--- a/apps/studio/lib/api/self-hosted/edge-functions.ts
++++ b/apps/studio/lib/api/self-hosted/edge-functions.ts
+@@ -14,6 +14,7 @@ import { rootCertificates } from 'node:tls'
+ 
+ import { writeAudit } from './audit'
+ import { FUNCTION_SLUG, functions as listFunctions, token } from './dash-socket'
++import { limits } from './limits'
+ import { getProjectContext, ProjectError } from './project-context'
+ 
+ /** The methods the tester sends: the page's list, and nothing else. */
+@@ -289,23 +290,78 @@ export async function projectSecretNames(): Promise<{ name: string }[]> {
+   return secret_names.map((name) => ({ name }))
+ }
+ 
+-/**
+- * The tester for the request's project: the request checked, the function one the project has,
+- * a token asked of the control plane (an owner's or a developer's, under the tester's purpose),
+- * the audit line written, and then the request sent to the project's own host name.
+- */
+ /** A member's tests per project: twenty at once, then one a second. */
+ export const TESTS_ALLOWANCE =
+   'Too many tests: 20 at once, then one a second. Wait a moment and send again.'
+ 
++// The tests running now, per person (issuer and subject, whatever the project) and on the node.
++// Each holds a connection from this server's one address to the gateway for up to a minute, and
++// the gateway closes the connections of an address past its cap: the counts keep the tests under it.
++const runningOf = new Map<string, number>()
++let runningAll = 0
++
++/** The number of tests running, on the node and of one person; for the tests. */
++export function runningTests(iss: string, sub: string) {
++  return { node: runningAll, person: runningOf.get(`${iss}\n${sub}`) ?? 0 }
++}
++
++/**
++ * Counts one more running test of a person, or refuses it at once: 429 tests_busy past the
++ * person's or the node's bound. Returns the release, which counts it once whenever it is called.
++ */
++function startTest(iss: string, sub: string): () => void {
++  const { tests_per_person: perPerson, tests_on_node: onNode } = limits()
++  const person = `${iss}\n${sub}`
++  const mine = runningOf.get(person) ?? 0
++  if (mine >= perPerson || runningAll >= onNode) {
++    throw new ProjectError(
++      429,
++      'tests_busy',
++      `Too many tests running: ${perPerson} per person, ${onNode} in all. Wait for one to finish.`
++    )
++  }
++  runningOf.set(person, mine + 1)
++  runningAll++
++  let released = false
++  return () => {
++    if (released) return
++    released = true
++    runningAll--
++    const left = (runningOf.get(person) ?? 1) - 1
++    if (left > 0) runningOf.set(person, left)
++    else runningOf.delete(person)
++  }
++}
++
+ /** What the record keeps of a tester's request: the function's name and the method, nothing else. */
+ export function testerRecord(req: TesterRequest) {
+   return { slug: req.slug, method: req.method }
+ }
+ 
+-export async function testFunction(input: unknown): Promise<TesterAnswer> {
++/**
++ * The tester for the request's project: the request checked, counted among the running tests,
++ * the function one the project has, a token asked of the control plane (an owner's or a
++ * developer's, under the tester's purpose), the audit line written, and then the request sent to
++ * the project's own host name. The count is released however it ends. The last parameter is the
++ * tests' sender.
++ */
++export async function testFunction(input: unknown, sender: typeof send = send): Promise<TesterAnswer> {
+   const req = checkTesterRequest(input)
+   const { ctx, assertion } = requestAssertion()
++  const release = startTest(ctx.principal.iss, ctx.principal.sub)
++  try {
++    return await testCounted(req, ctx, assertion, sender)
++  } finally {
++    release()
++  }
++}
++
++async function testCounted(
++  req: TesterRequest,
++  ctx: ReturnType<typeof requestAssertion>['ctx'],
++  assertion: ReturnType<typeof requestAssertion>['assertion'],
++  sender: typeof send
++): Promise<TesterAnswer> {
+   const listed = await listFunctions(assertion)
+   if (!listed.functions.some((f) => f.slug === req.slug)) {
+     throw new ProjectError(404, 'not_found', 'The project has no function of that name')
+@@ -329,7 +385,7 @@ export async function testFunction(input: unknown): Promise<TesterAnswer> {
+   await writeAudit({ ...record, kind: 'function_test' })
+   let answer: TesterAnswer
+   try {
+-    answer = await send(req, host, bearer)
++    answer = await sender(req, host, bearer)
+   } catch (error) {
+     const status = error instanceof ProjectError ? error.status : 502
+     await writeAudit({ ...record, kind: 'function_result', status: String(status) })
+diff --git a/apps/studio/lib/api/self-hosted/limits.test.ts b/apps/studio/lib/api/self-hosted/limits.test.ts
+index f4fa7f4c..2bb13bbb 100644
+--- a/apps/studio/lib/api/self-hosted/limits.test.ts
++++ b/apps/studio/lib/api/self-hosted/limits.test.ts
+@@ -24,6 +24,8 @@ const MEMBERS = [
+   'snippet_entries',
+   'audit_file_bytes',
+   'meta_body_bytes',
++  'tests_per_person',
++  'tests_on_node',
+ ]
+ 
+ describe('api/self-hosted/limits', () => {
+diff --git a/apps/studio/lib/api/self-hosted/limits.ts b/apps/studio/lib/api/self-hosted/limits.ts
+index 37e3b8e8..55823314 100644
+--- a/apps/studio/lib/api/self-hosted/limits.ts
++++ b/apps/studio/lib/api/self-hosted/limits.ts
+@@ -20,6 +20,8 @@ const MEMBERS = [
+   'snippet_entries',
+   'audit_file_bytes',
+   'meta_body_bytes',
++  'tests_per_person',
++  'tests_on_node',
+ ] as const
+ 
+ export type Limits = Readonly<Record<(typeof MEMBERS)[number], number>>

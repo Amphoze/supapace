@@ -257,7 +257,8 @@ func TestDash25_RealtimeInspector_Browser(t *testing.T) {
 				{"op": "wait", "url": page, "text": "Stop listening", "until": "window.__ws >= 1"},
 				{"op": "requests"},
 				dashInspectorBroadcast[0], dashInspectorBroadcast[1],
-				{"op": "wait", "url": page, "text": "Failed to broadcast message"},
+				// the broadcast's own failure, not the one of a channel not set
+				{"op": "wait", "url": page, "until": "[...document.querySelectorAll('[data-sonner-toast] [data-title]')].some((e) => e.textContent.trim() === 'Failed to broadcast message')"},
 				{"op": "requests"},
 				{"op": "eval", "expr": "[window.__joins, performance.getEntriesByType('resource').filter((e) => e.name.includes('/realtime/')).map((e) => e.name.split('?')[0])]"},
 			}
@@ -285,13 +286,27 @@ func TestDash25_RealtimeInspector_Browser(t *testing.T) {
 			t.Cleanup(func() { cli(t, "member", "remove", S.Ref, "--subject", sub) })
 			page := origin + "/project/" + S.Ref + "/realtime/inspector"
 			start := time.Now()
-			rotated := make(chan string, 1)
+			// the rotation belongs to this subtest: it is not made once the subtest ends
+			rotated, stop, done := make(chan string, 1), make(chan struct{}), make(chan struct{})
+			t.Cleanup(func() { close(stop); <-done })
 			go func() {
+				defer close(done)
 				deadline := time.Now().Add(150 * time.Second)
 				for time.Now().Before(deadline) {
+					select {
+					case <-stop:
+						rotated <- "stopped"
+						return
+					default:
+					}
 					out, _ := exec.Command("docker", "logs", "--since", start.UTC().Format(time.RFC3339), "sp-gateway").CombinedOutput()
 					if strings.Contains(string(out), `"sub":"`+sub+`"`) && strings.Contains(string(out), `"door":"realtime","event":"open"`) {
-						time.Sleep(10 * time.Second) // the join and its broadcast first
+						select { // the join and its broadcast first
+						case <-stop:
+							rotated <- "stopped"
+							return
+						case <-time.After(10 * time.Second):
+						}
 						out, err := exec.Command(cliBin, "project", "rotate-key", S.Ref, "--service").CombinedOutput()
 						rotated <- fmt.Sprintf("%v %s", err, brief(string(out)))
 						return

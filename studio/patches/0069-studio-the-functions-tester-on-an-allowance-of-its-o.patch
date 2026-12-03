@@ -1,0 +1,323 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Amphoze <184834775+Amphoze@users.noreply.github.com>
+Date: Thu, 19 Nov 2026 00:00:00 +0000
+Subject: [PATCH 69/69] studio: the functions' tester on an allowance of its
+ own, its 429 shown; a function named new opens
+
+---
+ .../edge-function-test-mutation.test.ts       | 32 +++++++++++++++++++
+ .../edge-function-test-mutation.ts            |  8 +++--
+ .../lib/api/self-hosted/assertion.test.ts     |  3 +-
+ apps/studio/lib/api/self-hosted/assertion.ts  |  2 +-
+ .../lib/api/self-hosted/dash-socket.test.ts   |  2 ++
+ .../studio/lib/api/self-hosted/dash-socket.ts |  1 +
+ .../api/self-hosted/edge-functions.test.ts    | 16 ++++++++--
+ .../lib/api/self-hosted/edge-functions.ts     | 12 ++++++-
+ .../lib/api/self-hosted/project-context.ts    |  4 +--
+ apps/studio/lib/guarded-pages.test.ts         | 16 ++++++----
+ apps/studio/lib/guarded-pages.ts              | 12 ++++---
+ 11 files changed, 87 insertions(+), 21 deletions(-)
+ create mode 100644 apps/studio/data/edge-functions/edge-function-test-mutation.test.ts
+
+diff --git a/apps/studio/data/edge-functions/edge-function-test-mutation.test.ts b/apps/studio/data/edge-functions/edge-function-test-mutation.test.ts
+new file mode 100644
+index 00000000..de005b1c
+--- /dev/null
++++ b/apps/studio/data/edge-functions/edge-function-test-mutation.test.ts
+@@ -0,0 +1,32 @@
++// @vitest-environment jsdom
++// SPDX-License-Identifier: Apache-2.0
++import { http, HttpResponse } from 'msw'
++import { describe, expect, it } from 'vitest'
++
++import { testEdgeFunction } from './edge-function-test-mutation'
++import { mswServer } from '@/tests/lib/msw'
++
++const vars = { url: '/functions/v1/hello', method: 'GET', body: '', headers: {} }
++
++async function refusal(answer: () => Response) {
++  mswServer.use(http.post('*/api/edge-functions/test', answer))
++  const error: any = await testEdgeFunction(vars).catch((e) => e)
++  return { message: error.message, status: error.cause?.status }
++}
++
++describe('testEdgeFunction', () => {
++  it("shows the tester's own refusal with its message and status", async () => {
++    const answer = { status: 429, error: { message: 'Too many tests: 20 at once' } }
++    expect(await refusal(() => HttpResponse.json(answer, { status: 429 }))).toEqual({
++      message: 'Too many tests: 20 at once',
++      status: 429,
++    })
++  })
++
++  it("says a limit of the dashboard's is one, with its status, not a failure of 500", async () => {
++    const limit = () => HttpResponse.json({ code: 'too_many_requests' }, { status: 429 })
++    expect(await refusal(limit)).toEqual({ message: 'Too many tests: wait a moment', status: 429 })
++    const text = () => new HttpResponse('Bad gateway', { status: 502 })
++    expect(await refusal(text)).toEqual({ message: 'Failed to test edge function', status: 502 })
++  })
++})
+diff --git a/apps/studio/data/edge-functions/edge-function-test-mutation.ts b/apps/studio/data/edge-functions/edge-function-test-mutation.ts
+index b2a84029..2f35210a 100644
+--- a/apps/studio/data/edge-functions/edge-function-test-mutation.ts
++++ b/apps/studio/data/edge-functions/edge-function-test-mutation.ts
+@@ -35,9 +35,11 @@ export async function testEdgeFunction({ url, method, body, headers }: EdgeFunct
+   } catch {}
+ 
+   if (!response.ok) {
+-    throw new Error(data.error?.message || 'Failed to test edge function', {
+-      cause: { status: data.status },
+-    })
++    // an answer not in the route's own shape (a limit of the dashboard's, or not JSON at all)
++    // still says its status, and a 429 says what the member can do
++    const status = typeof data?.status === 'number' ? data.status : response.status
++    const fallback = status === 429 ? 'Too many tests: wait a moment' : 'Failed to test edge function'
++    throw new Error(data?.error?.message || fallback, { cause: { status } })
+   }
+ 
+   return data as ResponseData
+diff --git a/apps/studio/lib/api/self-hosted/assertion.test.ts b/apps/studio/lib/api/self-hosted/assertion.test.ts
+index a493e0f2..6baad260 100644
+--- a/apps/studio/lib/api/self-hosted/assertion.test.ts
++++ b/apps/studio/lib/api/self-hosted/assertion.test.ts
+@@ -210,6 +210,7 @@ describe('api/self-hosted/assertion', () => {
+       })
+       expect(verifyAssertion(sign(payload({ purpose: 'reveal' })), NOW).purpose).toBe('reveal')
+       expect(verifyAssertion(sign(payload({ purpose: 'token' })), NOW).purpose).toBe('token')
++      expect(verifyAssertion(sign(payload({ purpose: 'test' })), NOW).purpose).toBe('test')
+     })
+ 
+     it.each([
+@@ -325,7 +326,7 @@ describe('api/self-hosted/assertion', () => {
+       ['a ref of 21 characters', withText('ref', `"${REF}0"`)],
+       ['a role outside the three', withText('role', '"admin"')],
+       ['a role in capitals', withText('role', '"Owner"')],
+-      ['a purpose outside the three', withText('purpose', '"all"')],
++      ['a purpose outside the four', withText('purpose', '"all"')],
+     ])('refuses %s', (_, text) => {
+       refused(sign(text))
+     })
+diff --git a/apps/studio/lib/api/self-hosted/assertion.ts b/apps/studio/lib/api/self-hosted/assertion.ts
+index 4bc98b9c..0623b805 100644
+--- a/apps/studio/lib/api/self-hosted/assertion.ts
++++ b/apps/studio/lib/api/self-hosted/assertion.ts
+@@ -30,7 +30,7 @@ const PRINTABLE = /^[\x20-\x7e]{1,255}$/
+ // Control characters, and the two separators that JSON encoders do not all write the same way.
+ const UNWRITTEN = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/
+ const ROLES: readonly unknown[] = ['owner', 'developer', 'read_only']
+-const PURPOSES: readonly unknown[] = ['', 'reveal', 'token']
++const PURPOSES: readonly unknown[] = ['', 'reveal', 'token', 'test']
+ 
+ // One refusal for every cause: the answer says nothing about which check failed.
+ const refuse = () =>
+diff --git a/apps/studio/lib/api/self-hosted/dash-socket.test.ts b/apps/studio/lib/api/self-hosted/dash-socket.test.ts
+index 4180a2c5..a80903d7 100644
+--- a/apps/studio/lib/api/self-hosted/dash-socket.test.ts
++++ b/apps/studio/lib/api/self-hosted/dash-socket.test.ts
+@@ -494,6 +494,7 @@ describe('api/self-hosted/dash-socket', () => {
+       ['403 not_a_member', refuse(403, 'not_a_member'), { status: 403, code: 'not_a_member' }],
+       ['404 not_here', refuse(404, 'not_here'), { status: 404, code: 'not_here' }],
+       ['429 rate_limited', refuse(429, 'rate_limited'), { status: 429, code: 'rate_limited' }],
++      ['429 tests_limited', refuse(429, 'tests_limited'), { status: 429, code: 'tests_limited' }],
+       ['503 unavailable', refuse(503, 'unavailable'), { status: 503, code: 'unavailable' }],
+       ['403 peer', refuse(403, 'peer'), { status: 503, code: 'project_unavailable' }],
+       ['404 not_found', refuse(404, 'not_found'), { status: 503, code: 'project_unavailable' }],
+@@ -1035,6 +1036,7 @@ describe('api/self-hosted/dash-socket', () => {
+         [403, 'not_allowed'],
+         [409, 'no_service'],
+         [429, 'rate_limited'],
++        [429, 'tests_limited'],
+       ] as const) {
+         handler = refuse(status, code)
+         expect(await refusal(m.token(who(REF_A, 'u-x')))).toEqual({ status, code })
+diff --git a/apps/studio/lib/api/self-hosted/dash-socket.ts b/apps/studio/lib/api/self-hosted/dash-socket.ts
+index e1b71dd0..b959fcc6 100644
+--- a/apps/studio/lib/api/self-hosted/dash-socket.ts
++++ b/apps/studio/lib/api/self-hosted/dash-socket.ts
+@@ -329,6 +329,7 @@ const REFUSALS = new Map([
+   ['no_service', 409],
+   ['not_here', 404],
+   ['rate_limited', 429],
++  ['tests_limited', 429],
+   ['unavailable', 503],
+ ])
+ 
+diff --git a/apps/studio/lib/api/self-hosted/edge-functions.test.ts b/apps/studio/lib/api/self-hosted/edge-functions.test.ts
+index 9f042c88..f5fda7e4 100644
+--- a/apps/studio/lib/api/self-hosted/edge-functions.test.ts
++++ b/apps/studio/lib/api/self-hosted/edge-functions.test.ts
+@@ -15,6 +15,7 @@ import {
+   shownHeaders,
+   testerRecord,
+   testFunction,
++  TESTS_ALLOWANCE,
+   type TesterRequest,
+ } from './edge-functions'
+ import { runWithProject } from './project-context'
+@@ -288,7 +289,7 @@ describe('testFunction', () => {
+     api_url: `https://${REF}.example.test`,
+     principal: { iss: 'https://issuer.example.test', sub: 'u-1', name: 'U' },
+     role: 'developer',
+-    purpose: 'token',
++    purpose: 'test',
+     assertion: `v1.${REF}.s`,
+   }
+   const call = (input: unknown) => runWithProject(context as never, () => testFunction(input))
+@@ -336,7 +337,7 @@ describe('testFunction', () => {
+     await expect(call(ok)).rejects.toMatchObject({ status: 502, code: 'function_unreachable' })
+     expect(order).toEqual(['token', 'record function_test', 'record function_result'])
+     const asked = vi.mocked(token).mock.calls[0][0]
+-    expect(asked).toMatchObject({ ref: REF, sub: 'u-1', role: 'developer', purpose: 'token' })
++    expect(asked).toMatchObject({ ref: REF, sub: 'u-1', role: 'developer', purpose: 'test' })
+     expect(writeAudit).toHaveBeenNthCalledWith(1, {
+       ref: REF,
+       iss: 'https://issuer.example.test',
+@@ -362,6 +363,17 @@ describe('testFunction', () => {
+     expect(dialled).toBe(1)
+   })
+ 
++  it('says the tester’s own allowance when the token is refused for it, and sends nothing', async () => {
++    const { ProjectError } = await import('./project-context')
++    vi.mocked(token).mockRejectedValueOnce(new ProjectError(429, 'tests_limited', 'refused'))
++    await expect(call(ok)).rejects.toMatchObject({ status: 429, code: 'tests_limited', message: TESTS_ALLOWANCE })
++    // the control plane's own rate is not the tester's allowance, and says so
++    vi.mocked(token).mockRejectedValueOnce(new ProjectError(429, 'rate_limited', 'refused'))
++    await expect(call(ok)).rejects.toMatchObject({ status: 429, code: 'rate_limited', message: 'refused' })
++    expect(writeAudit).not.toHaveBeenCalled()
++    expect(dialled).toBe(0)
++  })
++
+   it('sends nothing when no token is given or the record cannot be written', async () => {
+     vi.mocked(writeAudit).mockRejectedValueOnce(new Error('no record'))
+     await expect(call(ok)).rejects.toThrow('no record')
+diff --git a/apps/studio/lib/api/self-hosted/edge-functions.ts b/apps/studio/lib/api/self-hosted/edge-functions.ts
+index ad85e8cd..35d29f45 100644
+--- a/apps/studio/lib/api/self-hosted/edge-functions.ts
++++ b/apps/studio/lib/api/self-hosted/edge-functions.ts
+@@ -294,6 +294,10 @@ export async function projectSecretNames(): Promise<{ name: string }[]> {
+  * a token asked of the control plane (an owner's or a developer's, under the tester's purpose),
+  * the audit line written, and then the request sent to the project's own host name.
+  */
++/** A member's tests per project: twenty at once, then one a second. */
++export const TESTS_ALLOWANCE =
++  'Too many tests: 20 at once, then one a second. Wait a moment and send again.'
++
+ /** What the record keeps of a tester's request: the function's name and the method, nothing else. */
+ export function testerRecord(req: TesterRequest) {
+   return { slug: req.slug, method: req.method }
+@@ -307,7 +311,13 @@ export async function testFunction(input: unknown): Promise<TesterAnswer> {
+     throw new ProjectError(404, 'not_found', 'The project has no function of that name')
+   }
+   const host = new URL(ctx.api_url).host
+-  const { token: bearer } = await token(assertion)
++  const { token: bearer } = await token(assertion).catch((error: unknown) => {
++    // the tester's own allowance of tokens, apart from the pages': the member can wait it out
++    if (error instanceof ProjectError && error.code === 'tests_limited') {
++      throw new ProjectError(429, 'tests_limited', TESTS_ALLOWANCE)
++    }
++    throw error
++  })
+   const record = {
+     ref: ctx.ref,
+     iss: ctx.principal.iss,
+diff --git a/apps/studio/lib/api/self-hosted/project-context.ts b/apps/studio/lib/api/self-hosted/project-context.ts
+index 999bc2fe..ce202c58 100644
+--- a/apps/studio/lib/api/self-hosted/project-context.ts
++++ b/apps/studio/lib/api/self-hosted/project-context.ts
+@@ -18,7 +18,7 @@ export type Assertion = {
+   sub: string
+   name: string
+   role: Role
+-  purpose: '' | 'reveal' | 'token'
++  purpose: '' | 'reveal' | 'token' | 'test'
+ }
+ 
+ /** The control plane's answer for a project (the dashboard socket's `resolve`). */
+@@ -50,7 +50,7 @@ export type ProjectContext = Readonly<
+   ResolveAnswer & {
+     principal: Readonly<{ iss: string; sub: string; name: string }>
+     role: Role
+-    purpose: '' | 'reveal' | 'token'
++    purpose: '' | 'reveal' | 'token' | 'test'
+     assertion: string
+   }
+ >
+diff --git a/apps/studio/lib/guarded-pages.test.ts b/apps/studio/lib/guarded-pages.test.ts
+index 3a538943..da70d42c 100644
+--- a/apps/studio/lib/guarded-pages.test.ts
++++ b/apps/studio/lib/guarded-pages.test.ts
+@@ -29,7 +29,7 @@ describe('isGuardedPage', () => {
+       '/functions/*/code',
+       '/functions/*/invocations',
+       '/functions/*/logs',
+-      '/functions/new',
++      '/functions/new$',
+       '/integrations/graphiql',
+       '/integrations/stripe_sync_engine',
+       '/integrations/warehouse',
+@@ -52,11 +52,13 @@ describe('isGuardedPage', () => {
+     ])
+   })
+ 
+-  it('guards every prefix and what is below it', () => {
++  it('guards every prefix and what is below it, an exact one itself alone', () => {
+     for (const prefix of GUARDED_PREFIXES) {
+-      expect(isGuardedPage(P + prefix), prefix).toBe(true)
+-      expect(isGuardedPage(P + prefix + '/x'), prefix).toBe(true)
+-      expect(isGuardedPage(P + prefix.toUpperCase()), prefix).toBe(true)
++      const exact = prefix.endsWith('$')
++      const page = exact ? prefix.slice(0, -1) : prefix
++      expect(isGuardedPage(P + page), prefix).toBe(true)
++      expect(isGuardedPage(P + page + '/x'), prefix).toBe(!exact)
++      expect(isGuardedPage(P + page.toUpperCase()), prefix).toBe(true)
+     }
+     expect(isGuardedPage(`${P}/auth/users/`)).toBe(true)
+     expect(isGuardedPage(`${P}/Storage`)).toBe(true)
+@@ -70,7 +72,9 @@ describe('isGuardedPage', () => {
+   })
+ 
+   it('serves the functions’ list, a function’s settings and the secrets’ names', () => {
+-    for (const kept of ['', '/', '/hello', '/hello/details', '/secrets', '/code', '/logs']) {
++    // a function named new is opened as any other; its source and logs are not
++    expect(isGuardedPage(`${P}/functions/new/code`)).toBe(true)
++    for (const kept of ['', '/', '/hello', '/hello/details', '/secrets', '/code', '/logs', '/new/details']) {
+       expect(isGuardedPage(`${P}/functions${kept}`), kept).toBe(false)
+     }
+   })
+diff --git a/apps/studio/lib/guarded-pages.ts b/apps/studio/lib/guarded-pages.ts
+index 81ced8a0..842d9652 100644
+--- a/apps/studio/lib/guarded-pages.ts
++++ b/apps/studio/lib/guarded-pages.ts
+@@ -4,10 +4,11 @@
+ // routes the pages call are not in the build, or are refused before they reach it.
+ 
+ /**
+- * Path prefixes under `/project/<ref>`, lower-case: a prefix matches itself and what is below it;
+- * a segment `*` matches any one segment. Of the functions' pages, the list, a function's settings
+- * and the secrets' names are served; what deploys, shows a function's source, or reads its logs
+- * is not.
++ * Path prefixes under `/project/<ref>`, lower-case: a prefix matches itself and what is below it,
++ * one that ends in `$` itself alone; a segment `*` matches any one segment. Of the functions'
++ * pages, the list, a function's settings and the secrets' names are served; what deploys, shows a
++ * function's source, or reads its logs is not. The page that deploys is guarded alone, not what is
++ * below it: a function may be named `new`, and its pages are below that name.
+  */
+ export const GUARDED_PREFIXES: readonly string[] = [
+   '/advisors',
+@@ -22,7 +23,7 @@ export const GUARDED_PREFIXES: readonly string[] = [
+   '/functions/*/code',
+   '/functions/*/invocations',
+   '/functions/*/logs',
+-  '/functions/new',
++  '/functions/new$',
+   '/integrations/graphiql',
+   '/integrations/stripe_sync_engine',
+   '/integrations/warehouse',
+@@ -73,6 +74,7 @@ function projectPath(pathname: string): string | undefined {
+ }
+ 
+ const under = (rest: string, prefix: string) => {
++  if (prefix.endsWith('$')) return rest === prefix.slice(0, -1)
+   const have = rest.split('/')
+   return prefix.split('/').every((seg, i) => i < have.length && (seg === '*' ? have[i] !== '' : seg === have[i]))
+ }

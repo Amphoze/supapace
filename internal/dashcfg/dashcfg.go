@@ -42,7 +42,13 @@ type Addrs struct {
 	Studio, PgMeta0, PgMeta1, Pgcap netip.Addr
 	MetaPortLo, MetaPortHi          int
 	RestLo, RestHi                  netip.Addr
+	// Gateway is the gateway's platform address, where Studio's server calls a
+	// project's functions (on GatewayPort) by the project's own API host name.
+	Gateway netip.Addr
 }
+
+// GatewayPort is the gateway's TLS port on every network it is on.
+const GatewayPort = 8443
 
 // For returns the node's addresses, or an error when the configuration cannot
 // host a dashboard: a dashboard address that is the gateway's or lies in the
@@ -83,6 +89,9 @@ func compute(c nodecfg.Config) (Addrs, []error) {
 	p, perr := netip.ParsePrefix(c.PlatformSubnet)
 	rng, rerr := netip.ParsePrefix(c.PlatformIPRange)
 	gw, _ := netip.ParseAddr(c.GatewayIP)
+	if gw.Is4() {
+		a.Gateway = gw
+	}
 	for i, m := range []*netip.Addr{&a.Studio, &a.PgMeta0, &a.PgMeta1, &a.Pgcap} {
 		if perr != nil || !p.Addr().Is4() {
 			errs = append(errs, fmt.Errorf("platform_subnet: %q is not an IPv4 network", c.PlatformSubnet))

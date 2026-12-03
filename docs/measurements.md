@@ -196,6 +196,30 @@ most 260 KiB a minute. An earlier run on a node with its limits (the five rows a
 the checks of the proxy's log) gave the same figures; the four rows before login have not run on
 such a node.
 
+## The functions' tester at once
+
+Question: what limits the dashboard's tester of Edge Functions, against a function's 64 requests at
+once per project.
+
+Method: `TestDash26_FunctionsPages_Browser` (subtest `at_once`), on the test node of 2026-12-03 (the
+machine above, the node container limited to 8 GiB): 66 tester calls at once, six from each of eleven
+developers of one project, each to a function that answers after 3 s; after the bound on running
+tests (at most 4 of one person, 48 on the node), measured again the same day (the first of two runs in
+brackets).
+
+| Outcome | Calls |
+|---|---|
+| served (each on the dashboard's statement record twice) | 19 (19) |
+| refused 429 by the gateway: the project's 32 dashboard requests at once | 34 (34) |
+| refused 429 `tests_busy`: the person's 4 running tests | 6 (5) |
+| refused 429 by the control plane's rate for the project | 7 (8) |
+
+Before the bound on running tests the same calls gave 19 served, 34 refused by the gateway and 13 by
+the control plane's rate.
+
+The tester's limits are the dashboard's own, in front of the function's: a function's 64 at once is
+not reachable through it. That cap is proven by the functions' own suite.
+
 ## Shared-tier memory (`test/measure/svc_mem.sh`)
 
 Question: the node's working set with 28 projects and every service on, against the sum of the
