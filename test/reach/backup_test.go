@@ -154,6 +154,51 @@ func catchJob(t testing.TB, kind string, within time.Duration, trigger func() st
 	return "", nil
 }
 
+// parkRestore asks for a restore of p to latest and returns its operation
+// once it waits at T4p, parked behind a push of p's own that is paused first:
+// a dozen segments keep that push busy for seconds (TestReach24's catch), and
+// a missed one is caught on the next switches; the restore is asked for once.
+// While that push runs no other job of p is picked (one running job a
+// subject), and T3 stops only the scheduled check, verify and backup: the
+// restore's push stays queued, the restore waiting_job, however fast the
+// runner. resume lets the held push on, and with it the restore. The agent
+// removes the paused push at its deadline (120 s from its start), and the
+// restore then moves on: the park, and what a caller needs parked, is done
+// within that. It needs a project at the second layout.
+func parkRestore(t testing.TB, p Project) (id int64, resume func()) {
+	t.Helper()
+	caught := time.Now() // before the push starts: the elapsed time is an upper bound
+	_, resume = catchJob(t, "push", 5*time.Minute, switches(t, p, 12))
+	out, code := cli(t, "project", "restore", p.Ref, "--to", "latest", "--no-wait")
+	var m mutationJSON
+	if json.Unmarshal([]byte(out), &m) != nil || code != 0 || m.OperationID == 0 {
+		t.Fatalf("project restore %s: exit %d: %s", p.Ref, code, brief(out))
+	}
+	id = m.OperationID
+	for deadline := time.Now().Add(5 * time.Minute); ; time.Sleep(time.Second) {
+		op := wnOp(t, id)
+		if op.State == "waiting_job" && op.Step == "T3" { // at T4p, its last step done T3
+			return id, resume
+		}
+		if !slices.Contains([]string{"", "T1", "T2", "T3"}, op.Step) || !slices.Contains([]string{"pending", "running", "waiting_job"}, op.State) {
+			t.Fatalf("the restore of %s went past T3 (%s at %q) %v after its held push was caught: the push was removed at its deadline (%v) before the restore parked", p.Ref, op.State, op.Step, time.Since(caught).Round(time.Second), pushDeadline)
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the restore of %s not parked behind the held push within 5 minutes: %s at %q (%s)", p.Ref, op.State, op.Step, op.LastError)
+		}
+	}
+}
+
+// pushDeadline is a push job's deadline, after which the agent removes it,
+// paused or not.
+var pushDeadline = func() time.Duration {
+	d, err := bklimit.Deadline("push", 0, 0)
+	if err != nil {
+		panic(err)
+	}
+	return d
+}()
+
 // envHolds says where the environment of container c holds one of n's forms:
 // its configured environment or that of a process in it ("" for nowhere).
 func envHolds(t testing.TB, c string, n needle) string {

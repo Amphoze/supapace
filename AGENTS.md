@@ -11737,3 +11737,9 @@ docs/operations.md, test/reach (tests 29, 30, 35).
 - `node check` gains the informational row `images`: running containers on another image than the node file's, and a node file the daemon has not taken yet.
 - The alert sender makes the dead-man request every five minutes, with the node's stanza, only when the daemon's repair round has ended healthy since the previous request and the sender can read its pending alerts. The health mark uses a monotonic reading. `supapaced alert show` reports the last success, the last failure and why a period made none.
 - Docs: the upgrade procedure, the history-row rule, re-acknowledging the escrow after an upgrade, what the dead-man receiver must expect.
+
+### 2026-12-03 — The wiped-node drill holds its jobs inside their deadlines
+
+- `TestReach27_WipedNode` no longer pauses the restore's own push at its start (that push can end before the pause lands, and a restore cannot be asked for twice). It pauses a push of the project made busy by WAL switches, asks for the restore once with `--no-wait`, and waits for `waiting_job` at `T3`: no job of a subject is picked while another of its jobs runs (`pickJob`).
+- Pausing a job's container does not stop its deadline: the agent removes a job when its deadline passes (`awaitJob`). The drill therefore pauses the second create's backup last, just before the restore is parked, and fails with a plain message if that pause has lasted to within 30 s of the backup deadline.
+- `parkRestore` (test/reach/backup_test.go) is shared with the dashboard membership test, which also checks the project is `restoring` while parked.

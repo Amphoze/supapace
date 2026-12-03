@@ -682,7 +682,7 @@ func restoreClauses(t *testing.T, S Project) {
 	sub := "reach-owner-restore"
 	memberOn(t, S.Ref, sub, dashcfg.RoleOwner)
 	old := serviceKey(t, S.Ref)
-	op, resume := parkRestore(t, S)
+	op, resume := parkRestore(t, S) // what needs it parked runs within the held push's deadline (pushDeadline)
 	d, out, code := memberCLI(t, "member", "remove", S.Ref, "--subject", sub)
 	if code != 0 || d.ServiceKey != "rotated" || strings.Contains(strings.ToLower(out), "pending") {
 		t.Fatalf("removal with a restore parked: exit %d: %s", code, brief(out))
@@ -690,38 +690,15 @@ func restoreClauses(t *testing.T, S Project) {
 	if apiStatus(t, S.Ref, old) == http.StatusOK {
 		t.Fatal("the old key passes the gateway with a restore parked")
 	}
+	if st := projectState(t, S.Ref); st != "restoring" {
+		t.Fatalf("control: with the restore parked the project is %s, not restoring", st)
+	}
 	resume()
 	if st := waitOp(t, op); st.State != "done" {
 		t.Fatalf("the parked restore: %s", st.State)
 	}
 	keyAnswers(t, S, serviceKey(t, S.Ref), http.StatusOK, time.Minute)
 	keyAnswers(t, S, old, http.StatusUnauthorized, time.Second)
-}
-
-// parkRestore starts a restore of p and returns its operation once it is
-// parked: the push job it waits on before the wipe (T4p) is paused, with the
-// project restoring and its route draining; resume lets it on. It needs a
-// project at the second layout.
-func parkRestore(t *testing.T, p Project) (id int64, resume func()) {
-	t.Helper()
-	_, resume = catchJob(t, "push", 5*time.Minute, func() string {
-		if id != 0 {
-			t.Fatal("the restore's push ended before it could be paused")
-		}
-		out, code := cli(t, "project", "restore", p.Ref, "--to", "latest", "--no-wait")
-		var m mutationJSON
-		if json.Unmarshal([]byte(out), &m) != nil || code != 0 || m.OperationID == 0 {
-			t.Fatalf("project restore: exit %d: %s", code, brief(out))
-		}
-		id = m.OperationID
-		return p.Ref
-	})
-	// The push caught may be one the restore waits behind: the drain is then
-	// a moment later.
-	if !waitUntil(30*time.Second, func() bool { return projectState(t, p.Ref) == "restoring" }) {
-		t.Fatalf("with the restore parked the project is %s, want restoring", projectState(t, p.Ref))
-	}
-	return id, resume
 }
 
 // scratchServed is fixtureScratch with the fixture functions installed and

@@ -494,6 +494,16 @@ func TestReach27_WipedNode(t *testing.T) {
 			return
 		}
 		for _, p := range []Project{A, B} {
+			// An operation still open on the fixture (a restore the test left
+			// parked, let on by the cleanups before this one) ends first: a
+			// restore is refused while it is open.
+			for id, o := range opListing(t) {
+				if o.Ref == p.Ref && (o.State == "pending" || o.State == "running" || o.State == "waiting_job" || o.State == "aborting") {
+					if o, ok := pollOp(t, id, time.Now().Add(15*time.Minute)); !ok {
+						t.Errorf("operation %d (%s) of fixture %s still %s after 15 minutes", id, o.Kind, p.Ref, o.State)
+					}
+				}
+			}
 			out, code := cli(t, "project", "show", p.Ref)
 			var pj projectJSON
 			if code != 0 || json.Unmarshal([]byte(out), &pj) != nil {
@@ -672,18 +682,15 @@ func TestReach27_WipedNode(t *testing.T) {
 	// The holds: C2's backup job paused until the forced control-plane segment
 	// below is off-site, then the failpoint before 12a with the hold file, then
 	// the stand-in paused. Caveats: 12b waits at most 900 s before the create
-	// fails (cp_not_replicated), so the wipe follows within that bound; the
-	// daemon's restart at the failpoint kills B's paused push, which changes
-	// nothing recovered — the recovered point predates it.
-	var C2 Project
-	var c2Op int64
-	_, resumeC2 := catchJob(t, "backup", 10*time.Minute, func() string {
-		if C2.Ref != "" {
-			t.Fatalf("C2's backup job ended before it could be paused")
-		}
-		C2, c2Op = wnCreate(t, false)
-		return C2.Ref
-	})
+	// fails (cp_not_replicated), so the wipe follows within that bound. A
+	// paused job is still timed: the agent removes it at its deadline (a
+	// backup's: 300 s and more; a push's: 120 s), and the create then submits
+	// its backup again and runs on to done. So C2 is caught last before the
+	// control plane's switch, after C1 and B are ready, and the time it stays
+	// paused is checked against that bound (with room for the backup's own run
+	// after the resume). Each lane has two workers: B's held push takes one
+	// push worker and C2's paused backup one backup worker, and the other of
+	// each runs on (the control plane's pushes and replications among them).
 	C1, _ := wnCreate(t, true)
 	if _, err := sqlAs(t, C1, "postgres", "create table public.reach_recovery(tag text primary key); insert into public.reach_recovery values ('c1')"); err != nil {
 		t.Fatal(err)
@@ -703,20 +710,24 @@ func TestReach27_WipedNode(t *testing.T) {
 	at, _ = time.Parse(time.RFC3339Nano, *pushed.Push.LastOK)
 	wnWaitReplicated(t, B.Ref, at)
 
-	// ── B: a restore parked on a held push ──
-	var bRestore int64
-	catchJob(t, "push", 5*time.Minute, func() string {
-		if bRestore != 0 {
-			t.Fatalf("the push of B's restore ended before it could be paused")
+	var C2 Project
+	var c2Op int64
+	_, resumeC2 := catchJob(t, "backup", 10*time.Minute, func() string {
+		if C2.Ref != "" {
+			t.Fatalf("C2's backup job ended before it could be paused")
 		}
-		out, code := cli(t, "project", "restore", B.Ref, "--to", "latest", "--no-wait")
-		var bm mutationJSON
-		if json.Unmarshal([]byte(out), &bm) != nil || bm.OperationID == 0 || code != 0 {
-			t.Fatalf("restore %s: exit %d", B.Ref, code)
-		}
-		bRestore = bm.OperationID
-		return B.Ref
+		C2, c2Op = wnCreate(t, false)
+		return C2.Ref
 	})
+	c2Paused := time.Now()
+
+	// ── B: a restore parked on a held push ──
+	// Last before the switch, which records it open: that segment is the last
+	// control-plane point off-site at the wipe (asserted below), so the
+	// recovery finds the restore open whatever it does after the held push is
+	// removed at its deadline (120 s). The held push's resume is catchJob's
+	// cleanup.
+	bRestore, _ := parkRestore(t, B)
 
 	// Everything above is in the control plane's segment switched here, and
 	// that segment is off-site before the stand-in is paused.
@@ -728,7 +739,14 @@ func TestReach27_WipedNode(t *testing.T) {
 	if err != nil {
 		t.Fatalf("control-plane WAL switch: %v", err)
 	}
+	c2Held := func() {
+		t.Helper()
+		if held, bound := time.Since(c2Paused), backupDeadline(0); held >= bound-90*time.Second {
+			t.Fatalf("C2's backup job was paused for %v, too near its deadline (at least %v) to run after its resume: the agent removes it and the create runs on past 12a", held.Round(time.Second), bound)
+		}
+	}
 	for deadline := time.Now().Add(15 * time.Minute); ; time.Sleep(2 * time.Second) {
+		c2Held()
 		ok, err := st.SegmentReplicated(wnCtx(t, 30*time.Second), "cp", cpSeg)
 		if err != nil {
 			t.Fatalf("control-plane segment %s: %v", cpSeg, err)
@@ -749,6 +767,7 @@ func TestReach27_WipedNode(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { os.Remove(paths.Failpoint()) })
+	c2Held()
 	resumeC2()
 	for deadline := time.Now().Add(20 * time.Minute); len(daemonProcs()) > 0; time.Sleep(time.Second) {
 		if time.Now().After(deadline) {
@@ -812,6 +831,9 @@ func TestReach27_WipedNode(t *testing.T) {
 		if planted == "" && time.Now().After(deadline) {
 			t.Fatal("no control-plane segment waits for its upload within 5 minutes")
 		}
+	}
+	if newestUp != cpSeg[:24] {
+		t.Fatalf("the newest control-plane segment off-site is %s, not %s switched with B's restore parked: the recovery point moved past it, where the restore may no longer be open", newestUp, cpSeg[:24])
 	}
 	if newestUp == "" || wnSegNo(planted) <= wnSegNo(newestUp) {
 		t.Fatalf("segment %s waits for its upload but %s, not below it, is off-site", planted, newestUp)
