@@ -30,13 +30,11 @@ const (
 	sqlResetRole        = "reset role"
 )
 
-// The re-key's caller, after the re-key: the timeline, then the reset of the
-// platform login role's statement statistics. The recovery read runs in a
-// session of its own.
+// The re-key's caller, after the re-key: the timeline. The recovery read runs
+// in a session of its own.
 const (
-	sqlInRecovery          = "select pg_catalog.pg_is_in_recovery()"
-	sqlTimeline            = "select pg_catalog.substr(pg_catalog.pg_walfile_name(pg_catalog.pg_current_wal_lsn()), 1, 8)"
-	sqlResetStatementStats = "select extensions.pg_stat_statements_reset('supabase_admin'::pg_catalog.regrole)"
+	sqlInRecovery = "select pg_catalog.pg_is_in_recovery()"
+	sqlTimeline   = "select pg_catalog.substr(pg_catalog.pg_walfile_name(pg_catalog.pg_current_wal_lsn()), 1, 8)"
 )
 
 // The auth helper functions. Their bodies run under the caller's search_path,

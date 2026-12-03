@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"slices"
 	"strings"
 	"testing"
@@ -75,7 +74,7 @@ func TestEnsureRecovery_Args(t *testing.T) {
 			}
 			pins, _ := pgconf.Pins(s.GUC)
 			rec, _ := pgconf.RecoveryPins(tc.t)
-			want := slices.Concat([]string{a.cfg.Images.Postgres, "postgres", "-D", "/etc/postgresql"}, cl, pins,
+			want := slices.Concat([]string{a.cfg.Images.Postgres, "postgres", "-D", "/etc/postgresql"}, cl, pgconf.ExtensionPins(), pins,
 				pgconf.RecoveryExtensionPins(), recoveryStartPins, rec)
 			got := positional(run)
 			if !slices.Equal(got, want) {
@@ -425,20 +424,20 @@ func TestRekey_ReturnsTimeline(t *testing.T) {
 	}
 }
 
-func TestRekey_Order_VerifiersThenRoleThenTimelineThenReset(t *testing.T) {
+func TestRekey_Order_VerifiersThenRoleThenTimeline(t *testing.T) {
 	a, f, s, _, _ := rcStarted(t)
 	if _, err := a.Rekey(context.Background(), s); err != nil {
 		t.Fatal(err)
 	}
 	var got []string
 	for _, c := range f.calls() {
-		if strings.HasPrefix(c, "dial ") || slices.Contains([]string{"rekey", "in recovery", "read-only false", "read timeline", "reset statement stats"}, c) {
+		if strings.HasPrefix(c, "dial ") || slices.Contains([]string{"rekey", "in recovery", "read-only false", "read timeline"}, c) {
 			got = append(got, strings.Fields(c)[0])
 		}
 	}
 	// bootstrap.Rekey sends the verifier statements first, then the backup
 	// role's (tested in bootstrap); nothing of the session precedes it.
-	if want := []string{"dial", "rekey", "read-only", "read", "reset"}; !slices.Equal(got, want) {
+	if want := []string{"dial", "rekey", "read-only", "read"}; !slices.Equal(got, want) {
 		t.Fatalf("session %q, want %q", got, want)
 	}
 	// A failed re-key ends the session there.
@@ -448,39 +447,13 @@ func TestRekey_Order_VerifiersThenRoleThenTimelineThenReset(t *testing.T) {
 		t.Fatal("no error")
 	}
 	for _, c := range f.calls() {
-		if c == "read timeline" || c == "reset statement stats" || c == "in recovery" {
+		if c == "read timeline" || c == "in recovery" {
 			t.Fatalf("%s after a failed re-key", c)
 		}
 	}
 	var se *pgsock.ServerError
 	if _, err := a.Rekey(context.Background(), s); !errors.As(err, &se) || se.Code != "25006" {
 		t.Fatalf("server refusal not matchable: %v", err)
-	}
-}
-
-func TestRekey_ResetFailureIsLoggedNotReturned(t *testing.T) {
-	var logs bytes.Buffer
-	old := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
-	t.Cleanup(func() { slog.SetDefault(old) })
-	a, _, s, _, rc := rcStarted(t)
-	rc.timeline = 3
-	rc.resetErr = pgsock.Clean(&pgsock.ServerError{Code: "XX000", Message: "tenant\nfunction\x1b[2J says no"})
-	if tl, err := a.Rekey(context.Background(), s); tl != 3 || err != nil {
-		t.Fatalf("timeline %d err %v", tl, err)
-	}
-	out := logs.String()
-	if !strings.Contains(out, "statement statistics not reset") || !strings.Contains(out, "ref="+s.Ref) ||
-		strings.Contains(out, "\x1b") || strings.Count(out, "\n") != 1 {
-		t.Fatalf("log %q", out)
-	}
-	logs.Reset()
-	rc.resetErr, rc.reset = nil, false
-	if _, err := a.Rekey(context.Background(), s); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(logs.String(), "the function is not there") {
-		t.Fatalf("log %q", logs.String())
 	}
 }
 

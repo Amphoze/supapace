@@ -392,6 +392,7 @@ func clCommon(t *testing.T, a *Agent, s Spec, args []string, phase string) {
 		t.Fatal(err)
 	}
 	want := append([]string{a.cfg.Images.Postgres, "postgres", "-D", "/etc/postgresql"}, cl...)
+	want = append(want, pgconf.ExtensionPins()...)
 	if got := positional(args); !slices.Equal(got, want) {
 		t.Errorf("phase %s: image and command %q, want %q", phase, got, want)
 	}

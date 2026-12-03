@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"time"
 
 	"github.com/Amphoze/supapace/internal/bootstrap"
@@ -48,8 +47,7 @@ func (a *Agent) phaseBTarget(s Spec) (pgsock.Target, error) {
 
 // SetReadOnlyLogin gives the read-only login the platform's verifier of
 // s.Secrets.ReadOnlyPassword in one SCRAM session as the platform's
-// superuser (the superuser startup list): the password statement first, then
-// the reset of the statement statistics, best effort and logged.
+// superuser (the superuser startup list): the password statement, and nothing after it.
 func (a *Agent) SetReadOnlyLogin(ctx context.Context, s Spec) error {
 	tg, err := a.phaseBTarget(s)
 	if err != nil {
@@ -62,12 +60,6 @@ func (a *Agent) SetReadOnlyLogin(ctx context.Context, s Spec) error {
 	defer closeSession(conn)
 	if err := bootstrapSetReadOnlyVerifier(ctx, conn, s.Secrets); err != nil {
 		return fmt.Errorf("agent: %s: read-only login: %w", s.Ref, pgsock.Clean(err))
-	}
-	switch reset, err := bootstrapResetStatementStats(ctx, conn); {
-	case err != nil:
-		slog.Warn("statement statistics not reset", "ref", s.Ref, "error", pgsock.Sanitize(err.Error(), 256))
-	case !reset:
-		slog.Info("statement statistics not reset: the function is not there", "ref", s.Ref)
 	}
 	return nil
 }

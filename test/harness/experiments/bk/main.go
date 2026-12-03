@@ -16,7 +16,7 @@
 //	bk bootstrap REF UID PID          first-boot bootstrap over the checked socket (trust)
 //	bk sql REF UID PID GEN SQL        SQL as supabase_admin by SCRAM with generation GEN's password
 //	bk scram REF UID PID GEN          the re-key after a restore, in one trust session: the
-//	                                  verifiers of generation GEN, the timeline, the statistics reset
+//	                                  verifiers of generation GEN, then the timeline
 //	bk trust [-su] [-set N=V]… [-unset N]… SOCKDIR USER SQL
 //	                                  SQL in a session opened with pgx directly over SOCKDIR,
 //	                                  trust, with an explicit parameter list: the platform's
@@ -146,7 +146,7 @@ func dispatch(args []string, stdout, stderr io.Writer) error {
 		}
 		defer c.Close(context.Background())
 		// The agent's re-key (Agent.Rekey): the verifier statements first,
-		// then the timeline, the statistics reset last and best effort.
+		// then the timeline.
 		if err := bootstrap.Rekey(ctx, c, secrets(a[0], gen)); err != nil {
 			return err
 		}
@@ -154,11 +154,7 @@ func dispatch(args []string, stdout, stderr io.Writer) error {
 		if err != nil {
 			return err
 		}
-		reset, err := bootstrap.ResetStatementStats(ctx, c)
-		if err != nil {
-			fmt.Fprintf(stderr, "bk: statistics reset: %v\n", pgsock.Clean(err))
-		}
-		fmt.Fprintf(stdout, "rekey ok timeline %d reset %t\n", tl, reset)
+		fmt.Fprintf(stdout, "rekey ok timeline %d\n", tl)
 		return nil
 	case "trust":
 		return trust(ctx, a, stdout, stderr)
@@ -449,7 +445,7 @@ func pins(a []string, w io.Writer) error {
 	if err != nil {
 		return err
 	}
-	for _, s := range append(pgconf.RecoveryExtensionPins(), rp...) {
+	for _, s := range slices.Concat(pgconf.ExtensionPins(), pgconf.RecoveryExtensionPins(), rp) {
 		fmt.Fprintln(w, s)
 	}
 	return nil

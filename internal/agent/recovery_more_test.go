@@ -1,10 +1,8 @@
 package agent
 
 import (
-	"bytes"
 	"context"
 	"errors"
-	"log/slog"
 	"slices"
 	"strings"
 	"testing"
@@ -49,24 +47,6 @@ func TestRecoveryState_UnrecordedProcessIsAnErrorNotStillReplaying(t *testing.T)
 	}
 	if rc.rekeyCalls != 0 || rc.inCalls != 0 {
 		t.Fatal("a statement was sent")
-	}
-}
-
-// The reset's error is cut and cleared of control characters by the caller
-// too, whatever the callee returns: one log line, at most 256 bytes of it.
-func TestRekey_ResetErrorIsSanitisedWhateverItsSource(t *testing.T) {
-	var logs bytes.Buffer
-	old := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
-	t.Cleanup(func() { slog.SetDefault(old) })
-	a, _, s, _, rc := rcStarted(t)
-	rc.resetErr = errors.New("raw\x1b[2J\x00" + strings.Repeat("x", 4096) + "TAIL")
-	if _, err := a.Rekey(context.Background(), s); err != nil {
-		t.Fatal(err)
-	}
-	out := logs.String()
-	if strings.ContainsAny(out, "\x1b\x00") || strings.Contains(out, "TAIL") || len(out) > 600 || strings.Count(out, "\n") != 1 {
-		t.Fatalf("log (%d bytes) %q", len(out), out)
 	}
 }
 

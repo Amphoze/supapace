@@ -61,7 +61,7 @@ func TestPins_HostileFilesAndIncludesDoNotMovePins(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	args := slices.Concat(pins, RecoveryExtensionPins(), rp)
+	args := slices.Concat(ExtensionPins(), pins, RecoveryExtensionPins(), rp)
 	names := append(PinnedNames(2)[2:], "recovery_target", "recovery_target_name", "recovery_target_xid", "recovery_target_lsn",
 		"recovery_target_time", "recovery_target_timeline", "recovery_target_action", "recovery_target_inclusive",
 		"recovery_end_command", "archive_cleanup_command", "recovery_min_apply_delay",
@@ -97,7 +97,7 @@ func TestPins_RunningServerRefusesLaterChanges(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	name := c.start(t, false, pins)
+	name := c.start(t, false, slices.Concat(ExtensionPins(), pins))
 	psql := func(sql string) (string, error) {
 		b, err := exec.Command("docker", "exec", name, "psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-h", "/var/run/postgresql",
 			"-U", "supabase_admin", "-d", "postgres", "-c", sql).CombinedOutput()
@@ -114,6 +114,8 @@ func TestPins_RunningServerRefusesLaterChanges(t *testing.T) {
 		"alter database postgres set max_connections = 3", "alter database postgres set archive_command = 'x'",
 		"alter database postgres set archive_mode = off", "alter role postgres set restore_command = 'x'",
 		"alter role supabase_admin in database postgres set reserved_connections = 0",
+		"alter system set pgtle.enable_password_check = on", "alter system set pgtle.enable_clientauth = on",
+		"alter database postgres set pgtle.enable_password_check = on",
 	} {
 		psql(s) // the outcome may be an error or a stored line; the check is below
 	}

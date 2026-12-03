@@ -13,7 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// sessFakes fakes the session calls of sessions.go and the reset; each
+// sessFakes fakes the session calls of sessions.go; each
 // records itself in the fake host's log. errs maps a log line to the error
 // that call returns.
 func sessFakes(t *testing.T, f *fakeHost, errs map[string]error) (verifiers *[]string) {
@@ -45,9 +45,6 @@ func sessFakes(t *testing.T, f *fakeHost, errs map[string]error) (verifiers *[]s
 			return "0/3000060", rec("restore point " + name)
 		}),
 		swap(&bootstrapReadTimeline, func(ctx context.Context, c *pgx.Conn) (int, error) { return 3, rec("read timeline") }),
-		swap(&bootstrapResetStatementStats, func(ctx context.Context, c *pgx.Conn) (bool, error) {
-			return true, rec("reset statement stats")
-		}),
 	} {
 		t.Cleanup(r)
 	}
@@ -88,7 +85,7 @@ func sessionCalls(a *Agent, s Spec) []struct {
 // TestSessions_CarryTheSuperuserStartupList: each call is one SCRAM session
 // as supabase_admin with the superuser startup list and the platform's
 // password and salt, never trust, to the recorded postmaster; its statement
-// first and the reset last.
+// and nothing after it (the restore point: its timeline read).
 func TestSessions_CarryTheSuperuserStartupList(t *testing.T) {
 	a, f, s, pg, _ := sessSetup(t, nil)
 	st := clReadState(t, a, s)
@@ -113,9 +110,9 @@ func TestSessions_CarryTheSuperuserStartupList(t *testing.T) {
 				sent = append(sent, l)
 			}
 		}
-		want := []string{c.stmt, "reset statement stats"}
+		want := []string{c.stmt}
 		if c.stmt == "restore point rp1" {
-			want = []string{c.stmt, "read timeline", "reset statement stats"}
+			want = []string{c.stmt, "read timeline"}
 		}
 		if !slices.Equal(sent, want) {
 			t.Fatalf("%s: sent %q", c.stmt, sent)
@@ -129,7 +126,7 @@ func TestSessions_CarryTheSuperuserStartupList(t *testing.T) {
 
 // TestSessions_OneFreshSessionPerCallAndDeadAfterAnError: two calls are two
 // sessions; a statement that fails ends the call: nothing more is sent on
-// that session, the reset neither, and the error is the statement's,
+// that session, and the error is the statement's,
 // cleaned.
 func TestSessions_OneFreshSessionPerCallAndDeadAfterAnError(t *testing.T) {
 	a, f, s, pg, _ := sessSetup(t, nil)
@@ -164,8 +161,7 @@ func TestSessions_OneFreshSessionPerCallAndDeadAfterAnError(t *testing.T) {
 	// The restore point's second statement failing is the call's error too.
 	sessFakes(t, f, map[string]error{"read timeline": errors.New("statement failed")})
 	f.resetLog()
-	if lsn, tli, err := a.CreateRestorePoint(ctx, s, "rp1"); err == nil || lsn != "" || tli != 0 ||
-		slices.Contains(f.calls(), "reset statement stats") {
+	if lsn, tli, err := a.CreateRestorePoint(ctx, s, "rp1"); err == nil || lsn != "" || tli != 0 {
 		t.Fatalf("failed timeline read: %q %d %v %q", lsn, tli, err, f.calls())
 	}
 	// A session that cannot be opened sends nothing.

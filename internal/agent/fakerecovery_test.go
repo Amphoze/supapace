@@ -9,8 +9,7 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// rcPG replaces the recovery start's session seams (recovery.go) and the
-// statistics reset (cluster.go). Each call is recorded in the fake host's
+// rcPG replaces the recovery start's session seams (recovery.go). Each call is recorded in the fake host's
 // log, after the dial clFakePG records, so the order of a session's
 // statements reads from f.calls().
 type rcPG struct {
@@ -20,14 +19,12 @@ type rcPG struct {
 	rekeySecrets        bootstrap.Secrets
 	timeline            int
 	timelineErr         error
-	reset               bool
-	resetErr            error
 	roErr               error
 	rekeyCalls, inCalls int
 }
 
 func rcFake(t *testing.T, f *fakeHost) *rcPG {
-	rc := &rcPG{timeline: 2, reset: true}
+	rc := &rcPG{timeline: 2}
 	saved := []func(){
 		swap(&bootstrapRekey, func(ctx context.Context, c *pgx.Conn, s bootstrap.Secrets) error {
 			f.record("rekey")
@@ -47,10 +44,6 @@ func rcFake(t *testing.T, f *fakeHost) *rcPG {
 		swap(&bootstrapReadTimeline, func(ctx context.Context, c *pgx.Conn) (int, error) {
 			f.record("read timeline")
 			return rc.timeline, rc.timelineErr
-		}),
-		swap(&bootstrapResetStatementStats, func(ctx context.Context, c *pgx.Conn) (bool, error) {
-			f.record("reset statement stats")
-			return rc.reset, rc.resetErr
 		}),
 	}
 	t.Cleanup(func() {

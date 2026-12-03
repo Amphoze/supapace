@@ -3,7 +3,6 @@ package agent
 import (
 	"context"
 	"fmt"
-	"log/slog"
 
 	"github.com/Amphoze/supapace/internal/bootstrap"
 	"github.com/Amphoze/supapace/internal/pgsock"
@@ -21,9 +20,8 @@ var (
 )
 
 // superSession runs fn in one fresh SCRAM session as supabase_admin over
-// s's socket, opened by pgsock.Dial with the superuser startup list, then
-// resets the statement statistics (best effort, logged). After an error of
-// fn nothing more is sent: the session is closed. Every answer is the
+// s's socket, opened by pgsock.Dial with the superuser startup list. After an
+// error of fn nothing more is sent: the session is closed. Every answer is the
 // cluster's word, for this project alone.
 func (a *Agent) superSession(ctx context.Context, s Spec, what string, fn func(*pgx.Conn) error) error {
 	tg, err := a.phaseBTarget(s)
@@ -37,12 +35,6 @@ func (a *Agent) superSession(ctx context.Context, s Spec, what string, fn func(*
 	defer closeSession(conn)
 	if err := fn(conn); err != nil {
 		return fmt.Errorf("agent: %s: %s: %w", s.Ref, what, pgsock.Clean(err))
-	}
-	switch reset, err := bootstrapResetStatementStats(ctx, conn); {
-	case err != nil:
-		slog.Warn("statement statistics not reset", "ref", s.Ref, "error", pgsock.Sanitize(err.Error(), 256))
-	case !reset:
-		slog.Info("statement statistics not reset: the function is not there", "ref", s.Ref)
 	}
 	return nil
 }

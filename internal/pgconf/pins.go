@@ -80,10 +80,11 @@ func defaultValue(name string) string {
 }
 
 // PinnedNames returns the settings a cluster of the given layout takes from
-// the command line: layout 1 the two preload lists, layout 2 also the seven
-// names of Pins. Any other layout has none (nil).
+// the command line: layout 1 the two preload lists and the two of
+// ExtensionPins, layout 2 also the seven names of Pins. Any other layout has
+// none (nil).
 func PinnedNames(layout int) []string {
-	l1 := []string{"session_preload_libraries", "shared_preload_libraries"}
+	l1 := []string{"session_preload_libraries", "shared_preload_libraries", "pgtle.enable_clientauth", "pgtle.enable_password_check"}
 	switch layout {
 	case 1:
 		return l1
@@ -173,14 +174,21 @@ func lsn(s string) bool {
 	return isHex(hi) && isHex(lo) && strings.Trim(hi+lo, "0") != ""
 }
 
+// ExtensionPins returns the -c flags that switch off, in every start of a
+// project's cluster, the login check and the password check an extension the
+// image preloads can register: a login check runs at every login, the
+// platform's included; a password check runs inside each password statement
+// and is handed its text. Only the command line sets them.
+func ExtensionPins() []string {
+	return []string{"-c", "pgtle.enable_clientauth=off", "-c", "pgtle.enable_password_check=off"}
+}
+
 // RecoveryExtensionPins returns the -c flags that switch off, for a project's
-// recovery start, three settings of extensions the image preloads; only the
-// command line can set them there. A restored database may have registered a
-// login check (it would refuse the platform's login after promotion), a
-// password check (it runs inside each password statement and is handed its
-// text) or scheduled jobs (they start at promotion, beside the platform's
-// session). The project's recovery start puts these before RecoveryPins, so
-// that the chosen target stays last.
+// recovery start, the scheduled jobs of a restored database (they would start
+// at promotion, beside the platform's session); the start carries
+// ExtensionPins too. Only the command line can set it there. The project's
+// recovery start puts these before RecoveryPins, so that the chosen target
+// stays last.
 func RecoveryExtensionPins() []string {
-	return []string{"-c", "pgtle.enable_clientauth=off", "-c", "pgtle.enable_password_check=off", "-c", "cron.launch_active_jobs=off"}
+	return []string{"-c", "cron.launch_active_jobs=off"}
 }

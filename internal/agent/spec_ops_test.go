@@ -56,9 +56,10 @@ func fixedKey() jwtx.Key {
 // OpsSpec must never be the cause. The cluster's was re-recorded when the
 // pooler's manager joined the reserved roles of every supautils file, again
 // when Realtime's login did, and again when the override file gained the
-// connection check.
+// connection check, and again when every start pinned the extension's login
+// and password checks off.
 const (
-	recordedCluster = "075011290e024e61dbc3c9cbb2fb176d534ce667a3ab0859512fb5dafc19aeb7"
+	recordedCluster = "eb840c2f0fb3a1734312647f4a4eaca32ab650b7cbab009c13b8e2c416b565b3"
 	recordedREST    = "e20095f29427d2ef18eb180909433d68223197430168f085d6e394ac179bddc9"
 )
 

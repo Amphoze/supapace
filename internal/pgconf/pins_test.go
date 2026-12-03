@@ -336,8 +336,26 @@ func TestRecoveryPins_EmptiedTargetsFirst_ChosenTargetLast(t *testing.T) {
 	}
 }
 
+func TestExtensionPins(t *testing.T) {
+	want := []string{"-c", "pgtle.enable_clientauth=off", "-c", "pgtle.enable_password_check=off"}
+	if got := ExtensionPins(); !slices.Equal(got, want) {
+		t.Fatalf("got %q", got)
+	}
+	a := ExtensionPins()
+	a[1] = "x"
+	if got := ExtensionPins(); !slices.Equal(got, want) {
+		t.Fatalf("shared: %q", got)
+	}
+	// Every layout holds both names to the command line.
+	for _, l := range []int{1, 2} {
+		if !slices.Contains(PinnedNames(l), "pgtle.enable_clientauth") || !slices.Contains(PinnedNames(l), "pgtle.enable_password_check") {
+			t.Errorf("layout %d: %q", l, PinnedNames(l))
+		}
+	}
+}
+
 func TestRecoveryExtensionPins(t *testing.T) {
-	want := []string{"-c", "pgtle.enable_clientauth=off", "-c", "pgtle.enable_password_check=off", "-c", "cron.launch_active_jobs=off"}
+	want := []string{"-c", "cron.launch_active_jobs=off"}
 	if got := RecoveryExtensionPins(); !slices.Equal(got, want) {
 		t.Fatalf("got %q", got)
 	}
@@ -350,7 +368,7 @@ func TestRecoveryExtensionPins(t *testing.T) {
 }
 
 func TestPinnedNames(t *testing.T) {
-	l1 := []string{"session_preload_libraries", "shared_preload_libraries"}
+	l1 := append([]string{"session_preload_libraries", "shared_preload_libraries"}, settingNames(flags(t, ExtensionPins()))...)
 	if got := PinnedNames(1); !slices.Equal(got, l1) {
 		t.Fatalf("layout 1: %q", got)
 	}
@@ -359,7 +377,7 @@ func TestPinnedNames(t *testing.T) {
 		t.Fatal(err)
 	}
 	l2 := append(slices.Clone(l1), settingNames(flags(t, pins))...)
-	if got := PinnedNames(2); !slices.Equal(got, l2) || len(got) != 9 {
+	if got := PinnedNames(2); !slices.Equal(got, l2) || len(got) != 11 {
 		t.Fatalf("layout 2: %q, want %q", got, l2)
 	}
 	for _, l := range []int{0, 3, -1} {
@@ -515,7 +533,7 @@ func TestPins_AcceptedByServer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	name := c.start(t, false, pins)
+	name := c.start(t, false, slices.Concat(ExtensionPins(), pins))
 	var out string
 	q := "select name || '|' || source || '|' || setting from pg_catalog.pg_settings where name = any(string_to_array('" +
 		strings.Join(append(PinnedNames(2), "recovery_min_apply_delay"), ",") + "', ',')) order by name"
@@ -573,7 +591,7 @@ func TestRecoveryPins_TimeAndPositionTargetsBothStart(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		args := slices.Concat(pins, RecoveryExtensionPins(), rp)
+		args := slices.Concat(ExtensionPins(), pins, RecoveryExtensionPins(), rp)
 		name := c.start(t, true, args)
 		if !until(t, name, 2*time.Minute, func() bool { l := logs(name); return strings.Contains(l, tc.want) || strings.Contains(l, refused) }) ||
 			strings.Contains(logs(name), refused) || !strings.Contains(logs(name), tc.want) {
@@ -581,7 +599,7 @@ func TestRecoveryPins_TimeAndPositionTargetsBothStart(t *testing.T) {
 		}
 		// Control: the same settings with the chosen target first.
 		first := slices.Concat(rp[len(rp)-2:], rp[:len(rp)-2])
-		name = c.start(t, true, slices.Concat(pins, RecoveryExtensionPins(), first))
+		name = c.start(t, true, slices.Concat(ExtensionPins(), pins, RecoveryExtensionPins(), first))
 		if !until(t, name, 2*time.Minute, func() bool { return strings.Contains(logs(name), refused) }) {
 			t.Errorf("%+v: control, chosen target first, not refused:\n%s", tc.target, logs(name))
 		}

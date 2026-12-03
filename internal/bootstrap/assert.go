@@ -32,11 +32,12 @@ const (
 	checkHBA                 = "hba"
 	checkServicePasswords    = "service-passwords"
 	checkServiceLogins       = "service-logins"
+	checkScheduledJobs       = "scheduled-jobs"
 )
 
 var checkNames = []string{checkPresence, checkSuperuser, checkAttributes, checkMembershipsReserved,
 	checkMembershipsDanger, checkRoleSettings, checkSchemaACL, checkEventTriggers, checkAuthFunctions,
-	checkConfiguration, checkSourceFile, checkHBA, checkServicePasswords, checkServiceLogins}
+	checkConfiguration, checkSourceFile, checkHBA, checkServicePasswords, checkServiceLogins, checkScheduledJobs}
 
 // allowedSourceFiles are the files a setting may come from: the image's main
 // file and its includes, the image's include-directory files and the
@@ -56,12 +57,13 @@ var allowedSourceFiles = []string{
 }
 
 // commandLinePins are the settings that read source "command line" in a
-// platform session of a cluster started without the pinned settings; Assert
+// platform session of a cluster started without the layout's other pinned
+// settings (the preload lists and the extension pins: pgconf.PinnedNames(1)); Assert
 // expects these, AssertPins takes its list from the caller. hba_file and
 // ident_file, also passed on the command line, read source "override";
 // local_preload_libraries, passed there too, reads "client" because the
 // platform session sets it in its startup packet.
-var commandLinePins = []string{"session_preload_libraries", "shared_preload_libraries"}
+var commandLinePins = pgconf.PinnedNames(1)
 
 // platformRoles are the roles bootstrap creates, with their attributes.
 var platformRoles = []Role{
@@ -186,6 +188,7 @@ func AssertPins(ctx context.Context, c *pgx.Conn, want Baseline, renderedConf []
 		{checkRoleSettings, assertRoleSettings}, {checkServicePasswords, assertServicePasswords},
 		{"schemas", assertSchemas}, {checkEventTriggers, assertEventTriggers},
 		{checkAuthFunctions, assertAuthFunctions},
+		{checkScheduledJobs, assertJobTable},
 		{checkConfiguration, func(ctx context.Context, c *pgx.Conn, want Baseline, r *report) error {
 			return assertConfiguration(ctx, c, want, renderedConf, r)
 		}},
@@ -864,5 +867,21 @@ func renderedRule(f []string) string {
 
 // sqlDatabaseWideSetting counts the rows of the settings catalogue for every
 // role (of one database or of all) that set the name $1.
-const sqlDatabaseWideSetting = `select count(*)::int from pg_catalog.pg_db_role_setting s, pg_catalog.unnest(s.setconfig) c(kv)
+const sqlDatabaseWideSetting = `select pg_catalog.count(*)::int from pg_catalog.pg_db_role_setting s, pg_catalog.unnest(s.setconfig) c(kv)
   where s.setrole = 0 and pg_catalog.lower(pg_catalog.split_part(c.kv, '=', 1)) = pg_catalog.lower($1)`
+
+// assertJobTable: a relation named cron.job that is not the scheduler
+// extension's own table (sqlJobTableIsTheExtensions) is one finding; the
+// read-only clean-up leaves such a table alone. No relation of that name passes.
+func assertJobTable(ctx context.Context, c *pgx.Conn, _ Baseline, r *report) error {
+	return querySQL(ctx, c, sqlJobTableNotTheExtensions, nil, func(rows pgx.Rows) error {
+		var not bool
+		if err := rows.Scan(&not); err != nil {
+			return err
+		}
+		if not {
+			r.add(checkScheduledJobs, "the scheduled-jobs table is not the extension's")
+		}
+		return nil
+	})
+}

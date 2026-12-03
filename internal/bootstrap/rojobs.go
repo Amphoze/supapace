@@ -16,10 +16,11 @@ import (
 )
 
 // The clean-up of the read-only role's sessions and scheduled jobs. One pass
-// is one transaction of seven statements sent as one query: the role's
+// is one transaction of eight statements sent as one query: the role's
 // backends ended (every session and every background worker of the role,
 // and with them any lock one of them holds), the job table locked under the
-// session's lock timeout, the role's rows deleted, the activity snapshot
+// session's lock timeout, the locked table checked to be the extension's own
+// (catalog reads only), the role's rows deleted, the activity snapshot
 // cleared (the server reads the activity view once in a transaction, so the
 // second ending would otherwise list the first's backends again), the role's
 // backends ended again, commit. Ending a backend is not undone by a rollback.
@@ -27,6 +28,26 @@ const (
 	sqlBegin       = "begin"
 	sqlEndReadOnly = "select backend_type, pg_catalog.pg_terminate_backend(pid) from pg_catalog.pg_stat_activity where usename = 'supabase_read_only_user'"
 	sqlLockJobs    = "lock table cron.job in exclusive mode"
+	// The check fails the transaction (division by zero) unless the relation
+	// named cron.job is the scheduler's own table: a plain table, neither a
+	// partition nor an inheritance parent or child, without rules, a member of
+	// extension pg_cron; it, its schema and the extension owned by superusers;
+	// no privilege but SELECT held on it or its columns by a role without
+	// superuser; every trigger not made by the server itself calling a C
+	// function owned by a superuser. A failed check ends the pass as a missing
+	// table does: nothing after it runs. The lock is held until the commit and
+	// conflicts with every change to the table, its triggers, rules, owner or
+	// membership. The check also requires that the relation it read is the one
+	// this session holds that lock on: the lock is on a relation, the check and
+	// the delete each read the name anew, and a schema can be renamed without
+	// a lock on its tables. A name that passes is of a table locked here in a
+	// schema a superuser owns, so it is the same table at the delete.
+	sqlCheckJobs = "select pg_catalog.int4div(1, pg_catalog.int4(coalesce(" + sqlJobTableIsTheExtensions + " and " + sqlJobTableIsLocked + ", false)))"
+	// sqlJobTableIsLocked is true when this session holds the exclusive lock on
+	// the relation named cron.job, read in the check's own snapshot.
+	sqlJobTableIsLocked = "exists (select from pg_catalog.pg_locks l join pg_catalog.pg_class c on c.oid = l.relation" +
+		" join pg_catalog.pg_namespace n on n.oid = c.relnamespace where n.nspname = 'cron' and c.relname = 'job'" +
+		" and l.locktype = 'relation' and l.pid = pg_catalog.pg_backend_pid() and l.mode = 'ExclusiveLock' and l.granted)"
 	// The delete takes the rows of the login and of the predefined roles the
 	// baseline makes it a member of, directly or through them (a session that
 	// changed its current role schedules under that role's name): one fixed
@@ -38,12 +59,37 @@ const (
 	sqlClearActivity    = "select pg_catalog.pg_stat_clear_snapshot()"
 	sqlCommit           = "commit"
 	sqlRollback         = "rollback"
-	sqlReadOnlyJobsPass = sqlBegin + ";\n" + sqlEndReadOnly + ";\n" + sqlLockJobs + ";\n" + sqlDeleteReadOnlyJobs + ";\n" +
+	sqlReadOnlyJobsPass = sqlBegin + ";\n" + sqlEndReadOnly + ";\n" + sqlLockJobs + ";\n" + sqlCheckJobs + ";\n" + sqlDeleteReadOnlyJobs + ";\n" +
 		sqlClearActivity + ";\n" + sqlEndReadOnly + ";\n" + sqlCommit
 
 	// The read-only login's stored verifier, at most 512 characters of it.
 	sqlReadOnlyVerifier = "select pg_catalog.left(rolpassword, 512) from pg_catalog.pg_authid where rolname = 'supabase_read_only_user' limit 2"
 )
+
+// sqlJobTableNotTheExtensions is true when a relation named cron.job is there
+// and is not the extension's own: the drift check's read.
+const sqlJobTableNotTheExtensions = "select " + sqlJobTableIsTheExtensions + " is false"
+
+// sqlJobTableIsTheExtensions is true when the relation named cron.job is the
+// scheduler extension's own table as sqlCheckJobs states it, false when it is
+// another relation, null when there is none. Catalog reads only.
+const sqlJobTableIsTheExtensions = "(select c.relkind = 'r' and not c.relispartition and o.rolsuper and so.rolsuper" +
+	" and coalesce(eo.rolsuper, false)" +
+	" and exists (select from pg_catalog.pg_depend d where d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass" +
+	" and d.objid = c.oid and d.refclassid = 'pg_catalog.pg_extension'::pg_catalog.regclass and d.refobjid = e.oid and d.deptype = 'e')" +
+	" and not exists (select from pg_catalog.pg_inherits i where i.inhrelid = c.oid or i.inhparent = c.oid)" +
+	" and not exists (select from pg_catalog.pg_rewrite w where w.ev_class = c.oid)" +
+	" and not exists (select from pg_catalog.aclexplode(c.relacl) a left join pg_catalog.pg_roles g on g.oid = a.grantee" +
+	" where a.privilege_type <> 'SELECT' and not coalesce(g.rolsuper, false))" +
+	" and not exists (select from pg_catalog.pg_attribute t cross join pg_catalog.aclexplode(t.attacl) a" +
+	" left join pg_catalog.pg_roles g on g.oid = a.grantee where t.attrelid = c.oid and a.privilege_type <> 'SELECT' and not coalesce(g.rolsuper, false))" +
+	" and not exists (select from pg_catalog.pg_trigger r join pg_catalog.pg_proc p on p.oid = r.tgfoid" +
+	" join pg_catalog.pg_language l on l.oid = p.prolang left join pg_catalog.pg_roles po on po.oid = p.proowner" +
+	" where r.tgrelid = c.oid and not r.tgisinternal and not (l.lanname = 'c' and coalesce(po.rolsuper, false)))" +
+	" from pg_catalog.pg_class c join pg_catalog.pg_namespace n on n.oid = c.relnamespace" +
+	" join pg_catalog.pg_roles o on o.oid = c.relowner join pg_catalog.pg_roles so on so.oid = n.nspowner" +
+	" left join pg_catalog.pg_extension e on e.extname = 'pg_cron' left join pg_catalog.pg_roles eo on eo.oid = e.extowner" +
+	" where n.nspname = 'cron' and c.relname = 'job')"
 
 const (
 	passEvery = 100 * time.Millisecond // between two passes of a run
@@ -52,11 +98,13 @@ const (
 	// only at the top of its loop, whose wait is capped at 1 s, and a worker it
 	// launched from its old list is listed under the role once its start-up has
 	// finished: one loop plus the launch, with about 2 s of margin.
-	workerQuiet = 3 * time.Second
-	passAnswers = 7      // the statements of a pass
-	jobsBound   = 100000 // the delete's limit: a pass that deleted this many made progress
-	lockAnswer  = 2      // the lock's place among them
-	endAnswer2  = 5      // the second ending's
+	workerQuiet  = 3 * time.Second
+	passAnswers  = 8      // the statements of a pass
+	jobsBound    = 100000 // the delete's limit: a pass that deleted this many made progress
+	lockAnswer   = 2      // the lock's place among them
+	checkAnswer  = 3      // the check's
+	deleteAnswer = 4      // the delete's
+	endAnswer2   = 6      // the second ending's
 )
 
 // The reasons a pass was not clean.
@@ -78,7 +126,8 @@ const (
 // does not list yet. A lock not granted (55P03) is repeated; the transaction is
 // closed before the next pass. No such table or no such schema (42P01,
 // 3F000: the extension is not there) at the lock: the first ending has run,
-// the transaction is rolled back and the run is done. Any other error ends
+// the transaction is rolled back and the run is done; a locked table that is
+// not the extension's own (the check) is the same. Any other error ends
 // the run at once. A ctx that ends first is an error with the last pass's
 // reason. What the cluster answers decides only whether to repeat.
 func DeleteReadOnlyJobs(ctx context.Context, c *pgx.Conn) error {
@@ -113,7 +162,7 @@ func DeleteReadOnlyJobs(ctx context.Context, c *pgx.Conn) error {
 		if worker || r == reasonDeleted {
 			lastFound = time.Now()
 		}
-		deleted = deleted || len(ans) == passAnswers && pgconn.NewCommandTag(ans[3].tag).RowsAffected() == jobsBound
+		deleted = deleted || len(ans) == passAnswers && pgconn.NewCommandTag(ans[deleteAnswer].tag).RowsAffected() == jobsBound
 		if r == "" && !lastFound.IsZero() && start.Sub(lastFound) < workerQuiet {
 			r = reasonQuiet
 		}
@@ -152,7 +201,8 @@ func judgePass(ans []answer) (reason string, worker bool, err error) {
 		switch {
 		case i == lockAnswer && errors.As(a.err, &se) && se.Code == "55P03":
 			return reasonLock, worker, nil
-		case i == lockAnswer && errors.As(a.err, &se) && (se.Code == "42P01" || se.Code == "3F000"):
+		case i == lockAnswer && errors.As(a.err, &se) && (se.Code == "42P01" || se.Code == "3F000"),
+			i == checkAnswer && errors.As(a.err, &se) && se.Code == "22012":
 			return "", worker, errNoTable
 		}
 		return "", worker, a.err
@@ -162,7 +212,7 @@ func judgePass(ans []answer) (reason string, worker bool, err error) {
 		return "", worker, fmt.Errorf("%d answers to a pass of %d statements", len(ans), passAnswers)
 	case worker:
 		return reasonWorker, true, nil
-	case pgconn.NewCommandTag(ans[3].tag).RowsAffected() != 0:
+	case pgconn.NewCommandTag(ans[deleteAnswer].tag).RowsAffected() != 0:
 		return reasonDeleted, false, nil
 	}
 	return "", false, nil

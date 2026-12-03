@@ -833,11 +833,28 @@ func restoredSettingsFile(t *testing.T) {
 	waitREST(t, S, rowsPath, hdr("apikey", S.AnonKey))
 }
 
+// passCheckSetting reads the password check in force and its source, and what
+// the system file asks for; passCheckHeldOff is its answer where the command
+// line holds the check off over a file that asks for it.
+const (
+	passCheckSetting = "select s.setting || ' ' || s.source || ' file ' || coalesce((select pg_catalog.string_agg(f.setting, ',') from pg_catalog.pg_file_settings f where f.name = s.name and f.sourcefile like '%/postgresql.auto.conf'), '') from pg_catalog.pg_settings s where s.name = 'pgtle.enable_password_check'"
+	passCheckHeldOff = "off command line file on"
+)
+
+// execIn points a docker exec argv at container id in place of name.
+func execIn(argv []string, name, id string) []string {
+	i := slices.Index(argv, name)
+	argv[i] = id
+	return argv
+}
+
 // rekeyOnRestoredContent: before the archive's end the database gets
 // statement logging and full statement tracking on the platform's login role,
 // a login trigger and a password check that log what they see, a scheduled
 // job, and changed expiry and connection limits of the service roles. The
-// restore to the end completes; neither the server log since the restore nor
+// restored file asks for the password check, and the recovery start and the
+// serving start both read it off, from the command line. The restore to the
+// end completes; neither the server log since the restore nor
 // the statement statistics (read as postgres) hold a statement that sets a
 // role's password; postgres and the PostgREST role log in. Controls: a marked
 // statement of the platform's role sent after the restore without the
@@ -899,6 +916,19 @@ end $f$`,
 		}
 	}
 	follow := inBackground(t, func() result { r, _ := run(restoreWait, nil, "docker", "logs", "-f", c); return r })
+	// The recovery start, after its promotion: the restored file asks for the
+	// password check, the command line holds it off. Read in that container (by
+	// its id) until it ends; before its promotion it admits no login.
+	var inRecovery string
+	for deadline := time.Now().Add(20 * time.Minute); inRecovery == "" && exists(t, c) && time.Now().Before(deadline); {
+		if r, err := run(cmdTimeout, []string{"PGPASSWORD=" + string(platformSecret(t, S, "pg.supabase_admin.password")), neutral}, execIn(psqlArgv(S.Ref, "supabase_admin", passCheckSetting, neutral), pgName(S), c)...); err == nil && r.code == 0 {
+			inRecovery = strings.TrimSpace(r.stdout)
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	if inRecovery != passCheckHeldOff {
+		t.Errorf("the recovery start's password check: %q, want %q", inRecovery, passCheckHeldOff)
+	}
 	if r := resultOf(t, endOf(t, id, restoreWait), time.Since(since)); r.Set != set.Label {
 		t.Fatalf("the restore used set %s, not the set %s that holds the system-file setting", r.Set, set.Label)
 	}
@@ -930,9 +960,13 @@ end $f$`,
 	if hits := statementsWithPassword(t, S); len(hits) != 0 {
 		t.Errorf("the statement statistics hold statements that set a password: %q", hits)
 	}
-	// The restored system file turns the password check on; the re-key's
-	// statements must not have gone through it. Control (after the log and
-	// statistics checks: it is a password statement): one now does.
+	// The restored system file asks for the password check; every start holds it
+	// off on the command line, so neither the re-key's password statements nor
+	// (after the log and statistics checks: it is a password statement) one sent
+	// now goes through it.
+	if got, err := adminSQL(t, S, passCheckSetting); err != nil || got != passCheckHeldOff {
+		t.Errorf("the serving start's password check: %q (%v), want %q", got, err, passCheckHeldOff)
+	}
 	passchecks := "select count(*) from public.reach_rk where ev = 'passcheck'"
 	if n := mustSQL(t, S, "postgres", passchecks); n != "0" {
 		t.Errorf("the re-key's password statements went through the restored password check (%s rows)", n)
@@ -941,8 +975,8 @@ end $f$`,
 	if _, err := adminSQL(t, S, "create role "+ctl+" password '"+randHex(12)+"'; drop role "+ctl); err != nil {
 		t.Fatalf("control statement: %v", err)
 	}
-	if n := mustSQL(t, S, "postgres", passchecks+" and who = '"+ctl+"'"); n == "0" {
-		t.Error("control: the restored password check is not in force; the case proves nothing")
+	if n := mustSQL(t, S, "postgres", passchecks); n != "0" {
+		t.Errorf("a password statement went through the restored password check (%s rows)", n)
 	}
 	if got := mustSQL(t, S, "postgres", "select 1"); got != "1" {
 		t.Errorf("postgres after the restore: %q", got)
@@ -1302,8 +1336,9 @@ func TestReach32_Switch(t *testing.T) {
 	// Fails if the daemon re-creates the project's cluster, if the switch
 	// leaves no stanza, set or push, if the API stays down until the first
 	// backup ends, if the grant finding stays, if a second restart takes a
-	// second first backup, or if the statement statistics keep a password
-	// statement (control: a marked one was listed before the switch).
+	// second first backup, or if the statement statistics hold a password
+	// statement of the platform's sessions (control: a marked one made
+	// outside them is listed, and stays: nothing clears the statistics).
 	t.Run("switch", func(t *testing.T) {
 		S := fixtureScratch(t, "--layout", "1")
 		addRow(t, S, "x")
@@ -1385,7 +1420,10 @@ func TestReach32_Switch(t *testing.T) {
 		if finding() {
 			t.Error("the grant finding is still listed after the switch")
 		}
-		if hits := statementsWithPassword(t, S); len(hits) != 0 {
+		if !listed(t, S, mark) {
+			t.Error("control: the marked password statement is no longer listed after the switch")
+		}
+		if hits := slices.DeleteFunc(statementsWithPassword(t, S), func(h string) bool { return strings.Contains(h, mark) }); len(hits) != 0 {
 			t.Errorf("after the switch the statement statistics hold %q", hits)
 		}
 		restartWait(t, S.Ref)

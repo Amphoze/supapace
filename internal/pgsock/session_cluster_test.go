@@ -585,7 +585,7 @@ func TestDial_ParamsAcceptedInEveryStartKind(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.run(slices.Concat([]string{"--", "postgres", "-D", "/etc/postgresql", "-c", "restore_command=/bin/false"},
-		pgconf.RecoveryExtensionPins(), rec)...)
+		pgconf.ExtensionPins(), pgconf.RecoveryExtensionPins(), rec)...)
 	if log := strings.Join(c.logSince(0), "\n"); !strings.Contains(log, "starting archive recovery") {
 		t.Fatalf("not a recovery start:\n%s", log)
 	}

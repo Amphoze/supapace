@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"slices"
 	"strings"
 
@@ -141,8 +140,7 @@ func (a *Agent) RecoveryState(ctx context.Context, s Spec) (promoted, exited boo
 // Rekey gives the restored cluster the platform's verifiers in one trust
 // session to the recorded recovery start: the verifier statements first
 // (bootstrap.Rekey), then the removal of the quota's read-only
-// signal, then the timeline read, then the statistics reset, which
-// is best effort and logged. It never asks whether the server is still in
+// signal, then the timeline read. It never asks whether the server is still in
 // recovery (RecoveryState does, in a session of its own). It can be repeated:
 // the session needs no password, so a re-key cut short never locks the
 // platform out.
@@ -167,12 +165,6 @@ func (a *Agent) Rekey(ctx context.Context, s Spec) (timeline int, err error) {
 	}
 	if timeline, err = bootstrapReadTimeline(ctx, conn); err != nil {
 		return 0, fmt.Errorf("agent: %s: timeline: %w", s.Ref, pgsock.Clean(err))
-	}
-	switch reset, err := bootstrapResetStatementStats(ctx, conn); {
-	case err != nil:
-		slog.Warn("statement statistics not reset", "ref", s.Ref, "error", pgsock.Sanitize(err.Error(), 256))
-	case !reset:
-		slog.Info("statement statistics not reset: the function is not there", "ref", s.Ref)
 	}
 	return timeline, nil
 }

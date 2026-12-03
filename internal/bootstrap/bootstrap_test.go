@@ -51,7 +51,7 @@ func parseSource(fset *token.FileSet, name string) (*ast.File, error) {
 // frozenNames is the closed set of check names a report may carry.
 var frozenNames = []string{"presence", "superuser", "attributes", "memberships-reserved",
 	"memberships-dangerous", "role-settings", "schema-acl", "event-triggers", "auth-functions",
-	"configuration", "source-file", "hba", "service-passwords", "service-logins"}
+	"configuration", "source-file", "hba", "service-passwords", "service-logins", "scheduled-jobs"}
 
 func TestLoadBaseline_Schema(t *testing.T) {
 	b, err := LoadBaseline()
@@ -736,7 +736,7 @@ func TestAssert_ReportsIncludeFromAutoConf(t *testing.T) {
 
 func TestAssert_ReportsCommandLineDrift(t *testing.T) {
 	c := startCluster(t)
-	c.extraArgs = []string{"-c", "work_mem=8MB"}
+	c.extraArgs = append(c.extraArgs, "-c", "work_mem=8MB")
 	c.restartRecreate()
 	conn := c.dial("supabase_admin")
 	c.wantFindings(c.assert(conn), "configuration", "source-file")
@@ -893,13 +893,17 @@ func newCluster(t *testing.T, layout int) *cluster {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Every start carries the extension pins, as the agent's does.
+	c.extraArgs = pgconf.ExtensionPins()
 	if layout == 2 {
 		if c.conf, err = pgconf.OverridesPinned(nil, 512); err != nil {
 			t.Fatal(err)
 		}
-		if c.extraArgs, err = pgconf.Pins(nil); err != nil {
+		pins, err := pgconf.Pins(nil)
+		if err != nil {
 			t.Fatal(err)
 		}
+		c.extraArgs = append(c.extraArgs, pins...)
 	} else if c.conf, err = pgconf.Overrides(nil, 512); err != nil {
 		t.Fatal(err)
 	}
@@ -1994,5 +1998,184 @@ func TestReport_DetailSanitisedAndCapped(t *testing.T) {
 	r.add(checkHBA, "line %d in force: %s", 1, strings.Repeat("a\x1b\n\u202e\xff", 400))
 	if d := r.out[0].Detail; len(d) > maxDetail || len(d) < maxDetail-4 || strings.ContainsAny(d, "\x1b\n\u202e") || !utf8.ValidString(d) {
 		t.Fatalf("detail %d bytes %q", len(d), d)
+	}
+}
+
+// sentStatements maps every package constant passed as the statement of
+// execSQL, querySQL or pipeSQL to its text (string constants joined with +).
+func sentStatements(t *testing.T) map[string]string {
+	t.Helper()
+	fset := token.NewFileSet()
+	decl := map[string]ast.Expr{}
+	var files []*ast.File
+	ents, _ := fs.Glob(source, "*.go")
+	for _, f := range ents {
+		if strings.HasSuffix(f, "_test.go") {
+			continue
+		}
+		file, err := parseSource(fset, f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		files = append(files, file)
+		for _, d := range file.Decls {
+			if g, ok := d.(*ast.GenDecl); ok && g.Tok == token.CONST {
+				for _, s := range g.Specs {
+					vs := s.(*ast.ValueSpec)
+					for i, n := range vs.Names {
+						if i < len(vs.Values) {
+							decl[n.Name] = vs.Values[i]
+						}
+					}
+				}
+			}
+		}
+	}
+	var eval func(e ast.Expr) (string, bool)
+	eval = func(e ast.Expr) (string, bool) {
+		switch x := e.(type) {
+		case *ast.BasicLit:
+			s, err := strconv.Unquote(x.Value)
+			return s, x.Kind == token.STRING && err == nil
+		case *ast.Ident:
+			if d, ok := decl[x.Name]; ok {
+				return eval(d)
+			}
+		case *ast.BinaryExpr:
+			l, ok1 := eval(x.X)
+			r, ok2 := eval(x.Y)
+			return l + r, ok1 && ok2 && x.Op == token.ADD
+		case *ast.ParenExpr:
+			return eval(x.X)
+		}
+		return "", false
+	}
+	out := map[string]string{}
+	for _, file := range files {
+		ast.Inspect(file, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok || len(call.Args) < 3 {
+				return true
+			}
+			if f, ok := call.Fun.(*ast.Ident); !ok || f.Name != "execSQL" && f.Name != "querySQL" && f.Name != "pipeSQL" {
+				return true
+			}
+			// The one statement that is no constant is the verifier's (TestStatements_AreConstantsStrict).
+			if id, ok := call.Args[2].(*ast.Ident); ok && decl[id.Name] != nil {
+				s, ok := eval(id)
+				if !ok {
+					t.Errorf("%s: statement %s not read", fset.Position(call.Pos()), id.Name)
+				}
+				out[id.Name] = s
+			} else if s, ok := eval(call.Args[2]); ok {
+				// A statement written at its call has no name: its place stands for one.
+				out[fset.Position(call.Args[2].Pos()).String()] = s
+			}
+			return true
+		})
+	}
+	return out
+}
+
+// namesOutsideCatalog lists the relations and functions stmt names outside
+// pg_catalog: a name qualified with another schema, or an unqualified one.
+// Function bodies ($f$ ... $f$), string literals and quoted names are not
+// read; the role after revoke ... from is no relation, nor a name the
+// statement declares with "name as (".
+func namesOutsideCatalog(stmt string) []string {
+	keyword := map[string]bool{"coalesce": true, "array": true, "operator": true, "values": true, "check": true,
+		"conflict": true, "exists": true, "in": true, "not": true, "and": true, "or": true, "any": true,
+		"select": true, "set": true, "key": true, "as": true}
+	s := regexp.MustCompile(`(?s)\$f\$.*?\$f\$`).ReplaceAllString(stmt, "")
+	s = regexp.MustCompile(`'(?:[^']|'')*'`).ReplaceAllString(s, "''")
+	s = regexp.MustCompile(`"[^"]*"`).ReplaceAllString(s, `""`)
+	s = regexp.MustCompile(`(table(?: if not exists)?\s+[a-z0-9_.]+)\s*\(`).ReplaceAllString(s, "$1 <")
+	s = regexp.MustCompile(`\)\s+[a-z_][a-z0-9_]*\s*\(`).ReplaceAllString(s, ") <")
+	local := map[string]bool{}
+	for _, m := range regexp.MustCompile(`\b([a-z_][a-z0-9_]*) as \(`).FindAllStringSubmatch(s, -1) {
+		local[m[1]] = true
+	}
+	var bad []string
+	add := func(kind, n string) {
+		if !strings.HasPrefix(n, "pg_catalog.") && !keyword[n] && !local[n] && !slices.Contains(bad, kind+" "+n) {
+			bad = append(bad, kind+" "+n)
+		}
+	}
+	if !strings.HasPrefix(s, "revoke ") {
+		for _, m := range regexp.MustCompile(`\b(?:from|join|into|update|only|table(?: if not exists)?)\s+([a-z_][a-z0-9_.]*)`).FindAllStringSubmatch(s, -1) {
+			add("relation", m[1])
+		}
+	}
+	for _, m := range regexp.MustCompile(`([a-z_][a-z0-9_.]*)\s*\(`).FindAllStringSubmatch(s, -1) {
+		add("function", m[1])
+	}
+	// A cast to a type and an operator, when written with a schema, name it too.
+	for _, m := range regexp.MustCompile(`::\s*([a-z_][a-z0-9_]*\.[a-z0-9_.]+)`).FindAllStringSubmatch(s, -1) {
+		add("type", m[1])
+	}
+	for _, m := range regexp.MustCompile(`\boperator\s*\(\s*([a-z_][a-z0-9_]*\.)`).FindAllStringSubmatch(s, -1) {
+		add("operator", m[1])
+	}
+	return bad
+}
+
+// TestStatements_NamesOutsideTheCatalogSayWhy: a platform session calls no
+// function and names no relation outside pg_catalog, unless the statement's
+// row here says why the object is the platform's. A statement not in the
+// table that names one (in extensions, public, cron or any other schema, or
+// a function without its schema) fails; so does a row no statement needs.
+func TestStatements_NamesOutsideTheCatalogSayWhy(t *testing.T) {
+	const canary = "the canary's table: sqlCanaryRelation reads its kind and owner and its schema's access list back in the same session first; " +
+		"a table another role owns is dropped, and nothing is written unless the table is supabase_admin's in a schema only supabase_admin may use"
+	const authFn = "defines the function (set role supabase_auth_admin, a fully qualified body); the session calls nothing of the schema"
+	const pooler = "the pooler's helper: made by this session in a schema it makes or takes over, its body, owner, definer, settings and grantees read back; never called"
+	const rtDDL = "DDL on Realtime's table, run with event triggers off: no row of it is read or written, so nothing of the table's runs"
+	const rtPolicy = rtDDL + "; current_setting is stored in the policy, bound to pg_catalog under the session's pinned path, not called"
+	const rtRead = "a read of Realtime's migration table: a plain table of supabase_admin's in a schema of supabase_admin's, so no other " +
+		"role may drop, rename or replace either; a read of it fires no trigger"
+	const rtGuard = rtDDL + " (the constraint is not valid: no row is judged); the function is made in the same query, so the same " +
+		"transaction, by this session after any routine of the name is dropped, never replaced or taken over, and is stored, not called"
+	why := map[string]string{
+		"sqlCanaryDrop": canary, "sqlCanaryTable": canary, "sqlCanaryTableOwner": canary, "sqlCanaryWrite": canary,
+		"sqlCreateUID": authFn, "sqlCreateRole": authFn, "sqlCreateEmail": authFn, "sqlCreateJWT": authFn,
+		"sqlCreatePoolerHelper": pooler, "sqlPoolerHelperOwner": pooler, "sqlPoolerHelperGrant": pooler, "sqlPoolerHelperRevoke": pooler,
+		"sqlReadOnlyJobsPass": "the job table: locked in exclusive mode, then sqlCheckJobs reads it back from the catalogue as the " +
+			"scheduler extension's own before the delete, in the same transaction; anything else ends the pass before the delete",
+		"sqlRealtimeForceRLS": rtDDL, "sqlRealtimeLoginInsert": rtPolicy, "sqlRealtimeLoginSelect": rtPolicy, "sqlRealtimeGuard": rtGuard,
+		"sqlRealtimeMessages": rtRead, "sqlRealtimeMigrationCount": rtRead,
+	}
+	sent := sentStatements(t)
+	if len(sent) < 60 {
+		t.Fatalf("control: %d statements read", len(sent))
+	}
+	for name, stmt := range sent {
+		bad := namesOutsideCatalog(stmt)
+		switch {
+		case len(bad) > 0 && why[name] == "":
+			t.Errorf("%s names %v and its row does not say why", name, bad)
+		case len(bad) == 0 && why[name] != "":
+			t.Errorf("%s has a row and names nothing outside pg_catalog", name)
+		}
+	}
+	for name := range why {
+		if _, ok := sent[name]; !ok {
+			t.Errorf("row %s: no such statement is sent", name)
+		}
+	}
+	for _, stmt := range []string{
+		"select extensions.pg_stat_statements_reset('supabase_admin'::pg_catalog.regrole)",
+		"lock table cron.job in exclusive mode", "delete from cron.job where jobid = 1",
+		"select public.f()", "select * from public.t", "select now()", "select pg_catalog.count(*) from pg_class",
+		"select 'x'::public.t", "select 1 operator(public.+) 1",
+	} {
+		if len(namesOutsideCatalog(stmt)) == 0 {
+			t.Errorf("control: %q passes", stmt)
+		}
+	}
+	for _, stmt := range []string{"select pg_catalog.count(*) from pg_catalog.pg_class c, pg_catalog.unnest(c.relacl) a(x)",
+		"revoke all on schema supapace from public"} {
+		if bad := namesOutsideCatalog(stmt); len(bad) > 0 {
+			t.Errorf("control: %q flagged %v", stmt, bad)
+		}
 	}
 }

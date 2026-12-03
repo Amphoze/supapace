@@ -11410,9 +11410,12 @@ The guard (cluster side of the enable)
 - Check constraint supapace_rt_role on realtime.subscription:
   CHECK (realtime.supapace_role_ok(claims_role, true)) NOT VALID. It judges every insert and
   every change of claims as stored, after any trigger.
-- ensureRealtimeGuard reads the guard back and runs the function, its owner and the
-  constraint's one ALTER TABLE only when it differs (the ALTER takes the table's lock). It
-  reads and changes no row.
+- ensureRealtimeGuard reads the guard back and, only when it differs, runs one query (one
+  transaction, on the table's lock): the constraint and whatever routine has the function's
+  name and arguments are dropped, the function is made and the constraint added. The function
+  is always the one this query made, never one that was there. All or nothing: a routine
+  something else depends on, or one of the name whose defaults make the call ambiguous, fails
+  it. It reads and changes no row.
 - Drift: one line, "realtime.subscription: the guard of a subscription's role is absent or
   differs", in the enabled judgement only (function body, owner, rights, volatility,
   search_path, return type; constraint name, kind, definition, dependency on the function).
@@ -11541,3 +11544,30 @@ Open
   - Until the project's answer to the dashboard arrives (and while it fails), Edge Functions and Realtime show in the navigation whatever the project has; each page still ends in a notice.
   - The command menu's "Create…" page is not passed through the route filter the other commands go through.
   - Up to a minute in which an open inspector may still ask after the setting is withdrawn; no browser case of a page open across a change of the setting.
+
+### 2026-12-03 — What a platform session may name, the job-table check, the two extension pins
+
+- **What a platform session names.** Every statement the bootstrap package sends calls functions and names relations in `pg_catalog` only, unless the statement's row in `TestStatements_NamesOutsideTheCatalogSayWhy` says why the object is the platform's. Present rows: the canary's table, read back before it is written; the auth functions and the pooler's helper, which the statement defines and never calls; the job table, checked under its lock; and Realtime's DDL and migration-table reads. The test reads every constant passed to `execSQL`, `querySQL` or `pipeSQL`. A new statement that names something in `extensions`, `public`, `cron` or any other schema, or calls a function without its schema, fails it. So does a row that no statement needs.
+  - The platform no longer resets statement statistics anywhere: not after a superuser session, the backup role's grant, the read-only login, a restore's re-key or restart R6. Platform sessions already send `pg_stat_statements.track=none` and `track_utility=off`, so none of their statements are recorded. The pgsock leak tests prove this (`internal/pgsock/session_cluster_test.go`).
+  - `TestReach32_Switch` used to rely on the reset to clear a password statement that the test itself had marked. It now checks that the marked statement stays listed, as a control, and that no other password statement is listed.
+  - `sqlDatabaseWideSetting` now calls `pg_catalog.count`.
+- **The scheduled-jobs clean-up.** One pass is now eight statements: begin, ending, lock, check, delete, clear, ending, commit. After the exclusive lock and before the delete, `sqlCheckJobs` reads the catalogue only. It confirms that `cron.job` is the scheduler extension's own table:
+  - a plain table, not a partition, not an inheritance parent or child, and with no rules;
+  - a member of extension `pg_cron` (`pg_depend` type `e`);
+  - the table, its schema and the extension all owned by superusers;
+  - no role without superuser holding any privilege on the table or its columns other than SELECT;
+  - every non-internal trigger calling a C function owned by a superuser.
+
+  If the check fails, the pass ends as if there were no table: the run returns, and nothing is deleted.
+  - The drift check `scheduled-jobs` (now in the frozen set) reports "the scheduled-jobs table is not the extension's".
+  - The exclusive lock holds what the check read until the commit: `create trigger`, `alter table … owner` and `drop extension` on the table wait for it.
+  - A table that is not the extension's has no scheduler reading it, so its rows run nothing as the read-only login.
+- **Extension pins.** `pgconf.ExtensionPins()` sets `pgtle.enable_clientauth=off` and `pgtle.enable_password_check=off`. Every start of a project's cluster carries them on the command line: phase A, phase B and recovery, at every layout.
+  - `RecoveryExtensionPins` now holds only `cron.launch_active_jobs=off`.
+  - `PinnedNames(1|2)` include the two names, and so does `Assert`'s list. The source-file check reports either name when it is not on the command line.
+  - Each cluster's argv, and with it its configuration label, changes once. `testdata/layout1.golden` and the recorded cluster digest were re-recorded.
+- **Tests:**
+  - On the pinned image: `TestSessionCalls_RunNothingOfTheProject`, `TestDeleteReadOnlyJobs_OnlyTheExtensionsTable` (the extension's table; never installed plus a look-alike; dropped and made again), `TestDeleteReadOnlyJobs_TheLockHoldsTheCheck`, `TestJobTableCheck_EachConditionOnTheExtensionsTable`, `TestAssert_ReportsExtensionPinsNotOnTheCommandLine`, `TestExtensionPins`.
+  - The pins tests in pgconf start with the extension pins.
+  - `TestReadOnlyJobs_SecondEndingEndsASessionOpenedAfterTheFirst` now holds the pass at its lock. A test trigger on the table would now fail the check.
+- **After the first cut of this entry:** the job-table check also requires that the session holds the exclusive lock on the relation it read, so the relation checked, locked and deleted from is one. The constants test also reads a statement given as a literal, a schema-qualified cast and a schema-qualified operator. `TestReach30_Restore/rekey_on_restored_content` now asserts that a restored settings file asking for the password check is read as off, from the command line, at the recovery start and at the serving start. On upgrade each project's cluster is re-created once, because its configuration label changes. The Realtime guard is set by one query (`sqlRealtimeGuard`), which has its row in the table of names outside the catalog.

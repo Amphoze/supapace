@@ -24,79 +24,6 @@ import (
 	"github.com/jackc/pgx/v5/pgproto3"
 )
 
-// ---- the reset of the statement statistics ----
-
-// TestResetStatementStats_NarrowFormAcceptedByThePinnedImage: the reset
-// statement runs on the pinned image without error and reports a reset.
-func TestResetStatementStats_NarrowFormAcceptedByThePinnedImage(t *testing.T) {
-	c := startCluster(t)
-	reset, err := ResetStatementStats(context.Background(), c.dial("supabase_admin"))
-	if err != nil || !reset {
-		t.Fatalf("reset %t: %v", reset, err)
-	}
-}
-
-// TestResetStatementStats_OnlyThePlatformRolesRowsAreGone: a marked utility
-// statement of the platform's login role, sent by a session without the
-// platform's startup list, is in the statement statistics and gone after the
-// reset; a statement run as postgres is still there.
-func TestResetStatementStats_OnlyThePlatformRolesRowsAreGone(t *testing.T) {
-	c := startCluster(t)
-	mark := "t_mark_" + rnd(4)
-	c.exec(c.rawDial("supabase_admin", nil), "create schema "+mark+"_a")
-	pg := c.dial("postgres")
-	c.exec(pg, "create schema "+mark+"_p")
-	listed := func(role, schema string) bool {
-		t.Helper()
-		return c.str(pg, `select count(*)::text from extensions.pg_stat_statements
-		  where userid = (select oid from pg_catalog.pg_roles where rolname = $1) and query like $2`, role, "%"+schema+"%") != "0"
-	}
-	if !listed("supabase_admin", mark+"_a") || !listed("postgres", mark+"_p") {
-		t.Fatal("control: the marked statements are not in the statement statistics")
-	}
-	reset, err := ResetStatementStats(context.Background(), c.dial("supabase_admin"))
-	if err != nil || !reset {
-		t.Fatalf("reset %t: %v", reset, err)
-	}
-	if listed("supabase_admin", mark+"_a") {
-		t.Error("the platform role's statement is still listed")
-	}
-	if !listed("postgres", mark+"_p") {
-		t.Error("the statement of postgres is gone")
-	}
-}
-
-// TestResetStatementStats_ExtensionNotAtItsPlaceIsNotAnError: the extension
-// moved to another schema, or its schema renamed, gives no reset and no
-// error; another server error is returned.
-func TestResetStatementStats_ExtensionNotAtItsPlaceIsNotAnError(t *testing.T) {
-	c := startCluster(t)
-	adm := c.dial("supabase_admin")
-	want := func(label string, wantReset bool) {
-		t.Helper()
-		reset, err := ResetStatementStats(context.Background(), adm)
-		if err != nil || reset != wantReset {
-			t.Fatalf("%s: reset %t: %v", label, reset, err)
-		}
-	}
-	c.exec(adm, "alter extension pg_stat_statements set schema public")
-	want("moved", false)
-	c.exec(adm, "alter extension pg_stat_statements set schema extensions")
-	want("control: back in place", true)
-	c.exec(adm, "alter schema extensions rename to t_ext")
-	want("schema renamed", false)
-	c.exec(adm, "alter schema t_ext rename to extensions")
-	want("control: schema back", true)
-	c.exec(adm, `create or replace function extensions.pg_stat_statements_reset(userid oid default 0, dbid oid default 0,
-	  queryid bigint default 0, minmax_only boolean default false)
-	  returns timestamptz language plpgsql as $$ begin raise exception 't_refused'; end $$`)
-	reset, err := ResetStatementStats(context.Background(), adm)
-	var se *pgsock.ServerError
-	if reset || !errors.As(err, &se) || se.Code != "P0001" {
-		t.Fatalf("another error: reset %t: %v", reset, err)
-	}
-}
-
 // ---- the re-key ----
 
 // platformLogins are the three roles whose passwords the platform holds.
@@ -564,6 +491,29 @@ func TestAssertPins_Layout1ReportsExtraPins(t *testing.T) {
 	}
 }
 
+// TestAssert_ReportsExtensionPinsNotOnTheCommandLine: a cluster started
+// without the extension pins has a source-file finding for each of the two
+// names; with them it has none.
+func TestAssert_ReportsExtensionPinsNotOnTheCommandLine(t *testing.T) {
+	c := newCluster(t, 1)
+	c.extraArgs = nil
+	c.run()
+	adm := c.dial("supabase_admin")
+	if err := Run(context.Background(), adm, c.secrets); err != nil {
+		t.Fatal(err)
+	}
+	r := c.assert(adm)
+	c.wantFindings(r, "source-file")
+	for _, n := range []string{"pgtle.enable_clientauth", "pgtle.enable_password_check"} {
+		if !hasDetail(r, "source-file", n+" is not set on the command line") {
+			t.Errorf("no finding for %s", n)
+		}
+	}
+	if len(r) != 2 {
+		t.Fatalf("findings %+v", r)
+	}
+}
+
 // ---- the image's settings ----
 
 // extendedSuperuserNames are the settings the superuser startup list sets for the
@@ -785,7 +735,7 @@ func TestInRecovery(t *testing.T) {
 	}
 	f.Close()
 	os.Chown(filepath.Join(c.data, "standby.signal"), c.uid, c.gid)
-	c.extraArgs = []string{"-c", "hot_standby=on"} // the image turns it off
+	c.extraArgs = append(c.extraArgs, "-c", "hot_standby=on") // the image turns it off
 	c.restartRecreate()
 	if in, err := InRecovery(context.Background(), c.dial("supabase_admin")); err != nil || !in {
 		t.Fatalf("standby: %t, %v", in, err)

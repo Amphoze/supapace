@@ -1059,6 +1059,9 @@ The guide for developers is `docs/functions.md`. For the operator:
   PostgREST (for example a preload library that does not exist, or read-only transactions by
   default). The platform's own sessions override those settings and keep working, but this
   release has no operator command to reset them.
+- The two `pg_tle` hooks `pgtle.enable_password_check` and `pgtle.enable_clientauth` are held
+  off for every project, so the platform's own logins and passwords never pass through project
+  code; setting either has no effect.
 - A configuration include of a FIFO or a very large file in a project makes that project's
   checks end in a timeout or an error (only that project); restarts then fail at R4.
 - `node.json` or a key that does not load makes the daemon exit before any containment step;

@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
@@ -151,7 +150,7 @@ func TestClusterArgs_Layout2(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantCmd := slices.Concat([]string{a.cfg.Images.Postgres, "postgres", "-D", "/etc/postgresql"}, cl, pins)
+	wantCmd := slices.Concat([]string{a.cfg.Images.Postgres, "postgres", "-D", "/etc/postgresql"}, cl, pgconf.ExtensionPins(), pins)
 	for i, run := range runs {
 		phase := []string{"A", "B"}[i]
 		tools := slices.Index(run, r+"/tools:/opt/supapace/tools:ro")
@@ -200,7 +199,7 @@ func clCommon2(t *testing.T, a *Agent, s Spec, run []string, phase string) {
 		t.Fatal(err)
 	}
 	i := slices.Index(run, "--")
-	clCommon(t, a, s, slices.Concat(run[:i+1], []string{a.cfg.Images.Postgres, "postgres", "-D", "/etc/postgresql"}, cl), phase)
+	clCommon(t, a, s, slices.Concat(run[:i+1], []string{a.cfg.Images.Postgres, "postgres", "-D", "/etc/postgresql"}, cl, pgconf.ExtensionPins()), phase)
 }
 
 // TestClusterLabel_DoesNotCoverTheArchiveBinary: a new archive binary leaves
@@ -973,14 +972,10 @@ func TestRepoSpace_StatfsOfTheRepositoryRoot(t *testing.T) {
 
 // ───────── the backup role ─────────
 
-func l2Grant(t *testing.T, f *fakeHost, grantErr error, reset bool, resetErr error) {
+func l2Grant(t *testing.T, f *fakeHost, grantErr error) {
 	t.Helper()
 	saved := []func(){
 		swap(&bootstrapGrantBackup, func(ctx context.Context, c *pgx.Conn) error { f.record("grant backup"); return grantErr }),
-		swap(&bootstrapResetStatementStats, func(ctx context.Context, c *pgx.Conn) (bool, error) {
-			f.record("reset statement stats")
-			return reset, resetErr
-		}),
 	}
 	t.Cleanup(func() {
 		for _, r := range saved {
@@ -990,12 +985,12 @@ func l2Grant(t *testing.T, f *fakeHost, grantErr error, reset bool, resetErr err
 }
 
 // TestGrantBackupRole_ScramSession_PlainSQL: one SCRAM session as the
-// platform's superuser to the recorded postmaster, the grant and then the
-// reset in it, nothing else.
+// platform's superuser to the recorded postmaster, the grant in it,
+// nothing else.
 func TestGrantBackupRole_ScramSession_PlainSQL(t *testing.T) {
 	a, f, s, pg, _ := l2Setup(t)
 	clToPhaseB(t, a, f, s)
-	l2Grant(t, f, nil, true, nil)
+	l2Grant(t, f, nil)
 	pg.targets = nil
 	if err := a.GrantBackupRole(context.Background(), s); err != nil {
 		t.Fatal(err)
@@ -1009,19 +1004,16 @@ func TestGrantBackupRole_ScramSession_PlainSQL(t *testing.T) {
 		!bytes.Equal(tg.ScramSalt, s.Secrets.ScramSalts["supabase_admin"]) || tg.PostmasterPid != st.PMPid || tg.PostmasterStart != st.PMStart {
 		t.Fatalf("target %+v", tg)
 	}
-	want := []string{fmt.Sprintf("dial supabase_admin pid=%d start=%d trust=false", st.PMPid, st.PMStart), "grant backup", "reset statement stats"}
+	want := []string{fmt.Sprintf("dial supabase_admin pid=%d start=%d trust=false", st.PMPid, st.PMStart), "grant backup"}
 	if got := f.calls(); !slices.Equal(got, want) {
 		t.Fatalf("calls %q, want %q", got, want)
 	}
 	// Refusals: a grant that fails is the step's error; no cluster started in
 	// phase B dials nothing.
-	l2Grant(t, f, errors.New("permission denied"), true, nil)
+	l2Grant(t, f, errors.New("permission denied"))
 	f.resetLog()
 	if err := a.GrantBackupRole(context.Background(), s); err == nil || !strings.Contains(err.Error(), "permission denied") {
 		t.Fatalf("grant failure: %v", err)
-	}
-	if slices.Contains(f.calls(), "reset statement stats") {
-		t.Fatal("reset after a failed grant")
 	}
 	clState(t, a, s, State{Epoch: s.Epoch, Generation: s.Generation, Phase: PhaseADone})
 	pg.targets = nil
@@ -1032,37 +1024,6 @@ func TestGrantBackupRole_ScramSession_PlainSQL(t *testing.T) {
 	clState(t, a, s, st)
 	if err := a.GrantBackupRole(context.Background(), s); err == nil {
 		t.Fatal("a failed login accepted")
-	}
-}
-
-// TestGrantBackupRole_ThenResetsTheStatementStatistics_AResetFailureDoesNotFailIt.
-func TestGrantBackupRole_ThenResetsTheStatementStatistics_AResetFailureDoesNotFailIt(t *testing.T) {
-	a, f, s, _, _ := l2Setup(t)
-	clToPhaseB(t, a, f, s)
-	var buf bytes.Buffer
-	old := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
-	defer slog.SetDefault(old)
-	for _, c := range []struct {
-		reset bool
-		err   error
-		log   string
-	}{
-		{false, errors.New("statement timeout\nforged line"), "level=WARN"},
-		{false, nil, "not reset"},
-	} {
-		l2Grant(t, f, nil, c.reset, c.err)
-		buf.Reset()
-		f.resetLog()
-		if err := a.GrantBackupRole(context.Background(), s); err != nil {
-			t.Fatalf("reset %v %v failed the step: %v", c.reset, c.err, err)
-		}
-		if i, j := slices.Index(f.calls(), "grant backup"), slices.Index(f.calls(), "reset statement stats"); i < 0 || j < i {
-			t.Fatalf("order %q", f.calls())
-		}
-		if !strings.Contains(buf.String(), c.log) || !strings.Contains(buf.String(), s.Ref) || strings.Count(buf.String(), "\n") != 1 {
-			t.Fatalf("log %q", buf.String())
-		}
 	}
 }
 

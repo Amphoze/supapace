@@ -42,8 +42,7 @@ var (
 
 	bootstrapAssertReadOnlyVerifier = bootstrap.AssertReadOnlyVerifier
 
-	bootstrapGrantBackup         = bootstrap.GrantBackup
-	bootstrapResetStatementStats = bootstrap.ResetStatementStats
+	bootstrapGrantBackup = bootstrap.GrantBackup
 
 	readyPoll  = time.Second       // between two login attempts while a cluster starts
 	phaseAWait = 120 * time.Second // the first-boot server must answer within this
@@ -596,7 +595,8 @@ func (a *Agent) removeRefusedCluster(ctx context.Context, ref string, refusal er
 }
 
 // clusterRunArgs is the `docker create` argv of pg-<ref> in phase A or B; in
-// phase B it carries the configuration label (clusterConfigLabel). Layout 2
+// phase B it carries the configuration label (clusterConfigLabel). Every
+// layout carries pgconf.ExtensionPins after the image's settings; layout 2
 // adds the spool and restore-spool mounts after the tools mount and the
 // pinned settings (pgconf.Pins) after the image's; layouts 0 and 1 are
 // rendered as before archiving existed.
@@ -609,6 +609,7 @@ func (a *Agent) clusterRunArgs(s Spec, phaseB bool) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	cmdline = append(cmdline, pgconf.ExtensionPins()...)
 	name, r, pd := clusterName(s.Ref), a.p.RenderDir(s.Ref), a.p.ProjectDir(s.Ref)
 	mem := strconv.Itoa(s.MemMB) + "m"
 	phase := "A"
@@ -958,10 +959,8 @@ func (a *Agent) RenderCluster(ctx context.Context, s Spec) error {
 }
 
 // GrantBackupRole gives the backup role its inheriting grant in one SCRAM
-// session as the platform's superuser to the recorded postmaster, then
-// resets the statement statistics in the same session: a cluster created
-// before backups still holds its first boot's statements there. The reset is
-// best effort and logged; the grant's error is the call's.
+// session as the platform's superuser to the recorded postmaster; the
+// grant's error is the call's.
 func (a *Agent) GrantBackupRole(ctx context.Context, s Spec) error {
 	if err := a.clusterSpec(s); err != nil {
 		return err
@@ -983,12 +982,6 @@ func (a *Agent) GrantBackupRole(ctx context.Context, s Spec) error {
 	defer closeSession(conn)
 	if err := bootstrapGrantBackup(ctx, conn); err != nil {
 		return fmt.Errorf("agent: %s: backup role grant: %w", s.Ref, err)
-	}
-	switch reset, err := bootstrapResetStatementStats(ctx, conn); {
-	case err != nil:
-		slog.Warn("statement statistics not reset", "ref", s.Ref, "error", pgsock.Sanitize(err.Error(), 256))
-	case !reset:
-		slog.Info("statement statistics not reset: the function is not there", "ref", s.Ref)
 	}
 	return nil
 }

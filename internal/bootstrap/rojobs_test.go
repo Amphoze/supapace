@@ -688,14 +688,11 @@ func TestDropReadOnlyJobs_LockedTable_BoundedError(t *testing.T) {
 
 // TestDropReadOnlyJobs_StartupParameters: the clean-up's session (the
 // superuser list with the two timeouts through pgsock) has lock_timeout 2s
-// and statement_timeout 10s in force and replication role origin: a trigger
-// of the table fires during the delete.
+// and statement_timeout 10s in force and replication role origin; the row of
+// the role is deleted.
 func TestDropReadOnlyJobs_StartupParameters(t *testing.T) {
 	c, adm := cronCluster(t)
-	c.exec(adm, "create table public.t_seen (jobid bigint)")
-	c.exec(adm, "create function public.t_seen() returns trigger language plpgsql as $$ begin insert into public.t_seen values (old.jobid); return old; end $$")
-	c.exec(adm, "create trigger t_seen before delete on cron.job for each row execute function public.t_seen()")
-	id := c.mustAs(roRole, "select cron.schedule('ro-trig', '59 seconds', 'select 1')")
+	c.mustAs(roRole, "select cron.schedule('ro-trig', '59 seconds', 'select 1')")
 	tg := c.target("supabase_admin")
 	tg.LockTimeout, tg.StatementTimeout = 2*time.Second, 10*time.Second
 	js, err := pgsock.Dial(context.Background(), tg)
@@ -709,8 +706,8 @@ func TestDropReadOnlyJobs_StartupParameters(t *testing.T) {
 	if err := DeleteReadOnlyJobs(context.Background(), js); err != nil {
 		t.Fatal(err)
 	}
-	if got := c.str(adm, "select coalesce(string_agg(jobid::text, ','), '') from public.t_seen"); got != id {
-		t.Fatalf("the trigger saw %q, want %q", got, id)
+	if n := c.count(adm, "select count(*)::text from cron.job where username = $1", roRole); n != 0 {
+		t.Fatalf("%d rows of the role left", n)
 	}
 }
 
@@ -776,8 +773,8 @@ func TestReadOnlyLogin_OverTCPFromTheSlice(t *testing.T) {
 
 // ───────── over a recording connection ─────────
 
-// passStatements are the seven statements of one pass, in order.
-var passStatements = []string{sqlBegin, sqlEndReadOnly, sqlLockJobs, sqlDeleteReadOnlyJobs, sqlClearActivity, sqlEndReadOnly, sqlCommit}
+// passStatements are the eight statements of one pass, in order.
+var passStatements = []string{sqlBegin, sqlEndReadOnly, sqlLockJobs, sqlCheckJobs, sqlDeleteReadOnlyJobs, sqlClearActivity, sqlEndReadOnly, sqlCommit}
 
 // passReply is how the fake server answers one pass: the backend types of
 // the two endings' rows, the delete's row count, and a refusal (code at
@@ -941,12 +938,14 @@ func servePasses(srv net.Conn, log *passLog, script func(int) passReply) {
 				case 2:
 					be.Send(&pgproto3.CommandComplete{CommandTag: []byte("LOCK TABLE")})
 				case 3:
-					be.Send(&pgproto3.CommandComplete{CommandTag: []byte("DELETE " + strconv.Itoa(r.deleted))})
-				case 4:
 					be.Send(&pgproto3.CommandComplete{CommandTag: []byte("SELECT 1")})
+				case 4:
+					be.Send(&pgproto3.CommandComplete{CommandTag: []byte("DELETE " + strconv.Itoa(r.deleted))})
 				case 5:
-					ending(r.ended2)
+					be.Send(&pgproto3.CommandComplete{CommandTag: []byte("SELECT 1")})
 				case 6:
+					ending(r.ended2)
+				case 7:
 					be.Send(&pgproto3.CommandComplete{CommandTag: []byte("COMMIT")})
 				}
 			}
@@ -961,11 +960,12 @@ func servePasses(srv net.Conn, log *passLog, script func(int) passReply) {
 	}
 }
 
-// TestDeleteReadOnlyJobs_PassStatements pins the seven statements' texts.
+// TestDeleteReadOnlyJobs_PassStatements pins the eight statements' texts.
 func TestDeleteReadOnlyJobs_PassStatements(t *testing.T) {
 	want := []string{"begin",
 		"select backend_type, pg_catalog.pg_terminate_backend(pid) from pg_catalog.pg_stat_activity where usename = 'supabase_read_only_user'",
 		"lock table cron.job in exclusive mode",
+		"select pg_catalog.int4div(1, pg_catalog.int4(coalesce(" + sqlJobTableIsTheExtensions + " and " + sqlJobTableIsLocked + ", false)))",
 		"delete from cron.job where jobid in (select jobid from cron.job where username in ('supabase_read_only_user', 'pg_monitor', " +
 			"'pg_read_all_data', 'pg_read_all_settings', 'pg_read_all_stats', 'pg_stat_scan_tables') limit 100000)",
 		"select pg_catalog.pg_stat_clear_snapshot()",
@@ -980,8 +980,8 @@ func TestDeleteReadOnlyJobs_PassStatements(t *testing.T) {
 }
 
 // TestDeleteReadOnlyJobs_OnePassIsOneTransaction: a clean run is one pass:
-// begin, the ending, the lock, the delete, the activity snapshot cleared, the
-// ending again and commit, in that order and nothing else, all seven in one
+// begin, the ending, the lock, the check, the delete, the activity snapshot cleared, the
+// ending again and commit, in that order and nothing else, all eight in one
 // message (written before any answer is read); nothing is sent before it.
 func TestDeleteReadOnlyJobs_OnePassIsOneTransaction(t *testing.T) {
 	conn, log := passConn(t, func(int) passReply { return cleanPass })
@@ -1153,13 +1153,13 @@ func TestDeleteReadOnlyJobs_OnlyALockNotGrantedIsRepeated(t *testing.T) {
 		}
 	})
 	for name, r := range map[string]passReply{
-		"statement timeout at the delete": {failAt: 3, code: "57014", refuseRest: true},
+		"statement timeout at the delete": {failAt: deleteAnswer, code: "57014", refuseRest: true},
 		"unknown SQLSTATE at the lock":    {failAt: 2, code: "XX000"},
-		"lock timeout at the delete":      {failAt: 3, code: "55P03"},
+		"lock timeout at the delete":      {failAt: deleteAnswer, code: "55P03"},
 		"refused begin":                   {failAt: 0, code: "25001"},
 		"refused ending":                  {failAt: 1, code: "42501"},
-		"refused commit":                  {failAt: 6, code: "40001"},
-		"refused second ending":           {failAt: 5, code: "42501"},
+		"refused commit":                  {failAt: 7, code: "40001"},
+		"refused second ending":           {failAt: endAnswer2, code: "42501"},
 		"lost connection":                 {failAt: 2, hangup: true},
 		"fewer answers than statements":   {failAt: -1, short: true},
 	} {
@@ -1186,7 +1186,7 @@ func TestDeleteReadOnlyJobs_OnlyALockNotGrantedIsRepeated(t *testing.T) {
 }
 
 // TestDeleteReadOnlyJobs_NoTable: 42P01 or 3F000 (no table, no schema) at the
-// lock is no error: the
+// lock, or 22012 at the check (not the extension's table), is no error: the
 // transaction is rolled back and no second pass follows; the first ending
 // was sent before the lock, in the same pass.
 func TestDeleteReadOnlyJobs_NoTable(t *testing.T) {
@@ -1202,6 +1202,16 @@ func TestDeleteReadOnlyJobs_NoTable(t *testing.T) {
 		}
 		if got := log.all(); !slices.Equal(got, want) {
 			t.Fatalf("refuse rest %t: sent %q", refuseRest, got)
+		}
+	}
+	// The check's refusal (the table is not the extension's) is the same.
+	for _, refuseRest := range []bool{true, false} {
+		conn, log := passConn(t, func(int) passReply { return passReply{failAt: checkAnswer, code: "22012", refuseRest: refuseRest} })
+		if err := DeleteReadOnlyJobs(context.Background(), conn); err != nil {
+			t.Fatalf("check, refuse rest %t: %v", refuseRest, err)
+		}
+		if n := len(log.passes()); n != 1 {
+			t.Fatalf("check, refuse rest %t: %d passes", refuseRest, n)
 		}
 	}
 }

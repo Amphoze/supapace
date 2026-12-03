@@ -550,7 +550,7 @@ func TestPasswordStatements_Forms(t *testing.T) {
 // is written with its schema.
 func TestSessionStatements_NamesCarryTheirSchema(t *testing.T) {
 	keyword := map[string]bool{"coalesce": true, "array": true, "operator": true, "values": true, "check": true,
-		"conflict": true, "table": true, "exists": true, "in": true}
+		"conflict": true, "table": true, "exists": true, "in": true, "not": true}
 	check := func(stmt string) []string {
 		s := regexp.MustCompile(`(?s)\$f\$.*\$f\$`).ReplaceAllString(stmt, "")
 		s = regexp.MustCompile(`'(?:[^']|'')*'`).ReplaceAllString(s, "''")

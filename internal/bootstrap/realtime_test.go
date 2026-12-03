@@ -702,3 +702,92 @@ func TestRealtime_GuardHoldsAgainstTheProjectsRoles(t *testing.T) {
 		t.Errorf("the guard after the disable: %t %v", ok, err)
 	}
 }
+
+// TestRealtime_GuardFunctionIsMadeAnew: the guard's function is the one its
+// own query makes. Whatever routine of the name and arguments another role
+// made first is dropped, not replaced: nothing of it stays, the function is
+// supabase_admin's and the constraint calls it, with routines of the name
+// and other arguments beside it. The query is all or nothing: when the
+// constraint cannot be made (a call of the name is ambiguous) or the routine
+// there cannot be dropped (a view depends on it), everything stays as it was.
+func TestRealtime_GuardFunctionIsMadeAnew(t *testing.T) {
+	c, fresh := realtimeCluster(t)
+	ctx := context.Background()
+	if _, err := EnableRealtime(ctx, fresh(), loginVerifier(t), false); err != nil {
+		t.Fatal(err)
+	}
+	adm := fresh()
+	c.exec(adm, "create table public.sp_items (id int)")
+	const fn = "select coalesce((select p.oid::text || ' ' || p.proowner::regrole::text || ' ' || p.provolatile::text from pg_catalog.pg_proc p " +
+		"where p.oid = pg_catalog.to_regprocedure('realtime.supapace_role_ok(regrole, boolean)')), '')"
+	const guard = "select pg_catalog.count(*)::text from pg_catalog.pg_constraint where conname = 'supapace_rt_role'"
+	for _, k := range []struct {
+		name, stmt, after string
+		refused           bool
+	}{
+		{name: "a function with definer's rights", stmt: "create function realtime.supapace_role_ok(r regrole, refuse boolean) returns boolean " +
+			"language sql security definer as 'select true'"},
+		{name: "a function of another result and argument names", stmt: "create function realtime.supapace_role_ok(a regrole, b boolean) returns int language sql as 'select 1'"},
+		{name: "a procedure", stmt: "create procedure realtime.supapace_role_ok(r regrole, refuse boolean) language sql as 'select 1'"},
+		{name: "functions of other arguments beside it", stmt: "create function realtime.supapace_role_ok(r regrole, variadic x boolean[]) returns boolean " +
+			"language sql as 'select true'; create function realtime.supapace_role_ok(r oid, refuse boolean) returns boolean language sql as 'select true'; " +
+			"create function realtime.supapace_role_ok(r regrole, refuse boolean) returns boolean language sql as 'select true'",
+			after: "drop function realtime.supapace_role_ok(regrole, boolean[]), realtime.supapace_role_ok(oid, boolean)"},
+		{name: "a function whose defaults make a call ambiguous", stmt: "create function realtime.supapace_role_ok(r regrole, refuse boolean, x int default 0) " +
+			"returns boolean language sql as 'select true'; create function realtime.supapace_role_ok(r regrole, refuse boolean) returns boolean " +
+			"language sql security definer as 'select true'", after: "drop function realtime.supapace_role_ok(regrole, boolean, int)", refused: true},
+	} {
+		c.exec(adm, "alter table realtime.subscription drop constraint supapace_rt_role")
+		c.exec(adm, "drop routine realtime.supapace_role_ok(regrole, boolean)")
+		c.mustAs("supapace_realtime", k.stmt)
+		was := c.str(adm, fn)
+		if !strings.HasSuffix(was, " supapace_realtime v") {
+			t.Fatalf("control (%s): the routine before the ensure: %q", k.name, was)
+		}
+		made, err := EnsureRealtimeGuard(ctx, fresh())
+		if k.refused {
+			if now := c.str(adm, fn); err == nil || made || now != was || c.str(adm, guard) != "0" {
+				t.Errorf("the ensure over %s: made %t, %v; the routine was %q and is %q", k.name, made, err, was, now)
+			}
+			c.exec(adm, k.after)
+			made, err = EnsureRealtimeGuard(ctx, fresh())
+		}
+		if err != nil || !made {
+			t.Fatalf("the ensure over %s: made %t, %v", k.name, made, err)
+		}
+		now := c.str(adm, fn)
+		if !strings.HasSuffix(now, " supabase_admin s") || strings.Fields(now)[0] == strings.Fields(was)[0] {
+			t.Errorf("over %s: the function was %q and is %q", k.name, was, now)
+		}
+		if d := diffOf(t, fresh(), true, false); len(d) != 0 {
+			t.Errorf("drift after the ensure over %s: %q", k.name, d)
+		}
+		if got := subAs(c, "supapace_realtime", "postgres"); got == "ok" {
+			t.Errorf("after the ensure over %s a postgres subscription was taken", k.name)
+		}
+		if got := subAs(c, "supapace_realtime", "anon"); got != "ok" {
+			t.Errorf("control: after the ensure over %s, anon: %s", k.name, got)
+		}
+		if k.after != "" && !k.refused {
+			c.exec(adm, k.after)
+		}
+	}
+
+	// A function something else depends on, and not as made.
+	c.exec(adm, "alter function realtime.supapace_role_ok(regrole, boolean) volatile")
+	c.exec(adm, "create view public.sp_uses as select realtime.supapace_role_ok(pg_catalog.to_regrole('anon'), false)")
+	was := c.str(adm, fn)
+	if made, err := EnsureRealtimeGuard(ctx, fresh()); err == nil || made {
+		t.Fatalf("the ensure over a function a view depends on: made %t, %v", made, err)
+	}
+	if now := c.str(adm, fn); now != was || !strings.HasSuffix(now, " supabase_admin v") || c.str(adm, guard) != "1" {
+		t.Errorf("after an ensure that failed: the function was %q and is %q, %s constraints", was, now, c.str(adm, guard))
+	}
+	c.exec(adm, "drop view public.sp_uses")
+	if made, err := EnsureRealtimeGuard(ctx, fresh()); err != nil || !made {
+		t.Fatalf("control: the ensure without the view: made %t, %v", made, err)
+	}
+	if d := diffOf(t, fresh(), true, false); len(d) != 0 {
+		t.Errorf("drift after the last ensure: %q", d)
+	}
+}

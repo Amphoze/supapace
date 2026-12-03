@@ -101,21 +101,3 @@ func ReadTimeline(ctx context.Context, c *pgx.Conn) (int, error) {
 	}
 	return int(tl), nil
 }
-
-// ResetStatementStats clears the statement statistics of the platform's login
-// role only (supabase_admin), at the schema the image installs the extension
-// in; the statistics of every other role are left alone. When the function or
-// its schema is not there it returns reset=false and no error. The function is
-// the cluster's: callers send nothing after it and treat any error as best
-// effort.
-func ResetStatementStats(ctx context.Context, c *pgx.Conn) (reset bool, err error) {
-	err = execSQL(ctx, c, sqlResetStatementStats)
-	var se *pgsock.ServerError
-	if errors.As(err, &se) && (se.Code == "42883" || se.Code == "3F000") {
-		return false, nil
-	}
-	if err != nil {
-		return false, fmt.Errorf("bootstrap: statement statistics: %w", err)
-	}
-	return true, nil
-}

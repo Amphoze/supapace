@@ -9,6 +9,7 @@ import (
 
 	"github.com/Amphoze/supapace/internal/pgsock"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // platformJobsSession is the clean-up's session as the agent opens it: the
@@ -49,28 +50,25 @@ func TestDropReadOnlyJobs_PlatformSession_ManySessionsOfTheRole(t *testing.T) {
 }
 
 // TestReadOnlyJobs_SecondEndingEndsASessionOpenedAfterTheFirst: a session of
-// the role opened while the pass is at its delete — after the first ending —
-// is ended by the pass's second ending. The delete is held by a trigger of
-// the test's until that session is there.
+// the role opened while the pass waits at its lock — after the first ending —
+// is ended by the pass's second ending. The lock is held by a session of the
+// test's until that session is there.
 func TestReadOnlyJobs_SecondEndingEndsASessionOpenedAfterTheFirst(t *testing.T) {
 	c, adm := cronCluster(t)
-	c.exec(adm, `create function public.t_wait() returns trigger language plpgsql as $$ begin
-	  for i in 1..80 loop
-	    exit when exists (select 1 from pg_catalog.pg_locks where locktype = 'advisory' and objid = 4107 and granted);
-	    perform pg_catalog.pg_sleep(0.1);
-	  end loop;
-	  return null; end $$`)
-	c.exec(adm, "create trigger t_wait before delete on cron.job for each statement execute function public.t_wait()")
+	holder := c.dial("supabase_admin")
+	c.exec(holder, "begin")
+	c.exec(holder, "lock table cron.job in row share mode")
 	js, passes := c.jobsSession()
+	c.exec(js, "set lock_timeout = '10s'")
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	done := make(chan error, 1)
 	go func() { done <- DeleteReadOnlyJobs(ctx, js) }()
-	// The pass is at its delete: its first ending has run.
-	const atDelete = "select count(*)::text from pg_catalog.pg_stat_activity where wait_event = 'PgSleep' and usename = 'supabase_admin'"
-	for deadline := time.Now().Add(5 * time.Second); c.count(adm, atDelete) == 0; time.Sleep(20 * time.Millisecond) {
+	// The pass waits at its lock: its first ending has run.
+	const atLock = "select count(*)::text from pg_catalog.pg_stat_activity where wait_event_type = 'Lock' and usename = 'supabase_admin'"
+	for deadline := time.Now().Add(5 * time.Second); c.count(adm, atLock) == 0; time.Sleep(20 * time.Millisecond) {
 		if time.Now().After(deadline) {
-			t.Fatal("the pass did not reach its delete")
+			t.Fatal("the pass did not reach its lock")
 		}
 	}
 	late := make(chan string, 1)
@@ -78,6 +76,13 @@ func TestReadOnlyJobs_SecondEndingEndsASessionOpenedAfterTheFirst(t *testing.T) 
 		out, _ := c.psqlAs(roRole, "select pg_catalog.pg_advisory_lock(4107), pg_catalog.pg_sleep(30)")
 		late <- out
 	}()
+	const lateIn = "select count(*)::text from pg_catalog.pg_locks where locktype = 'advisory' and objid = 4107 and granted"
+	for deadline := time.Now().Add(5 * time.Second); c.count(adm, lateIn) == 0; time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the late session did not start")
+		}
+	}
+	c.exec(holder, "commit")
 	if err := <-done; err != nil {
 		t.Fatalf("clean-up: %v", err)
 	}
@@ -143,11 +148,15 @@ func TestDeleteReadOnlyJobs_WorkerAtTheFirstEndingAlone(t *testing.T) {
 
 // TestDeleteReadOnlyJobs_NoTableAnswerElsewhereIsAnError: "no such table" and
 // "no such schema" mean that the extension is absent only as the lock's
-// answer; from any other statement of the pass (a trigger's error at the
+// answer, a division by zero that the table is not the extension's only as
+// the check's; from any other statement of the pass (a trigger's error at the
 // delete, say) they end the run with that error.
 func TestDeleteReadOnlyJobs_NoTableAnswerElsewhereIsAnError(t *testing.T) {
-	for _, code := range []string{"42P01", "3F000"} {
-		for _, at := range []int{1, 3, 4} {
+	for code, own := range map[string]int{"42P01": lockAnswer, "3F000": lockAnswer, "22012": checkAnswer} {
+		for _, at := range []int{1, lockAnswer, checkAnswer, deleteAnswer, 5} {
+			if at == own {
+				continue
+			}
 			conn, log := passConn(t, func(int) passReply { return passReply{failAt: at, code: code} })
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			err := DeleteReadOnlyJobs(ctx, conn)
@@ -246,5 +255,162 @@ func TestAssertReadOnlyVerifier_WholeValueAndBoundedRead(t *testing.T) {
 		if len(r) != 1 || r[0].Name != "service-passwords" || !strings.Contains(r[0].Detail, "differs") {
 			t.Errorf("%s: findings %+v", name, r)
 		}
+	}
+}
+
+// lookAlikeJobTable makes, as postgres, a table cron.job of the scheduler's
+// two columns that the clean-up reads, with a row of the read-only login,
+// and a trigger on it that records each statement that deletes from it in
+// public.t_marker.
+func (c *cluster) lookAlikeJobTable(pg *pgx.Conn) {
+	c.t.Helper()
+	for _, s := range []string{
+		"create schema cron",
+		"create table cron.job (jobid bigint, username text)",
+		"insert into cron.job values (1, '" + roRole + "')",
+		"create table public.t_marker (at timestamptz)",
+		"create function public.t_mark() returns trigger language plpgsql as $$ begin insert into public.t_marker values (pg_catalog.now()); return null; end $$",
+		"create trigger t_mark before delete on cron.job for each statement execute function public.t_mark()",
+	} {
+		c.exec(pg, s)
+	}
+}
+
+// TestDeleteReadOnlyJobs_OnlyTheExtensionsTable: the clean-up deletes the
+// read-only login's rows from the scheduler extension's own table and from
+// no other relation named cron.job. A table of that name that is not the
+// extension's (never installed, or dropped and the name made again) keeps
+// its rows, nothing of it runs in the platform's session, the run ends
+// without error, and the drift check names it. Such a table has no
+// scheduler reading it: its rows run nothing as the read-only login.
+func TestDeleteReadOnlyJobs_OnlyTheExtensionsTable(t *testing.T) {
+	ctx := context.Background()
+	t.Run("the extension's", func(t *testing.T) {
+		c, adm := cronCluster(t)
+		c.mustAs(roRole, "select cron.schedule('ro-own', '59 seconds', 'select 1')")
+		if err := DeleteReadOnlyJobs(ctx, c.platformJobsSession(ctx)); err != nil {
+			t.Fatal(err)
+		}
+		if n := c.count(adm, "select count(*)::text from cron.job where username = $1", roRole); n != 0 {
+			t.Fatalf("%d rows of the role left", n)
+		}
+		c.wantFindings(c.assert(adm))
+	})
+	lookAlike := func(t *testing.T, c *cluster) {
+		adm := c.dial("supabase_admin")
+		c.lookAlikeJobTable(c.dial("postgres"))
+		if err := DeleteReadOnlyJobs(ctx, c.platformJobsSession(ctx)); err != nil {
+			t.Fatal(err)
+		}
+		if got := c.str(adm, "select count(*)::text || ' ' || (select count(*) from public.t_marker)::text from cron.job where username = $1", roRole); got != "1 0" {
+			t.Fatalf("rows of the role, statements recorded: %s; want 1 0", got)
+		}
+		c.wantFindings(c.assert(adm), checkScheduledJobs)
+	}
+	t.Run("never installed", func(t *testing.T) {
+		lookAlike(t, startCluster(t))
+	})
+	t.Run("dropped and made again", func(t *testing.T) {
+		c, _ := cronCluster(t)
+		c.exec(c.dial("postgres"), "drop extension pg_cron")
+		lookAlike(t, c)
+	})
+}
+
+// TestDeleteReadOnlyJobs_TheLockHoldsTheCheck: while a pass holds the job
+// table after its lock and check, a change to the table's triggers, its
+// owner or the extension waits for the pass's transaction (the other
+// session's lock timeout ends it), even from a superuser.
+func TestDeleteReadOnlyJobs_TheLockHoldsTheCheck(t *testing.T) {
+	c, adm := cronCluster(t)
+	pass := c.dial("supabase_admin")
+	c.exec(pass, "begin")
+	c.exec(pass, sqlLockJobs)
+	if got := c.str(pass, sqlCheckJobs+"::text"); got != "1" {
+		t.Fatalf("control: the check answers %q", got)
+	}
+	other := c.rawDial("supabase_admin", map[string]string{"lock_timeout": "500ms", "search_path": "pg_catalog"})
+	c.exec(adm, "create function public.t_noop() returns trigger language plpgsql as $$ begin return null; end $$")
+	for _, s := range []string{
+		"create trigger t_noop before delete on cron.job for each statement execute function public.t_noop()",
+		"alter table cron.job owner to postgres",
+		"drop extension pg_cron",
+	} {
+		_, err := other.Exec(context.Background(), s)
+		var se *pgconn.PgError
+		if !errors.As(err, &se) || se.Code != "55P03" {
+			t.Fatalf("%s: %v, want a lock timeout", s, err)
+		}
+	}
+	c.exec(pass, "commit")
+	if _, err := other.Exec(context.Background(), "alter table cron.job owner to postgres"); err != nil {
+		t.Fatalf("control: after the pass: %v", err)
+	}
+}
+
+// TestJobTableCheck_IsOfTheTableThePassLocked: the check passes only for the
+// relation the pass holds its lock on. The lock is on a relation and the
+// check reads the name anew: when the name is another table's by then, the
+// extension's own included, the check fails as it does for any relation that
+// is not the extension's, and nothing after it runs.
+func TestJobTableCheck_IsOfTheTableThePassLocked(t *testing.T) {
+	ctx := context.Background()
+	c, adm := cronCluster(t)
+	pg := c.dial("postgres")
+	c.exec(pg, "drop extension pg_cron")
+	c.lookAlikeJobTable(pg)
+	pass := c.platformJobsSession(ctx)
+	c.exec(pass, sqlBegin)
+	c.exec(pass, sqlLockJobs)
+	c.exec(pg, "alter schema cron rename to t_cron")
+	c.exec(pg, "create extension pg_cron")
+	if got := c.str(adm, "select ("+sqlJobTableIsTheExtensions+")::text"); got != "true" {
+		t.Fatalf("control: the extension's table reads %s", got)
+	}
+	_, err := pass.Exec(ctx, sqlCheckJobs)
+	var se *pgconn.PgError
+	if !errors.As(err, &se) || se.Code != "22012" {
+		t.Fatalf("the check of a table the pass did not lock: %v, want 22012", err)
+	}
+	c.exec(pass, sqlRollback)
+	c.exec(pass, sqlBegin)
+	c.exec(pass, sqlLockJobs)
+	if got := c.str(pass, sqlCheckJobs+"::text"); got != "1" {
+		t.Fatalf("control: locked first, the check answers %q", got)
+	}
+	c.exec(pass, sqlRollback)
+}
+
+// TestJobTableCheck_EachConditionOnTheExtensionsTable: the extension's own
+// table passes the check; each one change of it (made by a superuser, undone
+// after) fails it.
+func TestJobTableCheck_EachConditionOnTheExtensionsTable(t *testing.T) {
+	c, adm := cronCluster(t)
+	const q = "select coalesce(" + sqlJobTableIsTheExtensions + ", false)::text"
+	if got := c.str(adm, q); got != "true" {
+		t.Fatalf("control: the extension's table: %s", got)
+	}
+	c.exec(adm, "create function public.t_noop() returns trigger language plpgsql as $$ begin return null; end $$")
+	for _, s := range []string{
+		"alter table cron.job owner to postgres",
+		"alter schema cron owner to postgres",
+		"grant insert on cron.job to postgres",
+		"grant trigger on cron.job to public",
+		"grant update (command) on cron.job to postgres",
+		"create trigger t_noop before delete on cron.job for each statement execute function public.t_noop()",
+		"create rule t_rule as on delete to cron.job do also select 1",
+		"create table cron.t_child () inherits (cron.job)",
+		"alter extension pg_cron drop table cron.job",
+	} {
+		c.exec(adm, "begin")
+		c.exec(adm, s)
+		got := c.str(adm, q)
+		c.exec(adm, "rollback")
+		if got != "false" {
+			t.Errorf("after %q the check answers %s", s, got)
+		}
+	}
+	if got := c.str(adm, q); got != "true" {
+		t.Fatalf("control: after the changes were undone: %s", got)
 	}
 }

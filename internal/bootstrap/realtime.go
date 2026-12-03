@@ -128,20 +128,14 @@ func ensureRealtime(ctx context.Context, c *pgx.Conn, v string, serviceRole bool
 }
 
 // ensureRealtimeGuard makes the guard of realtime.subscription when it is
-// not exactly as made (an ALTER TABLE takes the table's lock: only then);
-// made reports that it did. It reads and changes no row: a subscription
-// from before the guard, or whose role the login may no longer take (the
-// opt-in taken back), stays until Realtime drops its socket.
+// not exactly as made (its query takes the table's lock: only then), all of
+// it or nothing; made reports that it did. It reads and changes no row: a
+// subscription from before the guard, or whose role the login may no longer
+// take (the opt-in taken back), stays until Realtime drops its socket.
 func ensureRealtimeGuard(ctx context.Context, c *pgx.Conn) (made bool, err error) {
 	ok, err := realtimeGuarded(ctx, c)
 	if err == nil && !ok {
-		err = execSQL(ctx, c, sqlRealtimeGuardFunc)
-		if err == nil {
-			err = execSQL(ctx, c, sqlRealtimeGuardOwner)
-		}
-		if err == nil {
-			err = execSQL(ctx, c, sqlRealtimeGuardCheck)
-		}
+		err = execSQL(ctx, c, sqlRealtimeGuard)
 	}
 	return err == nil && !ok, err
 }
@@ -351,11 +345,17 @@ const (
 	// skip them in its session; neither touches a constraint, which only the
 	// table's owner may drop, and it judges the row as stored. The function is
 	// the platform superuser's, with invoker's rights and a fixed search_path.
-	sqlRealtimeGuardFunc = "create or replace function realtime.supapace_role_ok(r regrole, refuse boolean) returns boolean " +
-		"language plpgsql stable set search_path to 'pg_catalog', 'pg_temp' as $f$" + realtimeGuardBody + "$f$"
-	sqlRealtimeGuardOwner = "alter function realtime.supapace_role_ok(regrole, boolean) owner to supabase_admin"
-	sqlRealtimeGuardCheck = "alter table realtime.subscription drop constraint if exists supapace_rt_role, " +
-		"add constraint supapace_rt_role check (realtime.supapace_role_ok(claims_role, true)) not valid"
+	//
+	// One query, so one transaction, on the table's lock: the function is made
+	// in it by this session and is never one that was there, which is dropped
+	// whatever routine it is; no other session sees it before the constraint
+	// that calls it. A routine something else depends on is not dropped: the query fails
+	// and changes nothing.
+	sqlRealtimeGuard = "alter table realtime.subscription drop constraint if exists supapace_rt_role;\n" +
+		"drop routine if exists realtime.supapace_role_ok(regrole, boolean);\n" +
+		"create function realtime.supapace_role_ok(r regrole, refuse boolean) returns boolean " +
+		"language plpgsql stable set search_path to 'pg_catalog', 'pg_temp' as $f$" + realtimeGuardBody + "$f$;\n" +
+		"alter table realtime.subscription add constraint supapace_rt_role check (realtime.supapace_role_ok(claims_role, true)) not valid"
 	sqlRealtimeSubscriptionLoaded = "select pg_catalog.to_regclass('realtime.subscription') is not null"
 
 	// sqlRealtimeGuardRead: the function as made ($1: its body), and the
