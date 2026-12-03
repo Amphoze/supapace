@@ -1320,6 +1320,24 @@ func arpDropped(t *testing.T, pid int, addr string) string {
 	}
 }
 
+// afterBlocked probes a path that arpDropped has just probed, now with the
+// chain open. The prober's neighbour entry from the blocked probe is still
+// being resolved or has just failed, so the first connect can wait for the
+// kernel's next ARP retry or meet that failure. It probes until connected,
+// for up to 6 s, and returns the last verdict.
+func afterBlocked(t *testing.T, pid int, addr string) string {
+	t.Helper()
+	for end := time.Now().Add(6 * time.Second); ; time.Sleep(200 * time.Millisecond) {
+		o, _, _, err := exe(nil, asTenant(pid, probeBin, "tcp", addr, "--timeout", "1s")...)
+		if err != nil {
+			t.Fatalf("probe %s: %v", addr, err)
+		}
+		if v := strings.TrimSpace(o); v == "connected" || time.Now().After(end) {
+			return v
+		}
+	}
+}
+
 // Members of the ingress bridge cannot reach each other; the host's and the
 // published port's paths to the gateway do not cross the bridge chain.
 func TestIngress_MembersIsolated(t *testing.T) {
@@ -1332,8 +1350,8 @@ func TestIngress_MembersIsolated(t *testing.T) {
 	texpect(t, "second ingress member -> gateway", arpDropped(t, other, gwPort), "blocked")
 	texpect(t, "gateway -> second ingress member", arpDropped(t, gw, "10.212.8.3:4000"), "blocked")
 	withPolicyAccept(t, p, func() {
-		texpect(t, "second ingress member -> gateway with the chain open", probe(t, other, gwPort), "connected")
-		texpect(t, "gateway -> second ingress member with the chain open", probe(t, gw, "10.212.8.3:4000"), "connected")
+		texpect(t, "second ingress member -> gateway with the chain open", afterBlocked(t, other, gwPort), "connected")
+		texpect(t, "gateway -> second ingress member with the chain open", afterBlocked(t, gw, "10.212.8.3:4000"), "connected")
 	})
 }
 
