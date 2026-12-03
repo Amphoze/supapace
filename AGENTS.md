@@ -11366,3 +11366,21 @@ from the request alone.
 - A failed disable leaves the service on in the settings, so the next enable keeps everything,
   the opt-in included; `op retry` continues with the operation's own settings.
 - Changed for scripts: a repeated enable no longer resets what it does not name.
+
+### 2026-12-03 — A project check during a REST sleep; TestReach82 waits for the sleep to end
+
+- `project check` reads its host-side rows without the project's lock. `SleepPostgREST`
+  writes the route `asleep`, waits for the gateway at that generation, then stops
+  (`docker stop -t 10`) and removes `postgrest-<ref>`. A check that falls between the route
+  write and the removal fails `rest-container` (`exists, and the project is asleep`, code
+  `internal`, CLI exit 1); a check that falls inside a wake (container started, route still
+  `asleep`) fails the same row. The next check after the transition passes. Unchanged: the
+  check is a snapshot of host facts, and the contract (rows read before and independent of
+  the cluster session; `rest-container` fails present on a sleeping project) holds.
+- The gateway reports idle REST services and idle runtimes in the same 30 s round; the two
+  sleepers (`waker.drain`, `fnWaker.fnSleeper`) take the project's lock in either order.
+  When the runtime's stop wins, the REST sleep starts after it, so "runtime asleep" does not
+  imply "REST sleep ended".
+- Suite: TestReach82's `idle_stop` waits for `waitSleeping` (route `asleep` and no
+  `postgrest-<ref>`, within 60 s, the sleep's bound) after the runtime is asleep, then
+  requires `project check` and `node check` to pass.

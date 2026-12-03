@@ -219,6 +219,12 @@ func TestReach82_FunctionsIdleWakeRotation(t *testing.T) {
 
 	t.Run("idle_stop", func(t *testing.T) { // item 1
 		waitFnAsleep(t, S.Ref, 4*time.Minute)
+		// The gateway reports an idle REST service and an idle runtime in the
+		// same round; the two sleepers take the project's lock in either order,
+		// and the REST sleep writes its route asleep before it removes the
+		// container. The check is read without the lock: it waits for the
+		// REST sleep to end (sleepBound, 60 s).
+		waitSleeping(t, time.Minute, S)
 		if c, _ := checkProject(t, S.Ref); !c.OK {
 			t.Errorf("project check while asleep: %+v", c)
 		}
