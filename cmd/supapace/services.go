@@ -19,21 +19,24 @@ const svcUsage = `Services (Storage, Realtime, Edge Functions; a node with a stu
                            else its settings in force
   service enable REF SERVICE [--no-wait]
                  [--quota-mb N] [--file-size-limit-mb N]
-                 [--service-role] [--max-sockets N] [--mem-mb N]
+                 [--service-role[=false]] [--max-sockets N] [--mem-mb N]
       SERVICE              storage, realtime or functions
       --quota-mb N         storage: the project's objects, MiB (default 1024)
       --file-size-limit-mb N
                            storage: the largest upload, MiB (default 50, at
                            most 5120)
       --service-role       realtime: service_role tokens are served too
+                           (--service-role=false: no longer)
       --max-sockets N      realtime: the project's sockets (default 200, at
                            most 2048)
       --mem-mb N           functions: the runtime's memory, MiB (default 512,
                            128 to 4096)
       Storage keeps objects on this node's disk; they are in no backup.
       An enable that fails leaves the service unrouted: op retry continues
-      it, service disable undoes what it did. Enabling again with other
-      settings applies them.
+      it, service disable undoes what it did. Enabling a service that is on
+      changes only the settings named; the others keep their values (0 for
+      a figure: back to its default). A first enable, or one after a
+      disable, takes the defaults for those not named.
   service disable REF SERVICE [--no-wait]
                            the service's route, its part in the project's
                            database and on the node are removed (every step
@@ -50,7 +53,8 @@ func svcCall(verb string, fs *flag.FlagSet) func(pos []string, project string) (
 	if verb != "service show" && verb != "service enable" && verb != "service disable" {
 		return nil
 	}
-	var noWait, serviceRole bool
+	var noWait bool
+	var serviceRole *bool // nil: not given; --service-role=false is given false
 	var quota, fileSize, sockets, mem *int
 	intFlag := func(name string, p **int) {
 		fs.Func(name, "", func(s string) error {
@@ -68,7 +72,14 @@ func svcCall(verb string, fs *flag.FlagSet) func(pos []string, project string) (
 	if verb == "service enable" {
 		intFlag("quota-mb", &quota)
 		intFlag("file-size-limit-mb", &fileSize)
-		fs.BoolVar(&serviceRole, "service-role", false, "")
+		fs.BoolFunc("service-role", "", func(s string) error {
+			v, err := strconv.ParseBool(s)
+			if err != nil {
+				return errors.New("want true or false")
+			}
+			serviceRole = &v
+			return nil
+		})
 		intFlag("max-sockets", &sockets)
 		intFlag("mem-mb", &mem)
 	}
@@ -87,11 +98,8 @@ func svcCall(verb string, fs *flag.FlagSet) func(pos []string, project string) (
 			ServiceRole     *bool `json:"service_role,omitempty"`
 			MaxSockets      *int  `json:"max_sockets,omitempty"`
 			MemMB           *int  `json:"mem_mb,omitempty"`
-		}{Enabled: verb == "service enable", QuotaMB: quota, FileSizeLimitMB: fileSize, MaxSockets: sockets, MemMB: mem}
-		if serviceRole {
-			body.ServiceRole = &serviceRole
-		}
-		own := map[string]bool{"storage": quota != nil || fileSize != nil, "realtime": serviceRole || sockets != nil, "functions": mem != nil}
+		}{Enabled: verb == "service enable", QuotaMB: quota, FileSizeLimitMB: fileSize, ServiceRole: serviceRole, MaxSockets: sockets, MemMB: mem}
+		own := map[string]bool{"storage": quota != nil || fileSize != nil, "realtime": serviceRole != nil || sockets != nil, "functions": mem != nil}
 		for s, given := range own {
 			if given && s != svc {
 				return call{}, usagef("%s: a flag of %s given for %s", verb, s, svc)

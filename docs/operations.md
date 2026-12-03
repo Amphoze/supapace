@@ -302,6 +302,16 @@ $ supapace node check
 
 Exit 1 when any row fails. See [node check rows](#node-check-rows).
 
+### `service enable REF SERVICE [settings]`
+
+Enabling a service that is already on changes only the settings named (`--service-role=false`,
+or `0` for a figure, which means its default) and keeps the others; a first enable, or one after a
+disable, takes the defaults for those not named; `supapace service show REF` gives the settings
+in force once the operation is done. "On" is what `service show` says: a service whose first
+enable failed is not on — `supapace op retry` continues that enable with the settings it was
+given, a new `service enable` starts from the defaults — and one whose disable failed still is,
+with its settings.
+
 ## Project states
 
 | State | Allows |

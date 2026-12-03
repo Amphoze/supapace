@@ -11332,3 +11332,37 @@ naming a project in that project's logs), which is now part of TestReach55.
   read's standard error is kept up to 64 KiB. Both are in docs/operations.md.
 - Open: a line padded to the terminal's width wraps in the CLI's listing and can look like a line
   of its own (the JSON answer is not affected).
+
+### 2026-12-03 — A service enable keeps the settings it does not name
+
+Supersedes, in the entries on the services' switch, any reading that an enable's settings come
+from the request alone.
+
+- PUT /v1/projects/{ref}/services/{name} with enabled true, on a service that is already on:
+  a setting the request does not name keeps its stored value; a named one is set to the value
+  given, false and 0 included (0 is the default of every figure: quota_mb, file_size_limit_mb,
+  max_sockets, mem_mb). A first enable, or one after a disable (or after a failed enable,
+  which leaves the service off in the settings), takes the defaults for what it does not name.
+  Absent and 0 are told apart by the JSON (a missing member vs `0`).
+- CLI: each flag is sent only when given, and then as given. `--service-role` is a bool flag
+  that takes `=false`; `--max-sockets 0`, `--quota-mb 0`, `--file-size-limit-mb 0` and
+  `--mem-mb 0` send 0 (back to the default). `service show REF` gives the settings in force
+  once the operation is done; the operation's own answer carries no settings.
+- Unchanged: an enable that changes nothing is still queued as a service operation and runs
+  its steps (each idempotent) to done; SubmitService still refuses any difference outside the
+  one service and a base that is no longer stored. The handler is SubmitService's only
+  caller; the saga's service steps work from the target, with no "settings changed" shortcut.
+- The same pattern does not occur elsewhere: the settings PATCH merges onto the stored
+  document, a restart's `--set` merges onto the stored configuration, and the dashboard
+  issuer, a member's role and the node file each set one value.
+- Suite: TestAPI_ServiceEnableKeepsUnnamedSettings (each service: first enable, named values,
+  an unnamed one kept, false or 0 named, disable, enable again); TestParse_
+  ServiceEnableSendsOnlyTheFlagsGiven; TestReach79 enables Realtime with `--service-role`,
+  then again with `--max-sockets 37` alone: the cluster keeps the opt-in's membership, the
+  service token still joins and the route carries 37 sockets.
+- A JSON null names the setting as its default (false, 0), as in the settings document; it is
+  not "absent". A null therefore also meets the refusals of a setting sent with enabled false
+  and of another service's setting.
+- A failed disable leaves the service on in the settings, so the next enable keeps everything,
+  the opt-in included; `op retry` continues with the operation's own settings.
+- Changed for scripts: a repeated enable no longer resets what it does not name.

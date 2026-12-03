@@ -2,6 +2,7 @@ package adminapi
 
 import (
 	"cmp"
+	"encoding/json"
 	"net/http"
 	"slices"
 
@@ -57,10 +58,37 @@ func (a *api) services(r *http.Request) (any, error) {
 	return servicesOf(ref, set.Services), nil
 }
 
+// named is a setting of a request body. given: the body names it; a null
+// names it without a value, which is its default (false, 0), as a null is in
+// the settings document. A member the body leaves out is not given.
+type named[T any] struct {
+	given bool
+	v     T
+}
+
+func (n *named[T]) UnmarshalJSON(b []byte) error {
+	n.given = true
+	if string(b) == "null" {
+		return nil
+	}
+	return json.Unmarshal(b, &n.v)
+}
+
+// into replaces *dst when the setting is given: one not given keeps the stored
+// value of a service that is on (the default on a first enable).
+func (n named[T]) into(dst *T) {
+	if n.given {
+		*dst = n.v
+	}
+}
+
 // setService takes {"enabled": bool} and, with enabled true, the service's
 // own settings (storage: quota_mb, file_size_limit_mb; realtime:
 // service_role, max_sockets; functions: mem_mb); a member of another service,
-// or any setting with enabled false, is refused.
+// or any setting with enabled false, is refused. On a service already on, a
+// setting the request does not name keeps its stored value (false, 0 and null
+// name it: the default); a first enable (or one after a disable) takes the
+// defaults for those it does not name.
 func (a *api) setService(r *http.Request) (any, error) {
 	ref, err := pathRef(r)
 	if err != nil {
@@ -71,12 +99,12 @@ func (a *api) setService(r *http.Request) (any, error) {
 		return nil, notFound("no such service; the services are storage, realtime and functions")
 	}
 	var req struct {
-		Enabled         *bool `json:"enabled"`
-		QuotaMB         *int  `json:"quota_mb"`
-		FileSizeLimitMB *int  `json:"file_size_limit_mb"`
-		ServiceRole     *bool `json:"service_role"`
-		MaxSockets      *int  `json:"max_sockets"`
-		MemMB           *int  `json:"mem_mb"`
+		Enabled         *bool       `json:"enabled"`
+		QuotaMB         named[int]  `json:"quota_mb"`
+		FileSizeLimitMB named[int]  `json:"file_size_limit_mb"`
+		ServiceRole     named[bool] `json:"service_role"`
+		MaxSockets      named[int]  `json:"max_sockets"`
+		MemMB           named[int]  `json:"mem_mb"`
 	}
 	if err := decode(r, &req); err != nil {
 		return nil, err
@@ -85,9 +113,9 @@ func (a *api) setService(r *http.Request) (any, error) {
 		return nil, badRequest("enabled is required")
 	}
 	own := map[string][]bool{
-		"storage":   {req.QuotaMB != nil, req.FileSizeLimitMB != nil},
-		"realtime":  {req.ServiceRole != nil, req.MaxSockets != nil},
-		"functions": {req.MemMB != nil},
+		"storage":   {req.QuotaMB.given, req.FileSizeLimitMB.given},
+		"realtime":  {req.ServiceRole.given, req.MaxSockets.given},
+		"functions": {req.MemMB.given},
 	}
 	for svc, set := range own {
 		if slices.Contains(set, true) && (svc != name || !*req.Enabled) {
@@ -96,12 +124,6 @@ func (a *api) setService(r *http.Request) (any, error) {
 			}
 			return nil, badRequest("settings are given only with enabled true")
 		}
-	}
-	val := func(p *int) int {
-		if p == nil {
-			return 0
-		}
-		return *p
 	}
 	base, err := a.st.GetSettings(r.Context(), ref)
 	if err != nil {
@@ -112,17 +134,25 @@ func (a *api) setService(r *http.Request) (any, error) {
 	case "storage":
 		target.Services.Storage = nil
 		if *req.Enabled {
-			target.Services.Storage = &store.StorageSettings{QuotaMB: val(req.QuotaMB), FileSizeLimitMB: val(req.FileSizeLimitMB)}
+			s := *cmp.Or(base.Services.Storage, &store.StorageSettings{})
+			req.QuotaMB.into(&s.QuotaMB)
+			req.FileSizeLimitMB.into(&s.FileSizeLimitMB)
+			target.Services.Storage = &s
 		}
 	case "realtime":
 		target.Services.Realtime = nil
 		if *req.Enabled {
-			target.Services.Realtime = &store.RealtimeSettings{ServiceRole: req.ServiceRole != nil && *req.ServiceRole, MaxSockets: val(req.MaxSockets)}
+			s := *cmp.Or(base.Services.Realtime, &store.RealtimeSettings{})
+			req.ServiceRole.into(&s.ServiceRole)
+			req.MaxSockets.into(&s.MaxSockets)
+			target.Services.Realtime = &s
 		}
 	case "functions":
 		target.Services.Functions = nil
 		if *req.Enabled {
-			target.Services.Functions = &store.FunctionsSettings{MemMB: val(req.MemMB)}
+			s := *cmp.Or(base.Services.Functions, &store.FunctionsSettings{})
+			req.MemMB.into(&s.MemMB)
+			target.Services.Functions = &s
 		}
 	}
 	id, err := a.st.SubmitService(r.Context(), ref, name, base, target)

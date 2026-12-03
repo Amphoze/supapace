@@ -430,6 +430,29 @@ func TestReach79_RealtimeKeyRotation(t *testing.T) {
 	if !rtPrivJoin(t, S, "rot", S.ServiceKey) || !rtPrivJoin(t, S, "rot", user) {
 		t.Fatal("control: before the rotation the service token and the user join the private topic")
 	}
+	// An enable again that names only the socket bound keeps the opt-in: the
+	// cluster still has the membership and the service token still joins; the
+	// route carries the new bound.
+	optIn := func() string {
+		v, err := adminSQL(t, S, "select pg_has_role('supabase_realtime_admin', 'service_role', 'member')")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.TrimSpace(v)
+	}
+	if v := optIn(); v != "t" {
+		t.Fatalf("control: the opt-in's membership before the second enable: %q", v)
+	}
+	out, code = cli(t, "service", "enable", S.Ref, "realtime", "--max-sockets", "37")
+	if code != 0 {
+		t.Fatalf("service enable --max-sockets 37: exit %d: %s", code, brief(out))
+	}
+	if rt := routeFile(t).Projects[S.Ref].Realtime; rt == nil || rt.Sockets != 37 {
+		t.Fatalf("the route's Realtime after --max-sockets 37: %+v", rt)
+	}
+	if v := optIn(); v != "t" || !rtPrivJoin(t, S, "rot", S.ServiceKey) {
+		t.Fatalf("the opt-in after an enable that did not name it: membership %q", v)
+	}
 
 	rotate := func(what string, run func() (string, int)) Project {
 		t.Helper()

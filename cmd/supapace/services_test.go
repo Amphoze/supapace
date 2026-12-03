@@ -61,3 +61,38 @@ func TestServiceShow_StorageNotice(t *testing.T) {
 		t.Errorf("without storage: %q", w.String())
 	}
 }
+
+// Each setting is sent only when its flag is given, and then as given:
+// --service-role=false is sent false and a figure of 0 is sent 0 (back to the
+// default); a flag not given is absent, so the stored value stays.
+func TestParse_ServiceEnableSendsOnlyTheFlagsGiven(t *testing.T) {
+	for _, c := range []struct {
+		args []string
+		body string
+	}{
+		{[]string{"realtime"}, `{"enabled":true}`},
+		{[]string{"realtime", "--max-sockets", "50"}, `{"enabled":true,"max_sockets":50}`},
+		{[]string{"realtime", "--service-role"}, `{"enabled":true,"service_role":true}`},
+		{[]string{"realtime", "--service-role=true"}, `{"enabled":true,"service_role":true}`},
+		{[]string{"realtime", "--service-role=false"}, `{"enabled":true,"service_role":false}`},
+		{[]string{"realtime", "--max-sockets", "0"}, `{"enabled":true,"max_sockets":0}`},
+		{[]string{"storage", "--file-size-limit-mb", "0"}, `{"enabled":true,"file_size_limit_mb":0}`},
+		{[]string{"storage", "--quota-mb", "0", "--file-size-limit-mb", "7"}, `{"enabled":true,"quota_mb":0,"file_size_limit_mb":7}`},
+		{[]string{"functions", "--mem-mb", "0"}, `{"enabled":true,"mem_mb":0}`},
+	} {
+		got, err := parse(append([]string{"service", "enable", svcRef}, c.args...))
+		b, _ := json.Marshal(got.body)
+		if err != nil || string(b) != c.body {
+			t.Errorf("%v: %s %v, want %s", c.args, b, err, c.body)
+		}
+	}
+	var ue usageError
+	for _, args := range [][]string{
+		{"realtime", "--service-role=maybe"},
+		{"storage", "--service-role=false"}, // another service's flag, false or not
+	} {
+		if _, err := parse(append([]string{"service", "enable", svcRef}, args...)); !errors.As(err, &ue) {
+			t.Errorf("%v: %v, want a usage error", args, err)
+		}
+	}
+}
