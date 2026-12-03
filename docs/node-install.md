@@ -5,7 +5,9 @@ projects. This page covers a real host. For a disposable node in a container, se
 start in the [README](../README.md); everything there runs the same daemon in development
 mode.
 
-> Do not host real data yet: this release has **no backups**.
+> Do not host real data yet: on a production node this release takes **no backups of
+> projects**. A project with backups (layout 2) is accepted on a development node only; the
+> node's own control-plane database is backed up on every node.
 
 ## A node is dedicated
 
@@ -39,14 +41,23 @@ The node's firewall tables and checks assume nothing else runs on the host:
   profile other than `unconfined`) and `live-restore` off. Docker's own
   `/etc/docker/daemon.json` must be empty or absent: init writes it (see below) and refuses
   one that holds any other key.
-- Host settings checked by `node check`:
-  - `kernel.yama.ptrace_scope` at least 1 (row `ptrace_scope`);
-  - `fs.file-max` at least 1073741824 (row `file-max`); set it in `/etc/sysctl.d/` if your
-    kernel's default is lower;
+- Host settings checked by `node check`. The install sets every one of them, persistently
+  (`/etc/sysctl.d/90-supapace.conf`, `/etc/modprobe.d/supapace.conf`,
+  `/etc/modules-load.d/supapace.conf`), except the last, which is the operator's:
+  - `kernel.yama.ptrace_scope` at least 1 (row `ptrace_scope`): the install sets 1 where the
+    host has 0 and leaves a higher value alone; it refuses a kernel without Yama;
+  - `fs.file-max` at least 1073741824 (row `file-max`): the install sets the largest value,
+    9223372036854775807, as systemd itself does;
   - `kernel.core_pattern` not a pipe to a helper (row `core_pattern`; the install sets
     `core`);
+  - `fs.protected_hardlinks` 1 (row `protected-hardlinks`);
   - `br_netfilter` not loaded and a modprobe line `install br_netfilter /bin/false` present
-    (row `br_netfilter`; the install writes it).
+    (row `br_netfilter`);
+  - the kernel modules below listed and loaded (row `kernel-modules`);
+  - on a node with a pooler label only: the host's `/proc` mounted with `hidepid=2` (or
+    `invisible`), so that no other account reads the pooler's command line (row
+    `process-visibility`, reported but never blocking). The install does not change the
+    `/proc` mount: set it in `/etc/fstab` yourself if you want the row to pass.
 - **The kernel modules `nf_conntrack_bridge`, `nft_connlimit` and `nft_reject_inet`**, loaded
   before the tables' unit: the containment tables need bridge connection tracking, the
   connection limits and the reset that refuses a connection over its limit. The install lists
@@ -123,7 +134,15 @@ The node's firewall tables and checks assume nothing else runs on the host:
   - `10.212.8.0/24` the ingress network (gateway `10.212.8.2`);
   - `10.213.0.0/16` the project networks, one `/26` per project;
   - `10.214.0.0/16` Docker's default address pool (`/26` networks), written to
-    `daemon.json`.
+    `daemon.json`;
+  - `10.212.9.0/24` the backup network (`backup_subnet`);
+  - `10.212.10.0/24` the outbound network of clusters given the outbound option
+    (`egress_subnet`);
+  - `10.212.16.0/21` the functions network (`edge_subnet`).
+
+  The last two can be moved in the node file before the first start (see
+  [the node file](#the-node-file-nodejson)); every one of these networks must be disjoint from
+  the others and from the host's own routes.
 - **Ids.** Project uids and gids are taken from `700000` to `765535`; none of them may appear
   in `/etc/passwd`, `/etc/group`, `/etc/subuid` or `/etc/subgid`.
 - **Memory.** Each project reserves 768 MiB (512 MiB cluster, 256 MiB PostgREST) against an
@@ -142,6 +161,33 @@ The node's firewall tables and checks assume nothing else runs on the host:
   the setting admits projects whose create then fails at the proxy's step, so do not raise it
   past 2,190.
 - Go 1.25 and make to build the binaries (`make build`), or the binaries from a release.
+
+### Sizing
+
+What is known, and what is not. Figures that were measured are in
+[measurements](measurements.md), on a test node of 4 GiB and 24 cores.
+
+- **Memory** is what admission counts, above: 768 MiB a project against 75 % of the host's
+  memory, the platform containers on top. Measured at rest: the gateway 11 MiB, the
+  control-plane database 114 MiB, the daemon 21 MiB resident, one idle cluster 64 MiB, one
+  PostgREST 6 MiB; one cluster under 72 sessions fills its 512 MiB limit with page cache, its
+  own memory peaking at 131 MiB. The test harness gives a node 4 GiB, 6 GiB with a dashboard
+  or a pooler, 8 GiB with both, and 4 GiB more with the three services: use these as a floor
+  for a node with those features. The working set of a node with 28 projects and every
+  service on is **not measured** (the shared-tier rows of the measurements page are open),
+  and neither is the gateway's memory at its connection limits.
+- **CPU:** **not measured**; no minimum is stated. Each cluster container is limited to one
+  CPU.
+- **Root disk:** **not measured**. What it holds: the binaries and, on a release install,
+  the unpacked release, the pulled images (more with a dashboard, a pooler or the services),
+  the old images an upgrade leaves unnamed until removed, and Docker's container logs.
+- **Logs:** each container's Docker log is bounded at 30 MiB (the `local` driver, 10 MiB ×
+  3, written to `daemon.json`); the daemon logs to the journal, which the platform does not
+  bound: the host's journald settings do. A minimum log disk is **not measured**.
+- **Data:** a project's disk quota (default 8 GiB) on the projects filesystem; the
+  repository filesystem holds the backup repositories (the control plane's on every node,
+  default quota 32 GiB, `cp_repo_quota_mb`), each project with backups `repo_quota_factor` ×
+  its disk quota.
 
 ## Install
 
@@ -162,8 +208,8 @@ scripts/install-node.sh --domain example.test --dev
 
 The script, which is safe to rerun:
 
-1. checks for root, `bin/supapaced`, `bin/supapace-arch`, `systemctl`, `dockerd` and `nft`,
-   that `/var/lib/supapace/projects` is the topmost mount, XFS with `usrquota` and `prjquota`
+1. checks for root, `bin/supapaced`, `bin/supapace-arch`, `systemctl`, `dockerd`, `nft` and
+   `kernel.yama.ptrace_scope` (a kernel without Yama is refused), that `/var/lib/supapace/projects` is the topmost mount, XFS with `usrquota` and `prjquota`
    (or `pqnoenforce`), and that `/var/lib/supapace/repo` is the topmost mount, XFS of its own
    with `usrquota`, `nosuid`, `nodev` and `noexec`;
 2. makes `/var/lib/supapace` root 0700;
@@ -171,9 +217,10 @@ The script, which is safe to rerun:
    `/etc/modules-load.d/supapace.conf` (`nf_conntrack_bridge`, `nft_connlimit`,
    `nft_reject_inet`; it prints the `modprobe` command when one is not loaded, and runs
    none) and
-   `/etc/sysctl.d/90-supapace.conf` (`kernel.core_pattern = core` and
-   `fs.protected_hardlinks = 1`; do not override that setting in a later sysctl file) and
-   applies the latter;
+   `/etc/sysctl.d/90-supapace.conf` (`kernel.core_pattern = core`,
+   `fs.protected_hardlinks = 1`, `fs.file-max = 9223372036854775807`, and
+   `kernel.yama.ptrace_scope = 1` where the host had 0; do not override these in a later
+   sysctl file) and applies the latter;
    it warns when `br_netfilter` is already loaded (reboot to unload it);
 4. installs `supapaced`, `supapace-arch` (from BIN_DIR, built by `make build`) and `supapace`
    to `/usr/local/bin`;
@@ -259,11 +306,31 @@ Run from a release (`SHA256SUMS` at the top of the tree that holds the script), 
    each image the name the daemon runs it by (`supapaced images load DIR`: the same check
    again, then `docker load` and `docker tag`), and pulls the pinned images by digest
    (`scripts/cache-images.sh --pull-only`; postgres-meta only with `--studio-domain`, the
-   pooler only with `--pooler-label`, or when the node file already names them);
+   pooler only with `--pooler-label`, or when the node file already names them; the three
+   services' only when the script runs with `SP_SVC=1`, below);
 4. goes on as from source (step 3 of the list above onward).
 
 Docker must be running when the script starts on a release. Each `docker load` has 60 s; one
 that runs out (a slow disk) fails the install before it writes any file of the host: run it again.
+
+### The services' images
+
+Realtime, Storage and Edge Functions (`supapace service enable REF realtime|storage|functions`,
+on a node with a studio domain) run pinned upstream images that a node does not fetch unless
+asked: a node without the services pulls nothing for them. The daemon does not pull them:
+`service enable` on a node without them fails. They are the `realtime`, `storage` and
+`edge_runtime` entries of `internal/nodecfg/images.lock`, pulled by their digests (Docker
+checks every pulled layer against the digest):
+
+- from a release, at install: run the script with `SP_SVC=1`,
+  `SP_SVC=1 /root/supapace-rel/scripts/install-node.sh --domain …`;
+- from a release, on a node already installed (and at every upgrade of such a node, below):
+  `SP_SVC=1 /root/supapace-rel/scripts/cache-images.sh --pull-only`, from the unpacked
+  release the node runs;
+- from source: `make images PULL_ONLY=1 SVC=1` (with `DASH=1` for the dashboard's).
+
+Check: `docker image inspect public.ecr.aws/supabase/realtime@sha256:…` (the digest of the
+lock) answers for each of the three.
 
 ### The units
 
@@ -282,6 +349,9 @@ that runs out (a slow disk) fails the install before it writes any file of the h
 
 ```
 supapaced init --domain D [--dev] [--no-systemd] [--ack-escrow] [--tls-cert F --tls-key F]
+    [--studio-domain S [--studio-tls-cert F --studio-tls-key F]]
+    [--pooler-label L [--pooler-tls-cert F --pooler-tls-key F]]
+    [--flow-limits on|off] [--public-addr A]...
 ```
 
 Runs as root without Docker or a database, checks every input before writing, and changes
@@ -351,8 +421,9 @@ Without the key, no project secret on the node can be read.
   gateway's ingress address, and a server certificate for `*.<domain>` valid 825 days,
   re-issued from the same CA when it cannot be loaded or expires within 30 days. Clients trust
   `/etc/supapace/ca/ca.pem` (`project keys` prints its path as `ca_cert`). The `dev-mode`
-  marker makes the host-global rows `core_pattern`, `br_netfilter` and `file-max`
-  informational; every other row stays blocking.
+  marker makes the host-global rows `core_pattern`, `br_netfilter`, `file-max`,
+  `protected-hardlinks`, `kernel-modules` and `process-visibility` informational; every
+  other row stays as it is.
 - **Resolvers of the function runtimes:** a project's function runtime resolves names through
   the node file's `functions_dns` (one to three public IPv4 addresses), never through the
   host's resolvers, and with no search domain. Without the member the runtimes use two
@@ -371,6 +442,125 @@ Without the key, no project secret on the node can be read.
   and count among its flows. Without the member there is no default: such a cluster reaches
   public addresses over TCP and resolves no names, and `node check` says so (row
   `outbound-dns`). A change reaches a cluster when it is next started.
+
+## The node file (`node.json`)
+
+`/etc/supapace/node.json` (root, 0600 in a 0700 directory) is written by the first
+`supapaced init` and read at every daemon start and by the `supapaced` commands `init`,
+`alert`, `escrow` and `offsite check`. It is loaded strictly: an unknown key, a value of the
+wrong type or one that fails validation makes the daemon exit before any containment step,
+and systemd restarts it every second (`journalctl -u supapaced` names the key). Back the file up before you edit
+it, then `systemctl restart supapaced`; a key is in force from the daemon's next start. A later
+`supapaced init` keeps every value but those its flags set (`no_flow_limits`, `public_addrs`,
+`studio_domain` and `pooler_label` once).
+
+"Fixed" below means: written by the first init, never to be edited on a node that has
+started. Every key the daemon reads:
+
+| Key | Type | Default | What it does |
+|---|---|---|---|
+| `node_id` | string | `local` | The node's name in alert documents, dashboard tokens and the services' derived secrets. Fixed. |
+| `domain` | string | `--domain` | The base domain; project hosts are `<ref>.<domain>`. Fixed: init refuses another. |
+| `project_block` | IPv4 network | `10.213.0.0/16` | The project networks. Fixed. |
+| `slice_prefix` | integer | `26` | Each project network's prefix length. Fixed. |
+| `platform_subnet` | IPv4 network | `10.212.0.0/21` | The `platform` network. Fixed. |
+| `platform_ip_range` | IPv4 network | `10.212.6.0/23` | Docker's dynamic range inside it. Fixed. |
+| `gateway_ip` | IPv4 address | `10.212.0.2` | The gateway on `platform`. Fixed. |
+| `ingress_subnet` | IPv4 network | `10.212.8.0/24` | The `ingress` network. Fixed. |
+| `gateway_ingress_ip` | IPv4 address | `10.212.8.2` | The gateway on `ingress`. Fixed. |
+| `docker_pool` | IPv4 network | `10.214.0.0/16` | Docker's default address pool, written to `daemon.json`. Fixed. |
+| `docker_pool_size` | integer | `26` | The pool's network size. Fixed. |
+| `uid_base` | integer | `700000` | The first project uid and gid. Fixed. |
+| `uid_count` | integer | `65536` | How many uids and gids projects may take. Fixed. |
+| `mem_alloc_mb` | integer | 75 % of memory at the first init | The admission memory ceiling, MiB; written into the store at every start. Not recomputed by a later init: edit it when the host's memory changes. |
+| `pids_alloc` | integer | 75 % of `kernel.pid_max` at the first init | The admission ceiling of processes, as `mem_alloc_mb`. |
+| `retention` | duration | `168h` | The backup recovery window ([the schedule](operations.md#backups-the-schedule)). |
+| `retention_full` | integer | unset | Full sets kept, 1 to 99, in place of the count from `retention`. |
+| `dev_schedule_day` | duration | unset | Development nodes only: the schedule's day, `1m` to `24h`. Ignored elsewhere. |
+| `repo_quota_factor` | integer | `2` | A project's repository quota as a multiple of its disk quota, 1 to 8. |
+| `uplinks` | list of strings | interfaces with a default route at the first init | The uplinks the `uplinks` and `docker-networks` rows check. Edit when the host's uplink changes. |
+| `images` | object | `images.lock` at the first init | `postgres`, `postgrest`, `control_plane` (pinned by digest), `gateway` and `worker` (always `supapace-gateway:local` and `supapace-worker:local`). Kept by a later init. |
+| `backup_subnet` | IPv4 network | `10.212.9.0/24` | The backup network. Fixed. |
+| `cp_disk_quota_mb` | integer | 32768 (2048 on a development node) | The control-plane database's disk quota, MiB. |
+| `cp_repo_quota_mb` | integer | 32768 (2048 on a development node) | The control plane's repository quota, MiB. |
+| `studio_domain` | string | unset | The dashboard's domain (`--studio-domain`); unset: no dashboard and no services. Set once. |
+| `dashboard_mcp` | boolean | `false` | The node's switch for the project MCP endpoint (see `docs/operations.md`, "The project MCP endpoint"); it needs `studio_domain`. A project also needs its `mcp` service enabled. |
+| `pooler_label` | string | unset | The pooler zone `<label>.<domain>` (`--pooler-label`). Set once. |
+| `public_addrs` | list of IPv4 addresses | unset | The addresses the outside sees the node under (`--public-addr`, at most 32). Validated and kept; no feature of this release acts on it. |
+| `no_flow_limits` | boolean | `false` | `true`: the node has no flow-limit table (`--flow-limits off`). |
+| `egress_subnet` | IPv4 network | `10.212.10.0/24` | The outbound network of clusters given the outbound option: private, at least a `/27`. Set it before any project uses the option. |
+| `proxy_max_conns` | integer | `2144` | The node's connection ceiling (admission); 200 to 2190 on a node with a pooler label. |
+| `rest_idle_stop_s` | integer | `0` | Seconds without a request after which a project's PostgREST is stopped, woken by the next request; 0 to 86400, `0`: never. |
+| `offsite_window_s` | integer | unset | Development nodes only; init refuses it on any other node. |
+| `rekey_settle_s` | integer | unset | Development nodes only; init refuses it on any other node. |
+| `fn_idle_stop_s` | integer | unset | Development nodes only: a function runtime's idle period. Ignored elsewhere. |
+| `edge_subnet` | IPv4 network | `10.212.16.0/21` | The functions network: private, large enough for a runtime per project. Set it before any project enables functions. |
+| `storage_quota_mb` | integer | `20480` | Accepted and validated (not negative); no step of this release applies it. |
+| `functions_dns` | list of IPv4 addresses | `1.1.1.1`, `9.9.9.9` | The function runtimes' resolvers, one to three public addresses ([TLS and DNS](#tls-and-dns)). |
+| `outbound_dns` | list of IPv4 addresses | unset | The resolvers of clusters with the outbound option, one to three public addresses. |
+
+Every network above must be disjoint from the others; validation refuses an overlap. The
+dashboard and the services have no switch of their own here: both need `studio_domain`, and a
+service is turned on per project with `supapace service enable`.
+
+## Dashboard sign-in
+
+A node with a studio domain (`--studio-domain`, from a release made with `DASH=1`) serves the
+dashboard. **The platform bundles no sign-in service of its own**, for the dashboard or for
+projects: people sign in at an OpenID Connect issuer you run or rent, and the gateway checks
+the ID token it returns. Until an issuer is set, every sign-in answers `503`.
+
+**DNS and TLS.** The studio domain is its own name, neither under the base domain nor above
+it. Point both `<studio-domain>` and `*.<studio-domain>` at the node's public IPv4 address
+(the gateway, ports 443 and 80). The hosts are:
+
+- `sign-in.<studio-domain>` — the sign-in host: the issuer's callback and the list of the
+  signed-in person's projects (`sign-in` is reserved: no ref can take it);
+- `<ref>.<studio-domain>` — one project's dashboard;
+- `<studio-domain>` itself — redirects `/` to the sign-in host and answers nothing else.
+
+The studio certificate pair (`--studio-tls-cert`, `--studio-tls-key`) names
+`<studio-domain>` and `*.<studio-domain>`. Each host sends HSTS for itself only.
+
+**At the issuer**, register one client for the dashboard:
+
+- redirect URI, exactly: `https://sign-in.<studio-domain>/-/auth/callback`;
+- the flow the gateway uses: `response_type=id_token`, `response_mode=form_post`,
+  `scope=openid`, with `nonce` and `state` (an implicit-flow client that posts the ID token to
+  the redirect URI as a form); no client secret is used;
+- after a log-out on a dashboard host the next sign-in there sends `max_age`: the issuer must
+  honour it and return `auth_time`, or that browser cannot sign in on that host again until
+  its marker (a cookie of 30 days) is gone;
+- the ID token: signed RS256 by an RSA key of 2048 to 4096 bits; `iss` exactly the issuer
+  you register below; `aud` the client id (or an array holding it, with `azp` equal to the
+  client id when the array has more than one member; a present `azp` must equal it); `exp`
+  and `iat`, with 60 s of leeway and `iat` at most 600 s old; `nbf`, when present, at most
+  60 s ahead; `nonce`; `sub` of 1 to 255 printable ASCII characters; at most 8 KiB. `name`,
+  when present, is shown as the person's name. No other claim is read: no role, group or
+  e-mail claim maps to anything.
+
+**On the node**, register the issuer (stored in the control plane; the gateway applies it
+from its dashboard file):
+
+```sh
+supapace dashboard issuer set --issuer https://issuer.example.test --client-id CLIENT_ID \
+    --authorize-url https://issuer.example.test/authorize --jwks issuer-jwks.json \
+    [--end-session-url https://issuer.example.test/logout] [--session-hours 8]
+supapace dashboard show      # exit 0 once in_force is true
+```
+
+`--jwks` is a file: the node never fetches the issuer's keys, so after the issuer rotates
+them, run `dashboard issuer set` again with the new set (1 to 16 RSA signing keys: a set
+with more is refused, and so is a key of a project). `--end-session-url` only adds a link to
+the issuer's log-out on the signed-out page; nothing is sent to it.
+
+**Members.** Access is per project and per person, kept on the node: a member is an issuer
+and a `sub` with a role, `owner`, `developer` or `read_only` (`supapace member add REF
+--subject SUB --role ROLE`; `--issuer` defaults to the dashboard issuer). Only the dashboard
+issuer's ID tokens sign anyone in, so a member stored under another issuer is not admitted
+while that issuer is not the dashboard's. A session lasts `--session-hours` (1 to 8) on the
+host it was made for; `supapace dashboard revoke ISSUER SUB` ends every session of a person
+on the node. What a removal or a lowered role rotates is in `supapace member remove --help`.
 
 ## The reboot check
 
@@ -435,7 +625,7 @@ R=/root/supapace-new
 (cd $R && grep '  bin/supapaced$' SHA256SUMS | sha256sum -c)   # the new daemon, before it runs
 systemctl stop supapaced           # the containers keep running
 $R/bin/supapaced images load $R    # checks the whole tree, then loads and names the images
-SP_DASH=1 SP_POOLER=1 $R/scripts/cache-images.sh --pull-only   # see below
+SP_DASH=1 SP_POOLER=1 SP_SVC=1 $R/scripts/cache-images.sh --pull-only   # see below
 install -m 0755 $R/bin/supapaced $R/bin/supapace $R/bin/supapace-arch /usr/local/bin/
 systemctl start supapaced
 ```
@@ -445,9 +635,9 @@ systemctl start supapaced
   The images keep their names (`supapace-gateway:local` and the others): the name moves to the
   new image, and the old one stays in Docker's store, unnamed, until it is removed.
 - The pinned images: run the image-cache script of the new release with `SP_DASH=1` on a
-  node with a studio domain and `SP_POOLER=1` on a node with a pooler label (leave out what
-  the node has not). It pulls by the digests of the new `images.lock`; layers already present
-  are not downloaded again.
+  node with a studio domain, `SP_POOLER=1` on a node with a pooler label and `SP_SVC=1` on a
+  node that runs the services (leave out what the node has not). It pulls by the digests of
+  the new `images.lock`; layers already present are not downloaded again.
 - Stop the daemon first: a running daemon checks its platform containers every 60 s and would
   re-create them on the new images before its own binary is replaced. While it is stopped
   the projects keep serving through the running gateway, but no `supapace` command answers
@@ -463,3 +653,70 @@ systemctl start supapaced
   `supapaced recover --worker-image-archive` needs when the escrow document records that
   worker image.
 - `supapace-arch` is installed with the daemon: projects take it from beside the daemon.
+
+### Going back to an older build
+
+Not supported. No downgrade is tested, and two things refuse one outright:
+
+- the control-plane store: a build stamps the store with its schema version at its first
+  start, and an older build refuses a store newer than it knows (`store: schema version N, this
+  build knows M`); the daemon retries for three minutes, then exits, and systemd restarts it;
+- the node file: an older build refuses a key it does not know, before any containment step.
+
+The one move this release documents both ways is the control-plane database's
+([going back](operations.md#the-control-plane-databases-move-and-going-back-to-an-older-build)),
+and only between builds of the same store schema. When an upgrade goes wrong, go forward:
+put the new release's binaries back (keep the release a node runs, above). A node that cannot
+be brought back is recovered from its escrow and the control plane's backup
+([recovery](operations.md#recovery)); on a production node that restores the node's own
+state, not the projects' data, which has no backups.
+
+## Several nodes
+
+A node is a whole, independent installation: its own control plane, its own projects, its own
+gateway, keys and escrow. There is no cluster, no shared state, no failover and no moving of a
+project between nodes. Several nodes are several separate installations: install each one
+as above, with its own base domain (and studio domain), its own DNS records and certificates,
+its own alert destination. Every node the install script sets up has the `node_id` `local`
+(the script starts the daemon, and the key is fixed from the first start: init has no flag
+for it), so tell the nodes apart by the alert destination: give each its own path or query.
+Projects, members and dashboard issuers are registered on each node separately; a client
+must be pointed at the node that holds its project.
+
+## Removing a node
+
+Removal is final: it deletes every project's data, and on a production node there are no
+project backups to restore from. Copy out first whatever you keep (each project's database,
+through `docker exec` on its cluster). Then, as root:
+
+1. Take the platform out of Docker's start, first: remove Docker's drop-in,
+   `/etc/systemd/system/docker.service.d/10-supapace.conf`, then `systemctl daemon-reload`.
+   While the drop-in is in place Docker requires the tables unit and starts the daemon:
+   stopping the tables unit stops Docker, and any start of Docker (a `docker` command is
+   enough where Docker is started by its socket) starts both units again, disabled or not.
+2. Stop the daemon and the tables unit, so that nothing re-creates a container:
+   `systemctl disable --now supapaced.service supapace-nft.service`.
+3. Remove the platform's containers, every one of which carries the label `supapace.role`:
+   `docker ps -aq --filter label=supapace.role | xargs -r docker rm -f`.
+4. Remove its networks: `platform`, `ingress`, `backup`, `tenant-egress`, `edge` and every
+   `proj-*` network (`docker network rm NAME`).
+5. Remove the two units, then reload systemd: `/etc/systemd/system/supapaced.service`,
+   `/etc/systemd/system/supapace-nft.service`; `systemctl daemon-reload`.
+6. Delete the firewall tables: `nft delete table inet supapace`, `nft delete table bridge
+   supapace` and, on a node with flow limits, `nft delete table inet supapace_limit`.
+7. Remove the host files the install wrote: `/etc/modprobe.d/supapace.conf`,
+   `/etc/modules-load.d/supapace.conf`, `/etc/sysctl.d/90-supapace.conf` (the values stay in
+   force until the next boot), and the binaries `/usr/local/bin/supapaced`,
+   `/usr/local/bin/supapace-arch` and `/usr/local/bin/supapace`.
+8. Remove what init wrote: `/etc/supapace` (the node's keys: destroy it, and the escrow
+   parts you hold, if the node's data must not be recoverable), and from
+   `/etc/docker/daemon.json` the four keys init set (`default-address-pools`, `ipv6`,
+   `log-driver`, `log-opts`): delete the file when it holds nothing else, keep whatever you
+   merged into it yourself. Then restart Docker.
+9. Remove the state, `/var/lib/supapace`, once nothing is mounted under it, and
+   `/run/supapace`; the filesystems you prepared for the state (projects, repositories) are
+   yours to unmount and reuse.
+10. Remove the images if you want the disk back: `docker image ls` lists the pinned and local
+   ones (`supapace-gateway:local`, `supapace-worker:local` and the others).
+
+No user or group was created: project uids and gids are numbers only.

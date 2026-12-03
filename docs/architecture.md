@@ -243,7 +243,7 @@ back. `docs/operations.md` has the operator's side.
   advisory: they describe that project, never the node's safety.
 - The extension and role defaults inside a cluster (for example network-capable extensions
   being off) are product behaviour, not part of the boundary.
-- No backups, no high availability, one node.
+- No backups of projects on a production node, no high availability, one node.
 - Upstream response bodies, errors included, pass through the gateway unchanged and can show
   the project's private addresses.
 - `docker logs pg-<ref>` prints raw bytes a tenant controls (terminal escape sequences

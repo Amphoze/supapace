@@ -28,11 +28,17 @@
 # Steps: check the tools and the two filesystems; block br_netfilter, list the
 # kernel modules a node needs for the host's boot (loaded by nothing here: the
 # command is printed for a host that is not rebooted), set
-# kernel.core_pattern and fs.protected_hardlinks; install the binaries
+# kernel.core_pattern, fs.protected_hardlinks, fs.file-max and, on a host
+# where it is 0, kernel.yama.ptrace_scope (every host setting `supapace node
+# check` reads, but for the pooler's /proc mount option); install the binaries
 # (supapaced, supapace-arch, supapace when built); supapaced init; enable the
 # units; restart Docker (so its drop-in and daemon.json apply before the first
 # network exists, with our tables loaded before it); verify the tables. Safe
 # to rerun: every step leaves an installed node as it is.
+#
+# SP_SVC=1 (a release only): also pull the pinned images of the three services
+# (Realtime, Storage, Edge Functions) that `supapace service enable` runs; a
+# node without it pulls none of them.
 #
 # ROOT (default empty) prefixes the paths this script itself reads and writes;
 # it exists for the script's tests. It does not redirect `supapaced init`,
@@ -134,6 +140,17 @@ command -v dockerd >/dev/null || die "Docker is not installed"
 # Docker's drop-in requires the tables unit, which runs nft: without it Docker
 # would not start again.
 command -v nft >/dev/null || die "nftables (nft) is required"
+# node check requires kernel.yama.ptrace_scope of at least 1: set to 1 below
+# where it is 0 (and kept on a rerun while it is 1), left alone where the host
+# has it higher: a rerun never lowers a value raised since.
+ptrace=$(cat "$ROOT/proc/sys/kernel/yama/ptrace_scope" 2>/dev/null) ||
+	die "kernel.yama.ptrace_scope is not available (a kernel without the Yama LSM); supapace node check requires it at least 1"
+ptrace_line=''
+if [ "$ptrace" = 0 ] ||
+	{ [ "$ptrace" = 1 ] && grep -qs '^kernel\.yama\.ptrace_scope = 1$' "$ROOT/etc/sysctl.d/90-supapace.conf"; }; then
+	ptrace_line='
+kernel.yama.ptrace_scope = 1'
+fi
 
 # xfs_opts PATH: the mount options of PATH when the mount on top (the last
 # entry for the path, the one that is used) is XFS; empty otherwise.
@@ -174,7 +191,8 @@ mount_src() { awk -v m="$1" '$2 == m { s = $1 } END { print s }' "$ROOT/proc/mou
 	die "$REPO is on the projects filesystem; give the repositories a file system of their own"
 # A release's images: its archives loaded and named as the daemon runs them;
 # the pinned images of images.lock pulled by digest, the dashboard's and the
-# pooler's only for a node that has them (by the arguments or the node file).
+# pooler's only for a node that has them (by the arguments or the node file),
+# the services' only with SP_SVC=1.
 if [ -n "$release" ]; then
 	dash='' pool=''
 	for a in "$@"; do
@@ -187,8 +205,10 @@ if [ -n "$release" ]; then
 		if awk '/"studio_domain":/ { f = 1 } END { exit !f }' "$ROOT/etc/supapace/node.json"; then dash=1; fi
 		if awk '/"pooler_label":/ { f = 1 } END { exit !f }' "$ROOT/etc/supapace/node.json"; then pool=1; fi
 	fi
+	svc=''
+	[ "${SP_SVC:-}" != 1 ] || svc=1
 	"$BIN_DIR/supapaced" images load "$REL" >&2
-	SP_DASH=$dash SP_POOLER=$pool bash "$REL/scripts/cache-images.sh" --pull-only >&2
+	SP_DASH=$dash SP_POOLER=$pool SP_SVC=$svc bash "$REL/scripts/cache-images.sh" --pull-only >&2
 fi
 
 # root:root 0700: the script runs as root (only the tests' ROOT runs it as
@@ -198,7 +218,9 @@ chmod 0700 "$ROOT/var/lib/supapace"
 
 # br_netfilter would divert bridged frames into the routed chains; nothing on
 # a node may load it. Core files stay inside the crashing container. Protected
-# hard links: a process links only files it owns or can read and write.
+# hard links: a process links only files it owns or can read and write. The
+# open-file ceiling at its largest (what systemd itself sets): admission counts
+# projects against half of it.
 write "$ROOT/etc/modprobe.d/supapace.conf" 0644 "install br_netfilter /bin/false"
 # The modules the containment tables need, loaded by the host's own boot before
 # the tables' unit; this script loads none.
@@ -211,7 +233,8 @@ for m in $modules; do
 	fi
 done
 write "$ROOT/etc/sysctl.d/90-supapace.conf" 0644 "kernel.core_pattern = core
-fs.protected_hardlinks = 1"
+fs.protected_hardlinks = 1
+fs.file-max = 9223372036854775807$ptrace_line"
 sysctl -q -p "$ROOT/etc/sysctl.d/90-supapace.conf"
 if [ -e "$ROOT/sys/module/br_netfilter" ]; then
 	log "warning: br_netfilter is loaded; it is blocked from now on, reboot to unload it"

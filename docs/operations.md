@@ -410,14 +410,17 @@ exit 1): fix it before the next daemon start, which would otherwise flag the nod
 - `uplinks` — the recorded and default-route interfaces exist and are not bridges.
 - `quota-accounting`, `quota-enforcement` — the projects mount is XFS with user and project
   accounting and user-quota enforcement. Remount with `usrquota,prjquota`.
-- `ptrace_scope` — `kernel.yama.ptrace_scope` at least 1.
+- `ptrace_scope` — `kernel.yama.ptrace_scope` at least 1 (the install sets 1 where the host
+  had 0).
 - `kek` — `/etc/supapace/kek` is a root-owned regular file, 0400, 32 bytes. Restore it from
   the escrow ([install](node-install.md#supapaced-init)).
 - `platform-members` — on the `platform` network only the gateway at its address and each
   project's PostgREST at its own address, each dropping every capability. Remove the foreign
   member (`docker network disconnect`).
-- `core_pattern`, `br_netfilter`, `file-max` — host-global settings
-  ([prerequisites](node-install.md#prerequisites)); informational on a development node.
+- `core_pattern`, `br_netfilter`, `file-max`, `protected-hardlinks`, `kernel-modules` —
+  host-global settings the install sets ([prerequisites](node-install.md#prerequisites));
+  informational on a development node. `process-visibility` (a node with a pooler label: the
+  host's `/proc` mount option, which is the operator's) fails without blocking.
 - `docker-firewall-backend`, `drift-hold` — informational, never failing. `drift-hold`
   appears only while the file exists: `present, age Ns: drift check and project repairs
   paused`, or `stale, ignored: age Ns, honoured below 900s`.
@@ -1113,6 +1116,57 @@ size, and each statement has the dashboard's size, time and result bounds.
   with `purpose` `mcp:<id>` or `mcp-ro:<id>`, beside the member, role and login; dashboard
   statements have no `purpose`.
 
+## Alerts
+
+Alerts and notices (the pages and warnings named on this page) are rows in the control
+plane until a destination is declared; then the daemon posts each one there. Declare it, as
+root, with addresses read from files (an address may carry a token in its path or query: it
+is never printed or logged beyond its scheme and host):
+
+```sh
+supapaced alert set --url-file dest.url [--ca-file ca.pem] [--deadman-url-file deadman.url]
+supapaced alert test      # delivers one document of code "test"; records that it arrived
+supapaced alert show      # the addresses (scheme and host), and "alert gate for real data"
+```
+
+Each file holds one address of at most 2,048 printable ASCII characters,
+`https://host[:port][/path][?query]` with no user information and no fragment (a development
+node also takes `http://127.0.0.1:port/…`). `--ca-file` replaces the system's roots with a PEM
+bundle of at most 512 KiB, for both addresses. A new declaration is used from the daemon's
+next round; no restart.
+
+**The destination** receives `POST` with `Content-Type: application/json` and
+`User-Agent: supapaced`, over TLS 1.2 or later, without a proxy and without
+following a redirect; it must answer within 10 s. Any `2xx` is a delivery; the body is not
+read. Every 15 s the daemon sends what is owed, at most 64 documents a round, and stops the
+round at the first failure (the next round tries again). A row is owed when it is raised or
+its count grows, at most once an hour per row; a page that clears sends nothing. The
+document:
+
+```json
+{"node":"local","subject":"<ref>","code":"disk-soft","severity":"warn","count":3,
+ "first_at":"2026-01-01T10:00:00Z","last_at":"2026-01-01T11:00:00Z","figures":{}}
+```
+
+- `node` — the node file's `node_id` (`local` on every node the install script sets up: give
+  each node its own destination path or query if several post to one place);
+- `subject` — `node`, `cp` (the control plane) or a project's ref;
+- `code` — one of a fixed list (`internal/alert/alert.go`, the severities table); a row whose
+  code or subject is not of that form is sent as `unlisted-code`, severity `page`, subject
+  `node`;
+- `severity` — `warn` or `page`;
+- `count`, `first_at`, `last_at` — how often and when the condition was seen (RFC 3339, UTC);
+- `figures` — at most 16 named integers, names `[a-z][a-z0-9_]*`, `{}` when none.
+
+Nothing else is ever in a document: no text a project, a repository or a log supplied.
+
+**The dead-man address** is a template holding `{stanza}`; a request to it is a `GET` of the
+template with `{stanza}` replaced by `[a-z0-9][a-z0-9-]{0,62}`, under the destination's rules
+(answer `2xx` within 10 s). The daemon of this release sends no dead-man request: the
+dead-man signal is the `backup-deadman` page above. The address is declared so that `alert
+show` reports the gate for real data as met — a destination, a dead-man address and a
+delivered test.
+
 ## Logs
 
 - The daemon: one text line per event on stderr, which systemd puts in the journal
@@ -1147,7 +1201,9 @@ size, and each statement has the dashboard's size, time and result bounds.
 
 ## Known limits
 
-- No backups, no restore of a deleted project, one node.
+- No backups of projects on a production node (a project with backups, layout 2, is accepted
+  on a development node only), no restore of a deleted project, one node (see
+  [several nodes](node-install.md#several-nodes)).
 - Ports and address ranges are fixed; the admission ceiling counts 768 MiB per project, and
   the node's connection ceiling (2,144) holds at most 28 projects at the default
   `max_connections`, fewer above it, whatever the memory: the next create is refused with

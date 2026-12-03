@@ -30,7 +30,7 @@ func releaseInstall(t *testing.T, verifyExit int) (rel, root, calls string, env 
 	}
 	files := map[string]string{
 		"scripts/install-node.sh":     string(src),
-		"scripts/cache-images.sh":     "echo \"cache-images.sh $* SP_DASH=$SP_DASH SP_POOLER=$SP_POOLER\" >>" + calls + "\n",
+		"scripts/cache-images.sh":     "echo \"cache-images.sh $* SP_DASH=$SP_DASH SP_POOLER=$SP_POOLER SP_SVC=$SP_SVC\" >>" + calls + "\n",
 		"bin/supapaced":               rec + fmt.Sprintf("[ \"$1\" != images ] || [ \"$2\" != verify ] || exit %d\n", verifyExit),
 		"bin/supapace-arch":           rec,
 		"images/supapace-gateway.tar": "archive",
@@ -83,7 +83,7 @@ func TestInstallNode_FromRelease(t *testing.T) {
 	// change of the host; the binaries are the release's.
 	want := "supapaced images verify " + rel + "\n" +
 		"supapaced images load " + rel + "\n" +
-		"cache-images.sh --pull-only SP_DASH=1 SP_POOLER=\n" +
+		"cache-images.sh --pull-only SP_DASH=1 SP_POOLER= SP_SVC=\n" +
 		"sysctl -q -p " + root + "/etc/sysctl.d/90-supapace.conf\n" +
 		"supapaced init --domain sp.test --dev --studio-domain studio.test\n" +
 		"systemctl daemon-reload\n" +
@@ -110,8 +110,21 @@ func TestInstallNode_FromRelease(t *testing.T) {
 	if code, out := runInstall(t, filepath.Join(rel, "scripts/install-node.sh"), env); code != 0 {
 		t.Fatalf("rerun: exit %d\n%s", code, out)
 	}
-	if got, _ := os.ReadFile(calls); !strings.Contains(string(got), "cache-images.sh --pull-only SP_DASH= SP_POOLER=1\n") {
+	if got, _ := os.ReadFile(calls); !strings.Contains(string(got), "cache-images.sh --pull-only SP_DASH= SP_POOLER=1 SP_SVC=\n") {
 		t.Errorf("rerun calls:\n%s", got)
+	}
+
+	// SP_SVC=1 pulls the services' images too; any other value pulls none of them.
+	for val, want := range map[string]string{"1": "SP_SVC=1\n", "yes": "SP_SVC=\n"} {
+		if err := os.Remove(calls); err != nil {
+			t.Fatal(err)
+		}
+		if code, out := runInstall(t, filepath.Join(rel, "scripts/install-node.sh"), append(env, "SP_SVC="+val)); code != 0 {
+			t.Fatalf("SP_SVC=%s: exit %d\n%s", val, code, out)
+		}
+		if got, _ := os.ReadFile(calls); !strings.Contains(string(got), "cache-images.sh --pull-only SP_DASH= SP_POOLER=1 "+want) {
+			t.Errorf("SP_SVC=%s calls:\n%s", val, got)
+		}
 	}
 }
 

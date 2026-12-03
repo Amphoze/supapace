@@ -894,7 +894,7 @@ func installEnv(t *testing.T, mounts string, missing ...string) (root, calls str
 			}
 		}
 	}
-	for _, d := range []string{"proc", "var/lib/supapace/projects"} {
+	for _, d := range []string{"proc/sys/kernel/yama", "var/lib/supapace/projects"} {
 		if err := os.MkdirAll(filepath.Join(root, d), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -902,11 +902,14 @@ func installEnv(t *testing.T, mounts string, missing ...string) (root, calls str
 	if err := os.WriteFile(filepath.Join(root, "proc/mounts"), []byte("proc /proc proc rw 0 0\n"+mounts), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(root, "proc/sys/kernel/yama/ptrace_scope"), []byte("1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	// PATH holds only the stand-ins and links to the utilities the script
 	// itself runs, so no real systemctl, dockerd or nft on this machine can
 	// satisfy a "missing" case.
 	tools := t.TempDir()
-	for _, name := range []string{"awk", "cat", "chmod", "chown", "cp", "id", "mkdir", "mv", "sync"} {
+	for _, name := range []string{"awk", "cat", "chmod", "chown", "cp", "grep", "id", "mkdir", "mv", "sync"} {
 		p, err := exec.LookPath(name)
 		if err != nil {
 			t.Skipf("the install script needs %s: %v", name, err)
@@ -958,7 +961,7 @@ func TestInstallNode_ScratchRoot(t *testing.T) {
 	}
 	files := map[string]string{
 		"etc/modprobe.d/supapace.conf":  "install br_netfilter /bin/false\n",
-		"etc/sysctl.d/90-supapace.conf": "kernel.core_pattern = core\nfs.protected_hardlinks = 1\n",
+		"etc/sysctl.d/90-supapace.conf": "kernel.core_pattern = core\nfs.protected_hardlinks = 1\nfs.file-max = 9223372036854775807\n",
 		"usr/local/bin/supapaced":       "",
 		"usr/local/bin/supapace-arch":   "",
 	}
@@ -1088,6 +1091,57 @@ func TestInstallNode_ScratchRoot(t *testing.T) {
 		if tf, _ := os.Lstat(target); tf.Mode().Perm() != 0o600 {
 			t.Errorf("link target chmodded to %v", tf.Mode().Perm())
 		}
+	})
+
+	// kernel.yama.ptrace_scope: set to 1 where the host has 0 and kept so on a
+	// rerun; never written where the host has it at 1 or above (above).
+	t.Run("ptrace_scope 0", func(t *testing.T) {
+		root, _, env := installEnv(t, goodMount)
+		scope := filepath.Join(root, "proc/sys/kernel/yama/ptrace_scope")
+		if err := os.WriteFile(scope, []byte("0\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		want := "kernel.core_pattern = core\nfs.protected_hardlinks = 1\nfs.file-max = 9223372036854775807\nkernel.yama.ptrace_scope = 1\n"
+		if code, out := runInstall(t, script, env); code != 0 {
+			t.Fatalf("exit %d\n%s", code, out)
+		}
+		if b, _ := os.ReadFile(filepath.Join(root, "etc/sysctl.d/90-supapace.conf")); string(b) != want {
+			t.Fatalf("sysctl file %q, want %q", b, want)
+		}
+		if err := os.WriteFile(scope, []byte("1\n"), 0o644); err != nil { // as sysctl -p left it
+			t.Fatal(err)
+		}
+		code, out := runInstall(t, script, env)
+		if b, _ := os.ReadFile(filepath.Join(root, "etc/sysctl.d/90-supapace.conf")); code != 0 || string(b) != want || strings.Contains(out, "wrote") {
+			t.Errorf("rerun: exit %d, sysctl file %q, output %q; want the line kept and nothing written", code, b, out)
+		}
+		// Raised since by the operator: the rerun drops its line, so that its
+		// sysctl -p does not lower the value (or fail on 3, which is final).
+		for _, v := range []string{"2\n", "3\n"} {
+			if err := os.WriteFile(filepath.Join(root, "etc/sysctl.d/90-supapace.conf"), []byte(want), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(scope, []byte(v), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			code, out := runInstall(t, script, env)
+			if b, _ := os.ReadFile(filepath.Join(root, "etc/sysctl.d/90-supapace.conf")); code != 0 || strings.Contains(string(b), "ptrace_scope") {
+				t.Errorf("rerun with the host at %q: exit %d, sysctl file %q, output %q; want no ptrace_scope line", v, code, b, out)
+			}
+		}
+	})
+	t.Run("no Yama", func(t *testing.T) {
+		root, calls, env := installEnv(t, goodMount)
+		if err := os.Remove(filepath.Join(root, "proc/sys/kernel/yama/ptrace_scope")); err != nil {
+			t.Fatal(err)
+		}
+		code, out := runInstall(t, script, env)
+		if code != 1 || !strings.Contains(out, "kernel.yama.ptrace_scope is not available") {
+			t.Fatalf("exit %d, output %q; want the refusal", code, out)
+		}
+		absent(t, filepath.Join(root, "usr/local/bin/supapaced"))
+		absent(t, filepath.Join(root, "etc/modprobe.d"))
+		absent(t, calls)
 	})
 }
 

@@ -16,7 +16,8 @@
 #
 # The image archives are the cache's (scripts/cache-images.sh --save): each names its
 # image as the daemon runs it. The pinned upstream images are not carried: the host
-# pulls them by digest (scripts/cache-images.sh --pull-only). The version is
+# pulls them by digest (scripts/cache-images.sh --pull-only; the services' with
+# SP_SVC=1). The version is
 # `git describe --tags --always --dirty`; a dirty tree is refused unless
 # ALLOW_DIRTY=1. Members are in name order, owned 0/0, with the last commit's time.
 #

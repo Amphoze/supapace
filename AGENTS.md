@@ -11688,3 +11688,13 @@ docs/operations.md, test/reach (tests 29, 30, 35).
   with the gap conflict and the certainly reachable time. Test 30 time_after_the_archive passes (489 s;
   restore 1m47s, the note with the last replayed commit). Before the change, the idle-project case
   failed `target_not_reached` at T6 after 2m41s, the project left restoring.
+
+### 2026-12-03 — Operator gaps for a first production node
+
+- `scripts/install-node.sh` now sets every host setting `node check` blocks on, persistently: adds `fs.file-max = 9223372036854775807` and, only where the host has 0, `kernel.yama.ptrace_scope = 1` (kept on reruns, a higher value never lowered); refuses a kernel without Yama before writing anything. `process-visibility` (pooler `/proc` hidepid) stays the operator's, documented.
+- Release route honours `SP_SVC=1` and pulls the Realtime, Storage and Edge Functions images by digest; source route is `make images PULL_ONLY=1 SVC=1`. Documented in `docs/node-install.md` ("The services' images").
+- New docs in `docs/node-install.md`: sizing (measured figures only, the rest "not measured"), the full node file key table, dashboard sign-in (no bundled auth service; redirect URI, token claims, members, DNS/TLS), going back (no downgrade supported), several nodes (independent installations), removing a node. `docs/operations.md`: the alert document and delivery, the dead-man address (stored, not requested by this release).
+- Backups wording aligned everywhere: projects on a production node have no backups; layout 2 is development only; the control plane is backed up on every node.
+- Tests: `TestInstallScript_SetsTheHostSettingsNodeCheckRequires` (agent), `TestNodeFileDoc_TableNamesEveryKey` (nodecfg), `TestRemovalDoc_NamesEveryInstalledFile` (supapaced), new ptrace/no-Yama subtests in `TestInstallNode_ScratchRoot`, SP_SVC cases in `TestInstallNode_FromRelease`. The CI host-install job pulls with `SVC=1` and asserts the service images by digest and the new sysctl values.
+- A rerun of `scripts/install-node.sh` keeps the `kernel.yama.ptrace_scope = 1` line only while the host reads 1: a host raised to 2 or 3 since is neither lowered nor made to fail the run (test: reruns at 2 and 3). The removal steps take Docker's drop-in away first (stopping the tables unit otherwise stops Docker, and Docker's next start brings both units back), and remove from `/etc/docker/daemon.json` only the keys init added. Every script-installed node has the node id `local`; the "Several nodes" section says to tell nodes apart by the alert destination, and not to edit `node_id` after the first start (a second node row makes project creation fail).
+- The node file table has a row for `dashboard_mcp`.

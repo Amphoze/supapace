@@ -374,9 +374,10 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: ${{ env.GO_VERSION }}
-      # Pulls every pinned image into the runner's Docker (it is the node's) and builds the
+      # Pulls every pinned image into the runner's Docker (it is the node's), the three
+      # services' too (SVC=1, as docs/node-install.md has a host fetch them), and builds the
       # gateway and worker images; no archives, no stand-in.
-      - run: make images PULL_ONLY=1 IMAGE_CACHE="$RUNNER_TEMP/images"
+      - run: make images PULL_ONLY=1 SVC=1 IMAGE_CACHE="$RUNNER_TEMP/images"
       - name: Prepare the host
         run: |
           sudo apt-get update -q
@@ -425,6 +426,18 @@ jobs:
             sleep 1
           done
           sudo /usr/local/bin/supapace node check
+          # Every host setting node check reads was set by the install, persistently.
+          grep -qx 'fs.file-max = 9223372036854775807' /etc/sysctl.d/90-supapace.conf
+          [ "$(sysctl -n fs.file-max)" -ge 1073741824 ]
+          [ "$(sysctl -n kernel.yama.ptrace_scope)" -ge 1 ]
+          sudo /usr/local/bin/supapace node check | grep -q '"name":"file-max","ok":true'
+          # The services' pinned images are in the node's Docker, by their digests.
+          for k in realtime storage edge_runtime; do
+            ref=$(sed -n "s/^ *\"$k\": *{\"tag\": *\"\([^\"]*\)\", *\"digest\": *\"\([^\"]*\)\".*/\1@\2/p" internal/nodecfg/images.lock)
+            ref="${ref%:*@*}@${ref##*@}"
+            docker image inspect "$ref" >/dev/null
+            echo "present: $ref"
+          done
       - name: make reach-host
         run: |
           set -o pipefail
