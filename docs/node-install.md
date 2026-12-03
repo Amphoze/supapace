@@ -555,37 +555,134 @@ it. Point both `<studio-domain>` and `*.<studio-domain>` at the node's public IP
 The studio certificate pair (`--studio-tls-cert`, `--studio-tls-key`) names
 `<studio-domain>` and `*.<studio-domain>`. Each host sends HSTS for itself only.
 
-**At the issuer**, register one client for the dashboard:
+**At the issuer**, register one client for the dashboard. The gateway speaks two flows; pick
+the one the issuer offers and name it when you register the issuer on the node (`--flow`).
 
-- redirect URI, exactly: `https://sign-in.<studio-domain>/-/auth/callback`;
-- the flow the gateway uses: `response_type=id_token`, `response_mode=form_post`,
-  `scope=openid`, with `nonce` and `state` (an implicit-flow client that posts the ID token to
-  the redirect URI as a form); no client secret is used;
-- after a log-out on a dashboard host the next sign-in there sends `max_age`: the issuer must
+- Redirect URI, exactly, for both: `https://sign-in.<studio-domain>/-/auth/callback`.
+- `--flow implicit` (the default): `response_type=id_token`, `response_mode=form_post`,
+  `scope=openid`, with `nonce` and `state` — an implicit-flow client that posts the ID token to
+  the redirect URI as a form. No client secret is used and the node calls nothing at the
+  issuer.
+- `--flow code`: the authorization-code flow, for an issuer that offers `response_type=code`
+  only. The gateway sends `response_type=code`, `response_mode=query`, `scope=openid`, `nonce`,
+  `state` and a PKCE challenge (`code_challenge_method=S256`); the issuer redirects the browser
+  back with `code` and `state` in the query. The node daemon then redeems the code at the
+  issuer's token endpoint (`--token-url`): one `POST` of `grant_type=authorization_code`,
+  `code`, `redirect_uri` and `code_verifier`, and reads `id_token` from the JSON answer. The
+  client is either **public** (no secret: the form carries `client_id`, and PKCE is what binds
+  the code) or **confidential** (`--client-secret-file`: the client id and the secret as HTTP
+  Basic, `client_secret_basic`). The issuer must therefore accept PKCE with S256, return an
+  `id_token` from the token endpoint with the `nonce` of the authorization request, and, for a
+  public client, allow the code grant without a secret. An access token or refresh token in
+  the answer is ignored; no userinfo endpoint is called.
+- After a log-out on a dashboard host the next sign-in there sends `max_age`: the issuer must
   honour it and return `auth_time`, or that browser cannot sign in on that host again until
-  its marker (a cookie of 30 days) is gone;
-- the ID token: signed RS256 by an RSA key of 2048 to 4096 bits; `iss` exactly the issuer
-  you register below; `aud` the client id (or an array holding it, with `azp` equal to the
-  client id when the array has more than one member; a present `azp` must equal it); `exp`
-  and `iat`, with 60 s of leeway and `iat` at most 600 s old; `nbf`, when present, at most
-  60 s ahead; `nonce`; `sub` of 1 to 255 printable ASCII characters; at most 8 KiB. `name`,
-  when present, is shown as the person's name. No other claim is read: no role, group or
-  e-mail claim maps to anything.
+  its marker (a cookie of 30 days) is gone. This holds for both flows.
+- The ID token, whichever way it arrives: signed RS256 by an RSA key of 2048 to 4096 bits; `iss`
+  exactly the issuer you register below; `aud` the client id (or an array holding it, with
+  `azp` equal to the client id when the array has more than one member; a present `azp` must
+  equal it); `exp` and `iat`, with 60 s of leeway and `iat` at most 600 s old; `nbf`, when
+  present, at most 60 s ahead; `nonce`; `sub` of 1 to 255 printable ASCII characters; at most
+  8 KiB. `name`, when present, is shown as the person's name. No other claim is read: no role,
+  group or e-mail claim maps to anything.
 
 **On the node**, register the issuer (stored in the control plane; the gateway applies it
 from its dashboard file):
 
 ```sh
+# an issuer of the implicit flow
 supapace dashboard issuer set --issuer https://issuer.example.test --client-id CLIENT_ID \
     --authorize-url https://issuer.example.test/authorize --jwks issuer-jwks.json \
     [--end-session-url https://issuer.example.test/logout] [--session-hours 8]
-supapace dashboard show      # exit 0 once in_force is true
+
+# an issuer of the authorization-code flow
+supapace dashboard issuer set --issuer https://issuer.example.test --client-id CLIENT_ID \
+    --authorize-url https://issuer.example.test/authorize --jwks issuer-jwks.json \
+    --flow code --token-url https://issuer.example.test/token \
+    [--client-secret-file client-secret.txt] [--token-ca issuer-ca.pem] \
+    [--end-session-url https://issuer.example.test/logout] [--session-hours 8]
+
+supapace dashboard issuer show   # flow, token_url, client_secret "set" or "none"; never the secret
+supapace dashboard show          # exit 0 once in_force is true
 ```
+
+The values come from the issuer's discovery document (`/.well-known/openid-configuration`):
+`issuer`, `authorization_endpoint`, `token_endpoint`, and the document at `jwks_uri` saved as
+the `--jwks` file. The node reads none of them by itself. `end_session_endpoint` is optional:
+an issuer without one is registered without `--end-session-url`.
+
+`issuer set` replaces the whole registration: give every flag again when you change one, the
+secret file included (a registration set without `--client-secret-file` has no secret).
 
 `--jwks` is a file: the node never fetches the issuer's keys, so after the issuer rotates
 them, run `dashboard issuer set` again with the new set (1 to 16 RSA signing keys: a set
-with more is refused, and so is a key of a project). `--end-session-url` only adds a link to
+with more is refused). `--end-session-url` only adds a link to
 the issuer's log-out on the signed-out page; nothing is sent to it.
+
+**One provider for the dashboard and for projects.** A key set that holds a project's anon or
+service_role key is always refused. A key set that holds a key some project trusts as its
+*issuer* key — the usual case when one provider, signing all its clients with one key, serves
+both the dashboard and a project's users — is refused unless you add
+`--shared-with-projects`. With it you assert that the dashboard and those projects do use the
+same provider, and you accept the consequence: whoever controls that key can sign anyone in to
+the dashboard as any member. The answer names the projects (`shared_projects`),
+`dashboard issuer show` reports the acceptance (`shared_with_projects`), and it is not
+inherited: every later `dashboard issuer set` — a key rotation, a change of flow — needs the
+flag again for as long as a project holds the key; the refusal says so. The projects are not
+asked: `project create` and `project issuer set` take the dashboard issuer's key as they take
+any other.
+
+What keeps the two apart when they share a key is the audience, checked in both directions:
+
+- an application's ID token at the dashboard is refused by the dashboard's own check — `aud`
+  must be the dashboard's client id (and `azp`, when present, too), and the token must carry
+  the `nonce` of a sign-in this browser began;
+- the dashboard's ID token on a project's API is refused **only by that project's audience
+  list** (`supapace project settings REF --set aud=APP_CLIENT_ID`). A `default_role` is
+  therefore refused without an audience list, and the gateway gives the role to no token of a
+  project whose list is empty. Give every project that shares the provider an audience list
+  that names its own application's client and not the dashboard's.
+
+**The token endpoint call** (`--flow code` only) is the one request the node makes to the
+issuer. The gateway cannot make it — nothing is routed out of its networks, and that is
+unchanged, as is the firewall — so it hands the code and its PKCE verifier to the node daemon
+over the daemon's local socket, and the daemon calls `--token-url` from the host:
+
+- the address is the one you registered; nothing a browser or a token sends can change it, and
+  the request carries only the code, the verifier, the redirect URI above and the client. Any
+  https address is taken, a private or loopback one included: an issuer on the node's own
+  network is a registration like another, and the address is the operator's alone to set;
+- `https` only; no proxy; a redirect is not followed; TLS 1.2 or later, verified against the
+  host's certificate authorities, or against `--token-ca` alone when given (PEM; for an issuer
+  whose certificate a private authority signed);
+- one attempt, 5 s at most, an answer of at most 64 KiB of `application/json`; at most four
+  calls at a time — a sign-in that finds four under way waits up to 2 s for its turn — and,
+  however many sign-ins are attempted, five a second (after a burst of twenty); a sign-in
+  beyond either bound is told to try again. One address (an IPv4 address, an IPv6
+  /64) is held to one a second after a burst of ten, so that one address cannot use up the
+  rest; many addresses at once still can, and members are then told to try again;
+- a code is sent once: the gateway refuses a second presentation without asking the issuer.
+  It remembers the codes it sent for twenty minutes, 4,096 at most, and not across its own
+  restart; beyond that the issuer's own rule, that a code is redeemed once, is what holds;
+- the secret of `--client-secret-file` (1 to 255 printable ASCII characters; a final newline
+  is ignored; a file that others can read is refused) is stored sealed with the node key, is
+  opened only for this call, and is never printed or logged. Delete the file once the command
+  has succeeded. It is sent as HTTP Basic, the client id and the secret each form-encoded
+  first, as the OAuth specification says. An issuer that compares the raw value instead refuses
+  a secret holding characters outside `A-Z a-z 0-9 - . _ ~`: sign-ins then count
+  `exchange_refused` and the daemon's log says `HTTP 401`; give that client a secret of those
+  characters. Sending the secret in the form (`client_secret_post`) is not offered;
+- the daemon must be running. While it is stopped or restarting (during an upgrade, for one),
+  or while its database does not answer, a new sign-in ends on "Sign-in is not available at
+  the moment. Try again shortly." and is counted `exchange_unavailable`; members already
+  signed in are not affected. With the implicit flow a sign-in asks the daemon nothing;
+- a sign-in whose code cannot be redeemed ends on a fixed page; what the issuer answered is
+  never shown to the browser. The daemon's log names the reason at most once a minute
+  (`journalctl -u supapaced | grep 'code was not redeemed'`), and the gateway's sign-in line
+  counts `exchange_refused`, `exchange_unavailable` and `code_replayed`.
+
+The node must be able to resolve the issuer's host name and reach its port from the host
+itself; a host firewall of your own must allow that outbound connection.
 
 **Members.** Access is per project and per person, kept on the node: a member is an issuer
 and a `sub` with a role, `owner`, `developer` or `read_only` (`supapace member add REF

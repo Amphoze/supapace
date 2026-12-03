@@ -2,9 +2,13 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"slices"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/Amphoze/supapace/internal/jwtx"
 )
 
 // PutDEK stores the project's wrapped DEK; a row already present (live or
@@ -88,4 +92,85 @@ func (s *Store) ListKeys(ctx context.Context, ref string) ([]KeyRow, error) {
 		return k, err
 	})
 	return ks, wrap(err)
+}
+
+// KeyRowOf is a verification key as a project_key row: its public JWK in the
+// one spelling jwtx.MarshalJWKS writes.
+func KeyRowOf(ref string, k jwtx.Key) (KeyRow, error) {
+	set, err := jwtx.MarshalJWKS([]jwtx.Key{k})
+	if err != nil {
+		return KeyRow{}, err
+	}
+	var s struct{ Keys []json.RawMessage }
+	if err := json.Unmarshal(set, &s); err != nil || len(s.Keys) != 1 {
+		return KeyRow{}, fmt.Errorf("store: key %.64q does not serialise as one key", k.KID)
+	}
+	return KeyRow{Ref: ref, KID: k.KID, Class: string(k.Class), JWK: s.Keys[0]}, nil
+}
+
+// MaxIssuerKeys is the most keys a project's issuer set holds.
+const MaxIssuerKeys = 16
+
+// ReplaceIssuerKeys replaces the project's issuer-class key rows by rows, in
+// one transaction: the keys an issuer's tokens are verified with from then
+// on, wherever the store's keys are read. The platform's two keys are not
+// touched. ErrConflict, and nothing written, when rows is not 1 to
+// MaxIssuerKeys issuer keys of ref with distinct key ids, when a row's key
+// id or modulus is that of one of the project's platform keys, or when the
+// project is not active, restarting or restoring; ErrNotFound without the
+// project.
+func (s *Store) ReplaceIssuerKeys(ctx context.Context, ref string, rows []KeyRow) error {
+	if len(rows) < 1 || len(rows) > MaxIssuerKeys {
+		return conflictf("an issuer key set holds 1 to %d keys, not %d", MaxIssuerKeys, len(rows))
+	}
+	modulus := func(jwk []byte) string {
+		var j struct {
+			N string `json:"n"`
+		}
+		json.Unmarshal(jwk, &j)
+		return j.N
+	}
+	var kids, ns []string
+	for _, r := range rows {
+		n := modulus(r.JWK)
+		if r.Ref != ref || r.Class != "issuer" || r.KID == "" || n == "" || slices.Contains(kids, r.KID) {
+			return conflictf("the key set is not distinct issuer keys of project %s", ref)
+		}
+		kids, ns = append(kids, r.KID), append(ns, n)
+	}
+	return s.tx(ctx, func(tx pgx.Tx) error {
+		var state string
+		if err := tx.QueryRow(ctx, "select state from project where ref = $1 for update", ref).Scan(&state); err != nil {
+			return wrap(err)
+		}
+		if state != "active" && state != "restarting" && state != "restoring" {
+			return conflictf("project %s is %s: its issuer key set is not replaced", ref, state)
+		}
+		platform, err := tx.Query(ctx, "select kid, jwk from project_key where ref = $1 and class <> 'issuer'", ref)
+		if err != nil {
+			return err
+		}
+		type key struct {
+			KID string
+			JWK []byte
+		}
+		own, err := pgx.CollectRows(platform, pgx.RowToStructByPos[key])
+		if err != nil {
+			return err
+		}
+		for _, k := range own {
+			if slices.Contains(kids, k.KID) || slices.Contains(ns, modulus(k.JWK)) {
+				return conflictf("a key of the set is one of the platform's keys of project %s", ref)
+			}
+		}
+		if _, err := tx.Exec(ctx, "delete from project_key where ref = $1 and class = 'issuer'", ref); err != nil {
+			return err
+		}
+		for _, r := range rows {
+			if _, err := tx.Exec(ctx, "insert into project_key (ref, kid, class, jwk) values ($1, $2, 'issuer', $3)", ref, r.KID, r.JWK); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }

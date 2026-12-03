@@ -143,9 +143,114 @@ $ supapace project keys qg6zivyo8iazv6bzkb5r
   `role` (one of the project's `user_roles`: `authenticated` unless `--user-role` was
   given), integer `exp` in the future, optional `sub`
   and `nbf`; at most 8 KiB; sent as `Authorization: Bearer TOKEN` together with the anon key.
+  [User tokens](#user-tokens-the-key-set-the-audiences-and-the-role) has the whole rule, and
+  what to set for an issuer whose tokens carry no `role`.
 
 `not_found` "the project's credentials are not issued yet" before step 7 of the create;
 "… destroyed when it was purged or aborted" afterwards.
+
+### User tokens: the key set, the audiences and the role
+
+There is no sign-in service in the platform: a project trusts the key set of one OpenID
+Connect issuer, given at its create (`--issuer-jwks`). The gateway accepts a user's token —
+`Authorization: Bearer TOKEN`, with the anon key as `apikey` — when all of this holds, and
+answers `401 invalid_token` with the reason otherwise:
+
+- it is at most 8 KiB, signed RS256 by a key of the set, and its header names that key's `kid`;
+- `exp` is an integer in the future; `nbf`, when present, is at most 30 s ahead;
+- `role` names one of the project's user roles (`user_roles` of `project show`). A token
+  without a `role` is refused (`token has no role`) unless the project has a `default_role`
+  (below);
+- when the project has an audience list, `aud` (a string or a list) holds one of its entries.
+
+The REST service verifies the same token again against the same key set.
+
+**Audiences.** `supapace project settings REF --set aud=AUD[,AUD…]` (at most 8, each 1 to 255
+printable characters; an empty value removes the list and with it the check). Many issuers sign
+the tokens of all their clients with one key. With such an issuer the signature does not say
+which application a token was made for: a token the issuer gave any other client verifies
+against the same key set, on this project and on every other project registered with it. **The
+audience list is then the only thing that separates one project from another, and from the
+issuer's other clients.** Set it, on every project that shares the issuer, to the audience
+the issuer writes for that project's own client (for an ID token, the client id).
+
+**An issuer whose tokens carry no `role`.** Many issuers have no such claim.
+`supapace project settings REF --set default_role=ROLE` names the role such a token is served
+as; `--set default_role=` turns it off again. Off is the default.
+
+- ROLE must be one of the project's user roles; anything else is refused. To use a role the
+  project was not created with, there is no setting: the list is fixed at create.
+- It applies to tokens signed by the issuer's keys and to nothing else. The anon key and the
+  service_role key are unaffected: each carries its own role and no other.
+- A token that does carry a `role` keeps the rule above: a role the project does not list is
+  refused, never replaced by the default. So is a `role` that is present without being a
+  non-empty text (`null`, a number, `""`).
+- REST and GraphQL: the request runs as ROLE, `auth.role()` answers ROLE, and `auth.uid()` and
+  `auth.jwt()` read the token as for any other.
+- Edge Functions: a function with `verify_jwt` accepts the token, and what the function sends
+  on to the project's API with it is served by the same rule.
+- A request without any token never reaches the REST service, which would run it as ROLE too:
+  only the gateway can open that port — the firewall admits no other source, not the
+  project's database server, not a function's runtime, not another service — and the gateway
+  forwards nothing without a key it has verified. Code deployed as a project function calls
+  the project's API through the gateway, with a key, like any other client.
+- Realtime: **not served.** Realtime takes the role from the token itself and has no default,
+  so the gateway refuses a token without a role on `/realtime/v1/` (`token has no role, which
+  Realtime requires`). A token sent later inside a socket is checked by Realtime alone, which
+  requires the claim. Use tokens that carry a role there, or the anon key.
+- **It needs an audience list, and the API enforces that.** An ID token is the usual token
+  without a `role`, and with a one-key issuer every client's ID token would otherwise be
+  served as ROLE here. `--set default_role=ROLE` is refused (`400 bad_request`) unless `aud`
+  is set, in the same command or already stored, and `--set aud=` is refused the same way
+  while `default_role` is set; remove both in one command (`--set default_role= --set aud=`).
+  The gateway holds the same rule on its own: for a project without an audience list it gives
+  ROLE to no token, and a token without a `role` is answered `token has no role`.
+- The change is a settings operation: the project's REST service is restarted with it, and the
+  project answers `503 project_restarting` for the few seconds that takes.
+
+**Replacing the key set.** When the issuer rotates its signing keys, give the project the new
+set before the issuer signs with a key the project does not know, or its users are refused
+(`token kid is not a key of this project`):
+
+```
+$ supapace project issuer set REF --jwks issuer-jwks.json
+{"ref":"…","issuer_keys":"replaced","kids":["2026-12"],"rotation":{"gateway":"done","rest":"done","functions":"…"}}
+```
+
+- The file is checked as at create: 1 to 16 RSA signing keys (RS256, 2048 to 4096 bits,
+  exponent 65537), each with a `kid`, none with a private member. A key that is one of the
+  project's own platform keys, by `kid` or by value, is refused. Keys of another type or for
+  encryption are left out.
+- It replaces the whole set. While the issuer publishes the old and the new key side by side,
+  the file should hold both: save the document at the issuer's `jwks_uri` and give that.
+- **A token signed by a key that is no longer in the set stops being accepted** at the
+  gateway as soon as the command answers without an error, and every request passes the
+  gateway first. The REST service, Realtime (which alone checks a token sent inside an open
+  socket) and the function runtime each hold a copy of the set; `rotation` says what was done
+  there (`done`, or what is still owed and why; `rest` covers Realtime's copy), and the daemon
+  brings a copy that is behind up to date in its next rounds. There is no grace period: leave
+  a retired key in the file for as long as tokens it signed should work.
+- Realtime's copy is written through Realtime's own interface, and Realtime ends the project's
+  open sockets when its key set changes: a socket opened with a token of a removed key does
+  not outlive the replacement. Clients reconnect and present a token again.
+- The project must be `active`, `restarting` or `restoring`. The anon and service_role keys are
+  not touched (`project rotate-key` replaces the service key).
+- An answer `not_in_force` (exit 1) means the new set is stored and a copy is not yet
+  replaced; `rotation` names it and the daemon finishes in its next rounds. Run the command
+  again to see where it is: an equal set is replaced by itself.
+
+**One provider for projects and for the dashboard.** A project may trust the same key the
+dashboard's sign-in trusts; nothing is asked on the project side. The dashboard side then needs
+the operator's word: from the moment a project holds a key of the dashboard's set as its issuer
+key, `supapace dashboard issuer set` is refused without `--shared-with-projects`, and the
+refusal names the flag and the projects (see the install guide's sign-in section for what the
+flag asserts). The signature separates nothing between clients of one key, so the checks that
+do are these: a dashboard ID token sent to the project's API is refused by the project's
+audience list, and by nothing else — list the application's client id there
+(`--set aud=APP_CLIENT_ID`), never the dashboard's, and never leave the list empty beside a
+`default_role`; an application's ID token sent to the dashboard is refused by the dashboard,
+which takes only tokens whose `aud` (and `azp`) is its own client id and whose `nonce` is of
+a sign-in the browser began there.
 
 ### `project check REF`
 

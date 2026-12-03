@@ -112,6 +112,19 @@ func Sign(priv *rsa.PrivateKey, kid string, claims map[string]any) (string, erro
 // signed it and its claims. It does not bind the role to the key's class;
 // callers follow it with CheckRole.
 func Verify(token string, keys []Key, now time.Time) (Key, Claims, error) {
+	k, c, err := VerifyOptionalRole(token, keys, now)
+	if err == nil && c.Role == "" {
+		return Key{}, Claims{}, ErrNoRole
+	}
+	return k, c, err
+}
+
+// VerifyOptionalRole is Verify for a caller that may give a token without a
+// role one of its own (CheckRoleDefault): a payload with no "role" member at
+// all is accepted, its Claims.Role empty. A member that is present and not a
+// non-empty string — null, a number, "" — is ErrNoRole as in Verify: only
+// its absence is "no role".
+func VerifyOptionalRole(token string, keys []Key, now time.Time) (Key, Claims, error) {
 	k, p, err := verifySigned(token, keys)
 	if err != nil {
 		return Key{}, Claims{}, err
@@ -132,7 +145,7 @@ func Verify(token string, keys []Key, now time.Time) (Key, Claims, error) {
 		return Key{}, Claims{}, ErrNotYetValid
 	}
 	role, _ := p["role"].(string)
-	if role == "" {
+	if _, present := p["role"]; present && role == "" {
 		return Key{}, Claims{}, ErrNoRole
 	}
 	sub, isStr := p["sub"].(string)

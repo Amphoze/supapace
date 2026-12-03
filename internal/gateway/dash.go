@@ -3,8 +3,12 @@ package gateway
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/hkdf"
+	"crypto/hmac"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -23,6 +27,7 @@ import (
 	"github.com/Amphoze/supapace/internal/dashtok"
 	"github.com/Amphoze/supapace/internal/jwtx"
 	"github.com/Amphoze/supapace/internal/nodecfg"
+	"github.com/Amphoze/supapace/internal/routes"
 )
 
 // dashCSP is the policy of every answer on a dashboard host.
@@ -49,6 +54,97 @@ type Dashboard struct {
 	loggedOut map[principal]int64              // when each principal last logged out here, unix seconds (door sockets)
 
 	mcp mcpLimits // the MCP endpoint's own limits
+
+	// The authorization-code flow: who redeems a code (nil: nobody, and the
+	// flow answers unavailable), the key of the PKCE verifiers, the
+	// redemptions in flight, and the codes already sent (under mu).
+	exchange  codeExchanger
+	pkce      [sha256.Size]byte
+	exchanges chan struct{}
+	exchanged rates                       // the redemptions' shared bucket (exchangeRate, key "") and one a source (exchangeSourceRate)
+	usedCodes map[[sha256.Size]byte]int64 // a code's digest → when it was sent, unix seconds
+	usedOrder [][sha256.Size]byte         // the same digests, oldest first
+}
+
+// codeExchanger redeems an authorization code with its PKCE verifier for an
+// ID token (wakesock.Client: the daemon makes the call).
+type codeExchanger interface {
+	Exchange(ctx context.Context, code, verifier string) (idToken string, err error)
+}
+
+// Bounds of the code flow at the gateway.
+const (
+	// maxExchanges is the redemptions in flight: the daemon's own bound, so
+	// that it never has to refuse one for want of a slot. One more waits for
+	// its turn, exchangeWait at most, and is then answered unavailable:
+	// several people signing in at one moment, or one browser's tabs, queue.
+	maxExchanges  = 4
+	maxUsedCodes  = 4096             // digests kept of the codes sent
+	usedCodeSecs  = 2 * loginSeconds // for this long; an attempt lives loginSeconds
+	exchangeBound = 8 * time.Second  // one redemption, the daemon's call included
+)
+
+// exchangeRate paces the redemptions of the whole gateway: whatever is sent
+// to the sign-in endpoints, the issuer's token endpoint is asked at most this
+// often from this node. A node's sign-ins are a handful a minute.
+var exchangeRate = &routes.Rate{RPS: 5, Burst: 20}
+
+// exchangeWait is how long a redemption waits for a place in flight; a
+// variable only so that a test can shorten it.
+var exchangeWait = 2 * time.Second
+
+// exchangeSourceRate paces the redemptions of one source (an IPv4 address,
+// an IPv6 /64) before the shared bucket is asked: the session endpoint is
+// open to anyone, and a made-up cookie with a state that names it is enough
+// to reach redeem, so without it one address could spend the whole of
+// exchangeRate and keep every member's sign-in at the 503. Its burst is half
+// the shared one: one source alone never empties the shared bucket.
+// ponytail: fair between sources only; a flood from many addresses still
+// spends exchangeRate (it cannot be told from many members signing in).
+var exchangeSourceRate = &routes.Rate{RPS: 1, Burst: 10}
+
+// SetCodeExchange gives d what redeems the authorization codes of an issuer
+// of the code flow; call before serving.
+func (d *Dashboard) SetCodeExchange(x codeExchanger) {
+	if d != nil {
+		d.exchange = x
+	}
+}
+
+// verifier is the PKCE verifier of the attempt (a, secret): 43 base64url
+// characters, the HMAC-SHA256 of both under a key derived from the gateway's
+// assertion key. It is computed again at redemption and stored nowhere.
+func (d *Dashboard) verifier(a, secret string) string {
+	m := hmac.New(sha256.New, d.pkce[:])
+	m.Write([]byte(a + "." + secret))
+	return base64.RawURLEncoding.EncodeToString(m.Sum(nil))
+}
+
+// firstUse records code as sent and reports whether it was not before. The
+// digests of the last maxUsedCodes codes are kept for usedCodeSecs; the
+// oldest go first, so a flood of codes costs a bounded memory and can at
+// most make the gateway forget a code the issuer itself still refuses.
+func (d *Dashboard) firstUse(code string, now time.Time) bool {
+	sum := sha256.Sum256([]byte(code))
+	t := now.Unix()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	forget := func() {
+		delete(d.usedCodes, d.usedOrder[0])
+		d.usedOrder = d.usedOrder[1:]
+	}
+	for len(d.usedOrder) > 0 && t-d.usedCodes[d.usedOrder[0]] > usedCodeSecs {
+		forget()
+	}
+	if _, used := d.usedCodes[sum]; used {
+		return false
+	}
+	if len(d.usedOrder) >= maxUsedCodes {
+		forget()
+	}
+	d.usedCodes[sum] = t
+	d.usedOrder = append(d.usedOrder, sum)
+	return true
 }
 
 // dashRequest is what the sign-in and forwarding handlers get of a request
@@ -90,7 +186,8 @@ func LoadDashboard(dir string) *Dashboard {
 	}
 	l := dashcfg.Limits
 	d := &Dashboard{slots: make(chan struct{}, l.GatewayDashNode), byRef: map[string]int{},
-		refused: map[string]*[5]int64{}, signIns: map[string]*[nSignInCauses]int64{}, projects: l.GatewayDashProject}
+		refused: map[string]*[5]int64{}, signIns: map[string]*[nSignInCauses]int64{}, projects: l.GatewayDashProject,
+		exchanges: make(chan struct{}, maxExchanges), usedCodes: map[[sha256.Size]byte]int64{}}
 	if d.broken = d.load(dir, b, err); d.broken != nil {
 		log.Printf("gateway: dashboard unavailable until restarted, project API served: %v", d.broken)
 		return d
@@ -129,6 +226,12 @@ func (d *Dashboard) load(dir string, domain []byte, err error) error {
 		return fmt.Errorf("%s: %w", keyPath, err)
 	}
 	d.pub = d.priv.Public().(ed25519.PublicKey)
+	// The PKCE key: of the assertion key and of nothing a browser is given.
+	k, err := hkdf.Key(sha256.New, d.priv.Seed(), nil, "supapace dashboard pkce v1", sha256.Size)
+	if err != nil {
+		return fmt.Errorf("%s: the PKCE key: %w", keyPath, err)
+	}
+	d.pkce = [sha256.Size]byte(k)
 	return nil
 }
 
@@ -216,24 +319,28 @@ func (d *Dashboard) count(ref string, n int) {
 type signInCause int
 
 const (
-	causeOK             signInCause = iota // a session cookie set
-	causeState                             // a state that does not parse, or names another or no host
-	causeBinding                           // the attempt's cookie absent, doubled or no secret; the nonce
-	causeTokenKey                          // no or an unknown or doubled key id, another algorithm, a key of another class
-	causeTokenSignature                    // the signature
-	causeTokenClaim                        // iss, aud, azp or sub
-	causeTokenTime                         // expired, too old, not yet valid
-	causeTokenForm                         // a field or body the posts refuse; a token that does not parse
-	causeIssuerError                       // the callback's error field present, its value never read
-	causeTicket                            // a log-out query or ticket refused
-	causeCrossOrigin                       // the same-origin rule's 403
-	causeNotPresented                      // a session cookie set and not sent back
-	causeTokenAuthTime                     // after a log-out, a token without auth_time or with one before the log-out
+	causeOK                  signInCause = iota // a session cookie set
+	causeState                                  // a state that does not parse, or names another or no host
+	causeBinding                                // the attempt's cookie absent, doubled or no secret; the nonce
+	causeTokenKey                               // no or an unknown or doubled key id, another algorithm, a key of another class
+	causeTokenSignature                         // the signature
+	causeTokenClaim                             // iss, aud, azp or sub
+	causeTokenTime                              // expired, too old, not yet valid
+	causeTokenForm                              // a field or body the posts refuse; a token that does not parse
+	causeIssuerError                            // the callback's error field present, its value never read
+	causeTicket                                 // a log-out query or ticket refused
+	causeCrossOrigin                            // the same-origin rule's 403
+	causeNotPresented                           // a session cookie set and not sent back
+	causeTokenAuthTime                          // after a log-out, a token without auth_time or with one before the log-out
+	causeExchangeRefused                        // the code flow: the token endpoint gave no ID token for the code
+	causeExchangeUnavailable                    // the code flow: no answer from the daemon or the token endpoint; too many at once
+	causeCodeReplayed                           // the code flow: a code presented a second time, not sent again
 	nSignInCauses
 )
 
 var signInCauseNames = [nSignInCauses]string{"ok", "state", "binding", "token_key", "token_signature", "token_claim",
-	"token_time", "token_form", "issuer_error", "ticket", "cross_origin", "not_presented", "token_auth_time"}
+	"token_time", "token_form", "issuer_error", "ticket", "cross_origin", "not_presented", "token_auth_time",
+	"exchange_refused", "exchange_unavailable", "code_replayed"}
 
 // countSignIn records an answer of the sign-in seam for ref by its cause.
 func (d *Dashboard) countSignIn(ref string, c signInCause) {

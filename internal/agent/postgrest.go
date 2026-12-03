@@ -240,9 +240,14 @@ func (a *Agent) postgrestFiles(s Spec) ([]renderedFile, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The default role is the gateway's rule too (the route carries it): a
+	// role that is not one of the project's own is rendered nowhere.
+	if r := s.DefaultRole; r != "" && (!slices.Contains(s.UserRoles, r) || jwtx.ForbiddenUserRole(r)) {
+		return nil, fmt.Errorf("agent: %s: default role %.64q is not one of the project's user roles", s.Ref, r)
+	}
 	conf, err := pgconf.PostgREST(pgconf.PostgRESTConfig{ClusterAddr: a.cfg.ClusterAddr(s.SubnetIndex),
 		AuthenticatorPassword: s.Secrets.AuthenticatorPassword, Schemas: strings.Join(s.API.Schemas, ", "),
-		ExtraSearchPath: strings.Join(s.API.ExtraSearchPath, ", "), MaxRows: s.API.MaxRows})
+		ExtraSearchPath: strings.Join(s.API.ExtraSearchPath, ", "), MaxRows: s.API.MaxRows, NoRoleRole: s.DefaultRole})
 	if err != nil {
 		return nil, err
 	}

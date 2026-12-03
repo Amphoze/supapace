@@ -20,15 +20,11 @@ package reach
 // the project hosts are different sites, and the assertions that differ say so.
 
 import (
-	"context"
 	"crypto/ed25519"
-	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"net"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"os"
 	"regexp"
@@ -580,6 +576,11 @@ func dashSignInEngine(t *testing.T, e *dashEnv, engine string) {
 		for i := range n {
 			b.add(dashGotoTab(i, pageOf(i)), dashStep{"op": "wait", "tab": i, "contains": e.iss.AuthorizeURL})
 		}
+		if dashFlowCode() && n > 2 {
+			// The tabs redeem their codes at one moment, from one address: its
+			// bucket of ten is full again after ten seconds.
+			b.add(dashStep{"op": "pause", "ms": 10000})
+		}
 		b.add(dashClear("hold"))
 		for i := range n {
 			b.add(dashClick(i, "button"))
@@ -621,6 +622,10 @@ func dashSignInEngine(t *testing.T, e *dashEnv, engine string) {
 		held := b.add(dashCookies())
 		b.add(dashClear("hold"))
 		for i := range 17 {
+			if dashFlowCode() {
+				// Seventeen redemptions from one address: no faster than its pace.
+				b.add(dashStep{"op": "pause", "ms": 1100})
+			}
 			b.add(dashClick(i, "button"), dashWaitTab(i, pageOf(i)))
 		}
 		jar := b.add(dashCookies())
@@ -803,6 +808,7 @@ func dashSignInEngine(t *testing.T, e *dashEnv, engine string) {
 	// that principal's session: the binding fails, and the one retry signs
 	// the browser in as its own principal on the state's path.
 	t.Run("login_csrf", func(t *testing.T) {
+		dashImplicitOnly(t)
 		defer e.explain(t, time.Now())
 		e.iss.SetSubject(t, dashOwnerA)
 		var b dashScript
@@ -824,6 +830,7 @@ func dashSignInEngine(t *testing.T, e *dashEnv, engine string) {
 	// A token and state posted again after their sign-in never complete: the
 	// binding fails and the browser ends signed in by a new attempt of its own.
 	t.Run("token_posted_twice", func(t *testing.T) {
+		dashImplicitOnly(t)
 		defer e.explain(t, time.Now())
 		e.iss.SetSubject(t, dashOwnerA)
 		var b dashScript
@@ -1026,6 +1033,7 @@ func dashSignInByClient(t *testing.T, e *dashEnv) {
 	}
 
 	t.Run("session_cookie_not_kept_five_and_one", func(t *testing.T) {
+		dashImplicitOnly(t)
 		e.iss.SetSubject(t, dashOwnerA)
 		docs, auth := 0, 0
 		r := dashDo(t, A.H1, "GET", page, "", nav...)
@@ -1088,6 +1096,7 @@ func dashSignInByClient(t *testing.T, e *dashEnv) {
 	})
 
 	t.Run("the_posts_refuse", func(t *testing.T) {
+		dashImplicitOnly(t)
 		for _, path := range []struct{ c *dashClient }{{si}, {A}} {
 			end := "/-/auth/callback"
 			if path.c == A {
@@ -1125,6 +1134,7 @@ func dashSignInByClient(t *testing.T, e *dashEnv) {
 	})
 
 	t.Run("the_session_endpoint_refuses", func(t *testing.T) {
+		dashImplicitOnly(t)
 		post := func(login *http.Cookie, tok, state string) *http.Response {
 			return dashDo(t, dash(t, e.A, login).H1, "POST", A.Origin+"/-/auth/session",
 				url.Values{"id_token": {tok}, "state": {state}}.Encode(), cross...)
@@ -1198,6 +1208,7 @@ func dashSignInByClient(t *testing.T, e *dashEnv) {
 	// only a token that says when that was: none, or one from before the
 	// log-out, is refused; a fresh one signs in and clears the marker.
 	t.Run("after_a_log_out", func(t *testing.T) {
+		dashImplicitOnly(t)
 		logout := time.Now().Unix() - 60
 		mark := &http.Cookie{Name: "__Host-sp-reauth", Value: strconv.FormatInt(logout, 10)}
 		for name, authTime := range map[string]int64{"no auth_time": 0, "before the log-out": logout - 120, "fresh": time.Now().Unix()} {
@@ -1232,6 +1243,95 @@ func dashSignInByClient(t *testing.T, e *dashEnv) {
 		}
 	})
 
+	// The code flow by the test's own client, on a run that registers the
+	// issuer with it: every hop of a sign-in — the node's daemon redeeming the
+	// stand-in's code at its token endpoint over TLS — and the refusals that
+	// only a whole node shows.
+	t.Run("code_flow", func(t *testing.T) {
+		if !dashFlowCode() {
+			t.Skip("this run registers the issuer with the implicit flow")
+		}
+		signedIn := func(r *http.Response) bool {
+			return slices.ContainsFunc(r.Cookies(), func(k *http.Cookie) bool { return k.Name == dashSessionName && k.Value != "" })
+		}
+		dashPaceFull() // nine redemptions follow, each judged by its own answer
+		a := dashBegin(t, e.A)
+		q := a.Loc.Query()
+		if q.Get("response_type") != "code" || q.Get("response_mode") != "query" || q.Get("code_challenge_method") != "S256" ||
+			len(q.Get("code_challenge")) != 43 || q.Get("nonce") == "" || !strings.HasPrefix(q.Get("state"), "c1."+e.A+".") {
+			t.Fatalf("the login's request to the issuer: %v", q)
+		}
+		_, code := a.answer(t, dashOwnerA, "")
+		relay := a.callback(t, "code", code)
+		if body := string(bodyOf(relay)); relay.StatusCode != http.StatusOK || len(relay.Cookies()) != 0 || !strings.Contains(body, `name="code"`) || strings.Contains(body, "id_token") {
+			t.Fatalf("the callback: %s", describe(relay))
+		}
+		// Without the attempt's cookie the code is not redeemed: no session,
+		// and the code is still good for the browser that holds the cookie.
+		if r := a.session(t, "code", code); signedIn(r) {
+			t.Fatalf("a code without its attempt's cookie signed in: %s", describe(r))
+		}
+		if r := a.session(t, "code", code, a.Login); !signedIn(r) {
+			t.Fatalf("the code with its attempt's cookie: %s (the daemon redeems it at the stand-in's token endpoint)", describe(r))
+		}
+		// Presented again: refused, by the gateway, before anything is asked.
+		if r := a.session(t, "code", code, a.Login); r.StatusCode != http.StatusUnauthorized || signedIn(r) {
+			t.Errorf("the code a second time: %s, want 401 and no session", describe(r))
+		}
+		// Another attempt's code under this attempt's state and cookie: the
+		// verifier is this attempt's, and the stand-in refuses it.
+		other, mine := dashBegin(t, e.A), dashBegin(t, e.A)
+		_, stolen := other.answer(t, dashOwnerB, "")
+		if r := mine.session(t, "code", stolen, mine.Login); r.StatusCode != http.StatusUnauthorized || signedIn(r) {
+			t.Errorf("another attempt's code: %s, want 401 and no session", describe(r))
+		}
+		if r := other.session(t, "code", stolen, other.Login); signedIn(r) {
+			t.Errorf("a code that was presented elsewhere still signed in: %s", describe(r))
+		}
+		// An ID token where the code flow's endpoints stand is not read:
+		// neither at the session endpoint nor posted to the callback.
+		d := dashBegin(t, e.A)
+		tok, err := dashIDToken(e.iss.Priv, e.iss.KID, e.iss.Iss, dashOwnerA, d.Loc.Query().Get("nonce"), time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r := d.session(t, "id_token", tok, d.Login); r.StatusCode != http.StatusBadRequest || signedIn(r) {
+			t.Errorf("an ID token at the session endpoint: %s, want 400 and no session", describe(r))
+		}
+		if r := dashDo(t, si.H1, "POST", si.Origin+"/-/auth/callback", url.Values{"id_token": {tok}, "state": {d.Loc.Query().Get("state")}}.Encode(), cross...); r.StatusCode == http.StatusOK {
+			t.Errorf("an ID token posted to the callback: %s, want a refusal", describe(r))
+		}
+		// The issuer's error, and a state of the implicit flow, at the callback.
+		state := d.Loc.Query().Get("state")
+		for name, query := range map[string]string{
+			"the issuer's error":        url.Values{"error": {"access_denied"}, "state": {state}}.Encode(),
+			"no code":                   url.Values{"state": {state}}.Encode(),
+			"the implicit flow's state": url.Values{"code": {"x"}, "state": {"v1" + state[2:]}}.Encode(),
+		} {
+			noLocation("the callback, "+name, dashDo(t, si.H1, "GET", si.Origin+"/-/auth/callback?"+query, "", dashCrossNav...), http.StatusBadRequest)
+		}
+		// After a log-out the login asks for a new authentication, and the
+		// token the daemon redeems must say when that was.
+		logout := time.Now().Unix() - 60
+		mark := &http.Cookie{Name: "__Host-sp-reauth", Value: strconv.FormatInt(logout, 10)}
+		for name, authTime := range map[string]string{"no auth_time": "0", "before the log-out": strconv.FormatInt(logout-120, 10), "fresh": ""} {
+			at := dashBegin(t, e.A, mark)
+			if !dashMaxAge(at.Loc.Query().Get("max_age"), 61, 71) {
+				t.Fatalf("%s: the login after a log-out: max_age %q", name, at.Loc.Query().Get("max_age"))
+			}
+			var extra []string
+			if authTime != "" {
+				extra = []string{"stub_auth_time", authTime}
+			}
+			_, code := at.answer(t, dashOwnerA, "", extra...)
+			r := at.session(t, "code", code, at.Login, mark)
+			cleared := slices.ContainsFunc(r.Cookies(), func(k *http.Cookie) bool { return k.Name == mark.Name && k.MaxAge < 0 })
+			if fresh := name == "fresh"; signedIn(r) != fresh || cleared != fresh || !fresh && r.StatusCode != http.StatusUnauthorized {
+				t.Errorf("%s: %s, signed in %v, marker cleared %v", name, describe(r), signedIn(r), cleared)
+			}
+		}
+	})
+
 	t.Run("the_ticket_refuses", func(t *testing.T) {
 		for name, u := range map[string]string{
 			"a ticket that does not verify": A.Origin + "/-/auth/logout?t=not-a-ticket",
@@ -1246,27 +1346,9 @@ func dashSignInByClient(t *testing.T, e *dashEnv) {
 
 // dashIssuerForm fetches the issuer stand-in's authorisation page as a
 // browser would and returns the fields its form posts.
-func dashIssuerForm(t testing.TB, e *dashEnv, authorize string) url.Values {
+func dashIssuerForm(t testing.TB, _ *dashEnv, authorize string) url.Values {
 	t.Helper()
-	c := &http.Client{Timeout: httpTimeout, Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: gatewayAt(t).roots},
-		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
-			return dialer(netip.Addr{}).DialContext(ctx, network, e.iss.Addr.String())
-		}}}
-	resp, err := c.Get(authorize)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := buffer(resp); err != nil {
-		t.Fatal(err)
-	}
-	v := url.Values{}
-	for _, m := range regexp.MustCompile(`name="([a-z_]+)" value="([^"]*)"`).FindAllStringSubmatch(string(bodyOf(resp)), -1) {
-		v.Add(m[1], m[2])
-	}
-	if resp.StatusCode != http.StatusOK || v.Get("id_token") == "" || v.Get("state") == "" {
-		t.Fatalf("the issuer's page: %s", describe(resp))
-	}
-	return v
+	return dashIssuerPage(t, authorize)
 }
 
 // ───────── cross-site requests ─────────
@@ -1529,19 +1611,13 @@ func TestDash15_CrossSite(t *testing.T) {
 	// Origin-Agent-Cluster; a display name of markup renders as text.
 	si := dash(t, "_")
 	name := "<b>reach-name</b>"
-	cookie, loc2 := dashLogin(t, "_", "/")
-	tok, err := jwtx.Sign(issuer(t).Priv, issuer(t).KID, map[string]any{"iss": issuer(t).Iss, "aud": dashClientID, "sub": dashOwnerA,
-		"name": name, "nonce": loc2.Query().Get("nonce"), "iat": time.Now().Unix(), "exp": time.Now().Unix() + 300})
-	if err != nil {
-		t.Fatal(err)
-	}
-	form := url.Values{"id_token": {tok}, "state": {loc2.Query().Get("state")}}.Encode()
-	relay := dashDo(t, si.H1, "POST", si.Origin+"/-/auth/callback", form, "Sec-Fetch-Site", "cross-site", "Origin", "null")
+	// One sign-in on the sign-in host in the run's flow, for a principal
+	// whose display name is markup.
+	relay, sess := dashDrive(t, "_", dashOwnerA, name)
 	exactlyOne("the relay page", relay)
 	if csp := relay.Header.Get("Content-Security-Policy"); !strings.Contains(csp, "form-action "+si.Origin) || relay.Header.Get("Origin-Agent-Cluster") != "?1" {
 		t.Errorf("the relay page: policy %q, Origin-Agent-Cluster %q", csp, relay.Header.Get("Origin-Agent-Cluster"))
 	}
-	sess := dashDo(t, dash(t, "_", cookie).H1, "POST", si.Origin+"/-/auth/session", form, "Sec-Fetch-Site", "cross-site", "Origin", "null")
 	var picked *http.Cookie
 	for _, k := range sess.Cookies() {
 		if k.Name == dashSessionName {

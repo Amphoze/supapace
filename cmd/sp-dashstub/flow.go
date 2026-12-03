@@ -173,6 +173,7 @@ const (
 var flowPages = template.Must(template.New("").Parse(`
 {{define "head"}}<!doctype html><title>{{.}}</title><style>` + flowStyle + `</style>{{end}}
 {{define "form"}}{{template "head" .Title}}<form method="post" action="{{.Action}}">{{range $k, $v := .Fields}}<input type="hidden" name="{{$k}}" value="{{$v}}">{{end}}<button>Continue</button></form><script>{{.Script}}</script>{{end}}
+{{define "getform"}}{{template "head" .Title}}<form method="get" action="{{.Action}}">{{range $k, $v := .Fields}}<input type="hidden" name="{{$k}}" value="{{$v}}">{{end}}<button>Continue</button></form><script>{{.Script}}</script>{{end}}
 {{define "next"}}{{template "head" .Title}}<noscript><meta http-equiv="refresh" content="0;url={{.Next}}"></noscript><a id="next" href="{{.Next}}">Continue</a><script>` + sessionScript + `</script>{{end}}
 {{define "text"}}{{template "head" .Title}}<p id="text">{{.Text}}</p>{{range .Links}}<a href="{{.}}">{{.}}</a>{{end}}{{end}}
 {{define "signedout"}}{{template "head" "Log out"}}<p id="text">{{if .Ended}}` + textEnded + `{{else}}` + textSignedOut + `{{end}}</p>{{if .More}}<p>` + textMore + `</p>{{end}}{{end}}

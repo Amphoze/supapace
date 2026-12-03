@@ -499,6 +499,43 @@ func TestReach79_RealtimeKeyRotation(t *testing.T) {
 		return cli(t, "member", "remove", S.Ref, "--subject", sub, "--issuer", rtOwnerIssuer)
 	})
 
+	// The issuer's key set replaced: Realtime's copy is written through its own
+	// interface in the same call, and Realtime ends the project's sockets. The
+	// user's socket, joined with a token of the old key, closes; that key's
+	// tokens join no more; a token of the new key joins. On REST likewise: the
+	// scratch project is given the fixtures' whoami() first, and the old key's
+	// token is served before the change.
+	{
+		if _, err := sqlAs(t, S, "postgres", fixtureSQL+"\nnotify pgrst, 'reload schema';"); err != nil {
+			t.Fatal(err)
+		}
+		wantRole(t, "issuer set: control: a token of the present key on REST",
+			waitREST(t, S, whoamiPath, hdr("apikey", S.AnonKey, "Authorization", bearer(S.UserToken("authenticated", nil)))), "authenticated")
+		sock, _ := rtOpen(t, S, S.AnonKey)
+		sock.send(t, rtJoin("rot", "1", true, S.UserToken("authenticated", nil), ""))
+		if !sock.wait(30*time.Second, joinOK("1")) {
+			t.Fatalf("issuer set: control: the user's join: %s", brief(sock.text()))
+		}
+		priv, kid, jwks := newIssuer(t)
+		if out, code := cli(t, "project", "issuer", "set", S.Ref, "--jwks", jwks); code != 0 {
+			t.Fatalf("project issuer set: exit %d: %s", code, brief(out))
+		}
+		if !sock.closed(60 * time.Second) {
+			t.Errorf("issuer set: a socket joined with a token of the removed key stayed open")
+		}
+		if rtPrivJoin(t, S, "rot", S.UserToken("authenticated", nil)) {
+			t.Errorf("issuer set: a token of the removed key joined the private topic")
+		}
+		wantGatewayRefusal(t, "issuer set: a token of the removed key on REST",
+			gatewayDo(t, S, "GET", whoamiPath, hdr("apikey", S.AnonKey, "Authorization", bearer(S.UserToken("authenticated", nil))), nil), 401, "invalid_token")
+		S.Issuer, S.IssuerKID = priv, kid
+		user = S.UserToken("authenticated", nil)
+		if !rtPrivJoin(t, S, "rot", user) {
+			t.Errorf("issuer set: a token of the new key did not join")
+		}
+		wantRole(t, "issuer set: a token of the new key on REST", waitREST(t, S, whoamiPath, hdr("apikey", S.AnonKey, "Authorization", bearer(user))), "authenticated")
+	}
+
 	// A stopped project: rotated while stopped, in force once started.
 	if _, code := cli(t, "project", "stop", S.Ref); code != 0 {
 		t.Fatalf("project stop: exit %d", code)

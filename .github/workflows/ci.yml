@@ -679,7 +679,9 @@ jobs:
   # a dashboard test file exists and no test matches. Until the
   # suite has a dashboard test file (test/reach/dash_*_test.go) the first runs
   # make reach on the dashboard node instead of make reach-dash, and the second
-  # stops after its checkout.
+  # stops after its checkout. The first registers the test issuer with the
+  # authorization-code flow (the node's daemon redeems each code at the stand-in's
+  # token endpoint), the second with the implicit flow: each flow has a whole run.
   dash:
     needs: [public, unit]
     runs-on: ubuntu-24.04
@@ -689,14 +691,17 @@ jobs:
         include:
           - config: unlisted
             domain: studio.test
+            flow: code
           - config: listed
             domain: dyndns.org
+            flow: implicit
     concurrency:
       group: dash-${{ matrix.config }}-${{ github.ref }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     timeout-minutes: 150
     env:
       CONFIG: ${{ matrix.config }}
+      DASH_FLOW: ${{ matrix.flow }}
       # The suite's projects at layout 1: see the header.
       SUPAPACE_LAYOUT: 1
     steps:
@@ -785,8 +790,8 @@ jobs:
               { echo "no test of the suite matches Browser: this configuration would run nothing" >&2; exit 1; }
           fi
           if [ "${DASH_TESTS:-}" != 1 ]; then make reach
-          elif [ "$CONFIG" = unlisted ]; then make reach-dash
-          else make reach-dash REACH_ARGS="-test.run Browser"; fi 2>&1 | tee "$RUNNER_TEMP/reach.log"
+          elif [ "$CONFIG" = unlisted ]; then make reach-dash DASH_FLOW="$DASH_FLOW"
+          else make reach-dash DASH_FLOW="$DASH_FLOW" REACH_ARGS="-test.run Browser"; fi 2>&1 | tee "$RUNNER_TEMP/reach.log"
       - name: Skipped suite tests
         if: always() && (env.CONFIG == 'unlisted' || env.DASH_TESTS == '1')
         run: echo "::notice title=skipped suite tests (dash ${{ matrix.config }})::$(grep -c -- '--- SKIP' "$RUNNER_TEMP/reach.log" 2>/dev/null) skipped"

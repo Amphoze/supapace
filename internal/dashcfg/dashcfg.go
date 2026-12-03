@@ -245,3 +245,13 @@ func decodePassword(s string) (string, bool) {
 	}
 	return b.String(), true
 }
+
+// CallbackURL is the dashboard's one redirect address at the issuer for a
+// node's studio domain. The gateway sends it with every authorization
+// request and the daemon with every code it redeems, and the issuer compares
+// the two byte for byte: both take it from here. The domain is the node
+// file's studio_domain, which is lower-case labels without a trailing dot
+// (nodecfg.ValidDomain) wherever it is read.
+func CallbackURL(studioDomain string) string {
+	return "https://" + SignInLabel + "." + studioDomain + "/-/auth/callback"
+}

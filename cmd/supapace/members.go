@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 
@@ -133,6 +134,22 @@ func dashCall(verb string, fs *flag.FlagSet) func(pos []string, project string) 
 				before: "rotating the project's service_role key; this cannot be undone",
 				notes:  memberNotes(verb, pos[0])}, nil
 		}
+	case "project issuer set":
+		var jwks string
+		nonEmpty("jwks", &jwks)
+		return func(pos []string, project string) (call, error) {
+			if jwks == "" {
+				return call{}, usagef("project issuer set: --jwks is required")
+			}
+			set, err := readJWKS(jwks)
+			if err != nil {
+				return call{}, err
+			}
+			return call{method: "PUT", path: project + "/issuer-keys", body: struct {
+				JWKS json.RawMessage `json:"jwks"`
+			}{set}, look: "'supapace project show " + pos[0] + "'",
+				before: "replacing the project's issuer key set; a token signed by a key that is not in the file is refused from now on"}, nil
+		}
 	case "project audit":
 		var tail *int
 		fs.Func("tail", "", func(s string) error {
@@ -157,6 +174,19 @@ func dashCall(verb string, fs *flag.FlagSet) func(pos []string, project string) 
 		nonEmpty("authorize-url", &authorize)
 		nonEmpty("jwks", &jwks)
 		nonEmpty("end-session-url", &end)
+		var shared bool
+		fs.BoolVar(&shared, "shared-with-projects", false, "")
+		var flow, tokenURL, secretFile, caFile string
+		nonEmpty("token-url", &tokenURL)
+		nonEmpty("client-secret-file", &secretFile)
+		nonEmpty("token-ca", &caFile)
+		fs.Func("flow", "", func(s string) error {
+			if s != "implicit" && s != "code" {
+				return errors.New("want implicit or code")
+			}
+			flow = s
+			return nil
+		})
 		fs.Func("session-hours", "", func(s string) error {
 			n, err := strconv.Atoi(s)
 			if err != nil || n < 1 || n > 8 {
@@ -180,7 +210,38 @@ func dashCall(verb string, fs *flag.FlagSet) func(pos []string, project string) 
 				EndSessionURL  string          `json:"end_session_url,omitempty"`
 				SessionSeconds *int            `json:"session_seconds,omitempty"`
 				JWKS           json.RawMessage `json:"jwks"`
-			}{Issuer: iss, ClientID: client, AuthorizeURL: authorize, EndSessionURL: end, JWKS: set}
+				Flow           string          `json:"flow,omitempty"`
+				TokenURL       string          `json:"token_url,omitempty"`
+				ClientSecret   string          `json:"client_secret,omitempty"`
+				TokenCA        string          `json:"token_ca,omitempty"`
+				Shared         bool            `json:"shared_with_projects,omitempty"`
+			}{Issuer: iss, ClientID: client, AuthorizeURL: authorize, EndSessionURL: end, JWKS: set, Flow: flow, TokenURL: tokenURL, Shared: shared}
+			if flow != "code" && (tokenURL != "" || secretFile != "" || caFile != "") {
+				return call{}, usagef("dashboard issuer set: --token-url, --client-secret-file and --token-ca need --flow code")
+			}
+			if flow == "code" && tokenURL == "" {
+				return call{}, usagef("dashboard issuer set: --flow code needs --token-url")
+			}
+			if secretFile != "" {
+				if fi, err := os.Stat(secretFile); err == nil && fi.Mode().Perm()&0o077 != 0 {
+					return call{}, fmt.Errorf("%s is readable by others (mode %04o): chmod 600 it, then run the command again", secretFile, fi.Mode().Perm())
+				}
+				b, err := readFile(secretFile)
+				if err != nil {
+					return call{}, err
+				}
+				// The file's one line; nothing of it is ever printed.
+				if body.ClientSecret = strings.TrimSuffix(strings.TrimSuffix(string(b), "\n"), "\r"); body.ClientSecret == "" {
+					return call{}, fmt.Errorf("%s: no secret in it", secretFile)
+				}
+			}
+			if caFile != "" {
+				b, err := readFile(caFile)
+				if err != nil {
+					return call{}, err
+				}
+				body.TokenCA = string(b)
+			}
 			if hours != nil {
 				s := *hours * 3600
 				body.SessionSeconds = &s
@@ -358,12 +419,17 @@ func issuerNotes(entries int) func(io.Writer, int, []byte) int {
 			Code    string   `json:"code"`
 			Message string   `json:"message"`
 			Kids    []string `json:"kids"`
+			Shared  []string `json:"shared_projects"`
 		}
 		if json.Unmarshal(body, &d) != nil {
 			return 1
 		}
 		if status/100 == 2 || d.Code == "not_in_force" {
 			say(w, "dashboard sign-in trusts %d key(s) of the issuer: %s", len(d.Kids), strings.Join(d.Kids, ", "))
+			if len(d.Shared) > 0 {
+				say(w, "a key of this set is also an issuer key of project %s: whoever holds it can sign anyone in to the dashboard as "+
+					"any member; the next 'dashboard issuer set' needs --shared-with-projects again while that holds", strings.Join(d.Shared, ", "))
+			}
 			if entries > len(d.Kids) {
 				say(w, "%d of the %d entries of the key set are not RS256 signing keys (another key type, or a key for "+
 					"encryption) and are not used for sign-in", entries-len(d.Kids), entries)

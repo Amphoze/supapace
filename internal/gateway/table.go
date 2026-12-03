@@ -23,10 +23,13 @@ type project struct {
 	userRoles []string
 	keys      []jwtx.Key
 	stopped   bool
-	aud       []string     // an issuer token must carry one of these
-	rate      *routes.Rate // nil: no bucket
-	realtime  *rtRoute     // nil: Realtime is off
-	functions *fnRoute     // nil: functions are off
+	aud       []string // an issuer token must carry one of these
+	// defaultRole: the role of an issuer token without a role claim; "":
+	// such a token is refused. Never set while aud is empty (build).
+	defaultRole string
+	rate        *routes.Rate // nil: no bucket
+	realtime    *rtRoute     // nil: Realtime is off
+	functions   *fnRoute     // nil: functions are off
 }
 
 // rtRoute is a project's Realtime member.
@@ -138,7 +141,16 @@ func build(f routes.File) (*table, error) {
 			return nil, fmt.Errorf("routes: %s: rest: %w", ref, err)
 		}
 		np := &project{draining: p.State == "draining", asleep: p.State == "asleep", upstream: u, userRoles: p.UserRoles,
-			stopped: p.State == "stopped", aud: p.Aud, rate: p.Rate}
+			stopped: p.State == "stopped", aud: p.Aud, rate: p.Rate, defaultRole: p.DefaultRole}
+		// A default role is in force only beside an audience list: without
+		// one, a token the issuer signed for any other of its clients would
+		// run as that role here. The admin API refuses the pair; a file
+		// written any other way (a document stored before that rule, a
+		// restored store) is held to it here, per project: the role is given
+		// to no token, as a forbidden one is, and the table still loads.
+		if len(p.Aud) == 0 {
+			np.defaultRole = ""
+		}
 		if r := p.Realtime; r != nil { // Parse has checked the node's upstream is there
 			np.realtime = &rtRoute{up: strings.TrimPrefix(f.Realtime, "http://"), sockets: r.Sockets, bytesPerS: r.BytesPerS}
 		}

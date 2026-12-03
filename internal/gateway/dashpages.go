@@ -32,19 +32,20 @@ const (
 	// page is told. Back after a log-out and a browser that dropped the new cookie look the same to
 	// the gateway (no cookie, the session page as Referer), and nothing stored in the browser tells
 	// them apart: the page is true for both, and never shows the project.
-	textUnpresented        = "You are not signed in on this page. If you have just logged out, that is why: sign in again to continue. If you were signing in, this browser did not send back the session cookie it was given: allow cookies for this site, then sign in again."
-	textNotReauthenticated = "Sign-in could not be completed: the sign-in service did not confirm a new authentication. Tell the platform's operator."
-	textMethod             = "This address takes the sign-in form and nothing else."
-	textBadTicket          = "Log out did not complete: this log-out address is not valid or is no longer valid."
-	textSignedOut          = "Your session on this sign-in page has ended. Projects you logged out of need a new sign-in, and their other open tabs will ask for one."
-	textNoProject          = "You are signed in, but you are not a member of any project. Ask the platform's operator to add you."
-	textEnded              = "No dashboard session was shown with this log-out, so none was ended. The session of this sign-in page is ended. A session still open on a dashboard is ended by Log out from a page of that dashboard."
-	textMore               = "Sessions on further projects stay valid until they expire or your access is revoked."
+	textUnpresented         = "You are not signed in on this page. If you have just logged out, that is why: sign in again to continue. If you were signing in, this browser did not send back the session cookie it was given: allow cookies for this site, then sign in again."
+	textNotReauthenticated  = "Sign-in could not be completed: the sign-in service did not confirm a new authentication. Tell the platform's operator."
+	textMethod              = "This address takes the sign-in form and nothing else."
+	textExchangeUnavailable = "Sign-in is not available at the moment. Try again shortly."
+	textBadTicket           = "Log out did not complete: this log-out address is not valid or is no longer valid."
+	textSignedOut           = "Your session on this sign-in page has ended. Projects you logged out of need a new sign-in, and their other open tabs will ask for one."
+	textNoProject           = "You are signed in, but you are not a member of any project. Ask the platform's operator to add you."
+	textEnded               = "No dashboard session was shown with this log-out, so none was ended. The session of this sign-in page is ended. A session still open on a dashboard is ended by Log out from a page of that dashboard."
+	textMore                = "Sessions on further projects stay valid until they expire or your access is revoked."
 )
 
 var pages = template.Must(template.New("").Parse(`
 {{define "head"}}<!doctype html><html lang="en"><meta name="viewport" content="width=device-width"><title>{{.}}</title><style>` + pageStyle + `</style>{{end}}
-{{define "relay"}}{{template "head" "Signing in"}}<form method="post" action="{{.Action}}"><input type="hidden" name="id_token" value="{{.Token}}"><input type="hidden" name="state" value="{{.State}}"><button>Continue</button></form><script>` + relayScript + `</script>{{end}}
+{{define "relay"}}{{template "head" "Signing in"}}<form method="post" action="{{.Action}}"><input type="hidden" name="{{.Field}}" value="{{.Token}}"><input type="hidden" name="state" value="{{.State}}"><button>Continue</button></form><script>` + relayScript + `</script>{{end}}
 {{define "next"}}{{template "head" "Signing in"}}<noscript><meta http-equiv="refresh" content="0;url={{.}}"></noscript><p><a id="next" href="{{.}}">Continue</a></p><script>` + nextScript + `</script>{{end}}
 {{define "refusal"}}{{template "head" "Dashboard"}}<p>{{.Text}}</p>{{if .Link}}<p><a href="{{.Link}}">{{or .LinkText "Start again"}}</a></p>{{end}}{{if .LogOut}}<p><a href="/-/auth/logout">Log out</a></p>{{end}}{{end}}
 {{define "signedout"}}{{template "head" "Signed out"}}<h1>Signed out</h1>{{if .Ended}}

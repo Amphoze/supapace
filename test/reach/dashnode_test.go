@@ -32,7 +32,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -41,6 +43,7 @@ import (
 
 	"github.com/Amphoze/supapace/internal/dashcfg"
 	"github.com/Amphoze/supapace/internal/dashtok"
+	"github.com/Amphoze/supapace/internal/jwtx"
 )
 
 func init() { suiteHooks = append(suiteHooks, dashSetup) }
@@ -76,6 +79,47 @@ func (i *dashIssuer) SetSubject(t testing.TB, sub string) {
 	// file's time): older than any log-out of a test, as a real one is.
 	ago := time.Now().Add(-time.Hour)
 	if err := os.Chtimes(i.subjectFile, ago, ago); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// dashFlowCode reports whether this run registers the test issuer with the
+// authorization-code flow (SUPAPACE_DASH_FLOW=code) instead of the implicit
+// one (unset, or implicit). The whole run uses one flow: the stand-in serves
+// both, the node's registration decides, and nothing flips it between tests.
+func dashFlowCode() bool { return os.Getenv("SUPAPACE_DASH_FLOW") == "code" }
+
+// dashImplicitOnly skips a case that hands the gateway an ID token of the
+// test's own making, which only the implicit flow's endpoints take. Under
+// the code flow the run's own cases (code_flow) stand in its place.
+func dashImplicitOnly(t *testing.T) {
+	t.Helper()
+	if dashFlowCode() {
+		t.Skip("a case of the implicit flow (it posts an ID token); this run registers the issuer with the code flow")
+	}
+}
+
+// dashIssuerHosts makes the test issuer's name resolve to the node's loopback
+// for the node's own processes: with the code flow the daemon calls the
+// stand-in's token endpoint by that name, as it would a real issuer's, and
+// the stand-in's certificate names nothing else (the node's CA signs no
+// loopback address). One line of /etc/hosts, added once and left.
+func dashIssuerHosts(t testing.TB, host string) {
+	t.Helper()
+	line := "127.0.0.1 " + host
+	b, err := os.ReadFile("/etc/hosts")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(strings.Split(string(b), "\n"), line) {
+		return
+	}
+	f, err := os.OpenFile("/etc/hosts", os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := f.WriteString("\n" + line + "\n"); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -131,8 +175,20 @@ func dashSetup(t testing.TB) {
 		t.Fatal(err)
 	}
 	i.Addr, i.AuthorizeURL = addr, fmt.Sprintf("https://%s:%d/authorize", host, addr.Port())
-	if out, code := cli(t, "dashboard", "issuer", "set", "--issuer", i.Iss, "--client-id", dashClientID,
-		"--authorize-url", i.AuthorizeURL, "--jwks", filepath.Join(dir, "jwks.json")); code != 0 {
+	args := []string{"dashboard", "issuer", "set", "--issuer", i.Iss, "--client-id", dashClientID,
+		"--authorize-url", i.AuthorizeURL, "--jwks", filepath.Join(dir, "jwks.json")}
+	switch flow := os.Getenv("SUPAPACE_DASH_FLOW"); flow {
+	case "", "implicit":
+	case "code":
+		// The daemon redeems each code at the stand-in over TLS, by the
+		// issuer's name, trusting the node's development CA alone.
+		dashIssuerHosts(t, host)
+		args = append(args, "--flow", "code", "--token-url", fmt.Sprintf("https://%s:%d/token", host, addr.Port()),
+			"--token-ca", filepath.Join(paths.CADir(), "ca.pem"))
+	default:
+		t.Fatalf("SUPAPACE_DASH_FLOW=%q: want implicit or code", flow)
+	}
+	if out, code := cli(t, args...); code != 0 {
 		t.Fatalf("dashboard issuer set: exit %d: %s", code, brief(out))
 	}
 	dashIss = i
@@ -296,39 +352,160 @@ func dashDo(t testing.TB, c *http.Client, method, u, form string, h ...string) *
 	return resp
 }
 
-// signIn signs subject in on ref's origin ("_": the sign-in host) through the
-// gateway's own endpoints — the login, the callback on the sign-in host, the
-// session post the relay page makes — with an ID token the test signed for
-// the attempt's nonce, and returns the session cookie.
-func signIn(t testing.TB, ref, subject string) *http.Cookie {
+// dashCrossNav is the headers of a top-level navigation from another site:
+// the issuer's redirect back to the callback, under the code flow.
+var dashCrossNav = []string{"Accept", "text/html", "Sec-Fetch-Site", "cross-site", "Sec-Fetch-Mode", "navigate", "Sec-Fetch-Dest", "document"}
+
+// dashIssuerPage fetches the stand-in's authorisation page for authorize —
+// the address a login redirected to, with extra parameters added — as a
+// browser would, and returns the fields of its form: id_token and state, or
+// code and state under the code flow.
+func dashIssuerPage(t testing.TB, authorize string, extra ...string) url.Values {
 	t.Helper()
 	i := issuer(t)
-	c := dash(t, ref)
+	u, err := url.Parse(authorize)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := u.Query()
+	for n := 0; n+1 < len(extra); n += 2 {
+		q.Set(extra[n], extra[n+1])
+	}
+	u.RawQuery = q.Encode()
+	c := &http.Client{Timeout: httpTimeout, Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: gatewayAt(t).roots}, DisableKeepAlives: true,
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return dialer(netip.Addr{}).DialContext(ctx, network, i.Addr.String())
+		}}}
+	resp, err := c.Get(u.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := buffer(resp); err != nil {
+		t.Fatal(err)
+	}
+	v := url.Values{}
+	for _, m := range regexp.MustCompile(`name="([a-z_]+)" value="([^"]*)"`).FindAllStringSubmatch(string(bodyOf(resp)), -1) {
+		v.Add(m[1], m[2])
+	}
+	if resp.StatusCode != http.StatusOK || v.Get("id_token") == "" && v.Get("code") == "" || v.Get("state") == "" {
+		t.Fatalf("the issuer's page: %s", describe(resp))
+	}
+	return v
+}
+
+// dashAttempt is a sign-in the test's own client began on ref's origin: the
+// attempt's cookie and the login's redirect to the issuer.
+type dashAttempt struct {
+	Ref   string
+	Login *http.Cookie
+	Loc   *url.URL
+}
+
+func dashBegin(t testing.TB, ref string, cookies ...*http.Cookie) dashAttempt {
+	t.Helper()
+	i := issuer(t)
+	c := dash(t, ref, cookies...)
 	r := dashDo(t, c.H1, "GET", c.Origin+"/-/auth/login?return=%2F", "", "Accept", "text/html")
 	loc, err := r.Location()
 	if r.StatusCode != http.StatusFound || err != nil || !strings.HasPrefix(loc.String(), i.AuthorizeURL+"?") {
 		t.Fatalf("login on %s: %s, want 302 to %s", ref, describe(r), i.AuthorizeURL)
 	}
-	var login *http.Cookie
 	for _, k := range r.Cookies() {
 		if strings.HasPrefix(k.Name, "__Host-sp-login-") {
-			login = k
+			return dashAttempt{ref, k, loc}
 		}
 	}
-	if login == nil {
-		t.Fatalf("login on %s set no login cookie", ref)
+	t.Fatalf("login on %s set no login cookie", ref)
+	return dashAttempt{}
+}
+
+// answer is what the issuer gives the browser for the attempt, for subject
+// with the display name given: under the implicit flow an ID token the test
+// signs for the attempt's nonce; under the code flow a code of the stand-in,
+// which the node's daemon will redeem (extra parameters go to the stand-in).
+func (a dashAttempt) answer(t testing.TB, subject, name string, extra ...string) (field, value string) {
+	t.Helper()
+	i := issuer(t)
+	if dashFlowCode() {
+		return "code", dashIssuerPage(t, a.Loc.String(), append([]string{"login_hint", subject, "stub_name", name}, extra...)...).Get("code")
 	}
-	tok, err := dashIDToken(i.Priv, i.KID, i.Iss, subject, loc.Query().Get("nonce"), time.Now())
+	now := time.Now().Unix()
+	claims := map[string]any{"iss": i.Iss, "aud": dashClientID, "sub": subject, "nonce": a.Loc.Query().Get("nonce"), "iat": now, "exp": now + 300}
+	if name != "" {
+		claims["name"] = name
+	}
+	tok, err := jwtx.Sign(i.Priv, i.KID, claims)
 	if err != nil {
 		t.Fatal(err)
 	}
-	form := url.Values{"id_token": {tok}, "state": {loc.Query().Get("state")}}.Encode()
-	signInHost := dash(t, "_")
-	if r := dashDo(t, signInHost.H1, "POST", signInHost.Origin+"/-/auth/callback", form, "Sec-Fetch-Site", "cross-site", "Origin", "null"); r.StatusCode != http.StatusOK {
-		t.Fatalf("callback: %s", describe(r))
+	return "id_token", tok
+}
+
+// callback delivers the issuer's answer to the sign-in host as the flow
+// does — a form post, or the redirect's GET under the code flow — and
+// returns the relay page's answer.
+func (a dashAttempt) callback(t testing.TB, field, value string) *http.Response {
+	t.Helper()
+	form := url.Values{field: {value}, "state": {a.Loc.Query().Get("state")}}.Encode()
+	si := dash(t, "_")
+	if field == "code" {
+		return dashDo(t, si.H1, "GET", si.Origin+"/-/auth/callback?"+form, "", dashCrossNav...)
 	}
-	at := strconv.FormatInt(time.Now().Unix(), 10)
-	r = dashDo(t, dash(t, ref, login).H1, "POST", c.Origin+"/-/auth/session?at="+at, form, "Sec-Fetch-Site", "cross-site", "Origin", "null")
+	return dashDo(t, si.H1, "POST", si.Origin+"/-/auth/callback", form, "Sec-Fetch-Site", "cross-site", "Origin", "null")
+}
+
+// session is the relay's post to the attempt's own host, with the cookies
+// given beside nothing else (the attempt's own, for a sign-in that is to
+// succeed).
+func (a dashAttempt) session(t testing.TB, field, value string, cookies ...*http.Cookie) *http.Response {
+	t.Helper()
+	form := url.Values{field: {value}, "state": {a.Loc.Query().Get("state")}}.Encode()
+	c := dash(t, a.Ref, cookies...)
+	return dashDo(t, c.H1, "POST", c.Origin+"/-/auth/session?at="+strconv.FormatInt(time.Now().Unix(), 10), form, "Sec-Fetch-Site", "cross-site", "Origin", "null")
+}
+
+// dashDrive signs subject in on ref's origin ("_": the sign-in host) through
+// the gateway's own endpoints, in the run's flow, and returns the relay
+// page's answer and the session endpoint's.
+//
+// Under the code flow the gateway paces the redemptions of one address (one a
+// second after a burst of ten) and answers 503 beyond it. The suite signs in
+// from one address far more often than a person does, so a 503 is taken as
+// the gateway says — try again — with a new attempt after a second, for at
+// most half a minute.
+func dashDrive(t testing.TB, ref, subject, name string) (relay, session *http.Response) {
+	t.Helper()
+	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(1100 * time.Millisecond) {
+		a := dashBegin(t, ref)
+		field, value := a.answer(t, subject, name)
+		if relay = a.callback(t, field, value); relay.StatusCode != http.StatusOK {
+			t.Fatalf("callback: %s", describe(relay))
+		}
+		session = a.session(t, field, value, a.Login)
+		if session.StatusCode != http.StatusServiceUnavailable || !dashFlowCode() || time.Now().After(deadline) {
+			return relay, session
+		}
+	}
+}
+
+// dashPaceFull waits, under the code flow, until this address's bucket of
+// redemptions is full again (ten, one a second): a case that needs several
+// redemptions in a row begins with it.
+func dashPaceFull() {
+	if dashFlowCode() {
+		time.Sleep(10 * time.Second)
+	}
+}
+
+// signIn signs subject in on ref's origin ("_": the sign-in host) through the
+// gateway's own endpoints — the login, the callback on the sign-in host, the
+// session post the relay page makes — and returns the session cookie. Under
+// the implicit flow the ID token is one the test signed for the attempt's
+// nonce; under the code flow it is the one the node's daemon redeems at the
+// stand-in for the code the stand-in gave.
+func signIn(t testing.TB, ref, subject string) *http.Cookie {
+	t.Helper()
+	_, r := dashDrive(t, ref, subject, "")
 	for _, k := range r.Cookies() {
 		if k.Name == "__Host-sp-session" && k.Value != "" {
 			return k

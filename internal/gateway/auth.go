@@ -79,14 +79,18 @@ func tokenMessage(err error) string {
 }
 
 // verify is the only way a token is accepted: signature and dates by
-// jwtx.Verify, then the role bound to the signing key's class by
-// jwtx.CheckRole.
+// jwtx.VerifyOptionalRole, then the role bound to the signing key's class by
+// jwtx.CheckRoleDefault. A token without a role claim passes only when an
+// issuer key signed it and the project names a default role, one of its own
+// user roles; the token is forwarded as it is, and the REST service gives
+// such a token the same role (its db-anon-role is rendered from the same
+// setting). A platform key's token always names its own role.
 func (p *project) verify(token string, now time.Time) (jwtx.Key, error) {
-	k, c, err := jwtx.Verify(token, p.keys, now)
+	k, c, err := jwtx.VerifyOptionalRole(token, p.keys, now)
 	if err != nil {
 		return jwtx.Key{}, err
 	}
-	return k, jwtx.CheckRole(k, c, p.userRoles)
+	return k, jwtx.CheckRoleDefault(k, c, p.userRoles, p.defaultRole)
 }
 
 func cutBearer(s string) (string, bool) {

@@ -183,17 +183,7 @@ func keyFromRow(row store.KeyRow) (jwtx.Key, error) {
 }
 
 // keyRow is a verification key as a project_key row (its public JWK).
-func keyRow(ref string, k jwtx.Key) (store.KeyRow, error) {
-	set, err := jwtx.MarshalJWKS([]jwtx.Key{k})
-	if err != nil {
-		return store.KeyRow{}, err
-	}
-	var s struct{ Keys []json.RawMessage }
-	if err := json.Unmarshal(set, &s); err != nil {
-		return store.KeyRow{}, err
-	}
-	return store.KeyRow{Ref: ref, KID: k.KID, Class: string(k.Class), JWK: s.Keys[0]}, nil
-}
+func keyRow(ref string, k jwtx.Key) (store.KeyRow, error) { return store.KeyRowOf(ref, k) }
 
 // spec is the project's state as the agent applies it at generation gen with
 // configuration cfg: placement from the row, secrets unwrapped (the read-only

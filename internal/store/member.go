@@ -30,7 +30,26 @@ type DashboardIssuer struct {
 	SessionSeconds                                int
 	JWKS                                          json.RawMessage
 	UpdatedAt                                     time.Time
+	// Flow is FlowImplicit ("" is read as it) or FlowCode. The other three
+	// belong to FlowCode alone: the token endpoint the daemon calls, the
+	// client's secret sealed with the node key (nil: a public client) and the
+	// PEM of the only authority trusted for that endpoint ("": the system's).
+	Flow, TokenURL, TokenCA string
+	ClientSecret            []byte
+	// SharedWithProjects: at this registration the operator accepted that a
+	// key of the set is also an issuer key of a project. It is of the row: a
+	// registration that replaces it says so again or not at all.
+	SharedWithProjects bool
 }
+
+// The dashboard issuer's flows.
+const (
+	FlowImplicit = "implicit"
+	FlowCode     = "code"
+)
+
+// Bounds of the code flow's members: a sealed secret and a CA bundle.
+const maxSealedSecret, maxTokenCA = 1024, 64 << 10
 
 // DashboardTable is one snapshot of everything the dashboard file carries.
 type DashboardTable struct {
@@ -331,6 +350,19 @@ func (s *Store) SetDashboardIssuer(ctx context.Context, d DashboardIssuer) error
 	if d.SessionSeconds < minSessionSeconds || d.SessionSeconds > MaxSessionSeconds {
 		errs = append(errs, fmt.Errorf("session_seconds %d is outside %d to %d", d.SessionSeconds, minSessionSeconds, MaxSessionSeconds))
 	}
+	if d.Flow == "" {
+		d.Flow = FlowImplicit
+	}
+	switch {
+	case d.Flow != FlowImplicit && d.Flow != FlowCode:
+		errs = append(errs, fmt.Errorf("flow is %s or %s", FlowImplicit, FlowCode))
+	case d.Flow == FlowCode && (d.TokenURL == "" || len(d.TokenURL) > dashfile.MaxURLBytes):
+		errs = append(errs, fmt.Errorf("the code flow needs a token_url of at most %d bytes", dashfile.MaxURLBytes))
+	case d.Flow == FlowImplicit && (d.TokenURL != "" || d.ClientSecret != nil || d.TokenCA != ""):
+		errs = append(errs, errors.New("token_url, a client secret and a token CA belong to the code flow"))
+	case len(d.ClientSecret) > maxSealedSecret || len(d.TokenCA) > maxTokenCA:
+		errs = append(errs, errors.New("the sealed client secret or the token CA is too long"))
+	}
 	keys, err := issuerKeys(d.JWKS)
 	switch {
 	case err != nil:
@@ -350,12 +382,16 @@ func (s *Store) SetDashboardIssuer(ctx context.Context, d DashboardIssuer) error
 		return fmt.Errorf("%w: dashboard issuer: %w", ErrConflict, errors.Join(errs...))
 	}
 	return s.tx(ctx, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `insert into dashboard_issuer (issuer, client_id, authorize_url, end_session_url, session_seconds, jwks)
-			values ($1, $2, $3, $4, $5, $6)
+		if _, err := tx.Exec(ctx, `insert into dashboard_issuer (issuer, client_id, authorize_url, end_session_url, session_seconds, jwks,
+				flow, token_url, client_secret, token_ca, shared_with_projects)
+			values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
 			on conflict (singleton) do update set issuer = excluded.issuer, client_id = excluded.client_id,
 				authorize_url = excluded.authorize_url, end_session_url = excluded.end_session_url,
-				session_seconds = excluded.session_seconds, jwks = excluded.jwks, updated_at = now()`,
-			d.Issuer, d.ClientID, d.AuthorizeURL, d.EndSessionURL, d.SessionSeconds, string(d.JWKS)); err != nil {
+				session_seconds = excluded.session_seconds, jwks = excluded.jwks, updated_at = now(),
+				flow = excluded.flow, token_url = excluded.token_url, client_secret = excluded.client_secret,
+				token_ca = excluded.token_ca, shared_with_projects = excluded.shared_with_projects`,
+			d.Issuer, d.ClientID, d.AuthorizeURL, d.EndSessionURL, d.SessionSeconds, string(d.JWKS),
+			d.Flow, d.TokenURL, d.ClientSecret, d.TokenCA, d.SharedWithProjects); err != nil {
 			return err
 		}
 		// The database keeps one member of each name and re-orders them: the set
@@ -371,11 +407,12 @@ func (s *Store) SetDashboardIssuer(ctx context.Context, d DashboardIssuer) error
 	})
 }
 
-const issuerCols = "issuer, client_id, authorize_url, end_session_url, session_seconds, jwks, updated_at"
+const issuerCols = "issuer, client_id, authorize_url, end_session_url, session_seconds, jwks, updated_at, flow, token_url, client_secret, token_ca, shared_with_projects"
 
 func scanIssuer(row pgx.Row) (d DashboardIssuer, err error) {
 	var jwks []byte
-	err = row.Scan(&d.Issuer, &d.ClientID, &d.AuthorizeURL, &d.EndSessionURL, &d.SessionSeconds, &jwks, &d.UpdatedAt)
+	err = row.Scan(&d.Issuer, &d.ClientID, &d.AuthorizeURL, &d.EndSessionURL, &d.SessionSeconds, &jwks, &d.UpdatedAt,
+		&d.Flow, &d.TokenURL, &d.ClientSecret, &d.TokenCA, &d.SharedWithProjects)
 	d.JWKS = jwks
 	return d, err
 }

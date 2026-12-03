@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
@@ -8,6 +9,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"slices"
@@ -21,6 +23,7 @@ import (
 	"github.com/Amphoze/supapace/internal/dashfile"
 	"github.com/Amphoze/supapace/internal/dashtok"
 	"github.com/Amphoze/supapace/internal/jwtx"
+	"github.com/Amphoze/supapace/internal/wakesock"
 )
 
 // Dashboard sign-in: an OpenID Connect ID token posted by the issuer to the
@@ -36,6 +39,17 @@ import (
 // return path. The nonce sent to the issuer is the SHA-256 of R's 43
 // characters. The state is neither signed nor secret; everything it names is
 // validated where it is used.
+//
+// An issuer registered with the authorization-code flow differs in three
+// places. Its state begins c1, not v1, so a state of one flow is none of the
+// other's, and its nonce is the SHA-256 of "c1." and R. The login sends a
+// PKCE challenge (S256) whose verifier is an HMAC of a and R under a key
+// only the gateway holds: neither the cookie nor the state yields it. And
+// the issuer's answer is a code in the callback's query, relayed as the
+// token is; the session endpoint, once the attempt's cookie has bound it,
+// has the daemon redeem it at the issuer's token endpoint (the gateway has
+// no route out of the node) and verifies the ID token that comes back
+// exactly as it verifies a posted one.
 
 func init() { dashAuth = serveSignIn }
 
@@ -65,7 +79,7 @@ const (
 var (
 	loginNameRE = regexp.MustCompile(`^__Host-sp-login-[A-Za-z0-9_-]{11}$`)
 	secretRE    = regexp.MustCompile(`^[A-Za-z0-9_-]{43}$`)
-	stateRE     = regexp.MustCompile(`^v1\.(_|[a-z0-9]{20})\.([A-Za-z0-9_-]{11})\.([01])\.([A-Za-z0-9_-]+)$`)
+	stateRE     = regexp.MustCompile(`^(v1|c1)\.(_|[a-z0-9]{20})\.([A-Za-z0-9_-]{11})\.([01])\.([A-Za-z0-9_-]+)$`)
 	idTokenRE   = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 )
 
@@ -78,6 +92,8 @@ type signIn struct {
 	is  *dashfile.Issuer
 	ref string // the host's ref; "_" on the sign-in host
 	now time.Time
+	// code: the issuer is registered with the authorization-code flow.
+	code bool
 }
 
 // serveSignIn answers every request of the sign-in host, /-/auth/ on a
@@ -98,6 +114,7 @@ func serveSignIn(w http.ResponseWriter, r *http.Request, dr *dashRequest) {
 		return
 	}
 	s.is = s.dt.file.Issuer
+	s.code = s.is.Flow == dashfile.FlowCode
 	if dr.Unpresented {
 		s.unpresented()
 		return
@@ -107,7 +124,9 @@ func serveSignIn(w http.ResponseWriter, r *http.Request, dr *dashRequest) {
 	// attempt's host. Any other method there is refused without a redirect,
 	// which would carry a token in a fragment along; and they alone are
 	// exempt from the same-origin rule, being cross-site by design.
-	posts := path == "/-/auth/session" || path == "/-/auth/callback" && s.ref == "_"
+	// With the code flow the issuer's answer is a navigation by GET, held to
+	// the same-origin rule's exception for one, and the callback takes no post.
+	posts := path == "/-/auth/session" || path == "/-/auth/callback" && s.ref == "_" && !s.code
 	switch {
 	case posts && r.Method != http.MethodPost:
 		s.refusalOut(http.StatusMethodNotAllowed, textMethod)
@@ -123,6 +142,8 @@ func serveSignIn(w http.ResponseWriter, r *http.Request, dr *dashRequest) {
 		s.callback()
 	case posts:
 		s.session()
+	case get && s.code && path == "/-/auth/callback" && s.ref == "_":
+		s.callbackCode(query)
 	case get && path == "/-/auth/login":
 		s.login(query)
 	case get && path == "/-/auth/logout":
@@ -246,6 +267,24 @@ func nonceOf(secret string) string {
 	return base64.RawURLEncoding.EncodeToString(sum[:])
 }
 
+// nonce is the nonce this issuer's flow gives an attempt's secret: a token
+// made for one flow never carries the other's.
+func (s *signIn) nonce(secret string) string {
+	if s.code {
+		return nonceOf("c1." + secret)
+	}
+	return nonceOf(secret)
+}
+
+// stateOf is the state of an attempt of this issuer's flow.
+func (s *signIn) stateOf(a, n, ret string) string {
+	v := "v1."
+	if s.code {
+		v = "c1."
+	}
+	return v + s.ref + "." + a + "." + n + "." + base64.RawURLEncoding.EncodeToString([]byte(ret))
+}
+
 func random(n int) string {
 	b := make([]byte, n)
 	rand.Read(b) // never fails
@@ -257,10 +296,12 @@ type attempt struct {
 	target, a string
 	retry     bool
 	ret       string
+	code      bool // a state of the code flow
 }
 
-// parseState reads v1.<target>.<a>.<n>.<p>. The target has the shape of a
-// ref or is "_"; whether it is a host of the table is the caller's check.
+// parseState reads v1.<target>.<a>.<n>.<p>, or c1 for the code flow. The
+// target has the shape of a ref or is "_"; whether it is a host of the table,
+// and whether the flow is the issuer's, are the caller's checks.
 func parseState(state string) (attempt, bool) {
 	if len(state) > maxState {
 		return attempt{}, false
@@ -269,11 +310,18 @@ func parseState(state string) (attempt, bool) {
 	if m == nil {
 		return attempt{}, false
 	}
-	p, err := base64.RawURLEncoding.Strict().DecodeString(m[4])
+	p, err := base64.RawURLEncoding.Strict().DecodeString(m[5])
 	if err != nil {
 		return attempt{}, false
 	}
-	return attempt{target: m[1], a: m[2], retry: m[3] == "1", ret: returnPath(string(p))}, true
+	return attempt{target: m[2], a: m[3], retry: m[4] == "1", ret: returnPath(string(p)), code: m[1] == "c1"}, true
+}
+
+// stated is parseState for this issuer's flow: a state of the other flow is
+// no state here.
+func (s *signIn) stated(state string) (attempt, bool) {
+	at, ok := parseState(state)
+	return at, ok && at.code == s.code
 }
 
 // login begins an attempt: GET /-/auth/login?return=<path>[&retry=1].
@@ -303,11 +351,15 @@ func (s *signIn) login(query string) {
 	a, secret := random(8), random(32)
 	setCookie(s.w, loginPrefix+a, secret, loginSeconds, http.SameSiteNoneMode)
 	v := au.Query()
-	for k, val := range map[string]string{
+	params := map[string]string{
 		"response_type": "id_token", "response_mode": "form_post", "scope": "openid", "client_id": s.is.ClientID,
-		"redirect_uri": s.origin("_") + "/-/auth/callback", "nonce": nonceOf(secret),
-		"state": "v1." + s.ref + "." + a + "." + n + "." + base64.RawURLEncoding.EncodeToString([]byte(ret)),
-	} {
+		"redirect_uri": dashcfg.CallbackURL(s.d.domain), "nonce": s.nonce(secret), "state": s.stateOf(a, n, ret),
+	}
+	if s.code {
+		params["response_type"], params["response_mode"] = "code", "query"
+		params["code_challenge"], params["code_challenge_method"] = nonceOf(s.d.verifier(a, secret)), "S256"
+	}
+	for k, val := range params {
 		v.Set(k, val)
 	}
 	// After a log-out the issuer must have authenticated the user since: its
@@ -323,9 +375,10 @@ func (s *signIn) login(query string) {
 }
 
 // fields reads the form of a sign-in post: at most 16 KiB of
-// application/x-www-form-urlencoded with id_token and state each exactly
-// once. Every other field is ignored; hasError reports the field "error" in
-// any body that parses. Nothing is read from the query.
+// application/x-www-form-urlencoded with id_token — code, for an issuer of
+// the code flow — and state each exactly once. Every other field is ignored,
+// the other flow's included; hasError reports the field "error" in any body
+// that parses. Nothing is read from the query.
 func (s *signIn) fields() (tok, state string, hasError, ok bool) {
 	limit := int64(dashcfg.Limits.SignInBodyBytes)
 	mt, _, err := mime.ParseMediaType(s.r.Header.Get("Content-Type"))
@@ -340,11 +393,26 @@ func (s *signIn) fields() (tok, state string, hasError, ok bool) {
 	if err != nil {
 		return "", "", false, false
 	}
+	return s.pair(f)
+}
+
+// credential is the name of the field that carries the issuer's answer.
+func (s *signIn) credential() string {
+	if s.code {
+		return "code"
+	}
+	return "id_token"
+}
+
+// pair takes the flow's credential and the state from parsed fields, each
+// exactly once.
+func (s *signIn) pair(f url.Values) (cred, state string, hasError, ok bool) {
 	_, hasError = f["error"]
-	if len(f["id_token"]) != 1 || len(f["state"]) != 1 {
+	name := s.credential()
+	if len(f[name]) != 1 || len(f["state"]) != 1 {
 		return "", "", hasError, false
 	}
-	return f["id_token"][0], f["state"][0], hasError, true
+	return f[name][0], f["state"][0], hasError, true
 }
 
 // callback is the issuer's post to the sign-in host, the one registered
@@ -353,8 +421,30 @@ func (s *signIn) fields() (tok, state string, hasError, ok bool) {
 // endpoint of the state's target with the gateway's clock.
 func (s *signIn) callback() {
 	tok, state, hasError, ok := s.fields()
-	at, valid := parseState(state)
-	if !ok || hasError || !valid || !s.hosted(at.target) || len(tok) > maxIDToken || !idTokenRE.MatchString(tok) {
+	s.relay(tok, state, hasError, ok, len(tok) <= maxIDToken && idTokenRE.MatchString(tok))
+}
+
+// callbackCode is the callback of the code flow: the issuer's redirect, a
+// GET whose query carries code and state each exactly once (or error). Like
+// the post it reads no cookie, sets none and verifies nothing: the code is
+// relayed, unredeemed, to the host whose cookie alone can bind it.
+func (s *signIn) callbackCode(query string) {
+	q, err := url.ParseQuery(query)
+	if err != nil || len(query) > dashcfg.Limits.SignInBodyBytes {
+		s.count(causeTokenForm)
+		s.refusal(http.StatusBadRequest, textDidNotComplete, "")
+		return
+	}
+	code, state, hasError, ok := s.pair(q)
+	s.relay(code, state, hasError, ok, wakesock.ValidCode(code))
+}
+
+// relay answers a callback: the relay page for a credential of its form
+// under a state of this flow that names a host of the table, a refusal
+// otherwise.
+func (s *signIn) relay(tok, state string, hasError, ok, formed bool) {
+	at, valid := s.stated(state)
+	if !ok || hasError || !valid || !s.hosted(at.target) || !formed {
 		// Counted by the first of: the issuer's error, a body or field the
 		// post refuses, the state, the token's size or alphabet.
 		c := causeTokenForm
@@ -369,17 +459,18 @@ func (s *signIn) callback() {
 		return
 	}
 	origin := s.origin(at.target)
-	s.page(http.StatusOK, "relay", struct{ Action, Token, State string }{
-		origin + "/-/auth/session?at=" + strconv.FormatInt(s.now.Unix(), 10), tok, state}, relayHash, origin)
+	s.page(http.StatusOK, "relay", struct{ Action, Field, Token, State string }{
+		origin + "/-/auth/session?at=" + strconv.FormatInt(s.now.Unix(), 10), s.credential(), tok, state}, relayHash, origin)
 }
 
 // session is the relay's post to the host that began the attempt. In order:
 // the state's form and its target, which must be this host; the attempt's
-// cookie, present exactly once; the token, its nonce last. The cookie is
-// cleared on every answer that read it.
+// cookie, present exactly once; for the code flow the code's redemption,
+// once; the token, its nonce last. The cookie is cleared on every answer
+// that read it.
 func (s *signIn) session() {
 	tok, state, _, ok := s.fields()
-	at, valid := parseState(state)
+	at, valid := s.stated(state)
 	if !ok || !valid || at.target != s.ref {
 		c := causeState
 		if !ok {
@@ -398,7 +489,20 @@ func (s *signIn) session() {
 	// Without the cookie exactly once, holding a secret, the binding has
 	// failed and the token is not verified at all.
 	if len(held) == 1 && secretRE.MatchString(held[0].Value) {
-		c, err := jwtx.VerifyID(tok, s.dt.keys, jwtx.IDCheck{Issuer: s.is.Iss, ClientID: s.is.ClientID, Nonce: nonceOf(held[0].Value)}, s.now)
+		if s.code {
+			// The cookie has bound the attempt: only now is the code sent anywhere.
+			var cause signInCause
+			if tok, cause = s.redeem(tok, at.a, held[0].Value); cause != causeOK {
+				s.count(cause)
+				if cause == causeExchangeUnavailable {
+					s.refusal(http.StatusServiceUnavailable, textExchangeUnavailable, again)
+				} else {
+					s.refusal(http.StatusUnauthorized, textFailed, again)
+				}
+				return
+			}
+		}
+		c, err := jwtx.VerifyID(tok, s.dt.keys, jwtx.IDCheck{Issuer: s.is.Iss, ClientID: s.is.ClientID, Nonce: s.nonce(held[0].Value)}, s.now)
 		switch {
 		case err == nil:
 			if cause, ok := s.reauthenticated(c); !ok {
@@ -423,6 +527,56 @@ func (s *signIn) session() {
 	default:
 		s.refusal(http.StatusUnauthorized, textFailed, again)
 	}
+}
+
+// source is the key of the request's source in the redemptions' buckets: the
+// address for IPv4, the /64 for IPv6, as the connection caps count one. It is
+// never empty, which is the shared bucket's key.
+func (s *signIn) source() string {
+	ap, _ := netip.ParseAddrPort(s.r.RemoteAddr) // unparsable: one shared source
+	return "from " + source(ap.Addr()).String()
+}
+
+// redeem has the daemon exchange an authorization code for the ID token of
+// the attempt (a, secret). A code is sent once: a second presentation is
+// refused here, before anything leaves the gateway. The redemptions are
+// paced twice, by the request's source and then for the whole gateway. The
+// answer is the token or the cause to count; nothing the issuer said comes
+// back but the token.
+func (s *signIn) redeem(code, a, secret string) (string, signInCause) {
+	d := s.d
+	switch {
+	case !wakesock.ValidCode(code):
+		return "", causeTokenForm
+	case d.exchange == nil:
+		return "", causeExchangeUnavailable
+	case !d.exchanged.allow(s.source(), exchangeSourceRate, s.now): // before the code is remembered: a flood fills no memory
+		return "", causeExchangeUnavailable
+	case !d.exchanged.allow("", exchangeRate, s.now): // before the code is remembered too: one refused for the pace was never sent
+		return "", causeExchangeUnavailable
+	case !d.firstUse(code, s.now):
+		return "", causeCodeReplayed
+	}
+	wait := time.NewTimer(exchangeWait)
+	defer wait.Stop()
+	select {
+	case d.exchanges <- struct{}{}:
+		defer func() { <-d.exchanges }()
+	case <-wait.C:
+		return "", causeExchangeUnavailable
+	case <-s.r.Context().Done():
+		return "", causeExchangeUnavailable
+	}
+	ctx, cancel := context.WithTimeout(s.r.Context(), exchangeBound)
+	defer cancel()
+	tok, err := d.exchange.Exchange(ctx, code, d.verifier(a, secret))
+	switch {
+	case errors.Is(err, wakesock.ErrRefused):
+		return "", causeExchangeRefused
+	case err != nil:
+		return "", causeExchangeUnavailable
+	}
+	return tok, causeOK
 }
 
 // reauthenticated: on a host marked by a log-out, the login asked the issuer

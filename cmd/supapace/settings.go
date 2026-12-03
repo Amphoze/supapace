@@ -22,7 +22,19 @@ const settingsUsage = `  project settings REF [--set KEY=VALUE]... [--no-wait]
                            burst, given together), aud (comma-separated
                            audiences one of which a token of the project's
                            issuer must carry; an empty audience list means
-                           no check), backup.hour (0 to 23, UTC: when the
+                           no check), default_role (one of the project's
+                           user roles: the role of a token of the project's
+                           issuer that carries no role claim. Unset, such a
+                           token is refused. It needs aud: it is refused
+                           (400) unless an audience list is set, in the same
+                           command or already, and aud cannot be removed
+                           while it is set - without the list every token
+                           the issuer signs for any of its clients would be
+                           served as that role. It never applies to the anon
+                           or service_role key, nor to a token that names a
+                           role; Realtime serves no token without a role.
+                           Changing it restarts the REST service),
+                           backup.hour (0 to 23, UTC: when the
                            project's scheduled backups start; by default
                            an hour taken from the ref). An empty VALUE
                            removes the key: it goes back to its default.
@@ -44,8 +56,11 @@ const settingsUsage = `  project settings REF [--set KEY=VALUE]... [--no-wait]
 var settingsKeys = map[string]bool{ // true: a list
 	"api.schemas": true, "api.extra_search_path": true, "api.max_rows": false,
 	"pooler.pool_size": false, "pooler.max_clients": false, "pooler.allow_list": true,
-	"rate.rps": false, "rate.burst": false, "aud": true, "backup.hour": false,
+	"rate.rps": false, "rate.burst": false, "aud": true, "backup.hour": false, "default_role": false,
 }
+
+// settingsText are the keys whose value is sent as text, not as a number.
+var settingsText = map[string]bool{"default_role": true}
 
 // settingsCall registers the flags of a settings command on fs and returns
 // the function that builds its call; nil for any other command.
@@ -97,6 +112,8 @@ func settingsCall(verb string, fs *flag.FlagSet) func(pos []string, project stri
 				dst[member] = nil
 			case isList:
 				dst[member] = strings.Split(v, ",")
+			case settingsText[k]:
+				dst[member] = v
 			default:
 				n, err := strconv.Atoi(v)
 				if err != nil {

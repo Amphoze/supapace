@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -60,6 +61,10 @@ func pgStatements(t testing.TB, p Project, mark string) string {
 // reveal answers 503, a project never resolved and one whose entry is older
 // than 7 days answer 503, and the cache files hold no connection string in
 // clear. A refusal by the socket is not followed by a fallback.
+//
+// Under the code flow the daemon redeems each code, so a new sign-in is told
+// to try again while the daemon is held: the two sessions the held part
+// needs are made before the hold, and the refusal is the case in their place.
 func TestDash17_ControlPlaneStopped(t *testing.T) {
 	needDash(t)
 	A, _ := fixtureAB(t)
@@ -84,16 +89,32 @@ func TestDash17_ControlPlaneStopped(t *testing.T) {
 		t.Fatalf("control: with the daemon running the entry is not refreshed (%v)", err)
 	}
 
+	var fresh, onS *http.Cookie
+	if dashFlowCode() {
+		fresh, onS = signIn(t, A.Ref, dashOwnerA), signIn(t, S.Ref, dashOwnerA)
+	}
 	release := holdDaemon(t)
 	if code, body := door(t, A.Ref, owner, "select 1 as reach_ok"); code != http.StatusOK {
 		t.Fatalf("a statement from the kept entry: %d %s", code, brief(body))
 	}
-	fresh := signIn(t, A.Ref, dashOwnerA)
+	if dashFlowCode() {
+		a := dashBegin(t, A.Ref)
+		field, value := a.answer(t, dashOwnerA, "")
+		if r := a.callback(t, field, value); r.StatusCode != http.StatusOK {
+			t.Fatalf("the callback with the daemon stopped: %s", describe(r))
+		}
+		r := a.session(t, field, value, a.Login)
+		if r.StatusCode != http.StatusServiceUnavailable || slices.ContainsFunc(r.Cookies(), func(k *http.Cookie) bool { return k.Name == "__Host-sp-session" && k.Value != "" }) {
+			t.Fatalf("a new sign-in by the code flow with the daemon stopped: %s, want 503 and no session", describe(r))
+		}
+	} else {
+		fresh, onS = signIn(t, A.Ref, dashOwnerA), signIn(t, S.Ref, dashOwnerA)
+	}
 	c := dash(t, A.Ref, fresh)
 	if r := dashDo(t, c.H1, "GET", c.Origin+"/api/v1/projects/"+A.Ref+"/api-keys?reveal=true", "", "Connection", "close"); r.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("the key reveal with the daemon stopped: %s", describe(r))
 	}
-	if code, body := door(t, S.Ref, signIn(t, S.Ref, dashOwnerA), "select 1 as reach_ok"); code != http.StatusServiceUnavailable {
+	if code, body := door(t, S.Ref, onS, "select 1 as reach_ok"); code != http.StatusServiceUnavailable {
 		t.Fatalf("a project never resolved: %d %s", code, brief(body))
 	}
 	// No connection string in clear in any cache file.

@@ -30,5 +30,8 @@ type OpsSpec struct {
 	Stopped                               bool
 	API                                   APISpec
 	Aud                                   []string
-	Rate                                  *Rate
+	// DefaultRole: the role of an issuer token without a role claim, one of
+	// the project's user roles; "": none.
+	DefaultRole string
+	Rate        *Rate
 }

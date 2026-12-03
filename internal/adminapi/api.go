@@ -193,6 +193,7 @@ func New(st *store.Store, kek secrets.KEK, ops Ops, domain string, p nodecfg.Pat
 	m.HandleFunc("POST /v1/projects/{ref}/members/remove", read(a.removeMember))
 	m.HandleFunc("POST /v1/projects/{ref}/members/clean-jobs", read(a.cleanJobs))
 	m.HandleFunc("POST /v1/projects/{ref}/service-key/rotate", read(a.rotateKey))
+	m.HandleFunc("PUT /v1/projects/{ref}/issuer-keys", read(a.setIssuerKeys))
 	m.HandleFunc("GET /v1/projects/{ref}/audit", read(a.audit))
 	m.HandleFunc("PUT /v1/projects/{ref}/mcp", read(a.setMCP))
 	m.HandleFunc("GET /v1/projects/{ref}/mcp/tokens", read(a.listMCPTokens))
@@ -631,13 +632,9 @@ func (a *api) create(r *http.Request) (any, error) {
 	if !nameRE.MatchString(req.Name) {
 		return nil, badRequest("name must be 1 to 64 characters of letters, digits, space, '.', '_' or '-', starting with a letter or digit")
 	}
-	keys, err := jwtx.ParseJWKS(req.IssuerJWKS, "issuer")
+	keys, err := issuerKeySet("issuer_jwks", req.IssuerJWKS)
 	if err != nil {
-		return nil, badRequest("issuer_jwks: %v; it must be a JSON Web Key Set of 1 to %d RSA signing keys "+
-			"(RS256, 2048 to 4096 bits, exponent 65537), each with a kid and without private members", err, maxIssuerKeys)
-	}
-	if len(keys) > maxIssuerKeys {
-		return nil, badRequest("issuer_jwks: %d usable keys; at most %d", len(keys), maxIssuerKeys)
+		return nil, err
 	}
 	if len(req.UserRoles) > maxUserRoles {
 		return nil, badRequest("at most %d user roles", maxUserRoles)

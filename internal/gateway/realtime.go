@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"errors"
 	"net/http"
 	"net/url"
 	"slices"
@@ -32,7 +33,13 @@ func authRealtime(r *http.Request, queryKeys []string, p *project, now time.Time
 	if code != "" {
 		return "", code, msg
 	}
-	if _, c, err := jwtx.Verify(bearer, p.keys, now); err != nil || slices.Contains(svccfg.RealtimeRefusedRoles, c.Role) {
+	// Realtime takes the role from the token itself and has no default: a
+	// token the project's default role admitted elsewhere is refused here.
+	_, c, err := jwtx.Verify(bearer, p.keys, now)
+	if errors.Is(err, jwtx.ErrNoRole) {
+		return "", "invalid_token", "token has no role, which Realtime requires"
+	}
+	if err != nil || slices.Contains(svccfg.RealtimeRefusedRoles, c.Role) {
 		return "", "invalid_token", "token role is not allowed for Realtime"
 	}
 	return bearer, "", ""

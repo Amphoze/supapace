@@ -43,6 +43,7 @@ type settingsParams struct {
 func applySettings(s *agent.Spec, p store.ProjectSettings) {
 	s.Stopped = p.Stopped
 	s.API, s.PoolSize, s.MaxClients, s.Aud, s.Rate = agent.APISpec{}, 0, 0, slices.Clone(p.Aud), nil
+	s.DefaultRole = p.DefaultRole
 	if a := p.API; a != nil {
 		s.API = agent.APISpec{Schemas: slices.Clone(a.Schemas), ExtraSearchPath: slices.Clone(a.ExtraSearchPath), MaxRows: a.MaxRows}
 	}
@@ -63,10 +64,15 @@ func settingsDelta(base, target store.ProjectSettings) (rest, tenant, route bool
 	applySettings(&b, base)
 	applySettings(&t, target)
 	stop := b.Stopped != t.Stopped
-	rest = stop || !slices.Equal(b.API.Schemas, t.API.Schemas) ||
+	// The default role is both: the REST service's rendered configuration and
+	// a member of the route. G2 drains the route before it re-renders, and G4
+	// writes the new member with the route's return, so the gateway never
+	// admits a token without a role while the service would run it as another.
+	role := b.DefaultRole != t.DefaultRole
+	rest = stop || role || !slices.Equal(b.API.Schemas, t.API.Schemas) ||
 		!slices.Equal(b.API.ExtraSearchPath, t.API.ExtraSearchPath) || b.API.MaxRows != t.API.MaxRows
 	tenant = stop || b.PoolSize != t.PoolSize || b.MaxClients != t.MaxClients
-	route = !slices.Equal(b.Aud, t.Aud) || !reflect.DeepEqual(b.Rate, t.Rate)
+	route = role || !slices.Equal(b.Aud, t.Aud) || !reflect.DeepEqual(b.Rate, t.Rate)
 	return rest, tenant, route
 }
 

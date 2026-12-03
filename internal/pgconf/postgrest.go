@@ -15,6 +15,10 @@ type PostgRESTConfig struct {
 	// lists are schema names joined by ", ".
 	Schemas, ExtraSearchPath string
 	MaxRows                  int
+	// NoRoleRole is the role of a request whose token names none ("": anon).
+	// PostgREST has one setting for it, db-anon-role, which is also the role
+	// of a request without a token: the gateway forwards none of those.
+	NoRoleRole string
 }
 
 // schemaList reports whether s is one or more schema names of [a-z_][a-z0-9_]*
@@ -69,6 +73,14 @@ func PostgREST(c PostgRESTConfig) ([]byte, error) {
 	if c.MaxRows < 0 {
 		return nil, fmt.Errorf("pgconf: max rows %d is negative", c.MaxRows)
 	}
+	anon := "anon"
+	if c.NoRoleRole != "" {
+		// One role name: the same form as one schema name, so nothing leaves the quotes.
+		if strings.Contains(c.NoRoleRole, ",") || !schemaList(c.NoRoleRole) {
+			return nil, fmt.Errorf("pgconf: role %.64q is not a role name", c.NoRoleRole)
+		}
+		anon = c.NoRoleRole
+	}
 	var enc strings.Builder
 	for _, b := range []byte(pw) {
 		if b >= 'A' && b <= 'Z' || b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || strings.IndexByte("._~-", b) >= 0 {
@@ -79,14 +91,14 @@ func PostgREST(c PostgRESTConfig) ([]byte, error) {
 	}
 	b := fmt.Appendf(nil, `db-uri = "postgres://authenticator:%s@%s:5432/postgres?require_auth=scram-sha-256"
 db-schemas = "%s"
-db-anon-role = "anon"
+db-anon-role = "%s"
 db-pool = 10
 db-extra-search-path = "%s"
 jwt-secret = "@/etc/postgrest/jwks.json"
 db-config = false
 server-host = "*4"
 server-port = 3000
-`, enc.String(), c.ClusterAddr, schemas, search)
+`, enc.String(), c.ClusterAddr, schemas, anon, search)
 	if c.MaxRows > 0 {
 		b = fmt.Appendf(b, "db-max-rows = %d\n", c.MaxRows)
 	}

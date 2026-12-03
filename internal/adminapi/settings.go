@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -108,6 +109,22 @@ func (a *api) patchSettings(r *http.Request) (any, error) {
 	// The day they are, this hands in the node file and asks the daemon.
 	if err := target.Validate(nodecfg.Config{}, nil, mc); err != nil {
 		return nil, err
+	}
+	// The default role names one of the roles the project was created with:
+	// nothing here can give a token a role the project does not list.
+	if d := target.DefaultRole; d != "" && !slices.Contains(p.UserRoles, d) {
+		return nil, badRequest("default_role %.64q is not one of the project's user roles (%s); it is the role of a token "+
+			"of the project's issuer that carries no role claim", d, strings.Join(p.UserRoles, ", "))
+	}
+	// The default role is only safe beside an audience list: a provider that
+	// signs every client's tokens with one key signs, for the gateway, tokens
+	// of this project whenever the list does not say which client is its own.
+	// Held on the merged document, so it refuses the role set without a list
+	// and the list removed while the role is set alike.
+	if target.DefaultRole != "" && len(target.Aud) == 0 {
+		return nil, badRequest("default_role needs an audience list: set aud, in this call or before it, to the audience the issuer "+
+			"writes for this project's own client; without it any token the issuer signs, for any of its clients, would be served "+
+			"as %s. To remove the list, remove default_role with it", target.DefaultRole)
 	}
 	return a.submitSettings(r, ref, base, target)
 }

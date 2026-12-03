@@ -682,6 +682,69 @@ func TestDashboardIssuer_SetGet_KeyCap(t *testing.T) {
 	}
 }
 
+// The code flow's members are stored with the row and go with it: a token
+// endpoint is required by the code flow and belongs to no other; a secret
+// and an authority belong to the code flow alone; a row written without a
+// flow, as before this version, is implicit.
+func TestDashboardIssuer_Flow(t *testing.T) {
+	s := newStore(t, testConfig())
+	ctx := context.Background()
+	d := memberIssuer()
+	must(t, s.SetDashboardIssuer(ctx, d))
+	if got, err := s.GetDashboardIssuer(ctx); err != nil || got.Flow != FlowImplicit || got.TokenURL != "" || got.ClientSecret != nil || got.TokenCA != "" {
+		t.Fatalf("a row without a flow: %+v, %v", got, err)
+	}
+	code := d
+	code.Flow, code.TokenURL, code.ClientSecret, code.TokenCA = FlowCode, "https://issuer.test/token", []byte{1, 2, 3}, "PEM"
+	must(t, s.SetDashboardIssuer(ctx, code))
+	got, err := s.GetDashboardIssuer(ctx)
+	if err != nil || got.Flow != FlowCode || got.TokenURL != code.TokenURL || string(got.ClientSecret) != "\x01\x02\x03" || got.TokenCA != "PEM" {
+		t.Fatalf("the code flow's row: %+v, %v", got, err)
+	}
+	if tbl, err := s.DashboardTable(ctx); err != nil || tbl.Issuer == nil || tbl.Issuer.Flow != FlowCode {
+		t.Fatalf("the table's issuer: %+v, %v", tbl.Issuer, err)
+	}
+	for name, mod := range map[string]func(*DashboardIssuer){
+		"another flow":                   func(d *DashboardIssuer) { d.Flow = "hybrid" },
+		"code without a token endpoint":  func(d *DashboardIssuer) { d.TokenURL = "" },
+		"a token endpoint too long":      func(d *DashboardIssuer) { d.TokenURL = "https://" + strings.Repeat("a", dashfile.MaxURLBytes) },
+		"implicit with a token endpoint": func(d *DashboardIssuer) { d.Flow, d.ClientSecret, d.TokenCA = FlowImplicit, nil, "" },
+		"implicit with a secret":         func(d *DashboardIssuer) { d.Flow, d.TokenURL, d.TokenCA = FlowImplicit, "", "" },
+		"implicit with an authority":     func(d *DashboardIssuer) { d.Flow, d.TokenURL, d.ClientSecret = "", "", nil },
+		"a sealed secret too long":       func(d *DashboardIssuer) { d.ClientSecret = make([]byte, maxSealedSecret+1) },
+		"an authority too long":          func(d *DashboardIssuer) { d.TokenCA = strings.Repeat("a", maxTokenCA+1) },
+	} {
+		bad := code
+		mod(&bad)
+		if err := s.SetDashboardIssuer(ctx, bad); !errors.Is(err, ErrConflict) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	if again, _ := s.GetDashboardIssuer(ctx); again.Flow != FlowCode || again.TokenURL != code.TokenURL {
+		t.Fatalf("a refused row replaced the stored one: %+v", again)
+	}
+	// The acceptance of a key shared with projects is the row's: stored with
+	// it, shown in the table, and gone with the next row that does not say it.
+	sharedRow := code
+	sharedRow.SharedWithProjects = true
+	must(t, s.SetDashboardIssuer(ctx, sharedRow))
+	if got, _ := s.GetDashboardIssuer(ctx); !got.SharedWithProjects {
+		t.Fatal("the acceptance is not stored")
+	}
+	if tbl, _ := s.DashboardTable(ctx); tbl.Issuer == nil || !tbl.Issuer.SharedWithProjects {
+		t.Fatal("the table's issuer does not carry the acceptance")
+	}
+	must(t, s.SetDashboardIssuer(ctx, code))
+	if got, _ := s.GetDashboardIssuer(ctx); got.SharedWithProjects {
+		t.Fatal("the acceptance outlived its row")
+	}
+	// Back to implicit: nothing of the code flow stays.
+	must(t, s.SetDashboardIssuer(ctx, d))
+	if got, _ := s.GetDashboardIssuer(ctx); got.Flow != FlowImplicit || got.TokenURL != "" || got.ClientSecret != nil || got.TokenCA != "" {
+		t.Fatalf("after an implicit registration: %+v", got)
+	}
+}
+
 func TestDashboardTable_OnlyLiveProjects_OneSnapshot(t *testing.T) {
 	s := newStore(t, testConfig())
 	ctx := context.Background()

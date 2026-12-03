@@ -13,6 +13,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/Amphoze/supapace/internal/jwtx"
 	"github.com/Amphoze/supapace/internal/nodecfg"
 	"github.com/Amphoze/supapace/internal/poolcfg"
 )
@@ -21,12 +22,17 @@ import (
 // (project.settings). It has no generation: the operation settings replaces
 // it whole, merged onto the document it was read as.
 type ProjectSettings struct {
-	API     *APISettings    `json:"api,omitempty"`
-	Pooler  *PoolerSettings `json:"pooler,omitempty"`
-	Rate    *RateSettings   `json:"rate,omitempty"`
-	Aud     []string        `json:"aud,omitempty"`
-	Backup  *BackupSettings `json:"backup,omitempty"`
-	Stopped bool            `json:"stopped,omitempty"`
+	API    *APISettings    `json:"api,omitempty"`
+	Pooler *PoolerSettings `json:"pooler,omitempty"`
+	Rate   *RateSettings   `json:"rate,omitempty"`
+	Aud    []string        `json:"aud,omitempty"`
+	// DefaultRole: the role of a token of the project's issuer that carries
+	// no role claim; empty: such a token is refused. One of the project's
+	// user roles (the API checks the list; the route file and the REST
+	// service's rendering check it again).
+	DefaultRole string          `json:"default_role,omitempty"`
+	Backup      *BackupSettings `json:"backup,omitempty"`
+	Stopped     bool            `json:"stopped,omitempty"`
 	// Services: the services the project has enabled; written by the
 	// operation service only.
 	Services ServiceSettings `json:"services,omitzero"`
@@ -171,6 +177,9 @@ func (p ProjectSettings) Validate(c nodecfg.Config, own []netip.Addr, maxConnect
 	}
 	if b := p.Backup; b != nil && b.Hour != nil && (*b.Hour < 0 || *b.Hour > 23) {
 		return fmt.Errorf("%w: backup hour %d, want 0 to 23 (UTC)", ErrConflict, *b.Hour)
+	}
+	if r := p.DefaultRole; r != "" && (!schemaNameRE.MatchString(r) || jwtx.ForbiddenUserRole(r)) {
+		return fmt.Errorf("%w: default_role %.64q is not a role a user token may carry", ErrConflict, r)
 	}
 	if len(p.Aud) > maxAud {
 		return fmt.Errorf("%w: %d audiences, at most %d", ErrConflict, len(p.Aud), maxAud)

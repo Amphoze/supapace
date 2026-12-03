@@ -36,6 +36,7 @@ import (
 	"github.com/Amphoze/supapace/internal/saga"
 	"github.com/Amphoze/supapace/internal/secrets"
 	"github.com/Amphoze/supapace/internal/store"
+	"github.com/Amphoze/supapace/internal/wakesock"
 )
 
 func init() { commands["serve"] = serveCmd }
@@ -127,6 +128,9 @@ type backend struct {
 	close  func()
 	// dash writes the dashboard file; nil only in tests that write none.
 	dash dashPusher
+	// code redeems the authorization codes of a dashboard sign-in with the
+	// code flow; nil on a node without a studio domain.
+	code wakesock.CodeHandler
 	// The reconciler's pass and the alerts' sender, with the declaration it
 	// reads; nil only in tests that run neither.
 	loop      *reconcile.Loop
@@ -297,6 +301,9 @@ func wire(d *daemon, st *store.Store, ag fullAgent, kek secrets.KEK, cfg nodecfg
 		api:  func(o adminapi.Ops) http.Handler { return adminapi.New(st, kek, o, cfg.Domain, p) },
 		dash: dashpush.New(st, cfg, p)}
 	wireAlerts(be, d, st, ag, kek, cfg, p)
+	if cfg.StudioDomain != "" {
+		be.code = newCodeExchange(st, kek, cfg.StudioDomain)
+	}
 	return be
 }
 

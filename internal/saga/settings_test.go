@@ -213,6 +213,70 @@ func TestSettings_RESTRecreatedOnlyWhenItsConfigurationDiffers(t *testing.T) {
 	}
 }
 
+// The default role is the REST service's rendered configuration and a member
+// of the route at once: setting, changing and removing it each drain the
+// route, replace the container and write the route again from the new
+// document — never the route alone, which would let the gateway admit a
+// token the service still runs as another role. An unchanged role touches
+// neither.
+func TestSettings_DefaultRole_DrainsRendersThenRoutes(t *testing.T) {
+	e := newEnv(t)
+	ref := e.active()
+	r, _ := e.poolRunner()
+	e.start(r)
+	full := []string{"SetRoute", "EnsurePostgREST", "SetRoute", "ProbeREST"}
+	for _, c := range []struct {
+		doc   string
+		calls []string
+		role  string
+	}{
+		{`{"default_role":"authenticated"}`, full, "authenticated"},
+		{`{"default_role":"authenticated","aud":["x"]}`, []string{"EnsurePostgREST", "SetRoute", "ProbeREST"}, "authenticated"}, // the route's own member alone
+		{`{"default_role":"authenticated","aud":["x"]}`, nil, "authenticated"},
+		{`{"aud":["x"]}`, full, ""},
+	} {
+		e.ag.reset()
+		var states []string
+		e.ag.setHook(func(_ context.Context, cl call) {
+			if cl.Method == "SetRoute" {
+				states = append(states, cl.State)
+			}
+		})
+		if op := e.settings(r, ref, sdoc(t, c.doc)); op.State != "done" {
+			t.Fatalf("%s: %+v", c.doc, op)
+		}
+		e.ag.setHook(nil)
+		if got := e.ag.methods(ref); !slices.Equal(got, c.calls) {
+			t.Errorf("%s: calls %v, want %v", c.doc, got, c.calls)
+		}
+		if len(c.calls) == len(full) && (len(states) != 2 || states[0] != "draining" || states[1] != "active") {
+			t.Errorf("%s: route states %v, want draining then active", c.doc, states)
+		}
+		e.ag.locked(func() {
+			for _, s := range e.ag.specs {
+				if s.DefaultRole != c.role {
+					t.Errorf("%s: a specification with default role %q", c.doc, s.DefaultRole)
+				}
+			}
+		})
+	}
+	for _, c := range []struct {
+		base, target      string
+		rest, route, both bool
+	}{
+		{`{}`, `{"default_role":"a"}`, true, true, true},
+		{`{"default_role":"a"}`, `{"default_role":"b"}`, true, true, true},
+		{`{"default_role":"a"}`, `{}`, true, true, true},
+		{`{"default_role":"a"}`, `{"default_role":"a"}`, false, false, false},
+		{`{"default_role":"a"}`, `{"default_role":"a","aud":["x"]}`, false, true, false},
+	} {
+		rest, _, route := settingsDelta(sdoc(t, c.base), sdoc(t, c.target))
+		if rest != c.rest || route != c.route {
+			t.Errorf("%s -> %s: rest %v route %v", c.base, c.target, rest, route)
+		}
+	}
+}
+
 // G2 renders through EnsurePostgREST alone: no path of its own writes a
 // file or signals a container — the only agent calls of the operation are
 // the route, EnsurePostgREST and the probe.

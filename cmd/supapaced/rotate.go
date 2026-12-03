@@ -142,6 +142,29 @@ func (o ops) RotateServiceKey(ctx context.Context, ref string) (adminapi.Rotatio
 	return o.d.rotate(ctx, ref, func(st rotStore, r store.Rotation) error { return st.RotateServiceKey(ctx, r) })
 }
 
+// issuerStore replaces a project's issuer key rows (*store.Store).
+type issuerStore interface {
+	ReplaceIssuerKeys(ctx context.Context, ref string, rows []store.KeyRow) error
+}
+
+// SetIssuerKeys replaces the project's issuer key set and brings it into
+// force by the rotation's own steps: the store's commit, the gateway's route
+// entry until the gateway serves it, the REST service's key set with its
+// reload and Realtime's copy, the function files. The keys' converger
+// repairs a stop between them. A non-nil error means nothing was committed.
+func (o ops) SetIssuerKeys(ctx context.Context, ref string, rows []store.KeyRow) (adminapi.RotationOutcome, error) {
+	ka, okA := o.d.ag.(keyAgent)
+	kr, okR := o.d.rn.(keyRunner)
+	st, okS := o.d.st.(issuerStore)
+	if !okA || !okR || !okS {
+		return adminapi.RotationOutcome{}, fmt.Errorf("%w: replacing an issuer key set is not available in this daemon; nothing was changed", store.ErrConflict)
+	}
+	if err := st.ReplaceIssuerKeys(ctx, ref, rows); err != nil {
+		return adminapi.RotationOutcome{}, err
+	}
+	return rotateSteps(ctx, ka, kr, ref, o.d.refreshFunctions), nil
+}
+
 // rotate makes the material, commits it (step 1), then runs steps 2 and 3
 // within rotateMax. A failure after the commit is the outcome's Err.
 func (d *daemon) rotate(ctx context.Context, ref string, commit func(rotStore, store.Rotation) error) (adminapi.RotationOutcome, error) {

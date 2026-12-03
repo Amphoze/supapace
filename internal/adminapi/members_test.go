@@ -828,11 +828,14 @@ func TestIssuer_SetShow_Validation(t *testing.T) {
 		SessionSeconds int      `json:"session_seconds"`
 		Kids           []string `json:"kids"`
 		UpdatedAt      string   `json:"updated_at"`
+		Flow           string   `json:"flow"`
+		Shared         bool     `json:"shared_with_projects"`
+		SharedProjects []string `json:"shared_projects,omitempty"`
 		Generation     *int64   `json:"dashboard_generation"`
 	}
 	var doc issuerDocT
 	strict(t, e.wantOK(t, "PUT", "/v1/dashboard/issuer", issuerBody(good), 200), &doc)
-	if doc.Issuer != dashIss || doc.ClientID != "studio" || doc.SessionSeconds != 3600 || !slices.Equal(doc.Kids, []string{"d0"}) ||
+	if doc.Issuer != dashIss || doc.ClientID != "studio" || doc.SessionSeconds != 3600 || !slices.Equal(doc.Kids, []string{"d0"}) || doc.Flow != "implicit" ||
 		doc.EndSessionURL != "https://id.example.test/logout" || doc.Generation == nil || !strings.HasSuffix(doc.UpdatedAt, "Z") {
 		t.Fatalf("%+v", doc)
 	}

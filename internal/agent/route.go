@@ -63,7 +63,7 @@ func (a *Agent) RouteFor(s Spec, state string) routes.Project {
 		state = "stopped"
 	}
 	r := routes.Project{State: state, Rest: "http://" + a.cfg.PlatformAddr(s.SubnetIndex).String() + ":3000",
-		UserRoles: append([]string{}, s.UserRoles...), Keys: []routes.Key{}, Aud: slices.Clone(s.Aud)}
+		UserRoles: append([]string{}, s.UserRoles...), Keys: []routes.Key{}, Aud: slices.Clone(s.Aud), DefaultRole: s.DefaultRole}
 	if s.Rate != nil {
 		r.Rate = &routes.Rate{RPS: s.Rate.RPS, Burst: s.Rate.Burst}
 	}

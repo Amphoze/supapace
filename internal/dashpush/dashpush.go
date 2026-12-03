@@ -111,6 +111,9 @@ func (p *Pusher) render(ctx context.Context) (dashfile.File, error) {
 		}
 		f.Issuer = &dashfile.Issuer{Iss: is.Issuer, ClientID: is.ClientID, AuthorizeURL: is.AuthorizeURL,
 			EndSessionURL: is.EndSessionURL, SessionSeconds: int64(is.SessionSeconds), Keys: set.Keys}
+		if is.Flow == store.FlowCode { // the implicit flow writes no member: its file is what it always was
+			f.Issuer.Flow = dashfile.FlowCode
+		}
 	}
 	for _, r := range t.Revoked {
 		f.Revoked = append(f.Revoked, dashfile.Revocation{Iss: r.Issuer, Sub: r.Subject, NotBefore: ceilSeconds(r.NotBefore)})

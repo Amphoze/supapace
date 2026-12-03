@@ -1,6 +1,7 @@
 package dashpush
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
@@ -136,6 +137,33 @@ func TestPush_FileParsesStrictly(t *testing.T) {
 	pushOK(t, p)
 	if f := pushRead(t, path); f.Issuer != nil || len(f.Projects) != 0 || len(f.Revoked) != 0 {
 		t.Fatalf("empty table: %+v", f)
+	}
+}
+
+// The file names the code flow and nothing else of it: the token endpoint,
+// the sealed secret and the authority stay in the store, which the daemon
+// alone reads. An implicit row writes no flow member at all.
+func TestPush_IssuerFlow_NothingElseOfIt(t *testing.T) {
+	tbl := pushTable()
+	src := &fakeSource{}
+	src.set(tbl)
+	p, path := pushEnv(t, src)
+	pushOK(t, p)
+	b, err := os.ReadFile(path)
+	if err != nil || bytes.Contains(b, []byte("flow")) || pushRead(t, path).Issuer.Flow != "" {
+		t.Fatalf("an implicit row's file: %s, %v", b, err)
+	}
+	tbl.Issuer.Flow, tbl.Issuer.TokenURL = store.FlowCode, "https://issuer.test/token-endpoint"
+	tbl.Issuer.ClientSecret, tbl.Issuer.TokenCA = []byte("SEALED-SECRET-BYTES"), "AUTHORITY-PEM"
+	src.set(tbl)
+	pushOK(t, p)
+	if b, err = os.ReadFile(path); err != nil || pushRead(t, path).Issuer.Flow != dashfile.FlowCode {
+		t.Fatalf("the code flow's file: %s, %v", b, err)
+	}
+	for _, s := range []string{"token-endpoint", "SEALED-SECRET-BYTES", "AUTHORITY-PEM", "token_url", "secret", "token_ca"} {
+		if bytes.Contains(b, []byte(s)) {
+			t.Errorf("the gateway's file carries %q: %s", s, b)
+		}
 	}
 }
 

@@ -82,7 +82,8 @@ func start(ctx context.Context, dir string) (*gateway.Gateway, tls.Certificate, 
 	}
 	go tbl.Watch(ctx, time.Second)
 	g := gateway.New(tbl)
-	g.SetWake(wakesock.NewClient(wakeSocket)) // without the socket file nothing is sent
+	wake := wakesock.NewClient(wakeSocket)
+	g.SetWake(wake) // without the socket file nothing is sent
 	g.SetFunctionsKeyFile(filepath.Join(dir, "fn", "key"))
 	go g.ReportIdle(ctx)
 	if d := gateway.LoadDashboard(dir); d != nil {
@@ -90,6 +91,7 @@ func start(ctx context.Context, dir string) (*gateway.Gateway, tls.Certificate, 
 			log.Printf("gateway: no dashboard table yet (503 until one is read): %v", err)
 		}
 		go d.Watch(ctx, time.Second)
+		d.SetCodeExchange(wake) // the code flow's token endpoint is the daemon's to call
 		g.SetDashboard(d)
 	}
 	return g, c, nil

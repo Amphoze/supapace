@@ -85,6 +85,9 @@ Projects:
       "exp" (integer seconds, in the future) and optionally "sub" and
       "nbf"; at most 8 KiB. A client sends
       it as "Authorization: Bearer TOKEN" with the anon key as apikey.
+      A token without "role" is refused unless the project names a
+      default_role (project settings). 'project issuer set' replaces the
+      key set when the issuer rotates its keys.
   project list [--state STATE]...
       --state STATE        only projects in STATE (repeatable): provisioning,
                            active, restarting, restoring, deleting, deleted,
@@ -193,6 +196,19 @@ Projects:
                            daemon finishes the rotation in its next rounds.
                            The project's own server-side clients must take
                            the new key (project keys REF)
+  project issuer set REF --jwks FILE
+                           replace the key set of the project's issuer, for
+                           when the issuer rotates its signing keys. FILE
+                           is checked as --issuer-jwks of project create:
+                           1 to 16 RSA signing keys (RS256, 2048 to 4096
+                           bits), each with a kid; a key of the project's
+                           own platform keys is refused. It replaces the
+                           whole set: a token signed by a key that is not
+                           in FILE is refused once the command answers
+                           without an error, so keep a retired key in FILE
+                           while its tokens should still work. An answer
+                           not_in_force (exit 1) means the daemon finishes
+                           in its next rounds
   project audit REF [--tail N]
                            the newest N records (1 to 1000, default 100) of
                            the SQL the dashboard ran for the project: when,
@@ -296,7 +312,9 @@ Dashboard members (a node with a studio domain):
 Dashboard (a node with a studio domain):
   dashboard issuer set --issuer ISS --client-id ID --authorize-url URL
                        --jwks FILE [--end-session-url URL]
-                       [--session-hours N]
+                       [--session-hours N] [--flow implicit|code]
+                       [--token-url URL] [--client-secret-file FILE]
+                       [--token-ca FILE] [--shared-with-projects]
       --issuer ISS         the iss claim of the issuer's ID tokens, exactly
       --client-id ID       the dashboard's client id at the issuer
       --authorize-url URL  the issuer's authorization endpoint: https, no
@@ -309,6 +327,38 @@ Dashboard (a node with a studio domain):
       --end-session-url URL
                            where signing out sends the browser (https)
       --session-hours N    how long a session lasts: 1 to 8 (default 8)
+      --flow FLOW          implicit (the default): the issuer posts the ID
+                           token to the redirect address
+                           (response_type=id_token, form_post). code: the
+                           authorization-code flow with PKCE (S256); the
+                           node daemon redeems the code at --token-url
+      --token-url URL      with --flow code, required: the issuer's token
+                           endpoint, https. The daemon calls it from the
+                           host: no redirect is followed, 5 s at most
+      --client-secret-file FILE
+                           with --flow code: a file holding the client's
+                           secret (1 to 255 printable characters, a final
+                           newline ignored; a file others can read is
+                           refused), sent as HTTP Basic. Without
+                           it the client is public: PKCE alone. Stored
+                           sealed with the node key; never printed
+      --token-ca FILE      with --flow code: PEM certificates, the only
+                           authorities trusted for --token-url (default:
+                           the host's)
+      --shared-with-projects
+                           accept a key set of which a key is also the
+                           issuer key of a project; without it such a set
+                           is refused. With it you assert that the
+                           dashboard and those projects use the same
+                           sign-in provider, and accept that whoever
+                           controls that key can sign anyone in to the
+                           dashboard as any member. The answer names the
+                           projects. It is asked again at every 'dashboard
+                           issuer set' while a project holds the key. A
+                           project's anon or service_role key is refused
+                           with or without it
+      The command replaces the whole registration: give every flag
+      again, the secret file included, when you change one.
       The issuer must honour max_age and return auth_time in the ID
       token: without it nobody can sign in again on a host after logging
       out there.
@@ -453,6 +503,15 @@ func parseQuota(s string) (int, error) {
 }
 
 func readJWKS(path string) (json.RawMessage, error) {
+	b, err := readFile(path)
+	if err == nil && !json.Valid(b) {
+		err = fmt.Errorf("%s: not a JSON document", path)
+	}
+	return b, err
+}
+
+// readFile reads a file of at most maxFile bytes.
+func readFile(path string) ([]byte, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -464,8 +523,6 @@ func readJWKS(path string) (json.RawMessage, error) {
 		return nil, err
 	case len(b) > maxFile:
 		return nil, fmt.Errorf("%s: over %d bytes", path, maxFile)
-	case !json.Valid(b):
-		return nil, fmt.Errorf("%s: not a JSON document", path)
 	}
 	return b, nil
 }
@@ -478,7 +535,7 @@ var arity = map[string][2]int{
 	"op show": {1, 1}, "op retry": {1, 1}, "node check": {0, 0}, "node lift-clock-hold": {0, 0},
 	"member add": {1, 1}, "member set-role": {1, 1}, "member remove": {1, 1}, "member list": {1, 1}, "member clean-jobs": {1, 1},
 	"dashboard issuer set": {0, 0}, "dashboard issuer show": {0, 0}, "dashboard revoke": {2, 2}, "dashboard show": {0, 0},
-	"project rotate-key": {1, 1}, "project audit": {1, 1},
+	"project rotate-key": {1, 1}, "project audit": {1, 1}, "project issuer set": {1, 1},
 	"project logs": {1, 1}, "node logs": {0, 0},
 	"service show": {1, 1}, "service enable": {2, 2}, "service disable": {2, 2},
 	"project settings": {1, 1}, "project stop": {1, 1}, "project start": {1, 1}, "project connection": {1, 1},
@@ -497,7 +554,7 @@ func verbOf(args []string) (verb string, rest []string) {
 		return "", nil
 	}
 	verb, rest = args[0]+" "+args[1], args[2:]
-	if (verb == "dashboard issuer" || verb == "functions env" || verb == "mcp token") && len(rest) > 0 && !strings.HasPrefix(rest[0], "-") && !isHelp(rest[0]) {
+	if (verb == "dashboard issuer" || verb == "project issuer" || verb == "functions env" || verb == "mcp token") && len(rest) > 0 && !strings.HasPrefix(rest[0], "-") && !isHelp(rest[0]) {
 		verb, rest = verb+" "+rest[0], rest[1:]
 	}
 	return verb, rest

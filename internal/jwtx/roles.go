@@ -30,7 +30,20 @@ func ForbiddenUserRole(role string) bool {
 // issuer key only a role in userRoles that is not forbidden. A dashboard key
 // carries none: it signs principals for sign-in, never a project's tokens.
 func CheckRole(k Key, c Claims, userRoles []string) error {
+	return CheckRoleDefault(k, c, userRoles, "")
+}
+
+// CheckRoleDefault is CheckRole with the role a token without one is given:
+// claims of VerifyOptionalRole with no role pass when the key is of class
+// "issuer" and defaultRole is itself a role in userRoles that is not
+// forbidden. An anon, service_role or dashboard key gets no default, and a
+// role that is claimed is held to CheckRole's rule, never replaced. An empty
+// defaultRole is CheckRole.
+func CheckRoleDefault(k Key, c Claims, userRoles []string, defaultRole string) error {
 	if c.Role == "" {
+		if k.Class == "issuer" && defaultRole != "" && slices.Contains(userRoles, defaultRole) && !ForbiddenUserRole(defaultRole) {
+			return nil
+		}
 		return ErrNoRole
 	}
 	switch k.Class {

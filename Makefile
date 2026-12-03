@@ -43,6 +43,10 @@ nolimits := $(filter 0,$(LIMITS))
 # more, the node loads the archives of $(IMAGE_CACHE)/svc and keeps the marker
 # /var/lib/sp/svc, by which make reach tells the suite so (SUPAPACE_SVC=1).
 SVC ?=
+# DASH_FLOW=code: make reach-dash registers the suite's test issuer with the
+# authorization-code flow (the node's daemon then redeems each code at the stand-in's token
+# endpoint); unset or implicit: with the implicit flow. One flow for the whole run.
+DASH_FLOW ?=
 # The node's memory limit in GiB; node-up and node-bare refuse to start the node
 # unless this machine has that and 2 GiB more available.
 # make reach-dash runs the browser tests, whose container may take 4 GiB: start that
@@ -336,7 +340,7 @@ reach-dash: build
 	cp studio/session.tsv $(BIN)/session.tsv
 	cp studio/routes.tsv $(BIN)/routes.tsv
 	@if [ -f "$(BROWSERS_TAR)" ]; then $(load_browsers); fi
-	$(call node_reach,$(REACH_ARGS),$$(docker container inspect $(NODE)-s3 >/dev/null 2>&1 && echo --env SUPAPACE_STANDIN=1) $(backup_env) $(wipe_env) $(pool_env),dash.test)
+	$(call node_reach,$(REACH_ARGS),$$(docker container inspect $(NODE)-s3 >/dev/null 2>&1 && echo --env SUPAPACE_STANDIN=1) $(backup_env) $(wipe_env) $(pool_env) $(if $(DASH_FLOW),--env SUPAPACE_DASH_FLOW=$(DASH_FLOW)),dash.test)
 
 # A package's node tests (TestNode_…, or RUN=<pattern>), built with the reach tag, in a
 # node started bare, with the archives of $(IMAGE_CACHE)/dash loaded into it; CL_SUPAPACED

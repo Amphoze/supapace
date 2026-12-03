@@ -1954,7 +1954,8 @@ func (e *authEnv) signInLines(t *testing.T) map[string]string {
 func countsOf(n map[string]int) string {
 	var b strings.Builder
 	for _, c := range []string{"ok", "state", "binding", "token_key", "token_signature", "token_claim", "token_time",
-		"token_form", "issuer_error", "ticket", "cross_origin", "not_presented", "token_auth_time"} {
+		"token_form", "issuer_error", "ticket", "cross_origin", "not_presented", "token_auth_time",
+		"exchange_refused", "exchange_unavailable", "code_replayed"} {
 		fmt.Fprintf(&b, " %s %d", c, n[c])
 	}
 	return b.String()

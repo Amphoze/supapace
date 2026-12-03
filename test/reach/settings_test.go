@@ -4,6 +4,7 @@ package reach
 
 import (
 	"encoding/json"
+	"github.com/Amphoze/supapace/internal/jwtx"
 	"github.com/Amphoze/supapace/internal/poolcfg"
 	"net/http"
 	"strconv"
@@ -198,6 +199,65 @@ grant select on reach_api.items to anon, authenticated`)
 		listLen(t, "the anon key, not an issuer token", get("/rest/v1/reach_s50", anon))
 		setSettings(t, S.Ref, "aud=")
 		listLen(t, "an empty audience list: no check", get("/rest/v1/reach_s50", tok("")))
+	})
+
+	// The role of a token that names none. Off, the gateway refuses it. The
+	// setting alone is refused: it needs an audience list. On, the REST
+	// service runs the token as the default role and writes that role into
+	// its claims, while the anon key runs as anon and a claimed role as
+	// itself. That is the pinned REST image's own rule for a token without a
+	// role — it runs as db-anon-role — and this case fails if an image stops
+	// following it.
+	t.Run("default_role", func(t *testing.T) {
+		mustSQL(t, S, "postgres", `create or replace function public.reach_s50_who() returns json language sql stable as
+$$ select json_build_object('user', current_user, 'role', current_setting('request.jwt.claims', true)::json->>'role',
+	'sub', current_setting('request.jwt.claims', true)::json->>'sub') $$;
+grant execute on function public.reach_s50_who() to anon, authenticated`)
+		const who = "/rest/v1/rpc/reach_s50_who"
+		noRole := func(aud any) http.Header {
+			now := time.Now().Unix()
+			c := map[string]any{"iss": "https://issuer.example.test", "sub": "reach-s50-user", "iat": now, "exp": now + 300}
+			if aud != nil {
+				c["aud"] = aud
+			}
+			tok, err := jwtx.Sign(S.Issuer, S.IssuerKID, c)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return hdr("apikey", S.AnonKey, "Authorization", bearer(tok))
+		}
+		wantGatewayRefusal(t, "off: a token without a role", get(who, noRole("reach-app")), 401, "invalid_token")
+		if out, code := cli(t, "project", "settings", S.Ref, "--set", "default_role=authenticated"); code == 0 {
+			t.Fatalf("default_role without an audience list was accepted: %s", brief(out))
+		}
+		if out, code := cli(t, "project", "settings", S.Ref, "--set", "aud=reach-app", "--set", "default_role=editor"); code == 0 {
+			t.Fatalf("a default role the project does not list was accepted: %s", brief(out))
+		}
+		setSettings(t, S.Ref, "aud=reach-app", "default_role=authenticated")
+		is := func(what string, h http.Header, user, role, sub string) {
+			t.Helper()
+			var got struct{ User, Role, Sub string }
+			resp := waitREST(t, S, who, h)
+			if json.Unmarshal(bodyOf(resp), &got) != nil || got.User != user || got.Role != role || sub != "" && got.Sub != sub {
+				t.Fatalf("%s: runs as %q with the role claim %q and sub %q, want %q, %q, %q", what, got.User, got.Role, got.Sub, user, role, sub)
+			}
+		}
+		is("a token without a role", noRole("reach-app"), "authenticated", "authenticated", "reach-s50-user")
+		is("a token without a role, an audience list holding the project's", noRole([]string{"other", "reach-app"}), "authenticated", "authenticated", "reach-s50-user")
+		is("the anon key", anon, "anon", "anon", "")
+		is("a claimed role", hdr("apikey", S.AnonKey, "Authorization", bearer(S.UserToken("authenticated", map[string]any{"aud": "reach-app"}))), "authenticated", "authenticated", "")
+		is("the service key", hdr("apikey", S.ServiceKey), "service_role", "service_role", "")
+		wantGatewayRefusal(t, "a token without a role, of another audience", get(who, noRole("other")), 401, "invalid_token")
+		wantGatewayRefusal(t, "a token without a role or an audience", get(who, noRole(nil)), 401, "invalid_token")
+		if out, code := cli(t, "project", "settings", S.Ref, "--set", "aud="); code == 0 {
+			t.Fatalf("the audience list was removed while default_role is set: %s", brief(out))
+		}
+		setSettings(t, S.Ref, "default_role=", "aud=")
+		if d := readSettings(t, S.Ref); len(d.Aud) != 0 {
+			t.Fatalf("read back %v", d.Aud)
+		}
+		wantGatewayRefusal(t, "off again: a token without a role", get(who, noRole("reach-app")), 401, "invalid_token")
+		is("off again: the anon key", anon, "anon", "anon", "")
 	})
 
 	t.Run("unchanged", func(t *testing.T) {

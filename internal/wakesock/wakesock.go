@@ -8,9 +8,17 @@
 //	POST /v1/wake-fn/<ref> no body   as /v1/wake, for the project's function runtime
 //	POST /v1/idle         {"refs":[<ref>,…], "fn":[<ref>,…]}, at most 1,024 refs each   204
 //
+//	POST /v1/code         {"code":…, "verifier":…}   200 {"id_token":…} | 502 refused | 504 no answer
+//
 // "refs" are projects whose REST service is idle, "fn" projects whose function
 // runtime is. A handler without the functions' calls (FnHandler) answers
-// wake-fn 404 and is not told of "fn".
+// wake-fn 404 and is not told of "fn"; one without the dashboard's code
+// exchange (CodeHandler) answers code 404.
+//
+// The code request is the dashboard sign-in's: the gateway has no route out
+// of the node, so the daemon redeems an authorization code at the issuer's
+// token endpoint for it. The request names nothing but the code and its PKCE
+// verifier; where they are sent is the daemon's own knowledge.
 //
 // Every other request, and any not of HTTP/1.1, is refused (400, 404, 405,
 // 505) without reaching the handler. Bodies are at most 64 KiB of strict JSON.
@@ -53,7 +61,30 @@ const (
 	wakePath   = "/v1/wake/"
 	wakeFnPath = "/v1/wake-fn/"
 	idlePath   = "/v1/idle"
+	codePath   = "/v1/code"
 )
+
+// Bounds of a code exchange's members, both sides: an authorization code of
+// printable ASCII without a space, a PKCE verifier (RFC 7636: 43 to 128 unreserved
+// characters), an ID token of the token alphabet.
+const (
+	MaxCode    = 4096
+	MaxIDToken = 8 << 10
+)
+
+var (
+	verifierRE = regexp.MustCompile(`^[A-Za-z0-9._~-]{43,128}$`)
+	idTokenRE  = regexp.MustCompile(`^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$`)
+)
+
+// ValidCode reports whether s has an authorization code's form: 1 to MaxCode
+// bytes of printable ASCII without a space.
+func ValidCode(s string) bool {
+	return s != "" && len(s) <= MaxCode && !strings.ContainsFunc(s, func(r rune) bool { return r < 0x21 || r > 0x7e })
+}
+
+// ErrRefused: the token endpoint answered and gave no ID token for the code.
+var ErrRefused = errors.New("wakesock: the code was refused")
 
 var (
 	ErrBusy        = errors.New("wakesock: an operation holds the project")
@@ -74,6 +105,13 @@ type Handler interface {
 type FnHandler interface {
 	WakeFn(ctx context.Context, ref string) error
 	IdleFn(ctx context.Context, refs []string)
+}
+
+// CodeHandler is the daemon's half of the dashboard's code exchange: the ID
+// token the issuer's token endpoint gives for code and verifier. Any error
+// but ErrRefused is answered as no answer; nothing of it reaches the gateway.
+type CodeHandler interface {
+	Exchange(ctx context.Context, code, verifier string) (idToken string, err error)
 }
 
 // Client is the gateway's half.
@@ -153,28 +191,70 @@ func (c *Client) idle(ctx context.Context, refs, fns []string) error {
 	return nil
 }
 
+// Exchange asks the daemon to redeem code with verifier at the dashboard
+// issuer's token endpoint: the ID token, ErrRefused when the endpoint gave
+// none for it, ErrUnavailable for everything else (no socket, a daemon
+// without the exchange, no answer in time). A code or verifier outside its
+// form is ErrRefused and nothing is sent. It returns within WakeBound.
+func (c *Client) Exchange(ctx context.Context, code, verifier string) (string, error) {
+	if !ValidCode(code) || !verifierRE.MatchString(verifier) {
+		return "", ErrRefused
+	}
+	b, err := json.Marshal(struct {
+		Code     string `json:"code"`
+		Verifier string `json:"verifier"`
+	}{code, verifier})
+	if err != nil {
+		return "", ErrUnavailable
+	}
+	status, answer, err := c.do(ctx, codePath, b)
+	switch {
+	case err != nil:
+		return "", err
+	case status == http.StatusBadGateway:
+		return "", ErrRefused
+	case status != http.StatusOK:
+		return "", ErrUnavailable
+	}
+	var a struct {
+		IDToken string `json:"id_token"`
+	}
+	if json.Unmarshal(answer, &a) != nil || len(a.IDToken) > MaxIDToken || !idTokenRE.MatchString(a.IDToken) {
+		return "", ErrUnavailable
+	}
+	return a.IDToken, nil
+}
+
 // post sends one request and reads at most maxBody of the answer. Without a
 // socket at the path nothing is dialled.
 func (c *Client) post(ctx context.Context, target string, body []byte) (int, error) {
+	status, _, err := c.do(ctx, target, body)
+	return status, err
+}
+
+func (c *Client) do(ctx context.Context, target string, body []byte) (int, []byte, error) {
 	if fi, err := os.Stat(c.path); err != nil || fi.Mode().Type() != fs.ModeSocket {
-		return 0, ErrUnavailable
+		return 0, nil, ErrUnavailable
 	}
 	ctx, cancel := context.WithTimeout(ctx, WakeBound)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://wake"+target, bytes.NewReader(body))
 	if err != nil {
-		return 0, ErrUnavailable
+		return 0, nil, ErrUnavailable
 	}
 	resp, err := c.hc.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
-			return 0, errors.Join(ErrUnavailable, ctx.Err())
+			return 0, nil, errors.Join(ErrUnavailable, ctx.Err())
 		}
-		return 0, ErrUnavailable
+		return 0, nil, ErrUnavailable
 	}
-	io.Copy(io.Discard, io.LimitReader(resp.Body, maxBody))
-	resp.Body.Close()
-	return resp.StatusCode, nil
+	defer resp.Body.Close()
+	answer, err := io.ReadAll(io.LimitReader(resp.Body, maxBody))
+	if err != nil {
+		return 0, nil, ErrUnavailable
+	}
+	return resp.StatusCode, answer, nil
 }
 
 // chown sets the socket's owner; a test that does not run as root cannot.
@@ -240,15 +320,21 @@ func (s server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if isWakeFn && hasFn {
 		isWake, ref = true, fnRef
 	}
+	ch, hasCode := s.h.(CodeHandler)
+	isCode := hasCode && r.RequestURI == codePath
 	switch {
 	case r.ProtoMajor != 1 || r.ProtoMinor != 1:
 		answer(w, http.StatusHTTPVersionNotSupported, "http_version_not_supported")
 		return
-	case isWake && !refRE.MatchString(ref), !isWake && r.RequestURI != idlePath:
+	case isWake && !refRE.MatchString(ref), !isWake && !isCode && r.RequestURI != idlePath:
 		answer(w, http.StatusNotFound, "not_found")
 		return
 	case r.Method != http.MethodPost:
 		answer(w, http.StatusMethodNotAllowed, "method_not_allowed")
+		return
+	}
+	if isCode {
+		serveCode(w, r, ch)
 		return
 	}
 	if isWake {
@@ -301,6 +387,42 @@ func (s server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// serveCode answers a code exchange: a body of exactly the two members in
+// their forms, then the handler's token (200), its refusal (502) or no
+// answer (504). The handler's error is never written.
+func serveCode(w http.ResponseWriter, r *http.Request, h CodeHandler) {
+	var body struct {
+		Code     string `json:"code"`
+		Verifier string `json:"verifier"`
+	}
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBody))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&body); err != nil || !ValidCode(body.Code) || !verifierRE.MatchString(body.Verifier) {
+		answer(w, http.StatusBadRequest, "bad_request")
+		return
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		answer(w, http.StatusBadRequest, "bad_request")
+		return
+	}
+	var tok string
+	err := bounded(r.Context(), func(ctx context.Context) (err error) {
+		tok, err = h.Exchange(ctx, body.Code, body.Verifier)
+		return err
+	})
+	switch {
+	case errors.Is(err, ErrRefused):
+		answer(w, http.StatusBadGateway, "refused")
+	case err != nil || len(tok) > MaxIDToken || !idTokenRE.MatchString(tok):
+		answer(w, http.StatusGatewayTimeout, "failed")
+	default:
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(struct {
+			IDToken string `json:"id_token"`
+		}{tok})
+	}
 }
 
 // bounded runs f with a context that ends at WakeBound and returns its

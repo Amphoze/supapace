@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/netip"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/Amphoze/supapace/internal/nodecfg"
@@ -35,8 +36,12 @@ type Project struct {
 	Rest      string   `json:"rest"`  // "http://<ipv4>:3000"
 	UserRoles []string `json:"user_roles"`
 	Keys      []Key    `json:"keys"`
-	Aud       []string `json:"aud,omitempty"`  // at most 8; an issuer token must carry one
-	Rate      *Rate    `json:"rate,omitempty"` // the project's request bucket
+	Aud       []string `json:"aud,omitempty"` // at most 8; an issuer token must carry one
+	// DefaultRole: the role of an issuer token that carries none; absent:
+	// such a token is refused. One of UserRoles; the gateway gives it to no
+	// token while Aud is empty.
+	DefaultRole string `json:"default_role,omitempty"`
+	Rate        *Rate  `json:"rate,omitempty"` // the project's request bucket
 	// A service's member; absent: the service is off and its paths answer 404.
 	Storage   *StorageRoute   `json:"storage,omitempty"`
 	Realtime  *RealtimeRoute  `json:"realtime,omitempty"`
@@ -151,6 +156,9 @@ func (f File) validate() error {
 			if !printable(a, 255) {
 				return fmt.Errorf("routes: %s: audience is not 1-255 printable bytes", ref)
 			}
+		}
+		if p.DefaultRole != "" && !slices.Contains(p.UserRoles, p.DefaultRole) {
+			return fmt.Errorf("routes: %s: default role is not one of the project's user roles", ref)
 		}
 		if r := p.Rate; r != nil && (r.RPS < 1 || r.RPS > 100000 || r.Burst < r.RPS || r.Burst > 10*r.RPS) {
 			return fmt.Errorf("routes: %s: rate %d/%d: rps 1-100000, burst rps to 10 x rps", ref, r.RPS, r.Burst)

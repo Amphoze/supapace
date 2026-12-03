@@ -37,7 +37,13 @@ type Issuer struct {
 	EndSessionURL  string      `json:"end_session_url"`
 	SessionSeconds int64       `json:"session_seconds"`
 	Keys           []IssuerKey `json:"keys"`
+	// Flow is absent for the implicit flow (the file of a node that uses it
+	// is what it always was) and FlowCode for the authorization-code flow.
+	Flow string `json:"flow,omitempty"`
 }
+
+// FlowCode is Issuer.Flow of the authorization-code flow.
+const FlowCode = "code"
 
 // IssuerKey is one RSA key of the issuer, every one a dashboard key. The gateway
 // converts each when it loads the table; this package takes nothing of the
@@ -223,6 +229,9 @@ func (f File) validate() error {
 		if len(is.Keys) > MaxKeys {
 			bad("issuer: %d keys, more than %d", len(is.Keys), MaxKeys)
 		}
+		if is.Flow != "" && is.Flow != FlowCode {
+			bad("issuer: flow %.16q is not %q", is.Flow, FlowCode)
+		}
 		for _, k := range is.Keys {
 			if !within(k.Kid, true, MaxKidBytes) || k.Kty != "RSA" || !within(k.N, true, MaxNBytes) || !within(k.E, true, MaxEBytes) {
 				bad("issuer: key %.64q is not an RSA key with kid, n and e within their caps", k.Kid)
@@ -307,10 +316,11 @@ type shape struct {
 }
 
 var (
-	str, num  = &shape{kind: 's'}, &shape{kind: 'n'}
-	boolean   = &shape{kind: 'b'}
-	keyShape  = &shape{kind: 'o', fields: []string{"kid", "kty", "n", "e"}, sub: []*shape{str, str, str, str}}
-	issShape  = &shape{kind: 'o', nullable: true, fields: []string{"iss", "client_id", "authorize_url", "end_session_url", "session_seconds", "keys"}, sub: []*shape{str, str, str, str, num, {kind: 'a', max: MaxKeys, sub: []*shape{keyShape}}}}
+	str, num = &shape{kind: 's'}, &shape{kind: 'n'}
+	boolean  = &shape{kind: 'b'}
+	keyShape = &shape{kind: 'o', fields: []string{"kid", "kty", "n", "e"}, sub: []*shape{str, str, str, str}}
+	issShape = &shape{kind: 'o', nullable: true, fields: []string{"iss", "client_id", "authorize_url", "end_session_url", "session_seconds", "keys", "flow"}, optional: 1,
+		sub: []*shape{str, str, str, str, num, {kind: 'a', max: MaxKeys, sub: []*shape{keyShape}}, str}}
 	revShape  = &shape{kind: 'o', fields: []string{"iss", "sub", "not_before"}, sub: []*shape{str, str, num}}
 	memShape  = &shape{kind: 'o', fields: []string{"iss", "sub", "role"}, sub: []*shape{str, str, str}}
 	tokShape  = &shape{kind: 'o', fields: []string{"id", "member", "role", "sha256", "read_only", "iat", "exp"}, sub: []*shape{str, num, str, str, boolean, num, num}}

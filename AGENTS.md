@@ -11747,3 +11747,206 @@ docs/operations.md, test/reach (tests 29, 30, 35).
 ### 2026-12-04 — Release v0.3.0
 
 - The escrow document names `v0.3.0` (`supapacedVersion`, cmd/supapaced/escrowcmd.go); it is a constant unless the build sets it at link time, so a release commit moves it.
+
+### 2026-12-04 — An issuer that offers only the authorization-code flow
+
+Three changes so that a standard OpenID Connect issuer can be used: code flow with PKCE for the
+dashboard, a default role for user tokens without a `role`, and replacing a project's issuer
+key set after its create.
+
+**Dashboard sign-in: `--flow code`**
+
+- `dashboard issuer set` takes `--flow implicit|code` (default implicit; a row of an older build
+  is implicit), and for code `--token-url` (required), `--client-secret-file`, `--token-ca`.
+  Schema version 9 (`migration_9.sql`) adds `flow`, `token_url`, `client_secret`, `token_ca` to
+  `dashboard_issuer`. The command replaces the whole row: a registration set again without the
+  secret file has no secret.
+- The dashboard file gains one optional last member of `issuer`, `"flow":"code"`; absent for the
+  implicit flow, whose file is byte for byte what it was. Nothing else of the code flow is in the
+  file: token endpoint, sealed secret and CA stay in the store.
+- Who calls the token endpoint: the daemon. The gateway has no route out of the node (F2) and
+  that is unchanged; **no nft rule was added**. The gateway asks over the wake socket,
+  `POST /v1/code {"code","verifier"}` → `200 {"id_token"}` | `502` refused | `504` no answer
+  (`wakesock.CodeHandler`, optional as `FnHandler` is; a handler without it answers 404). The
+  request names nothing but the code and the verifier. The daemon's `codeExchange`
+  (cmd/supapaced/dashcode.go) reads the stored registration at each call, opens the secret
+  (`secrets.OpenNode`, name `adminapi.ClientSecretName`) and calls `tokenep.Exchange`; the
+  redirect URI is built from the node's studio domain.
+- `internal/tokenep`: one request, https only (checked again at use), no proxy, no redirect
+  followed, TLS 1.2+, system roots or the registration's CA alone, 5 s in all, 16 KiB header,
+  64 KiB body of `application/json`, no retry, no connection kept. Public client: `client_id`
+  in the form. With a secret: HTTP Basic (each part form-encoded), no client in the form. Errors
+  are `ErrRefused` (a 4xx, no usable `id_token`) or `ErrUnavailable`, wrapped with a fixed
+  reason; nothing the endpoint sent is in one. Caller rule: only the daemon calls it, with a
+  registration from the store.
+- Bounds: 4 exchanges in flight, at the gateway and in the daemon (the wake socket has 16
+  connections; wakes keep 12). At the gateway a fifth waits up to 2 s for its turn
+  (`exchangeWait`), so one browser's tabs or several people at once queue. Redemptions are
+  paced twice, in this order and both before a code is remembered as sent: per source (an
+  IPv4 address, an IPv6 /64) 1 a second with a burst of 10, then all together 5 a second with a
+  burst of 20. Beyond a bound: the fixed 503 page. Known limit: five or more addresses can
+  still spend the shared bucket (a made-up attempt cookie and state reach the redemption).
+  The daemon logs each reason at most once a minute and has no pace of its own.
+- The redirect address comes from `dashcfg.CallbackURL(studio domain)` on both sides (gateway
+  and daemon); the studio domain is lower-case labels without a trailing dot wherever it is
+  read (`nodecfg.ValidDomain`: node file and the gateway's `dash/domain`).
+- The PKCE key is HKDF-SHA256 of the assertion key's seed (info `supapace dashboard pkce v1`).
+- `--client-secret-file` readable by group or others is refused by the CLI. The secret travels
+  as HTTP Basic, each part form-encoded (RFC 6749 2.3.1); `client_secret_post` is not offered.
+  Any https token endpoint is taken, private and loopback addresses included (deliberate).
+- Gateway (`internal/gateway/dashauth.go`): state `c1.<target>.<a>.<n>.<p>` for the code flow
+  (`v1.` stays the implicit one; a state of one flow is none of the other's); nonce
+  `SHA-256("c1." R)`; PKCE verifier `b64url(HMAC-SHA256(K, a "." R))` with K derived from the
+  assertion key at load, computed again at redemption, stored nowhere; challenge S256.
+  The callback of a code-flow issuer is `GET sign-in/-/auth/callback?code&state` (no post), reads
+  no cookie and redeems nothing; the relay page posts `code` and `state` to the target's session
+  endpoint, which redeems only after the attempt's cookie is there exactly once, then runs
+  `jwtx.VerifyID` and the `auth_time` rule unchanged. Each endpoint reads its own flow's field
+  only (`code` or `id_token`).
+- A code is sent once: `Dashboard.firstUse` keeps the SHA-256 of the last 4096 codes for 20 min
+  (oldest forgotten first; lost at a gateway restart, where the issuer's own single use and the
+  cleared cookie remain).
+- Sign-in causes: sixteen now. `exchange_refused`, `exchange_unavailable`, `code_replayed` are the
+  last three counts of the minute's line.
+- The client secret is sealed with the node key in the row; `issuer show` says `client_secret`
+  `"set"` or `"none"`. It is in no file of the gateway, no log line and no error.
+
+**User tokens without a `role`: the project setting `default_role`**
+
+- `project settings REF --set default_role=ROLE` (settings document member `default_role`; off by
+  default, and off is today's refusal `token has no role`). ROLE must be one of the project's
+  `user_roles`; the API refuses anything else (400), the settings document refuses a forbidden
+  or malformed name, the route file refuses a default that is not in the entry's user roles,
+  and the REST rendering refuses one that is not a listed, non-forbidden role.
+- Where the role is decided, traced: the gateway verifies every credential in `project.verify`
+  and forwards the bearer unchanged; PostgREST verifies it again and takes the role from
+  `.role`; Realtime verifies against its tenant row's key set and takes the role from the token;
+  the function runtime checks signature and `exp` only; the MCP endpoint has its own tokens.
+- Gateway: `jwtx.VerifyOptionalRole` + `jwtx.CheckRoleDefault`. Only an issuer-class key's token
+  whose payload has no `role` member gets the default. A `role` that is present in any form
+  (also null, "", a number) keeps the old rule; anon and service_role tokens must still name
+  their own role; a claimed role that is not listed is refused, never replaced. `jwtx.Verify`
+  and `CheckRole` are unchanged for every other caller. The audience check is unchanged.
+- PostgREST: `db-anon-role` is rendered as the default role (`pgconf.PostgRESTConfig.NoRoleRole`;
+  `anon` when unset). Measured on the pinned image (v16.5) with a stand-in database: a token
+  without `role` runs as that role and its claims gain `role` (so `auth.role()` answers it), a
+  token with `role: anon` runs as anon, a claimed role is unchanged, `role` null/number/"" is an
+  error. **Caller rule this adds:** `db-anon-role` is also the role of a request *without* a
+  token, so with the setting on, the invariant "the gateway forwards nothing without a
+  credential it verified, and only the gateway reaches port 3000 (B11)" carries more than it
+  did. The wake probe (`restReady`, loopback in the container's namespace) reads the status
+  line only.
+- The settings operation treats the role as REST configuration and route member at once: G2
+  drains the route and replaces the container, G4 writes the route with the member. A change of
+  the role alone never rewrites the route in place.
+- **`default_role` needs an audience list**: the settings API refuses (400) the role while no
+  `aud` is set or stored, and the removal of `aud` while the role is set (checked on the merged
+  document). Below the API the gateway gives the role to no token of a project without a
+  list, whatever the route file says (a settings document stored by an older build or a
+  restore reaches the route file unchecked); the route file itself is not refused.
+- Who can open the REST port (it matters because a token-less request there runs as the
+  default role): only the gateway. B11/B12 are the only accepts of a new connection to port
+  3000 and name the gateway as source; a project bridge admits the cluster's port alone (B3);
+  a function runtime is routed to public addresses only (F15) and reaches on its bridge the
+  gateway's listener and the pooler (B28, B29). Pinned by
+  `TestRender_OnlyTheGatewayOpensTheRESTPort` (internal/nft); the node tests of the closed
+  lists show it with packets. A function reaches REST through the gateway, with a key.
+- Realtime: no default exists there and the gateway cannot add one (it signs nothing). The door
+  refuses a token without a role with its own message; a token inside a socket is Realtime's.
+- Functions: `verify_jwt` accepts the token when the setting is on; the runtime decides no role.
+- Not proven here: the whole path on a node (gateway → PostgREST of a real project with RLS),
+  and Realtime's own refusal of an in-socket token without `role`.
+
+**Replacing a project's issuer key set**
+
+- `supapace project issuer set REF --jwks FILE` → `PUT /v1/projects/{ref}/issuer-keys {"jwks"}`.
+  Same parser and bounds as create (`adminapi.issuerKeySet`, shared by both). The store's
+  `ReplaceIssuerKeys` replaces the issuer-class rows in one transaction and refuses a set that
+  holds one of the project's platform keys by kid or by modulus (create checks the kid only),
+  a project that is not active, restarting or restoring, and more than 16 keys.
+- It is applied by the rotation path, not by a queued operation: `ops.SetIssuerKeys` commits and
+  then runs `rotateSteps` (route entry until the gateway serves that generation, REST key set
+  with its reload and Realtime's tenant row, function files); the keys' converger repairs a stop
+  between steps. No operation kind and no migration were added. Answer `200` with `rotation`, or
+  `503 not_in_force` naming the step.
+- A token signed by a removed key is refused at the gateway once the command answers without an
+  error (`token kid is not a key of this project`); there is no grace period.
+- Realtime's copy is written through Realtime's own tenants API (`rtadmin.PutKeys`, the key set
+  alone) and read back by SQL; Realtime ends the project's sockets when the set changes, so a
+  socket opened with a token of a removed key does not outlive the replacement. The replacement
+  leaves one log line (ref and kids); it is no operation.
+
+**One provider for the dashboard and for projects (`--shared-with-projects`)**
+
+- `dashboard issuer set` no longer refuses every key of every project. A project's anon or
+  service_role key is refused always, flag or not. A key that is a project's *issuer* key is
+  refused unless the request says `--shared-with-projects` (`"shared_with_projects": true`): the
+  operator's statement that the same provider signs those projects' users, accepting that
+  whoever controls the key can sign anyone in to the dashboard as any member.
+- The answer names the projects (`shared_projects`); the row records the acceptance
+  (`dashboard_issuer.shared_with_projects`, added to migration 9, which no build had released)
+  and `issuer show` reports it. It is recorded only when a project does hold a key of the set,
+  and it is of that one registration: every later `issuer set` needs the flag again while a
+  project holds the key. The refusal names the flag and the projects.
+- The project side is not gated: `project create` and `project issuer set` take the dashboard's
+  key as any other; the dashboard's next plain registration is then refused with that message.
+- What separates the two when they share a key (one test per direction,
+  internal/gateway/shared_issuer_test.go): an application's ID token at the dashboard is
+  refused by `VerifyID` (aud must be the dashboard's client, azp too when present; and the
+  nonce); the dashboard's ID token on a project API with `default_role` is refused **only** by
+  the project's audience list; without a list the gateway gives the default role to no
+  token. Both guides say so.
+
+**The code flow in the suite**
+
+- `sp-dashstub issuer` serves the code flow beside form_post, by what the request asks: a page
+  whose form is a GET to the redirect URI with `code` and `state`, and `POST /token` (one
+  redemption per code, 60 s, the authorization's redirect URI, PKCE S256, the client's id in
+  the form or — started with `--client-secret-file` — HTTP Basic alone; the authorization's
+  nonce, `max_age`/`auth_time` as before). A second line of the subject file is the `name`
+  claim. `login_hint` (with `stub_name`, `stub_auth_time`) is a test client's own
+  authentication and leaves the browser's session of the stand-in alone.
+- Harness: `SUPAPACE_DASH_FLOW=code` (Makefile `DASH_FLOW=code` on `make reach-dash`) makes
+  `dashSetup` register the issuer with `--flow code --token-url https://issuer.<base>:<port>/token
+  --token-ca <node CA>`; the issuer's name gets one line in the node's `/etc/hosts` (the node's
+  CA signs no loopback address, so the daemon calls the stand-in by name). The suite's own
+  sign-in (`signIn`, `dashDrive`, `dashAttempt`) follows the flow: under code the node's daemon
+  redeems the stand-in's code. Cases that post an ID token of the test's own making skip under
+  the code flow (`dashImplicitOnly`): login_csrf, token_posted_twice, and four subtests of
+  `client`; `client/code_flow` runs only under it (sign-in, no cookie, replay, another
+  attempt's code, an ID token at both endpoints, callback refusals, `auth_time` after a
+  log-out).
+- CI: the `dash` job's matrix has `flow`; the unlisted leg runs the whole dashboard suite with
+  the code flow, the listed leg its Browser tests with the implicit flow.
+- Run on a local node with every table (see "Proven"): the dashboard's tests under the code
+  flow, `TestReach50` and `TestReach79`. Not run locally: the suite's other tests under the
+  code flow, and the listed-suffix configuration; the CI legs do both.
+- A sign-in by the code flow needs the running daemon (it redeems the code): while the daemon
+  is stopped a new sign-in answers 503 and is counted `exchange_unavailable`; open sessions go
+  on. The implicit flow asks the daemon nothing. In the install guide.
+
+**Proven, and how**
+
+- Commits on `p5/oidc-fit`: 465c2ec code flow; e63df5e default role; 11c6a6e issuer key set;
+  7d1f776 a figure in the guide; 3a7d0da `--shared-with-projects`; abda446 queueing of
+  redemptions; 2401cdf the stand-in's code flow, the harness setting and the CI matrix; ff6e98e
+  the per-source pace (a review patch, three hunks ported); 4e49d37 the audience-list guard;
+  67f0209 one redirect address and small review fixes; dabc724 the REST-port pin; abda41f the
+  node-level cases; e38acf7 a fixture the issuer-set case of `TestReach79` lacked; a74ab23 the
+  daemon limit in the guide and `TestDash17` under the code flow.
+- Unit level, each refusal with a control: the code flow's hostile cases (replay, another
+  browser's state, mismatched verifier, flows mixed, tokens for another client, issuer, nonce
+  or key, `auth_time` after a log-out, a redirecting, oversized, slow, plain-http, untrusted or
+  non-JSON token endpoint, one address flooding); the default role on REST, GraphQL, Realtime
+  and Functions; the audience-list guard in both directions; the shared-key rule in every
+  case; one test per direction for one provider serving both; the issuer key replacement at
+  the store, the daemon, the API and the gateway; the stand-in's token endpoint against the
+  daemon's own client over TLS.
+- Measured on the pinned REST image against a stand-in database: a token without `role`
+  (also one shaped like an ID token, `aud` a string or a list) runs as `db-anon-role` and its
+  claims gain that role; `role: anon` runs as anon; a claimed role is unchanged.
+- On a local node with the flow-limit table, issuer registered with `--flow code` and
+  `--token-ca`: every `TestDash*` test passes (398 sign-ins redeemed by the daemon at the
+  stand-in over TLS); `TestReach50` with its `default_role` case and `TestReach79` with its
+  issuer-set case pass. `TestDash11/typegen` failed once and passed alone: the test uses a
+  member within the second the gateway takes to read a new dashboard file, whatever the flow.

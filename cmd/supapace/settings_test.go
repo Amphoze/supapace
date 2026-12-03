@@ -32,6 +32,9 @@ func TestCLI_SettingsKeysAndOneDocument(t *testing.T) {
 		{[]string{"--set", "api.max_rows=-1"}, `{"api":{"max_rows":-1}}`},
 		{[]string{"--set", "backup.hour=3"}, `{"backup":{"hour":3}}`},
 		{[]string{"--set", "backup.hour="}, `{"backup":{"hour":null}}`},
+		{[]string{"--set", "default_role=authenticated"}, `{"default_role":"authenticated"}`},
+		{[]string{"--set", "default_role=7"}, `{"default_role":"7"}`}, // text as written; the API judges it
+		{[]string{"--set", "default_role=", "--set", "aud=app"}, `{"aud":["app"],"default_role":null}`},
 	} {
 		f := newFake(t, reply{202, accepted}, reply{200, final("done")})
 		out, _, code := f.run(t, append([]string{"project", "settings", setRef, "--no-wait"}, c.args...)...)
@@ -49,6 +52,7 @@ func TestCLI_SettingsKeysAndOneDocument(t *testing.T) {
 	for _, args := range [][]string{
 		{"--set", "stopped=true"}, {"--set", "api"}, {"--set", "=1"}, {"--set", "api.max_rows=x"}, {"--set", "rate.rps=1.5"},
 		{"--set", "aud=a", "--set", "aud=b"}, {"--set", "api.foo=1"}, {setRef},
+		{"--set", "default_role=a", "--set", "default_role=b"}, {"--set", "default.role=a"},
 	} {
 		f := newFake(t, reply{202, accepted})
 		if _, _, code := f.run(t, append([]string{"project", "settings", setRef}, args...)...); code != 2 || len(f.requests()) != 0 {
@@ -81,6 +85,10 @@ func TestCLI_StopStart(t *testing.T) {
 
 // The usage names every key and states what the stop leaves running.
 func TestCLI_SettingsUsage(t *testing.T) {
+	if u := strings.Join(strings.Fields(commandUsage("project settings")), " "); !strings.Contains(u, "It needs aud") ||
+		!strings.Contains(u, "aud cannot be removed while it is set") {
+		t.Errorf("the usage of default_role does not say that it needs an audience list: %s", u)
+	}
 	u := usageText()
 	flat := strings.Join(strings.Fields(u), " ") // phrases across the wrapped lines
 	for _, s := range []string{"\n  project settings REF", "api.schemas", "api.extra_search_path", "api.max_rows",

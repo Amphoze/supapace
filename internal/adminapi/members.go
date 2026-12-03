@@ -1,15 +1,19 @@
 package adminapi
 
 import (
+	"bytes"
 	"context"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"log/slog"
 	"math/big"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -17,6 +21,7 @@ import (
 	"github.com/Amphoze/supapace/internal/dashfile"
 	"github.com/Amphoze/supapace/internal/jwtx"
 	"github.com/Amphoze/supapace/internal/pgsock"
+	"github.com/Amphoze/supapace/internal/secrets"
 	"github.com/Amphoze/supapace/internal/store"
 )
 
@@ -49,6 +54,9 @@ type (
 	}
 	keyRotator interface {
 		RotateServiceKey(ctx context.Context, ref string) (RotationOutcome, error)
+	}
+	issuerKeySetter interface {
+		SetIssuerKeys(ctx context.Context, ref string, keys []store.KeyRow) (RotationOutcome, error)
 	}
 	jobsDropper interface {
 		DropReadOnlyJobs(ctx context.Context, ref string) error
@@ -109,11 +117,31 @@ type issuerJSON struct {
 	SessionSeconds int      `json:"session_seconds"`
 	Kids           []string `json:"kids"`
 	UpdatedAt      string   `json:"updated_at"`
+	// Flow is "implicit" or "code". The three below are of the code flow and
+	// absent otherwise; ClientSecret says only whether one is stored ("set"
+	// or "none"), TokenCA whether an authority of the operator's is.
+	Flow         string `json:"flow"`
+	TokenURL     string `json:"token_url,omitempty"`
+	ClientSecret string `json:"client_secret,omitempty"`
+	TokenCA      *bool  `json:"token_ca,omitempty"`
+	// SharedWithProjects: this registration was accepted although a key of
+	// its set is an issuer key of a project (the operator's assertion).
+	SharedWithProjects bool `json:"shared_with_projects"`
 }
+
+// ClientSecretName binds the sealed client secret (secrets.SealNode); the
+// daemon opens it under the same name.
+const ClientSecretName = "dashboard.client_secret"
+
+// maxTokenCA bounds the code flow's CA file.
+const maxTokenCA = 32 << 10
 
 type issuerSetJSON struct {
 	issuerJSON
-	Generation *int64 `json:"dashboard_generation"`
+	// SharedProjects: the projects that hold a key of the set as an issuer
+	// key now, by ref; empty when none does.
+	SharedProjects []string `json:"shared_projects"`
+	Generation     *int64   `json:"dashboard_generation"`
 }
 
 type revocationJSON struct {
@@ -572,6 +600,72 @@ func (a *api) rotateKey(r *http.Request) (any, error) {
 	return doc, nil
 }
 
+// issuerKeySet reads a project's issuer key set, at create and at its
+// replacement alike: 1 to maxIssuerKeys RSA signing keys, each with a kid and
+// without private members. name is the request member it came in.
+func issuerKeySet(name string, set json.RawMessage) ([]jwtx.Key, error) {
+	keys, err := jwtx.ParseJWKS(set, "issuer")
+	if err != nil {
+		return nil, badRequest("%s: %v; it must be a JSON Web Key Set of 1 to %d RSA signing keys "+
+			"(RS256, 2048 to 4096 bits, exponent 65537), each with a kid and without private members", name, err, maxIssuerKeys)
+	}
+	if len(keys) > maxIssuerKeys {
+		return nil, badRequest("%s: %d usable keys; at most %d", name, len(keys), maxIssuerKeys)
+	}
+	return keys, nil
+}
+
+type issuerKeysJSON struct {
+	Ref        string        `json:"ref"`
+	IssuerKeys string        `json:"issuer_keys"`
+	Kids       []string      `json:"kids"`
+	Rotation   *rotationJSON `json:"rotation"`
+}
+
+// setIssuerKeys replaces the project's issuer key set by the request's, with
+// the checks of a create, and has the daemon bring it into force at every
+// holder of a copy. From then on a token signed by a key that is no longer
+// in the set is refused.
+func (a *api) setIssuerKeys(r *http.Request) (any, error) {
+	ref, err := pathRef(r)
+	if err != nil {
+		return nil, err
+	}
+	var req struct {
+		JWKS json.RawMessage `json:"jwks"`
+	}
+	if err := decode(r, &req); err != nil {
+		return nil, err
+	}
+	keys, err := issuerKeySet("jwks", req.JWKS)
+	if err != nil {
+		return nil, err
+	}
+	k, ok := a.ops.(issuerKeySetter)
+	if !ok {
+		return nil, conflict("replacing an issuer key set is not available in this daemon; nothing was changed")
+	}
+	rows, kids := make([]store.KeyRow, 0, len(keys)), make([]string, 0, len(keys))
+	for _, key := range keys {
+		row, err := store.KeyRowOf(ref, key)
+		if err != nil {
+			return nil, err
+		}
+		rows, kids = append(rows, row), append(kids, pgsock.Sanitize(key.KID, dashfile.MaxKidBytes))
+	}
+	o, err := k.SetIssuerKeys(r.Context(), ref, rows)
+	if err != nil {
+		return nil, err
+	}
+	// A change of whom the project trusts leaves a line: it is no operation.
+	slog.Info("project issuer key set replaced", "ref", ref, "kids", strings.Join(kids, " "))
+	doc := issuerKeysJSON{ref, "replaced", kids, &rotationJSON{pgsock.Sanitize(o.Gateway, maxMessage), pgsock.Sanitize(o.Rest, maxMessage), pgsock.Sanitize(o.Functions, maxMessage)}}
+	if o.Err != nil {
+		return nil, notInForce("committed; not yet in force: issuer key set: "+cause(o.Err), doc)
+	}
+	return doc, nil
+}
+
 // ───────── issuer, revocations, state ─────────
 
 func toIssuer(d store.DashboardIssuer) issuerJSON {
@@ -585,8 +679,73 @@ func toIssuer(d store.DashboardIssuer) issuerJSON {
 	for _, k := range set.Keys {
 		kids = append(kids, pgsock.Sanitize(k.Kid, dashfile.MaxKidBytes))
 	}
-	return issuerJSON{pgsock.Sanitize(d.Issuer, maxPrincipal), pgsock.Sanitize(d.ClientID, maxPrincipal),
-		pgsock.Sanitize(d.AuthorizeURL, maxIssuerURL), pgsock.Sanitize(d.EndSessionURL, maxIssuerURL), d.SessionSeconds, kids, stamp(d.UpdatedAt)}
+	j := issuerJSON{Issuer: pgsock.Sanitize(d.Issuer, maxPrincipal), ClientID: pgsock.Sanitize(d.ClientID, maxPrincipal),
+		AuthorizeURL: pgsock.Sanitize(d.AuthorizeURL, maxIssuerURL), EndSessionURL: pgsock.Sanitize(d.EndSessionURL, maxIssuerURL),
+		SessionSeconds: d.SessionSeconds, Kids: kids, UpdatedAt: stamp(d.UpdatedAt), Flow: store.FlowImplicit,
+		SharedWithProjects: d.SharedWithProjects}
+	if d.Flow == store.FlowCode {
+		ca := d.TokenCA != ""
+		j.Flow, j.TokenURL, j.ClientSecret, j.TokenCA = store.FlowCode, pgsock.Sanitize(d.TokenURL, maxIssuerURL), "none", &ca
+		if d.ClientSecret != nil {
+			j.ClientSecret = "set" // never the secret, sealed or not
+		}
+	}
+	return j
+}
+
+// codeFlow checks the members of the code flow and seals the secret: an
+// https token endpoint; a secret of 1 to 255 printable ASCII bytes, sealed
+// with the node key; a CA file that is PEM certificates and nothing else.
+// The implicit flow takes none of the three.
+func (a *api) codeFlow(flow, tokenURL, secret, ca string) (store.DashboardIssuer, error) {
+	var d store.DashboardIssuer
+	switch flow {
+	case "", store.FlowImplicit:
+		if tokenURL != "" || secret != "" || ca != "" {
+			return d, badRequest("token_url, client_secret and token_ca belong to the code flow: give flow \"code\" with them")
+		}
+		d.Flow = store.FlowImplicit
+		return d, nil
+	case store.FlowCode:
+	default:
+		return d, badRequest("flow must be \"implicit\" or \"code\"")
+	}
+	if tokenURL == "" {
+		return d, badRequest("the code flow needs token_url: the issuer's token endpoint")
+	}
+	if err := httpsURL("token_url", tokenURL); err != nil {
+		return d, err
+	}
+	d.Flow, d.TokenURL = store.FlowCode, tokenURL
+	if secret != "" {
+		if !principalOK(secret) {
+			return d, badRequest("client_secret must be 1 to %d bytes of printable ASCII", maxPrincipal)
+		}
+		sealed, err := secrets.SealNode(a.kek, ClientSecretName, []byte(secret))
+		if err != nil {
+			return d, err
+		}
+		d.ClientSecret = sealed
+	}
+	if ca != "" {
+		rest, n := []byte(ca), 0
+		for {
+			var b *pem.Block
+			if b, rest = pem.Decode(rest); b == nil {
+				break
+			}
+			if _, err := x509.ParseCertificate(b.Bytes); b.Type != "CERTIFICATE" || err != nil {
+				n = 0
+				break
+			}
+			n++
+		}
+		if n == 0 || len(ca) > maxTokenCA || len(bytes.TrimSpace(rest)) > 0 || !strings.HasPrefix(strings.TrimSpace(ca), "-----BEGIN CERTIFICATE-----") {
+			return d, badRequest("token_ca must be PEM certificates and nothing else, at most %d bytes", maxTokenCA)
+		}
+		d.TokenCA = ca
+	}
+	return d, nil
 }
 
 func (a *api) showIssuer(r *http.Request) (any, error) {
@@ -634,8 +793,17 @@ func (a *api) setIssuer(r *http.Request) (any, error) {
 		EndSessionURL  string          `json:"end_session_url"`
 		SessionSeconds *int            `json:"session_seconds"`
 		JWKS           json.RawMessage `json:"jwks"`
+		Flow           string          `json:"flow"`
+		TokenURL       string          `json:"token_url"`
+		ClientSecret   string          `json:"client_secret"`
+		TokenCA        string          `json:"token_ca"`
+		Shared         bool            `json:"shared_with_projects"`
 	}
 	if err := decode(r, &req); err != nil {
+		return nil, err
+	}
+	row, err := a.codeFlow(req.Flow, req.TokenURL, req.ClientSecret, req.TokenCA)
+	if err != nil {
 		return nil, err
 	}
 	if !principalOK(req.Issuer) {
@@ -676,22 +844,33 @@ func (a *api) setIssuer(r *http.Request) (any, error) {
 		}
 	}
 	ctx := r.Context()
-	if err := a.projectKey(ctx, keys); err != nil {
+	shared, err := a.projectKey(ctx, keys)
+	if err != nil {
 		return nil, err
 	}
+	if len(shared) > 0 && !req.Shared {
+		return nil, badRequest("jwks: a key of this set is also an issuer key of project %s. Whoever holds that key can then sign anyone in "+
+			"to the dashboard as any member. If the dashboard and those projects do use the same sign-in provider, say so with "+
+			"--shared-with-projects (\"shared_with_projects\": true), at this and at every later 'dashboard issuer set' while a project holds the key",
+			strings.Join(shared, ", "))
+	}
+	row.SharedWithProjects = len(shared) > 0
 	set, err := jwtx.MarshalJWKS(keys)
 	if err != nil {
 		return nil, err
 	}
-	if err := a.st.SetDashboardIssuer(ctx, store.DashboardIssuer{Issuer: req.Issuer, ClientID: req.ClientID, AuthorizeURL: req.AuthorizeURL,
-		EndSessionURL: req.EndSessionURL, SessionSeconds: secs, JWKS: set}); err != nil {
+	row.Issuer, row.ClientID, row.AuthorizeURL, row.EndSessionURL = req.Issuer, req.ClientID, req.AuthorizeURL, req.EndSessionURL
+	row.SessionSeconds, row.JWKS = secs, set
+	if err := a.st.SetDashboardIssuer(ctx, row); err != nil {
 		return nil, err
 	}
 	d, err := a.st.GetDashboardIssuer(ctx)
 	if err != nil {
 		return nil, err
 	}
-	doc := issuerSetJSON{issuerJSON: toIssuer(d)}
+	doc := issuerSetJSON{issuerJSON: toIssuer(d), SharedProjects: append([]string{}, shared...)}
+	slog.Info("dashboard issuer set", "issuer", doc.Issuer, "flow", doc.Flow, "kids", strings.Join(doc.Kids, " "),
+		"shared_with_projects", strings.Join(shared, " "))
 	var failed []string
 	if gen, ok := push(ctx, p, &failed); ok {
 		doc.Generation = &gen
@@ -702,17 +881,20 @@ func (a *api) setIssuer(r *http.Request) (any, error) {
 	return doc, nil
 }
 
-// projectKey refuses a key that is also a key of a project: a project's keys
-// are never accepted for dashboard sign-in.
-func (a *api) projectKey(ctx context.Context, keys []jwtx.Key) error {
+// projectKey holds a dashboard key set against every project's keys. A key
+// that is a platform key of a project — its anon or service_role key — is
+// refused, whatever the request asserts: the platform alone signs with those.
+// A key that is a project's issuer key is the operator's to accept: shared
+// are the refs of the projects that hold one, sorted.
+func (a *api) projectKey(ctx context.Context, keys []jwtx.Key) (shared []string, err error) {
 	ps, err := a.st.ListProjects(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	for _, p := range ps {
 		rows, err := a.st.ListKeys(ctx, p.Ref)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		for _, row := range rows {
 			var j struct {
@@ -727,14 +909,19 @@ func (a *api) projectKey(ctx context.Context, keys []jwtx.Key) error {
 			}
 			n := new(big.Int).SetBytes(nb)
 			for _, k := range keys {
-				if k.Pub.N.Cmp(n) == 0 {
-					return badRequest("jwks: key %q is a key of project %s; a project's keys are never accepted for dashboard sign-in",
+				switch {
+				case k.Pub.N.Cmp(n) != 0:
+				case row.Class != "issuer":
+					return nil, badRequest("jwks: key %q is a platform key of project %s; a project's anon and service_role keys are never accepted for dashboard sign-in",
 						pgsock.Sanitize(k.KID, 64), p.Ref)
+				case !slices.Contains(shared, p.Ref):
+					shared = append(shared, p.Ref)
 				}
 			}
 		}
 	}
-	return nil
+	slices.Sort(shared)
+	return shared, nil
 }
 
 func (a *api) revoke(r *http.Request) (any, error) {
