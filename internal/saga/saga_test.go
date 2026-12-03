@@ -170,6 +170,7 @@ type call struct {
 	Op          int64 // Jobs.Cancel
 	Allowance   int   // the specification's pooler allowance
 	Stopped     bool  // the specification says stopped
+	TakeBack    bool  // EnableRealtime: service_role taken back
 }
 
 // fakeAgent models the node objects so that a repeated call can be told

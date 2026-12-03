@@ -391,3 +391,32 @@ func TestPutKeys_TheKeySetAloneAndNothingElse(t *testing.T) {
 		t.Fatalf("an error answer: %v", err)
 	}
 }
+
+// TestReload_PostsTheTenantsReload: POST /api/tenants/<ref>/reload with no
+// body; an absent row is nil, a refusal is an error; a bad ref is not sent.
+func TestReload_PostsTheTenantsReload(t *testing.T) {
+	answer := 204
+	var got []string
+	_, c := serve(t, func(w http.ResponseWriter, r *http.Request) {
+		got = append(got, r.Method+" "+r.URL.Path+" "+r.Header.Get("Content-Type"))
+		w.WriteHeader(answer)
+	})
+	if err := c.Reload(context.Background(), ref); err != nil {
+		t.Fatal(err)
+	}
+	answer = 404
+	if err := c.Reload(context.Background(), ref); err != nil {
+		t.Fatalf("absent row: %v", err)
+	}
+	answer = 403
+	if err := c.Reload(context.Background(), ref); Status(err) != 403 {
+		t.Fatalf("refused: %v", err)
+	}
+	if err := c.Reload(context.Background(), "../x"); err == nil {
+		t.Fatal("a bad ref was sent")
+	}
+	want := "POST /api/tenants/" + ref + "/reload "
+	if len(got) != 3 || got[0] != want || got[2] != want {
+		t.Fatalf("requests %q", got)
+	}
+}

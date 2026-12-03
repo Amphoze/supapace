@@ -43,7 +43,7 @@ func (f *fakeAgent) DisableStorage(ctx context.Context, s agent.Spec) error {
 func (f *fakeAgent) EnableRealtime(ctx context.Context, s agent.Spec) error {
 	c := sc("EnableRealtime", s)
 	if s.Realtime != nil {
-		c.Token = s.Realtime.AnonToken
+		c.Token, c.TakeBack = s.Realtime.AnonToken, s.Realtime.TakeBack
 	}
 	return f.enter(ctx, c, &s)
 }

@@ -32,11 +32,21 @@ func RealtimeMigrations(ctx context.Context, c *pgx.Conn) (count, major int, err
 // connection limit 15, and its three grants; the row-level security of
 // realtime.messages forced with two policies by which Realtime's own login
 // reads and writes messages only for itself, never while a token's claims
-// are set; and service_role granted to the admin role with serviceRole,
-// revoked without. Then it reads everything back: any difference is an error.
+// are set; service_role granted to the admin role with serviceRole, revoked
+// without; and the guard of realtime.subscription (ensureRealtimeGuard),
+// which changes no row.
+// Then it reads everything back: any difference is an error.
 // Every statement is idempotent. The read-back is the cluster's word.
-func EnableRealtime(ctx context.Context, c *pgx.Conn, v string, serviceRole bool) error {
-	err := ensureRealtime(ctx, c, v, serviceRole)
+//
+// drop reports that subscriptions already in place may hold a role the guard
+// refuses (the guard was made now, or service_role was taken back now): the
+// caller has Realtime drop the project's sockets, which removes them as
+// Realtime's login. The platform's session reads no row of the realtime
+// schema's tables: their owner is Realtime's admin role, which the project's
+// own code may act as. drop is reported with an error too: what a session
+// that failed later has already changed is not found again by the next.
+func EnableRealtime(ctx context.Context, c *pgx.Conn, v string, serviceRole bool) (drop bool, err error) {
+	drop, err = ensureRealtime(ctx, c, v, serviceRole)
 	if err == nil {
 		var d []string
 		if d, err = realtimeDiff(ctx, c, true, serviceRole); err == nil && len(d) > 0 {
@@ -44,14 +54,14 @@ func EnableRealtime(ctx context.Context, c *pgx.Conn, v string, serviceRole bool
 		}
 	}
 	if err != nil {
-		return fmt.Errorf("bootstrap: realtime: %w", err)
+		return drop, fmt.Errorf("bootstrap: realtime: %w", err)
 	}
-	return nil
+	return drop, nil
 }
 
-func ensureRealtime(ctx context.Context, c *pgx.Conn, v string, serviceRole bool) error {
+func ensureRealtime(ctx context.Context, c *pgx.Conn, v string, serviceRole bool) (drop bool, err error) {
 	// Each statement is passed as its constant, one call each.
-	err := execSQL(ctx, c, sqlRealtimeAdminAnon)
+	err = execSQL(ctx, c, sqlRealtimeAdminAnon)
 	if err == nil {
 		err = execSQL(ctx, c, sqlRealtimeAdminAuthenticated)
 	}
@@ -62,7 +72,7 @@ func ensureRealtime(ctx context.Context, c *pgx.Conn, v string, serviceRole bool
 		err = execSQL(ctx, c, sqlRealtimeAdminLogLevel)
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
 	err = execSQL(ctx, c, sqlCreateRealtimeLogin)
 	if se := (*pgsock.ServerError)(nil); errors.As(err, &se) && se.Code == "42710" {
@@ -81,7 +91,7 @@ func ensureRealtime(ctx context.Context, c *pgx.Conn, v string, serviceRole bool
 		err = execSQL(ctx, c, sqlRealtimeLoginCreate)
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
 	// Each step leaves private messages refused, never open: the force first,
 	// then each policy made again.
@@ -99,13 +109,78 @@ func ensureRealtime(ctx context.Context, c *pgx.Conn, v string, serviceRole bool
 		err = execSQL(ctx, c, sqlRealtimeLoginSelect)
 	}
 	if err != nil {
-		return err
+		return false, err
+	}
+	var granted bool
+	if err = querySQL(ctx, c, sqlRealtimeServiceRoleGranted, nil, func(rows pgx.Rows) error { return rows.Scan(&granted) }); err != nil {
+		return false, err
 	}
 	if serviceRole {
-		return execSQL(ctx, c, sqlRealtimeGrantServiceRole)
+		err = execSQL(ctx, c, sqlRealtimeGrantServiceRole)
+	} else {
+		err = execSQL(ctx, c, sqlRealtimeRevokeServiceRole)
 	}
-	return execSQL(ctx, c, sqlRealtimeRevokeServiceRole)
+	if err != nil {
+		return false, err
+	}
+	made, err := ensureRealtimeGuard(ctx, c)
+	return made || granted && !serviceRole, err
 }
+
+// ensureRealtimeGuard makes the guard of realtime.subscription when it is
+// not exactly as made (an ALTER TABLE takes the table's lock: only then);
+// made reports that it did. It reads and changes no row: a subscription
+// from before the guard, or whose role the login may no longer take (the
+// opt-in taken back), stays until Realtime drops its socket.
+func ensureRealtimeGuard(ctx context.Context, c *pgx.Conn) (made bool, err error) {
+	ok, err := realtimeGuarded(ctx, c)
+	if err == nil && !ok {
+		err = execSQL(ctx, c, sqlRealtimeGuardFunc)
+		if err == nil {
+			err = execSQL(ctx, c, sqlRealtimeGuardOwner)
+		}
+		if err == nil {
+			err = execSQL(ctx, c, sqlRealtimeGuardCheck)
+		}
+	}
+	return err == nil && !ok, err
+}
+
+// EnsureRealtimeGuard makes the guard of realtime.subscription on a cluster
+// whose Realtime is on (a session as supabase_admin) and reads it back: what
+// an enable makes of it, for a cluster enabled before the guard existed.
+// made: as EnableRealtime's drop, the caller has Realtime drop the project's
+// sockets; reported with an error too.
+func EnsureRealtimeGuard(ctx context.Context, c *pgx.Conn) (made bool, err error) {
+	// A schema not yet loaded (an enable under way, which makes the guard
+	// itself) has nothing to guard.
+	var loaded bool
+	err = querySQL(ctx, c, sqlRealtimeSubscriptionLoaded, nil, func(rows pgx.Rows) error { return rows.Scan(&loaded) })
+	if err == nil && !loaded {
+		return false, nil
+	}
+	if err == nil {
+		made, err = ensureRealtimeGuard(ctx, c)
+	}
+	if err == nil {
+		var ok bool
+		if ok, err = realtimeGuarded(ctx, c); err == nil && !ok {
+			err = errors.New(realtimeGuardDrift)
+		}
+	}
+	if err != nil {
+		return made, fmt.Errorf("bootstrap: realtime guard: %w", err)
+	}
+	return made, nil
+}
+
+// realtimeGuarded reports whether the guard is exactly as made.
+func realtimeGuarded(ctx context.Context, c *pgx.Conn) (ok bool, err error) {
+	err = querySQL(ctx, c, sqlRealtimeGuardRead, []any{realtimeGuardBody}, func(rows pgx.Rows) error { return rows.Scan(&ok) })
+	return ok, err
+}
+
+const realtimeGuardDrift = "realtime.subscription: the guard of a subscription's role is absent or differs"
 
 // DisableRealtime ends Realtime's use of a cluster (a session as
 // supabase_admin): its login may no longer log in and its sessions are ended,
@@ -206,8 +281,32 @@ func realtimeDiff(ctx context.Context, c *pgx.Conn, on, serviceRole bool) ([]str
 	if !migrations || deref(count) != realtimeMigrations {
 		d = append(d, fmt.Sprintf("realtime.schema_migrations holds %d rows, expected %d", deref(count), realtimeMigrations))
 	}
+	if ok, err := realtimeGuarded(ctx, c); err != nil {
+		return nil, err
+	} else if !ok {
+		d = append(d, realtimeGuardDrift)
+	}
 	return d, nil
 }
+
+// realtimeGuardBody is the guard function's body: r is a role Realtime's
+// login may take for a subscription — it exists, is neither the login nor
+// its admin role, the login may SET it, and btrim(r::text, '"'), the name by
+// which Realtime's poll sets it, is its name. With refuse, a role that is not
+// is an error (insufficient_privilege) with this text alone.
+const realtimeGuardBody = `
+declare
+  ok boolean := coalesce(r::oid <> 0
+    and r::oid not in ('supapace_realtime'::regrole, 'supabase_realtime_admin'::regrole)
+    and pg_catalog.pg_has_role('supapace_realtime', r::oid, 'SET')
+    and (select x.rolname = pg_catalog.btrim(r::text, '"') from pg_catalog.pg_roles x where x.oid = r::oid), false);
+begin
+  if refuse and not ok then
+    raise exception using errcode = '42501', message = 'the token''s role may not receive database changes';
+  end if;
+  return ok;
+end
+`
 
 // realtimeMigrations is the schema's migration count at the pinned image.
 const realtimeMigrations = 97
@@ -243,8 +342,40 @@ const (
 	sqlRealtimeLoginSelect = "create policy supapace_rt_login_sel on realtime.messages for select to supapace_realtime " +
 		"using (coalesce(current_setting('request.jwt.claim.role', true), '') = '')"
 
-	sqlRealtimeGrantServiceRole  = "grant service_role to supabase_realtime_admin with inherit false"
-	sqlRealtimeRevokeServiceRole = "revoke service_role from supabase_realtime_admin"
+	// The guard of realtime.subscription. Realtime's poll of a project's
+	// changes sets each subscription's role in one statement for every
+	// subscriber: a role its login may not take fails the poll for all of them.
+	// A check constraint refuses such a row at its insert and at any change of
+	// it, so the subscription's own subscriber gets the error. A constraint and
+	// not a trigger: the project's owner may drop triggers of this table and
+	// skip them in its session; neither touches a constraint, which only the
+	// table's owner may drop, and it judges the row as stored. The function is
+	// the platform superuser's, with invoker's rights and a fixed search_path.
+	sqlRealtimeGuardFunc = "create or replace function realtime.supapace_role_ok(r regrole, refuse boolean) returns boolean " +
+		"language plpgsql stable set search_path to 'pg_catalog', 'pg_temp' as $f$" + realtimeGuardBody + "$f$"
+	sqlRealtimeGuardOwner = "alter function realtime.supapace_role_ok(regrole, boolean) owner to supabase_admin"
+	sqlRealtimeGuardCheck = "alter table realtime.subscription drop constraint if exists supapace_rt_role, " +
+		"add constraint supapace_rt_role check (realtime.supapace_role_ok(claims_role, true)) not valid"
+	sqlRealtimeSubscriptionLoaded = "select pg_catalog.to_regclass('realtime.subscription') is not null"
+
+	// sqlRealtimeGuardRead: the function as made ($1: its body), and the
+	// constraint calling it, whether validated or not.
+	sqlRealtimeGuardRead = `with f as (select p.* from pg_catalog.pg_proc p
+    where p.oid = pg_catalog.to_regprocedure('realtime.supapace_role_ok(regrole, boolean)'))
+select coalesce((select f.prosrc = $1 and f.proowner = 'supabase_admin'::regrole and not f.prosecdef and f.provolatile = 's'
+    and f.prolang = (select l.oid from pg_catalog.pg_language l where l.lanname = 'plpgsql')
+    and f.proconfig = array['search_path=pg_catalog, pg_temp'] and f.prorettype = 'boolean'::regtype from f), false)
+  and exists(select from pg_catalog.pg_constraint k, f where k.conrelid = pg_catalog.to_regclass('realtime.subscription')
+    and k.conname = 'supapace_rt_role' and k.contype = 'c'
+    and pg_catalog.regexp_replace(pg_catalog.pg_get_constraintdef(k.oid), ' NOT VALID$', '') in
+      ('CHECK (realtime.supapace_role_ok(claims_role, true))', 'CHECK (supapace_role_ok(claims_role, true))')
+    and exists(select from pg_catalog.pg_depend d where d.classid = 'pg_catalog.pg_constraint'::regclass and d.objid = k.oid
+      and d.refclassid = 'pg_catalog.pg_proc'::regclass and d.refobjid = f.oid))`
+
+	sqlRealtimeGrantServiceRole   = "grant service_role to supabase_realtime_admin with inherit false"
+	sqlRealtimeRevokeServiceRole  = "revoke service_role from supabase_realtime_admin"
+	sqlRealtimeServiceRoleGranted = "select exists(select from pg_catalog.pg_auth_members m " +
+		"where m.roleid = 'service_role'::regrole and m.member = 'supabase_realtime_admin'::regrole)"
 
 	sqlRealtimeNoLogin     = "alter role supapace_realtime nologin"
 	sqlRealtimeEndSessions = "select pg_catalog.pg_terminate_backend(pid) from pg_catalog.pg_stat_activity " +

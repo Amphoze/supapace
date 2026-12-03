@@ -137,7 +137,7 @@ func TestRealtime_LoginReadsAndWritesMessagesOnlyForItself(t *testing.T) {
 	c, fresh := realtimeCluster(t)
 	ctx := context.Background()
 	adm := fresh()
-	if err := EnableRealtime(ctx, adm, loginVerifier(t), false); err != nil {
+	if _, err := EnableRealtime(ctx, adm, loginVerifier(t), false); err != nil {
 		t.Fatal(err)
 	}
 	if d := diffOf(t, adm, true, false); len(d) != 0 {
@@ -162,7 +162,7 @@ func TestRealtime_LoginReadsAndWritesMessagesOnlyForItself(t *testing.T) {
 	if d := diffOf(t, adm, true, false); !slices.Contains(d, "realtime.messages: a policy of Realtime's login is absent or differs") {
 		t.Fatalf("drift with a policy dropped: %q", d)
 	}
-	if err := EnableRealtime(ctx, fresh(), loginVerifier(t), false); err != nil {
+	if _, err := EnableRealtime(ctx, fresh(), loginVerifier(t), false); err != nil {
 		t.Fatal(err)
 	}
 	wantProbes(t, c, false)
@@ -175,7 +175,7 @@ func TestRealtime_ServiceRoleOptIn(t *testing.T) {
 	c, fresh := realtimeCluster(t)
 	ctx := context.Background()
 	adm := fresh()
-	if err := EnableRealtime(ctx, adm, loginVerifier(t), true); err != nil {
+	if _, err := EnableRealtime(ctx, adm, loginVerifier(t), true); err != nil {
 		t.Fatal(err)
 	}
 	if got := probe(c, "service_role", "priv2", false); got != "1" {
@@ -189,11 +189,25 @@ func TestRealtime_ServiceRoleOptIn(t *testing.T) {
 		t.Fatalf("drift against a setting without the opt-in: %q", d)
 	}
 	// Taken back by an enable without it.
-	if err := EnableRealtime(ctx, fresh(), loginVerifier(t), false); err != nil {
+	if _, err := EnableRealtime(ctx, fresh(), loginVerifier(t), false); err != nil {
 		t.Fatal(err)
 	}
 	if got := probe(c, "service_role", "priv2", false); got != "error" {
 		t.Errorf("service_role after the opt-in was taken back: %q", got)
+	}
+	// An enable that takes the opt-in back and then fails at its read-back
+	// still reports the sockets to drop: the next one finds no grant.
+	if _, err := EnableRealtime(ctx, fresh(), loginVerifier(t), true); err != nil {
+		t.Fatal(err)
+	}
+	c.exec(adm, "create role sp_member nologin")
+	c.exec(adm, "grant supapace_realtime to sp_member")
+	if drop, err := EnableRealtime(ctx, fresh(), loginVerifier(t), false); err == nil || !drop {
+		t.Fatalf("an enable that failed after the revoke: drop %t, %v", drop, err)
+	}
+	c.exec(adm, "drop role sp_member")
+	if drop, err := EnableRealtime(ctx, fresh(), loginVerifier(t), false); err != nil || drop {
+		t.Fatalf("the enable after it: drop %t, %v", drop, err)
 	}
 }
 
@@ -204,7 +218,7 @@ func TestRealtime_DisableLeavesNoWayIn(t *testing.T) {
 	c, fresh := realtimeCluster(t)
 	ctx := context.Background()
 	adm := fresh()
-	if err := EnableRealtime(ctx, adm, loginVerifier(t), true); err != nil {
+	if _, err := EnableRealtime(ctx, adm, loginVerifier(t), true); err != nil {
 		t.Fatal(err)
 	}
 	if d := diffOf(t, adm, false, false); len(d) != 2 {
@@ -233,7 +247,7 @@ func TestRealtime_DriftNamesTheLoginsAttributesAndMembers(t *testing.T) {
 	_, fresh := realtimeCluster(t)
 	ctx := context.Background()
 	adm := fresh()
-	if err := EnableRealtime(ctx, adm, loginVerifier(t), false); err != nil {
+	if _, err := EnableRealtime(ctx, adm, loginVerifier(t), false); err != nil {
 		t.Fatal(err)
 	}
 	for _, k := range []struct{ stmt, want, undo string }{
@@ -258,7 +272,7 @@ func TestRealtime_DriftNamesTheLoginsAttributesAndMembers(t *testing.T) {
 			}
 		}
 		// The enable sets back what it makes; the last change it cannot.
-		err := EnableRealtime(ctx, conn, loginVerifier(t), false)
+		_, err := EnableRealtime(ctx, conn, loginVerifier(t), false)
 		if strings.HasPrefix(k.stmt, "delete") != (err != nil) {
 			t.Fatalf("the enable after %s: %v", k.stmt, err)
 		}
@@ -292,7 +306,7 @@ func TestRealtime_DriftOfEachAttributeAndPolicyForm(t *testing.T) {
 	if err := DisableRealtime(ctx, fresh()); err != nil {
 		t.Fatalf("a disable before any enable: %v", err)
 	}
-	if err := EnableRealtime(ctx, fresh(), loginVerifier(t), true); err != nil {
+	if _, err := EnableRealtime(ctx, fresh(), loginVerifier(t), true); err != nil {
 		t.Fatal(err)
 	}
 	if got := c.str(fresh(), "select rolconnlimit::text from pg_catalog.pg_roles where rolname = 'supapace_realtime'"); got != "15" {
@@ -326,7 +340,7 @@ func TestRealtime_DriftOfEachAttributeAndPolicyForm(t *testing.T) {
 		if d := diffOf(t, conn, true, true); !slices.Contains(d, k.want) {
 			t.Errorf("%s: drift %q, want %q", k.stmt, d, k.want)
 		}
-		if err := EnableRealtime(ctx, conn, loginVerifier(t), true); err != nil {
+		if _, err := EnableRealtime(ctx, conn, loginVerifier(t), true); err != nil {
 			t.Fatalf("the enable after %s: %v", k.stmt, err)
 		}
 	}
@@ -374,12 +388,12 @@ func TestAssert_RealtimeIsNoDriftAndStaysWatched(t *testing.T) {
 	}
 	n := len(c.baseline.Memberships)
 	c.wantFindings(c.assert(fresh())) // the schema alone
-	if err := EnableRealtime(ctx, fresh(), loginVerifier(t), false); err != nil {
+	if _, err := EnableRealtime(ctx, fresh(), loginVerifier(t), false); err != nil {
 		t.Fatal(err)
 	}
 	c.wantFindings(c.assert(fresh()))
 	c.wantFindings(stated(), "memberships-reserved") // stated, not granted
-	if err := EnableRealtime(ctx, fresh(), loginVerifier(t), true); err != nil {
+	if _, err := EnableRealtime(ctx, fresh(), loginVerifier(t), true); err != nil {
 		t.Fatal(err)
 	}
 	c.wantFindings(c.assert(fresh()), "memberships-reserved") // granted, not stated
@@ -387,7 +401,7 @@ func TestAssert_RealtimeIsNoDriftAndStaysWatched(t *testing.T) {
 	if len(c.baseline.Memberships) != n {
 		t.Fatal("stating the opt-in changed the baseline it was made from")
 	}
-	if err := EnableRealtime(ctx, fresh(), loginVerifier(t), false); err != nil {
+	if _, err := EnableRealtime(ctx, fresh(), loginVerifier(t), false); err != nil {
 		t.Fatal(err)
 	}
 	for _, k := range []struct{ stmt, check, undo string }{
@@ -460,5 +474,231 @@ func TestRealtime_ADumpThatFailsLeavesNothing(t *testing.T) {
 	}
 	if got := c.str(conn, "select attname::text from pg_catalog.pg_attribute where attrelid = 'realtime.messages'::regclass and attnum = 1"); got != "in_the_way" {
 		t.Fatalf("control: the table in the way has the column %q", got)
+	}
+}
+
+// subAs inserts, as user, a subscription to public.sp_items whose claims
+// name role; "ok" or the error's text.
+func subAs(c *cluster, user, role string) string {
+	claims := strings.ReplaceAll(fmt.Sprintf(`{"role":%q}`, role), "'", "''")
+	out, err := c.psqlAs(user, "insert into realtime.subscription (subscription_id, entity, claims) values "+
+		"(gen_random_uuid(), 'public.sp_items', '"+claims+"')")
+	if err != nil {
+		return out
+	}
+	return "ok"
+}
+
+// TestRealtime_GuardRefusesARoleTheLoginMayNotTake: a subscription is taken,
+// as Realtime's login inserts it, only for a role the login may set and that
+// is named as Realtime's poll names it; the opt-in adds service_role; a
+// change of an admitted row's claims is judged too.
+func TestRealtime_GuardRefusesARoleTheLoginMayNotTake(t *testing.T) {
+	c, fresh := realtimeCluster(t)
+	ctx := context.Background()
+	adm := fresh()
+	if _, err := EnableRealtime(ctx, adm, loginVerifier(t), false); err != nil {
+		t.Fatal(err)
+	}
+	c.exec(adm, "create table public.sp_items (id int)")
+	for _, s := range []string{`create role "Mixed" nologin`, `create role "Weird""q" nologin`, "create role app_role nologin",
+		`grant "Mixed", "Weird""q" to supabase_realtime_admin`} {
+		c.exec(adm, s)
+	}
+	// The guard's own word on a name the poll would not set as written (the
+	// schema's trigger of the table refuses such claims before the guard).
+	if got := c.str(adm, `select realtime.supapace_role_ok('"Mixed"', false)::text || ' ' || realtime.supapace_role_ok('"Weird""q"', false)::text`); got != "true false" {
+		t.Errorf("the guard on a quoted name and on a name holding a quote: %s", got)
+	}
+	const refused = "the token's role may not receive database changes"
+	want := func(optIn bool) {
+		t.Helper()
+		for _, r := range []string{"anon", "authenticated", `"Mixed"`, "Mixed", "service_role", "SERVICE_ROLE", "postgres", "app_role", `Weird"q`, `"Weird""q"`,
+			"nosuchrole", "-", "none", "", "supabase_realtime_admin", "supapace_realtime", "supabase_admin", "authenticator"} {
+			ok := r == "anon" || r == "authenticated" || optIn && r == "service_role"
+			got := subAs(c, "supapace_realtime", r)
+			if (got == "ok") != ok {
+				t.Errorf("opt-in %t: a subscription as %q: %s", optIn, r, got)
+			}
+			if r == "service_role" && !ok && !strings.Contains(got, refused) {
+				t.Errorf("the refusal's text: %s", got)
+			}
+		}
+		// A change of an admitted subscription's claims.
+		got := c.mustAs("supapace_realtime", "with s as (insert into realtime.subscription (subscription_id, entity, claims) values "+
+			`(gen_random_uuid(), 'public.sp_items', '{"role":"anon"}') returning id) select id from s`)
+		if out, err := c.psqlAs("supapace_realtime", `update realtime.subscription set claims = '{"role":"postgres"}' where id = `+got); err == nil {
+			t.Errorf("a change of the claims to postgres was taken: %s", out)
+		}
+	}
+	want(false)
+	if _, err := EnableRealtime(ctx, fresh(), loginVerifier(t), true); err != nil {
+		t.Fatal(err)
+	}
+	want(true)
+	if d := diffOf(t, fresh(), true, true); len(d) != 0 {
+		t.Fatalf("drift: %q", d)
+	}
+}
+
+// TestRealtime_GuardEnsureChangesNoRow: the enable and the guard's ensure
+// make the guard and change no row of realtime.subscription, and no trigger
+// of the table runs in the platform's session. A subscription taken with the
+// opt-in stays when an enable takes the opt-in back; rows from before the
+// guard stay when the ensure makes it; from then on a role the login may not
+// take is refused.
+func TestRealtime_GuardEnsureChangesNoRow(t *testing.T) {
+	c, fresh := realtimeCluster(t)
+	ctx := context.Background()
+	if drop, err := EnableRealtime(ctx, fresh(), loginVerifier(t), true); err != nil || !drop {
+		t.Fatalf("the first enable, which makes the guard: drop %t, %v", drop, err)
+	}
+	adm := fresh()
+	c.exec(adm, "create table public.sp_items (id int)")
+	for _, r := range []string{"service_role", "anon"} {
+		if got := subAs(c, "supapace_realtime", r); got != "ok" {
+			t.Fatalf("with the opt-in, %s: %s", r, got)
+		}
+	}
+	// A trigger of the project's for every kind of statement on the table.
+	c.mustAs("postgres", "create table public.sp_ran (what text); grant insert on public.sp_ran to public")
+	c.mustAs("postgres", "create function public.sp_ran() returns trigger language plpgsql as $f$ begin "+
+		"insert into public.sp_ran values (tg_op); return null; end $f$")
+	c.mustAs("postgres", "create trigger sp_ran before insert or update or delete on realtime.subscription "+
+		"for each statement execute function public.sp_ran()")
+	c.mustAs("postgres", "create trigger sp_ran_all before truncate on realtime.subscription "+
+		"for each statement execute function public.sp_ran()")
+	roles := func() string {
+		return c.str(fresh(), "select coalesce(string_agg(claims_role::text, ',' order by claims_role::text), '') from realtime.subscription")
+	}
+	ran := func() string { return c.str(fresh(), "select coalesce(string_agg(what, ','), '') from public.sp_ran") }
+	if drop, err := EnableRealtime(ctx, fresh(), loginVerifier(t), false); err != nil || !drop {
+		t.Fatalf("the enable that takes the opt-in back: drop %t, %v", drop, err)
+	}
+	if drop, err := EnableRealtime(ctx, fresh(), loginVerifier(t), false); err != nil || drop {
+		t.Fatalf("an enable that changes nothing: drop %t, %v", drop, err)
+	}
+	if got := roles(); got != "anon,service_role" || ran() != "" {
+		t.Fatalf("after the opt-in was taken back: rows %q, the table's trigger ran for %q", got, ran())
+	}
+	if got := subAs(c, "supapace_realtime", "service_role"); got == "ok" {
+		t.Error("without the opt-in a new service_role subscription was taken")
+	}
+	// Before the guard: rows of any role.
+	c.exec(adm, "alter table realtime.subscription drop constraint supapace_rt_role")
+	c.exec(adm, "drop function realtime.supapace_role_ok(regrole, boolean)")
+	for _, r := range []string{"postgres", "authenticated"} {
+		if got := subAs(c, "supapace_realtime", r); got != "ok" {
+			t.Fatalf("without the guard, %s: %s", r, got)
+		}
+	}
+	c.exec(adm, "truncate public.sp_ran") // the login's own inserts ran it
+	if d := diffOf(t, fresh(), true, false); !slices.Equal(d, []string{realtimeGuardDrift}) {
+		t.Fatalf("drift without the guard: %q", d)
+	}
+	if made, err := EnsureRealtimeGuard(ctx, fresh()); err != nil || !made {
+		t.Fatalf("the ensure that makes the guard: made %t, %v", made, err)
+	}
+	if made, err := EnsureRealtimeGuard(ctx, fresh()); err != nil || made {
+		t.Fatalf("an ensure with the guard in place: made %t, %v", made, err)
+	}
+	if got := roles(); got != "anon,authenticated,postgres,service_role" || ran() != "" {
+		t.Fatalf("after the guard's ensure: rows %q, the table's trigger ran for %q", got, ran())
+	}
+	if d := diffOf(t, fresh(), true, false); len(d) != 0 {
+		t.Fatalf("drift after the guard's ensure: %q", d)
+	}
+	if got := subAs(c, "supapace_realtime", "postgres"); got == "ok" {
+		t.Error("after the guard's ensure a postgres subscription was taken")
+	}
+}
+
+// TestRealtime_GuardHoldsAgainstTheProjectsRoles: the project's owner role
+// can neither remove, disable nor replace the guard, nor pass it by skipping
+// triggers or by a trigger of its own that rewrites the row; the drift check
+// names each way the guard can differ, a disabled project's check does not,
+// and the guard's ensure sets it back. The disable keeps the guard.
+func TestRealtime_GuardHoldsAgainstTheProjectsRoles(t *testing.T) {
+	c, fresh := realtimeCluster(t)
+	ctx := context.Background()
+	if _, err := EnableRealtime(ctx, fresh(), loginVerifier(t), false); err != nil {
+		t.Fatal(err)
+	}
+	c.exec(fresh(), "create table public.sp_items (id int)")
+	for _, s := range []string{
+		"alter table realtime.subscription drop constraint supapace_rt_role",
+		"alter table realtime.subscription alter constraint supapace_rt_role deferrable",
+		"drop function realtime.supapace_role_ok(regrole, boolean) cascade",
+		"create or replace function realtime.supapace_role_ok(r regrole, refuse boolean) returns boolean language sql as 'select true'",
+		"alter function realtime.supapace_role_ok(regrole, boolean) owner to postgres",
+		"alter function realtime.supapace_role_ok(regrole, boolean) security definer",
+		"alter function realtime.supapace_role_ok(regrole, boolean) rename to x",
+		"alter table realtime.subscription owner to postgres",
+		"alter table realtime.subscription rename to x",
+		"set role supabase_realtime_admin",
+		"truncate pg_catalog.pg_constraint",
+	} {
+		if out, err := c.psqlAs("postgres", s); err == nil {
+			t.Errorf("as postgres: %s: taken: %s", s, out)
+		}
+	}
+	if d := diffOf(t, fresh(), true, false); len(d) != 0 {
+		t.Fatalf("drift after the owner's attempts: %q", d)
+	}
+	// Triggers skipped as a replica does (the owner may ask for it), then a
+	// trigger of the owner's that rewrites the claims.
+	if out, err := c.psqlAs("postgres", "set session_replication_role = replica; "+
+		`insert into realtime.subscription (subscription_id, entity, claims) values (gen_random_uuid(), 'public.sp_items', '{"role":"service_role"}')`); err == nil {
+		t.Errorf("as postgres, triggers skipped: a service_role subscription was taken: %s", out)
+	}
+	c.mustAs("postgres", "create function public.sp_rewrite() returns trigger language plpgsql as $f$ begin "+
+		`new.claims = '{"role":"postgres"}'; return new; end $f$`)
+	c.mustAs("postgres", "create trigger aaa_rewrite before insert or update on realtime.subscription for each row execute function public.sp_rewrite()")
+	if got := subAs(c, "supapace_realtime", "anon"); got == "ok" {
+		t.Errorf("a claims rewrite by the owner's trigger passed the guard")
+	}
+	c.mustAs("postgres", "drop trigger aaa_rewrite on realtime.subscription")
+	if got := subAs(c, "supapace_realtime", "anon"); got != "ok" {
+		t.Fatalf("control: anon after the owner's trigger is gone: %s", got)
+	}
+
+	for _, k := range []struct{ name, stmt string }{
+		{"dropped", "alter table realtime.subscription drop constraint supapace_rt_role"},
+		{"another check", "alter table realtime.subscription drop constraint supapace_rt_role, add constraint supapace_rt_role check (true)"},
+		{"no refusal", "alter table realtime.subscription drop constraint supapace_rt_role, " +
+			"add constraint supapace_rt_role check (realtime.supapace_role_ok(claims_role, false) or true)"},
+		{"another body", "create or replace function realtime.supapace_role_ok(r regrole, refuse boolean) returns boolean " +
+			"language plpgsql stable set search_path to 'pg_catalog' as $f$ begin return true; end $f$"},
+		{"no search_path", "alter function realtime.supapace_role_ok(regrole, boolean) reset search_path"},
+		{"definer's rights", "alter function realtime.supapace_role_ok(regrole, boolean) security definer"},
+		{"another owner", "alter function realtime.supapace_role_ok(regrole, boolean) owner to supabase_realtime_admin"},
+		{"volatile", "alter function realtime.supapace_role_ok(regrole, boolean) volatile"},
+		{"another function of the name", "set search_path to public, realtime, pg_catalog; create or replace function public.supapace_role_ok(r regrole, refuse boolean) returns boolean " +
+			"language sql stable as 'select true'; alter table realtime.subscription drop constraint supapace_rt_role, " +
+			"add constraint supapace_rt_role check (public.supapace_role_ok(claims_role, true)) not valid"},
+	} {
+		conn := fresh()
+		c.exec(conn, k.stmt)
+		if d := diffOf(t, conn, true, false); !slices.Equal(d, []string{realtimeGuardDrift}) {
+			t.Errorf("guard %s: drift %q", k.name, d)
+		}
+		if d := diffOf(t, conn, false, false); slices.Contains(d, realtimeGuardDrift) {
+			t.Errorf("guard %s, judged as disabled: %q", k.name, d)
+		}
+		if _, err := EnsureRealtimeGuard(ctx, conn); err != nil {
+			t.Fatalf("the guard's ensure after %s: %v", k.name, err)
+		}
+		if d := diffOf(t, conn, true, false); len(d) != 0 {
+			t.Errorf("after the ensure (%s): %q", k.name, d)
+		}
+		if got := subAs(c, "supapace_realtime", "postgres"); got == "ok" {
+			t.Errorf("after the ensure (%s): a postgres subscription was taken", k.name)
+		}
+	}
+	if err := DisableRealtime(ctx, fresh()); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := realtimeGuarded(ctx, fresh()); err != nil || !ok {
+		t.Errorf("the guard after the disable: %t %v", ok, err)
 	}
 }

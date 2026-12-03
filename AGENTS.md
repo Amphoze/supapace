@@ -11384,3 +11384,94 @@ from the request alone.
 - Suite: TestReach82's `idle_stop` waits for `waitSleeping` (route `asleep` and no
   `postgrest-<ref>`, within 60 s, the sleep's bound) after the runtime is asleep, then
   requires `project check` and `node check` to pass.
+
+### 2026-12-03 — Realtime: the guard of a subscription's role
+
+internal/bootstrap/realtime.go (ensureRealtimeGuard, EnsureRealtimeGuard, the guard's
+constants and read-back; EnableRealtime and EnsureRealtimeGuard report sockets to drop);
+internal/agent/realtime.go (guardRealtime in the service round, rtDrop, dropRealtimeSockets);
+internal/rtadmin (Client.Reload); internal/agent/spec_svc.go and internal/saga/service.go
+(RealtimeSpec.TakeBack); docs/operations.md (`--service-role`).
+
+Why
+- Realtime polls a project's database changes in one statement for every subscriber of the
+  project, setting each subscription's claims role in turn as its login. One subscription
+  whose role the login may not take (service_role without the opt-in, postgres, a role the
+  project made) failed every poll: no subscriber of the project received changes while it
+  stayed, and the changes of that time were never delivered. Other projects were not
+  affected.
+
+The guard (cluster side of the enable)
+- realtime.supapace_role_ok(r regrole, refuse boolean) returns boolean: plpgsql, stable,
+  owned by supabase_admin, invoker's rights, search_path pg_catalog, pg_temp. r is admitted
+  when it exists, is neither supapace_realtime nor supabase_realtime_admin, supapace_realtime
+  may SET it, and btrim(r::text, '"') (the name the poll sets) is its name. With refuse, a role
+  not admitted raises 42501 "the token's role may not receive database changes".
+- Check constraint supapace_rt_role on realtime.subscription:
+  CHECK (realtime.supapace_role_ok(claims_role, true)) NOT VALID. It judges every insert and
+  every change of claims as stored, after any trigger.
+- ensureRealtimeGuard reads the guard back and runs the function, its owner and the
+  constraint's one ALTER TABLE only when it differs (the ALTER takes the table's lock). It
+  reads and changes no row.
+- Drift: one line, "realtime.subscription: the guard of a subscription's role is absent or
+  differs", in the enabled judgement only (function body, owner, rights, volatility,
+  search_path, return type; constraint name, kind, definition, dependency on the function).
+  The disable keeps the guard (a leftover like the schema); the disabled judgement does not
+  name it. The schema's migration count and hashes are unchanged by it.
+
+What it guards against
+- The guard protects a project's subscribers from tokens: a token of a role the login may not
+  take, at a subscription or at a token refresh, fails for its own channel alone. It holds
+  against the project's roles acting in their own sessions. It does not protect subscribers
+  from the project's owner: the realtime tables and functions are owned by Realtime's admin
+  role, which Realtime's login acts as, and the owner's code can run in steps Realtime itself
+  performs.
+- Invariant: no statement of the platform's superuser reads or writes rows of a table that
+  Realtime's login owns (realtime.subscription, realtime.messages and the other realtime
+  tables). The platform's sessions on a project's cluster run, for Realtime, only DDL on
+  objects the platform makes, grants, role changes, session ends and reads of catalogs;
+  the one row read is the count of realtime.schema_migrations, owned by supabase_admin. The
+  dump is loaded once, into an empty schema. Rows the guard refuses are removed by Realtime,
+  as its login.
+
+Rows the guard refuses that are already in place
+- EnableRealtime reports drop when it made the guard or took service_role back from a grant
+  in place; EnsureRealtimeGuard reports made. The agent then marks the project in rtDrop and
+  asks Realtime to reload the tenant (POST /api/tenants/<ref>/reload): Realtime stops the
+  project's database-changes processes and drops its sockets; clients reconnect; the first
+  subscriber starts the processes again, which removes every subscription row as the login
+  before the new subscriptions are made. A refused role then gets its error alone. Order:
+  revoke, guard, reload. The drop is owed even when the session that caused it failed
+  afterwards: the mark is set inside the session, whatever it answers next. A failed reload
+  fails the enable and is tried again by the next enable or service round.
+- The take-back is durable through its operation: the saga sets RealtimeSpec.TakeBack from
+  the operation's stored base (service_role on before, off in the target), and the enable
+  marks the project from it whatever the cluster reports; a step retried after a daemon
+  restart reloads again (one extra drop at most). A repeated enable that keeps the opt-in
+  off drops nothing.
+- Clusters enabled before the guard get it at the first service round after the daemon
+  starts (EnsureServices; once a process per project with Realtime on, in phase B, cluster
+  running); a project's cluster that takes no session or refuses the guard is a warning,
+  asked again 10 minutes later, never the round's error. A round on a project whose guard is
+  in place drops no socket. One-off window: rtDrop is in memory for this path; a daemon
+  restart between the guard made and a reload that succeeds forgets the mark, and later
+  rounds find the guard in place (remedy: disable and enable Realtime for the project).
+- Changes made between the drop and a client's new subscription are not delivered to it.
+
+Realtime's answer
+- The refused insert or upsert is fatal for that channel: a "system" message, status
+  "error", extension postgres_changes, whose text ends in the database's error. No retry, no
+  effect on the project's other channels or sockets.
+- A token refresh (access_token) to a refused role on a subscribed channel gets the same
+  error; the row keeps the previous claims, and the channel keeps receiving what the previous
+  token allowed (its row-level security), no more, while the socket stays open and the new
+  token stays valid (Realtime does not check the previous claims' expiry).
+- Without the opt-in a service_role socket still joins channels (broadcast, presence); only
+  its database-changes subscription is refused.
+
+Open
+- The owner's own doing: a role revoked from Realtime's reach, or dropped, while a subscriber
+  of it is in place stops changes for every subscriber of the project until that socket
+  closes, or Realtime is disabled and enabled again for the project.
+- Closing the owner's reach into Realtime's steps needs the realtime objects' ownership and
+  grants changed, and a node run.

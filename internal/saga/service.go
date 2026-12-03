@@ -198,6 +198,13 @@ func (x *job) svcEnable(ctx context.Context, p store.ServiceParams) error {
 	case "storage":
 		return x.r.ag.EnableStorage(ctx, s)
 	case "realtime":
+		// Decided from the operation's stored base, so a step retried after a
+		// restart still has Realtime drop the sockets of service_role's
+		// subscriptions; a repeated enable that keeps the opt-in drops nothing.
+		was := p.Base.Services.Realtime
+		if s.Realtime != nil {
+			s.Realtime.TakeBack = was != nil && was.ServiceRole && !s.Realtime.ServiceRole
+		}
 		return x.r.ag.EnableRealtime(ctx, s)
 	}
 	return x.r.ag.EnableFunctions(ctx, s)

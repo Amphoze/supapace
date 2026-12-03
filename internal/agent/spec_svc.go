@@ -28,6 +28,11 @@ type RealtimeSpec struct {
 	MaxSockets    int
 	LoginPassword string `json:"-"`
 	AnonToken     string `json:"-"` // the project's anon key: the enable's first socket
+	// TakeBack: the operation takes service_role back from a Realtime enabled
+	// with it (from its stored settings, not the process): the enable reloads
+	// the tenant whatever the cluster reports, so a retry after a restart
+	// still drops the sockets.
+	TakeBack bool `json:"-"`
 }
 
 type FunctionsSpec struct {

@@ -957,6 +957,27 @@ The guide for developers is `docs/functions.md`. For the operator:
 - A purge whose task fails leaves the project's uid without quota limits until the purge
   completes (no tenant container exists by then); a completely full projects filesystem needs
   the operator to free space.
+- `service enable REF realtime --service-role` lets Realtime serve a project's `service_role`
+  tokens database changes too (row-level security does not apply to them); it is off by
+  default, and an enable without it takes it back. Without it a `service_role` socket can
+  still join channels, but its database-changes subscription is refused: that channel gets
+  an error ("the token's role may not receive database changes") and nothing else changes.
+  The same holds, with or without the flag, for a token whose role Realtime may not act as
+  (`postgres`, a role the project made itself, a role that does not exist); every other
+  subscriber of the project keeps receiving changes. A token of such a role sent on a channel
+  already subscribed (a token refresh) gets the same error, and the channel keeps receiving
+  what its previous token allowed. This refusal guards a project's subscribers against
+  tokens, not against the project's owner.
+- Taking `--service-role` back, and the first daemon start of a version with this refusal on
+  a project whose Realtime was already on, drop every Realtime socket of that project once
+  (Realtime's reload of the project): clients reconnect and subscribe again, and a
+  `service_role` subscriber then gets the error above. Database changes made between the
+  drop and a client's new subscription are not delivered to it. A take-back retried after a
+  failure drops the sockets again, after a daemon restart too. If the daemon stops during
+  that first start before the drop, no later start makes it: disable and enable Realtime for
+  the project. A role the project's owner revokes or drops while a subscriber of it is in
+  place stops database changes for every subscriber of the project until that socket
+  closes, or until Realtime is disabled and enabled again for the project.
 - Realtime is one shared container for every project of a node that has it on. A process of
   it is killed past a 64 MiB heap (that project's socket, channel or database connection,
   not the others); the container's memory as a whole (2 GiB) and its CPU have no bound per

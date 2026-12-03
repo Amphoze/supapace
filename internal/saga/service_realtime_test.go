@@ -66,3 +66,35 @@ func realtimeRefusal(t *testing.T, refuse bool) {
 		}
 	}
 }
+
+// The enable that takes service_role back from a Realtime enabled with it is
+// told so from the operation's base (stored with the operation, so a retry
+// after a restart is told again); the first enable and a repeated enable that
+// keeps the opt-in off are not.
+func TestService_RealtimeTakeBackFromTheBase(t *testing.T) {
+	e := newSvcEnv(t)
+	a := e.active()
+	var got []bool
+	e.ag.setErr(func(c call) error {
+		if c.Method == "EnableRealtime" {
+			got = append(got, c.TakeBack)
+		}
+		return nil
+	})
+	e.start(e.runner())
+	ctx := context.Background()
+	for _, sr := range []bool{true, false, false} {
+		base, err := e.st.GetSettings(ctx, a)
+		must(t, err)
+		target := base
+		target.Services.Realtime = &store.RealtimeSettings{ServiceRole: sr}
+		id, err := e.st.SubmitService(ctx, a, "realtime", base, target)
+		must(t, err)
+		e.waitState(id, "done")
+	}
+	e.ag.locked(func() {
+		if fmt.Sprint(got) != "[false true false]" {
+			t.Errorf("TakeBack per enable: %v", got)
+		}
+	})
+}

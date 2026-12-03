@@ -50,6 +50,7 @@ type rtFix struct {
 	bodies    [][]byte
 	regKeys   json.RawMessage // the registry's key set; nil: no row
 	parts     int             // partitions of realtime.messages
+	drop      bool            // what the cluster's side reports: sockets to drop
 	rtConns   int             // sessions of Realtime's login on the cluster
 	connectAt int             // the join after which Realtime connects; 0: the first
 	count     int             // realtime.schema_migrations rows
@@ -114,13 +115,17 @@ func newRtFix(t *testing.T) *rtFix {
 		}
 		return x.dumpErr
 	}))
-	t.Cleanup(swap(&bootstrapEnableRealtime, func(_ context.Context, _ *pgx.Conn, v string, sr bool) error {
+	t.Cleanup(swap(&bootstrapEnableRealtime, func(_ context.Context, _ *pgx.Conn, v string, sr bool) (bool, error) {
 		if !strings.HasPrefix(v, "SCRAM-SHA-256$4096:") {
 			t.Errorf("the login's password is given as %q", v)
 		}
 		rec(fmt.Sprintf("enable %t", sr))
-		return nil
+		x.mu.Lock()
+		defer x.mu.Unlock()
+		return x.drop, nil
 	}))
+	t.Cleanup(swap(&rtDrop, &dropSet{refs: map[string]bool{}}))
+	t.Cleanup(swap(&rtReloadHook, func(_ *Agent, _ context.Context, ref string) error { rec("reload " + ref); return nil }))
 	t.Cleanup(swap(&bootstrapDisableRealtime, func(context.Context, *pgx.Conn) error { rec("disable"); return nil }))
 	t.Cleanup(swap(&bootstrapRealtimePartitions, func(context.Context, *pgx.Conn) (int, error) {
 		x.mu.Lock()
@@ -1348,5 +1353,168 @@ func TestEnableRealtime_ASessionWithoutAPartitionIsNotReady(t *testing.T) {
 	}
 	if calls, _ := x.log(); !slices.ContainsFunc(calls, func(c string) bool { return strings.HasPrefix(c, "socket ") }) {
 		t.Fatalf("no socket for a cluster without a partition: %q", calls)
+	}
+}
+
+// TestRoundRealtime_GuardsEachProjectOnceAProcess: the round makes the guard
+// of realtime.subscription on the running phase-B cluster of each project
+// with Realtime on, once a process. A project without Realtime, or without a
+// phase-B state, is not asked; one whose cluster is stopped is asked again
+// at the next round. A cluster that took no session, or on which the guard
+// could not be made, never fails the round (other projects' steps wait for
+// it) and is asked again only after rtGuardRetry.
+func TestRoundRealtime_GuardsEachProjectOnceAProcess(t *testing.T) {
+	x := newRtFix(t)
+	t.Cleanup(swap(&rtDrop, &dropSet{refs: map[string]bool{}}))
+	t.Cleanup(swap(&rtGuarded, map[string]bool{}))
+	t.Cleanup(swap(&rtGuardAfter, map[string]time.Time{}))
+	running := false
+	t.Cleanup(swap(&dockerInspectContainer, func(_ context.Context, name string) (*dockerx.Container, error) {
+		if name == clusterName(testRef) {
+			return &dockerx.Container{ID: "pg", Running: running, Pid: 43}, nil
+		}
+		return nil, nil
+	}))
+	specs := []Spec{x.s, {Ref: "aaaaaaaaaaaaaaaaaaa2"}, {Ref: "aaaaaaaaaaaaaaaaaaa3", SvcSpec: SvcSpec{Realtime: &RealtimeSpec{}}}}
+	var asked int
+	var fail error
+	t.Cleanup(swap(&rtSessionHook, func(_ *Agent, _ context.Context, s Spec, f func(*pgx.Conn) (int, int, error)) (int, int, error) {
+		if s.Ref != testRef {
+			t.Errorf("asked %s", s.Ref)
+		}
+		asked++
+		if fail != nil {
+			return 0, 0, fail
+		}
+		return f(nil)
+	}))
+	var made int
+	t.Cleanup(swap(&bootstrapEnsureRealtimeGuard, func(context.Context, *pgx.Conn) (bool, error) { made++; return made == 1, nil }))
+	var reloads int
+	var reloadErr error
+	t.Cleanup(swap(&rtReloadHook, func(_ *Agent, _ context.Context, ref string) error {
+		if ref != testRef {
+			t.Errorf("reload of %s", ref)
+		}
+		reloads++
+		return reloadErr
+	}))
+	round := func() error { return x.a.guardRealtime(context.Background(), specs) }
+	if err := round(); err != nil || asked != 0 {
+		t.Fatalf("a stopped cluster: asked %d: %v", asked, err)
+	}
+	running, fail = true, fmt.Errorf("agent: %s: %w", testRef, errRtNoSession)
+	if err := round(); err != nil || asked != 1 || made != 0 {
+		t.Fatalf("a cluster that took no session: asked %d, made %d: %v", asked, made, err)
+	}
+	fail = nil
+	if err := round(); err != nil || asked != 1 {
+		t.Fatalf("asked again at once after a failure: asked %d: %v", asked, err)
+	}
+	delete(rtGuardAfter, testRef)
+	fail = errors.New("permission denied")
+	if err := round(); err != nil || asked != 2 || made != 0 || !time.Now().Before(rtGuardAfter[testRef]) {
+		t.Fatalf("a failed statement on a project's cluster: asked %d, made %d, the round's error: %v", asked, made, err)
+	}
+	if reloads != 0 {
+		t.Fatalf("reloads before the guard was made: %d", reloads)
+	}
+	delete(rtGuardAfter, testRef)
+	fail, reloadErr = nil, errors.New("sp-realtime: no answer")
+	if err := round(); err != nil || made != 1 || reloads != 1 {
+		t.Fatalf("made %d, reloads %d: %v", made, reloads, err)
+	}
+	reloadErr = nil
+	if err := round(); err != nil || asked != 3 || made != 1 || reloads != 2 {
+		t.Fatalf("asked again once made, or the failed reload not tried again: asked %d, made %d, reloads %d: %v", asked, made, reloads, err)
+	}
+	if err := round(); err != nil || reloads != 2 {
+		t.Fatalf("a reload with nothing to drop: %d: %v", reloads, err)
+	}
+	// A guard found as made (another process, the same cluster) drops nothing.
+	t.Cleanup(swap(&rtGuarded, map[string]bool{}))
+	if err := round(); err != nil || made != 2 || reloads != 2 {
+		t.Fatalf("a guard already in place: made %d, reloads %d: %v", made, reloads, err)
+	}
+	// The guard made and its read-back failed: the sockets are dropped all the
+	// same (the next try finds the guard in place and reports nothing).
+	t.Cleanup(swap(&rtGuarded, map[string]bool{}))
+	t.Cleanup(swap(&bootstrapEnsureRealtimeGuard, func(context.Context, *pgx.Conn) (bool, error) {
+		return true, errors.New("the session was cut")
+	}))
+	if err := round(); err != nil || reloads != 3 || rtGuarded[testRef] {
+		t.Fatalf("a guard made in a session that failed after it: reloads %d, guarded %t: %v", reloads, rtGuarded[testRef], err)
+	}
+}
+
+// TestEnableRealtime_DropsTheSocketsWhenTheClusterSaysSo: when the cluster's
+// side reports subscriptions the guard would refuse, the enable has Realtime
+// reload the tenant after the tenant row; otherwise not. A reload that fails
+// fails the enable and is tried again by the next enable even though the
+// cluster's side reports nothing then.
+func TestEnableRealtime_DropsTheSocketsWhenTheClusterSaysSo(t *testing.T) {
+	x := newRtFix(t)
+	reloads := func() (n int) {
+		_, cluster := x.log()
+		for _, c := range cluster {
+			if c == "reload "+testRef {
+				n++
+			}
+		}
+		return n
+	}
+	if err := x.enable(); err != nil || reloads() != 0 {
+		t.Fatalf("nothing to drop: %d reloads: %v", reloads(), err)
+	}
+	x.mu.Lock()
+	x.drop = true
+	x.mu.Unlock()
+	fail := errors.New("sp-realtime: no answer")
+	t.Cleanup(swap(&rtReloadHook, func(*Agent, context.Context, string) error { return fail }))
+	if err := x.enable(); !errors.Is(err, fail) {
+		t.Fatalf("a failed reload: %v", err)
+	}
+	x.mu.Lock()
+	x.drop = false
+	x.mu.Unlock()
+	var n int
+	t.Cleanup(swap(&rtReloadHook, func(_ *Agent, _ context.Context, ref string) error { n++; return nil }))
+	if err := x.enable(); err != nil || n != 1 {
+		t.Fatalf("the next enable: %d reloads: %v", n, err)
+	}
+	if err := x.enable(); err != nil || n != 1 {
+		t.Fatalf("an enable after it: %d reloads: %v", n, err)
+	}
+	// The cluster's side failed after it reported the drop (the revoke made,
+	// the read-back cut): the next enable, which finds nothing to report,
+	// still has the sockets dropped.
+	cut := errors.New("the session was cut")
+	back := swap(&bootstrapEnableRealtime, func(context.Context, *pgx.Conn, string, bool) (bool, error) { return true, cut })
+	err := x.enable()
+	back()
+	if !errors.Is(err, cut) || n != 1 {
+		t.Fatalf("a cluster side that failed after the drop: %d reloads: %v", n, err)
+	}
+	if err := x.enable(); err != nil || n != 2 {
+		t.Fatalf("the enable after a cut one: %d reloads: %v", n, err)
+	}
+}
+
+// TestEnableRealtime_TakeBackReloadsAfterARestart: the step that takes
+// service_role back is killed between the revoke and the reload; retried by
+// a fresh process (no mark in memory, the cluster reporting nothing since the
+// revoke is done), it still reloads, from the operation's own TakeBack. A
+// repeated enable that keeps the opt-in does not.
+func TestEnableRealtime_TakeBackReloadsAfterARestart(t *testing.T) {
+	x := newRtFix(t)
+	var n int
+	t.Cleanup(swap(&rtReloadHook, func(*Agent, context.Context, string) error { n++; return nil }))
+	t.Cleanup(swap(&rtDrop, &dropSet{refs: map[string]bool{}})) // the fresh process
+	if err := x.enable(); err != nil || n != 0 {
+		t.Fatalf("an enable that takes nothing back: %d reloads: %v", n, err)
+	}
+	x.s.Realtime.TakeBack = true
+	if err := x.enable(); err != nil || n != 1 {
+		t.Fatalf("the retried take-back: %d reloads: %v", n, err)
 	}
 }

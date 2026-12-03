@@ -235,6 +235,22 @@ func (c *Client) Delete(ctx context.Context, ref string) error {
 	return err
 }
 
+// Reload has Realtime stop the database-changes processes of ref's tenant,
+// end its database sessions and drop its sockets (POST
+// /api/tenants/<ref>/reload): clients reconnect, and the first subscriber
+// to database changes starts them again, which removes every subscription
+// row as Realtime's login. nil when there is no row.
+func (c *Client) Reload(ctx context.Context, ref string) error {
+	if !refRE.MatchString(ref) {
+		return fmt.Errorf("rtadmin: %q is not a project ref", ref)
+	}
+	_, err := c.call(ctx, deleteBound, http.MethodPost, "/api/tenants/"+ref+"/reload", nil, false)
+	if Status(err) == http.StatusNotFound {
+		return nil
+	}
+	return err
+}
+
 // Status is the HTTP status of an answer err reports, 0 for any other error.
 func Status(err error) int {
 	var s statusError

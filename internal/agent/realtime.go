@@ -26,6 +26,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -50,11 +51,12 @@ var ErrRealtimeRefused = errors.New("agent: realtime refused")
 
 // Seams of the Realtime calls (tests replace them).
 var (
-	bootstrapRealtimeMigrations = bootstrap.RealtimeMigrations
-	bootstrapEnableRealtime     = bootstrap.EnableRealtime
-	bootstrapDisableRealtime    = bootstrap.DisableRealtime
-	bootstrapRealtimePartitions = bootstrap.RealtimePartitions
-	bootstrapRealtimeSessions   = bootstrap.RealtimeSessions
+	bootstrapRealtimeMigrations  = bootstrap.RealtimeMigrations
+	bootstrapEnableRealtime      = bootstrap.EnableRealtime
+	bootstrapDisableRealtime     = bootstrap.DisableRealtime
+	bootstrapRealtimePartitions  = bootstrap.RealtimePartitions
+	bootstrapRealtimeSessions    = bootstrap.RealtimeSessions
+	bootstrapEnsureRealtimeGuard = bootstrap.EnsureRealtimeGuard
 	// rtDialHook connects to Realtime's listener from inside its container.
 	rtDialHook = (*Agent).rtDial
 	// rtRegistryKeys reads a tenant row's key set from the registry.
@@ -65,6 +67,8 @@ var (
 	loadRealtimeDump = runRealtimeDump
 	// rtSessionHook runs a function in a session to a project's cluster.
 	rtSessionHook = (*Agent).realtimeSession
+	// rtReloadHook has Realtime drop a tenant's sockets and processes.
+	rtReloadHook = (*Agent).rtReload
 )
 
 // rtDistFlags are sp-realtime's ERL_AFLAGS: the distribution over IPv4 on
@@ -213,9 +217,11 @@ func (a *Agent) rtClient() (*rtadmin.Client, error) {
 // Realtime's login; the tenant schema is loaded from the image's dump when
 // the cluster has none (read back as the pinned count); the cluster's side
 // (bootstrap.EnableRealtime); the tenant row — created when absent, its key
-// set and limits pushed only when they differ; then, on a cluster without a
-// partition of realtime.messages, one public socket, until Realtime has made
-// one. Every step is idempotent. ErrRealtimeRefused: see there.
+// set and limits pushed only when they differ; Realtime's reload of the
+// tenant when the cluster's side reports subscriptions the guard would
+// refuse (rtDrop); then, on a cluster without a partition of
+// realtime.messages, one public socket, until Realtime has made one. Every
+// step is idempotent. ErrRealtimeRefused: see there.
 func (a *Agent) EnableRealtime(ctx context.Context, s Spec) error {
 	rs := s.Realtime
 	if err := checkRef(s.Ref); err != nil {
@@ -234,6 +240,9 @@ func (a *Agent) EnableRealtime(ctx context.Context, s Spec) error {
 	if err := a.realtimeCluster(ctx, s); err != nil {
 		return err
 	}
+	if rs.TakeBack { // durable through the operation: a retried step reloads again
+		rtDrop.mark(s.Ref)
+	}
 	cl, err := a.rtClient()
 	if err != nil {
 		return err
@@ -241,6 +250,11 @@ func (a *Agent) EnableRealtime(ctx context.Context, s Spec) error {
 	a.forgetRealtimeKeys(s.Ref) // the row is written from the specification's keys: the next sync compares it with the store's
 	if err := a.registerRealtime(ctx, cl, t); err != nil {
 		return fmt.Errorf("agent: %s: %w", s.Ref, err)
+	}
+	// After the cluster's side (the revoke, the guard): subscriptions it left
+	// holding a role the guard refuses go with the project's sockets.
+	if err := a.dropRealtimeSockets(ctx, s.Ref); err != nil {
+		return fmt.Errorf("agent: %s: Realtime did not drop the project's sockets: %w", s.Ref, err)
 	}
 	return a.warmRealtime(ctx, s)
 }
@@ -302,8 +316,15 @@ func (a *Agent) realtimeCluster(ctx context.Context, s Spec) error {
 	if err != nil {
 		return err
 	}
+	// The mark is kept whatever the session answers after it: a later failure
+	// of the same session leaves the revoke or the guard in place, and the
+	// next enable finds nothing to report.
 	_, _, err = rtSessionHook(a, ctx, s, func(c *pgx.Conn) (int, int, error) {
-		return 0, 0, bootstrapEnableRealtime(ctx, c, v, s.Realtime.ServiceRole)
+		drop, err := bootstrapEnableRealtime(ctx, c, v, s.Realtime.ServiceRole)
+		if drop {
+			rtDrop.mark(s.Ref)
+		}
+		return 0, 0, err
 	})
 	return err
 }
@@ -663,13 +684,135 @@ var rtHealth struct {
 	misses int
 }
 
-// roundRealtime asks sp-realtime's health endpoint from inside its
+// roundRealtime is the service round's part of Realtime: the guard of each
+// project with Realtime on (guardRealtime), then the container's health
+// (realtimeHealth).
+func (a *Agent) roundRealtime(ctx context.Context, specs []Spec) error {
+	return errors.Join(a.guardRealtime(ctx, specs), a.realtimeHealth(ctx))
+}
+
+// rtGuarded is the projects whose cluster has had the guard of
+// realtime.subscription made or found as made since this process started;
+// rtGuardAfter is when a project whose cluster did not take it is asked
+// again. Guarded by svcMu (the round runs under it).
+var (
+	rtGuarded    = map[string]bool{}
+	rtGuardAfter = map[string]time.Time{}
+	rtGuardRetry = 10 * time.Minute
+)
+
+// guardRealtime makes the guard of realtime.subscription
+// (bootstrap.EnsureRealtimeGuard) once a process on the cluster of each
+// project with Realtime on, in a session of its own: a cluster enabled before
+// the guard existed gets it at the first service round after the start of a
+// build that has it. An enable makes it too. A cluster not in phase B or not
+// running is asked again at the next round. What a project's cluster answers
+// is never the round's error, which the steps of other projects wait for:
+// a cluster that takes no session, or on which the guard cannot be made, is a
+// warning, and it is asked again rtGuardRetry later (each try may take a
+// session's whole budget).
+func (a *Agent) guardRealtime(ctx context.Context, specs []Spec) error {
+	var errs []error
+	for _, s := range specs {
+		if s.Realtime == nil || rtGuarded[s.Ref] || time.Now().Before(rtGuardAfter[s.Ref]) {
+			continue
+		}
+		if st, have, err := a.readState(s.Ref); err != nil || !have || st.Phase != PhaseB {
+			errs = append(errs, err)
+			continue
+		}
+		if pg, err := dockerInspectContainer(ctx, clusterName(s.Ref)); err != nil || pg == nil || !pg.Running {
+			errs = append(errs, err)
+			continue
+		}
+		_, _, err := rtSessionHook(a, ctx, s, func(c *pgx.Conn) (int, int, error) {
+			made, err := bootstrapEnsureRealtimeGuard(ctx, c)
+			if made {
+				rtDrop.mark(s.Ref) // kept when the read-back after it fails
+			}
+			return 0, 0, err
+		})
+		if err != nil {
+			rtGuardAfter[s.Ref] = time.Now().Add(rtGuardRetry)
+			slog.Warn("the Realtime guard could not be made on the project's cluster: it is asked again later", "ref", s.Ref, "err", err)
+			continue
+		}
+		delete(rtGuardAfter, s.Ref)
+		rtGuarded[s.Ref] = true
+	}
+	for _, s := range specs {
+		if s.Realtime != nil {
+			if err := a.dropRealtimeSockets(ctx, s.Ref); err != nil {
+				slog.Warn("Realtime did not drop the project's sockets: it is asked again at the next round", "ref", s.Ref, "err", err)
+			}
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// rtDrop is the projects whose Realtime sockets are to be dropped: their
+// subscriptions may hold a role the guard refuses (the guard was made on a
+// project enabled before it, or the opt-in was taken back), which would fail
+// Realtime's poll of the project's changes for every subscriber. The
+// platform's session does not remove such rows (it reads no row of the
+// realtime schema's tables): Realtime does, as its login, when it starts the
+// project's database-changes processes again after a reload. Kept until a
+// reload succeeds; in memory only.
+var rtDrop = &dropSet{refs: map[string]bool{}}
+
+type dropSet struct {
+	mu   sync.Mutex
+	refs map[string]bool
+}
+
+func (d *dropSet) mark(ref string) { d.set(ref, true) }
+
+func (d *dropSet) set(ref string, on bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if on {
+		d.refs[ref] = true
+	} else {
+		delete(d.refs, ref)
+	}
+}
+
+func (d *dropSet) marked(ref string) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.refs[ref]
+}
+
+// dropRealtimeSockets reloads ref's tenant when it is marked in rtDrop,
+// and unmarks it once Realtime has answered.
+func (a *Agent) dropRealtimeSockets(ctx context.Context, ref string) error {
+	if !rtDrop.marked(ref) {
+		return nil
+	}
+	if err := rtReloadHook(a, ctx, ref); err != nil {
+		return err
+	}
+	rtDrop.set(ref, false)
+	slog.Info("Realtime dropped the project's sockets: its subscriptions are made again", "ref", ref)
+	return nil
+}
+
+// rtReload is Realtime's reload of ref's tenant (rtadmin.Client.Reload).
+func (a *Agent) rtReload(ctx context.Context, ref string) error {
+	cl, err := a.rtClient()
+	if err != nil {
+		return err
+	}
+	return cl.Reload(ctx, ref)
+}
+
+// realtimeHealth asks sp-realtime's health endpoint from inside its
 // namespace, once a round. A container that has answered once and then misses
 // rtMissesMax rounds in a row (frozen or hung: it may hold every tenant's
 // replication slot) is restarted; one that never answered since it started
 // is left to its start and the node check's row. A container that is not
 // running, or any on a node whose containment failed, is never started here.
-func (a *Agent) roundRealtime(ctx context.Context, specs []Spec) error {
+func (a *Agent) realtimeHealth(ctx context.Context) error {
 	c, err := dockerInspectContainer(ctx, svccfg.RealtimeName)
 	if err != nil || c == nil {
 		return err
