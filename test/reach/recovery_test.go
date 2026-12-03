@@ -89,6 +89,18 @@ func wnDaemon(t testing.TB, timeout time.Duration, args ...string) result {
 	return r
 }
 
+// limitsOn: the node has the flow-limit table (LIMITS=0 boots one without).
+func limitsOn() bool { return os.Getenv("SP_LIMITS") != "0" }
+
+// recoverArgs is supapaced's argv of a recover, with --flow-limits off on a
+// node without the flow-limit table.
+func recoverArgs(args ...string) []string {
+	if !limitsOn() {
+		args = append(args, "--flow-limits", "off")
+	}
+	return args
+}
+
 // wnStore opens the control-plane store the way the daemon does.
 func wnStore(t testing.TB) *store.Store {
 	t.Helper()
@@ -396,7 +408,12 @@ func wnWipe(t testing.TB) {
 	wnEmpty(t, paths.RepoRoot())
 	wnEmpty(t, filepath.Dir(paths.ProjectsDir()), filepath.Base(paths.ProjectsDir()), filepath.Base(paths.RepoRoot()))
 	if ids := strings.Fields(docker(t, "ps", "-aq")); len(ids) > 0 {
-		t.Fatalf("wipe: containers remain: %v", ids)
+		// Each named, so that one that appeared after the removal tells whose it is.
+		args := []string{"ps", "-a", "--no-trunc", "--format", "{{.ID}} name={{.Names}} image={{.Image}} state={{.State}} ({{.Status}}) created={{.CreatedAt}} labels={{.Labels}}"}
+		for _, id := range ids {
+			args = append(args, "--filter", "id="+id)
+		}
+		t.Fatalf("wipe: containers remain:\n%s", docker(t, args...))
 	}
 	for _, d := range []string{paths.ProjectsDir(), paths.RepoRoot()} {
 		if n := wnEntries(t, d); len(n) > 0 {
@@ -841,7 +858,7 @@ func TestReach27_WipedNode(t *testing.T) {
 	// recover on a node that still has its control-plane database: refused,
 	// nothing changed.
 	before := containerState(t, "sp-cp-db")
-	if r := wnDaemon(t, recoverWait, "recover", "--escrow", kekFile, "--escrow", restFile); r.code != 1 {
+	if r := wnDaemon(t, recoverWait, recoverArgs("recover", "--escrow", kekFile, "--escrow", restFile)...); r.code != 1 {
 		t.Fatalf("recover on a node that has its control-plane database: exit %d, want 1: %s", r.code, wnScrub(r.stderr, secretNeedles))
 	}
 	if containerState(t, "sp-cp-db") != before || !wnRunning(t, "sp-cp-db") {
@@ -870,7 +887,7 @@ func TestReach27_WipedNode(t *testing.T) {
 		t.Fatal(err)
 	}
 	since := time.Now()
-	r := wnDaemon(t, recoverWait, "recover", "--escrow", badKEK, "--escrow", restFile)
+	r := wnDaemon(t, recoverWait, recoverArgs("recover", "--escrow", badKEK, "--escrow", restFile)...)
 	if r.code != 1 {
 		t.Fatalf("recover with another key: exit %d, want 1: %s", r.code, wnScrub(r.stderr, secretNeedles))
 	}
@@ -888,7 +905,7 @@ func TestReach27_WipedNode(t *testing.T) {
 	// A serve job killed mid-recovery: no promotion.
 	since = time.Now()
 	wait := inBackground(t, func() result {
-		r, err := run(recoverWait, nil, daemonBin, "recover", "--escrow", kekFile, "--escrow", restFile)
+		r, err := run(recoverWait, nil, append([]string{daemonBin}, recoverArgs("recover", "--escrow", kekFile, "--escrow", restFile)...)...)
 		if err != nil {
 			r.code = -1
 		}
@@ -936,7 +953,7 @@ func TestReach27_WipedNode(t *testing.T) {
 	// The shortfall: recover stops before the new epoch and names both
 	// segments — the newest fetched (the planted key) and the end of replay
 	// (the one before it); it prints nothing of the other stanza.
-	r = wnDaemon(t, recoverWait, "recover", "--escrow", kekFile, "--escrow", restFile)
+	r = wnDaemon(t, recoverWait, recoverArgs("recover", "--escrow", kekFile, "--escrow", restFile)...)
 	text := r.stdout + r.stderr
 	switch {
 	case r.code == 0 || r.code == 2:
@@ -953,7 +970,7 @@ func TestReach27_WipedNode(t *testing.T) {
 	step = wnStep(t, "recover stopped at the shortfall", step)
 
 	// --accept-shortfall: the recovery finishes.
-	r = wnDaemon(t, recoverWait, "recover", "--escrow", kekFile, "--escrow", restFile, "--accept-shortfall")
+	r = wnDaemon(t, recoverWait, recoverArgs("recover", "--escrow", kekFile, "--escrow", restFile, "--accept-shortfall")...)
 	if r.code != 0 {
 		t.Fatalf("recover --accept-shortfall: exit %d: %s", r.code, wnScrub(r.stderr, secretNeedles))
 	}
@@ -1005,13 +1022,16 @@ func TestReach27_WipedNode(t *testing.T) {
 		t.Error("the recovered database shows no promotion")
 	}
 	// The node's tables are in force as recover left them, the flow-limit
-	// table with them (no node.json: the check wants it): the files, the
-	// tables and their listings as the load recorded them.
-	if r := wnDaemon(t, cmdTimeout, "nft", "check"); r.code != 0 {
-		t.Errorf("supapaced nft check after recover: exit %d: %s", r.code, brief(r.stderr))
+	// table with them unless recover ran with --flow-limits off. With off the
+	// choice is recorded only by the init that follows: until then there is no
+	// node file and the check wants the table, so it reports it absent (3).
+	limits := limitsOn()
+	if r := wnDaemon(t, cmdTimeout, "nft", "check"); limits && r.code != 0 || !limits && r.code != 3 {
+		t.Errorf("supapaced nft check after recover: exit %d, want %d: %s", r.code, map[bool]int{true: 0, false: 3}[limits], brief(r.stderr))
 	}
-	if r, err := run(cmdTimeout, nil, "nft", "list", "table", "inet", "supapace_limit"); err != nil || r.code != 0 || !strings.Contains(r.stdout, "chain") {
-		t.Errorf("the flow-limit table after recover: exit %d: %s", r.code, brief(r.stderr))
+	if r, err := run(cmdTimeout, nil, "nft", "list", "table", "inet", "supapace_limit"); err != nil || (r.code == 0) != limits ||
+		limits && !strings.Contains(r.stdout, "chain") {
+		t.Errorf("the flow-limit table after recover: listed %v, want %v: %s", err == nil && r.code == 0, limits, brief(r.stderr))
 	}
 	step = wnStep(t, "recover", step)
 
@@ -1020,8 +1040,7 @@ func TestReach27_WipedNode(t *testing.T) {
 	if d := os.Getenv("SP_STUDIO_DOMAIN"); d != "" { // a dashboard node, as its boot runs init
 		initArgs = append(initArgs, "--studio-domain", d)
 	}
-	limits := os.Getenv("SP_LIMITS") != "0" // a node without the flow-limit table, as its boot runs init
-	if !limits {
+	if !limits { // a node without the flow-limit table, as its boot runs init
 		initArgs = append(initArgs, "--flow-limits", "off")
 	}
 	initStart := func(release func()) {
@@ -1035,6 +1054,9 @@ func TestReach27_WipedNode(t *testing.T) {
 		}
 		if r, err := run(cmdTimeout, nil, "nft", "list", "table", "inet", "supapace_limit"); err != nil || (r.code == 0) != limits {
 			t.Errorf("the flow-limit table after init: listed %v, want %v", err == nil && r.code == 0, limits)
+		}
+		if r := wnDaemon(t, cmdTimeout, "nft", "check"); r.code != 0 {
+			t.Errorf("supapaced nft check after init: exit %d: %s", r.code, brief(r.stderr))
 		}
 		release()
 		step = wnStep(t, "init and the daemon's start", step)
@@ -1072,7 +1094,7 @@ func TestReach27_WipedNode(t *testing.T) {
 	p2 := p1 + 1
 	followed := fmt.Sprintf("timeline %d: a node recovered from this store onto it, and nothing that node did afterwards is in the store; this recovery takes timeline %d", p1, p2)
 	reached2 := fmt.Sprintf("%s (timeline %d, which has no segment in the store)", wnSegName(p1, wnSegNo(planted)-1)[8:], p1)
-	r = wnDaemon(t, recoverWait, "recover", "--escrow", kekFile, "--escrow", restFile)
+	r = wnDaemon(t, recoverWait, recoverArgs("recover", "--escrow", kekFile, "--escrow", restFile)...)
 	text = r.stdout + r.stderr
 	switch {
 	case r.code != 1:
@@ -1085,7 +1107,7 @@ func TestReach27_WipedNode(t *testing.T) {
 		t.Errorf("recover says that replay went beyond the fork of timeline %d", p1)
 	}
 	wnNoSecret(t, "recover after a promotion's history alone", text, secretNeedles)
-	r = wnDaemon(t, recoverWait, "recover", "--escrow", kekFile, "--escrow", restFile, "--accept-shortfall")
+	r = wnDaemon(t, recoverWait, recoverArgs("recover", "--escrow", kekFile, "--escrow", restFile, "--accept-shortfall")...)
 	text = r.stdout + r.stderr
 	if r.code != 0 {
 		t.Fatalf("recover --accept-shortfall after a promotion's history alone: exit %d: %s", r.code, wnScrub(r.stderr, secretNeedles))

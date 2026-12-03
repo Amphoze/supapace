@@ -98,7 +98,7 @@ func (f *files) String() string     { return fmt.Sprint(*f) }
 func (f *files) Set(s string) error { *f = append(*f, s); return nil }
 
 // recoverCmd is `supapaced recover --escrow F [--escrow F2]
-// [--worker-image-archive F] [--accept-shortfall]`: on a node that holds
+// [--worker-image-archive F] [--accept-shortfall] [--flow-limits on|off]`: on a node that holds
 // nothing, it brings the control-plane database back from the escrow set and
 // the object store alone. It runs as root, before init and with no daemon
 // running, and refuses before it writes anything when the node is not such a
@@ -111,15 +111,16 @@ func recoverCmd(args []string) int {
 	fl.Var(&escrow, "escrow", "an escrow file: the whole set, or one of its two parts (give both)")
 	archive := fl.String("worker-image-archive", "", "the worker image's archive, loaded when the image is not present")
 	accept := fl.Bool("accept-shortfall", false, "finish although recovery did not reach the newest fetched segment: every later change is lost")
+	limits := fl.String("flow-limits", "on", "on or off, as init's: off, for a host whose kernel lacks nft_connlimit or nft_reject_inet, recovers without the flow-limit table; init then takes --flow-limits off too")
 	if err := fl.Parse(args); err != nil {
 		return 2
 	}
-	bad := fl.NArg() != 0 || len(escrow) < 1 || len(escrow) > 2
+	bad := fl.NArg() != 0 || len(escrow) < 1 || len(escrow) > 2 || *limits != "on" && *limits != "off"
 	for _, f := range escrow {
 		bad = bad || f == ""
 	}
 	if bad {
-		fmt.Fprintln(stderr, "usage: supapaced recover --escrow F [--escrow F2] [--worker-image-archive F] [--accept-shortfall]")
+		fmt.Fprintln(stderr, "usage: supapaced recover --escrow F [--escrow F2] [--worker-image-archive F] [--accept-shortfall] [--flow-limits on|off]")
 		return 2
 	}
 	if rootOnly && os.Geteuid() != 0 {
@@ -130,7 +131,7 @@ func recoverCmd(args []string) int {
 	// clean-up instead of being killed at its next line.
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT, syscall.SIGPIPE)
 	defer stop()
-	if err := recoverNode(ctx, escrow, *archive, *accept); err != nil {
+	if err := recoverNode(ctx, escrow, *archive, *accept, *limits == "off"); err != nil {
 		fmt.Fprintf(stderr, "supapaced recover: %s\n", clean(err))
 		return 1
 	}
@@ -174,7 +175,7 @@ func (r *recovery) say(format string, args ...any) {
 	fmt.Fprintln(stdout, r.scrub("supapaced recover: "+fmt.Sprintf(format, args...)))
 }
 
-func recoverNode(ctx context.Context, escrow []string, archive string, accept bool) (err error) {
+func recoverNode(ctx context.Context, escrow []string, archive string, accept, noFlowLimits bool) (err error) {
 	var parts [][]byte
 	defer func() {
 		for _, p := range parts {
@@ -194,6 +195,7 @@ func recoverNode(ctx context.Context, escrow []string, archive string, accept bo
 		return err
 	}
 	r := &recovery{e: e, cfg: nodecfg.Defaults()}
+	r.cfg.NoFlowLimits = noFlowLimits // the flag's, never a surviving node.json's
 	clear(e.KEK[:])
 	defer func() {
 		if err != nil {
@@ -204,6 +206,15 @@ func recoverNode(ctx context.Context, escrow []string, archive string, accept bo
 		}
 		clear(r.e.KEK[:])
 	}()
+	// The kernel's modules, as init checks them, before anything is written
+	// or loaded: a replaced host without the limit table's two is told the
+	// flag that recovers without it.
+	if err := checkModules(r.cfg); err != nil {
+		if strings.Contains(err.Error(), "--flow-limits off") {
+			err = fmt.Errorf("%w; recover too: supapaced recover --flow-limits off", err)
+		}
+		return err
+	}
 	r.diskMB, r.repoMB = nodecfg.CPQuotas(r.cfg, paths)
 	r.uidBase, r.uidCount = r.cfg.UIDBase, r.cfg.UIDCount
 	if err := r.refusals(ctx, archive); err != nil {
@@ -293,7 +304,12 @@ func recoverNode(ctx context.Context, escrow []string, archive string, accept bo
 		// place is named relative to the projects bucket's own prefix.
 		r.say("project %s: its create was undone; the off-site purge will destroy what is under %s/ below the projects bucket's prefix", ref, ref)
 	}
-	r.say("next: run supapaced init, start the daemon, run supapaced offsite set with all four credentials, then restore each project")
+	initLine := "supapaced init"
+	if r.cfg.NoFlowLimits {
+		r.say("WARNING: %s", nodecfg.NoFlowLimitsWarning)
+		initLine += " --flow-limits off"
+	}
+	r.say("next: run %s, start the daemon, run supapaced offsite set with all four credentials, then restore each project", initLine)
 	return nil
 }
 

@@ -323,7 +323,12 @@ func newRecNode(t *testing.T) *recNode {
 			t.Errorf("the set is installed before the node directory exists: %v", err)
 		}
 		// Its load reads the limit table's file: a wiped node has none of its own.
-		if b, err := os.ReadFile(p.NftLimitFile()); err != nil || !bytes.Equal(b, nft.RenderLimit(c)) {
+		// Without flow limits there is none to read.
+		if c.NoFlowLimits {
+			if _, err := os.Lstat(p.NftLimitFile()); !errors.Is(err, fs.ErrNotExist) {
+				t.Errorf("a limit file without flow limits: %v", err)
+			}
+		} else if b, err := os.ReadFile(p.NftLimitFile()); err != nil || !bytes.Equal(b, nft.RenderLimit(c)) {
 			t.Errorf("the set is installed before the limit file is written as init writes it: %v", err)
 		}
 		r.installed = append(r.installed, set)
@@ -1661,6 +1666,58 @@ func TestRecover_AnInterruptedRunSaysSoAndCleansUp(t *testing.T) {
 		}
 		if n := len(r.ag.calls); r.ag.calls[n-2] != "kill-jobs cp" || r.ag.calls[n-1] != "recovery-stop" {
 			t.Errorf("%v: the run ended with %v", sig, r.ag.calls[n-2:])
+		}
+	}
+}
+
+// --flow-limits off recovers as init --flow-limits off sets a node up: the
+// agent and the rules without the limit table, a node.json that survived not
+// read for it; the run warns and names init's flag in its next steps. On, the
+// default, keeps the table, whatever a surviving node.json says.
+func TestRecover_FlowLimitsFlag(t *testing.T) {
+	for _, c := range []struct {
+		args []string
+		file string
+		off  bool
+	}{
+		{[]string{"--flow-limits", "off"}, `{"no_flow_limits":false}`, true},
+		{nil, `{"no_flow_limits":true}`, false},
+		{[]string{"--flow-limits", "on"}, "", false},
+	} {
+		r := newRecNode(t)
+		if c.file != "" {
+			r.write("etc/supapace/node.json", c.file, 0o600)
+			os.Chmod(r.etc(), 0o700)
+		}
+		out := r.mustRecover(c.args...)
+		if r.ag.cfg.NoFlowLimits != c.off {
+			t.Fatalf("%v: the agent made with no_flow_limits %v", c.args, r.ag.cfg.NoFlowLimits)
+		}
+		_, err := os.Lstat(r.p.NftLimitFile())
+		warned := strings.Contains(out, "WARNING: "+nodecfg.NoFlowLimitsWarning)
+		next := strings.Contains(out, "next: run supapaced init --flow-limits off,")
+		if errors.Is(err, fs.ErrNotExist) != c.off || warned != c.off || next != c.off {
+			t.Fatalf("%v: limit file %v, warned %v, init's flag named %v\n%s", c.args, err, warned, next, out)
+		}
+	}
+	// A host without a module of the limit table: refused as init refuses it,
+	// before any write, naming the flag; with the flag it recovers.
+	r := newRecNode(t)
+	must(t, os.Remove(r.path("sys/module/nft_connlimit")))
+	r.refused("no nft_connlimit", "kernel module not loaded: nft_connlimit")
+	r.refused("the flag named", "supapaced recover --flow-limits off")
+	r.mustRecover("--flow-limits", "off")
+	// One every node needs: refused with the flag too, and the flag not offered.
+	r = newRecNode(t)
+	must(t, os.Remove(r.path("sys/module/nf_conntrack_bridge")))
+	r.refused("no nf_conntrack_bridge", "kernel module not loaded: nf_conntrack_bridge", "--flow-limits", "off")
+	if _, _, errs := r.recover(); strings.Contains(errs, "--flow-limits off") {
+		t.Fatalf("the flag offered for a module every node needs: %s", errs)
+	}
+	r = newRecNode(t)
+	for _, v := range []string{"", "no", "OFF"} {
+		if code, _, errs := r.recover("--flow-limits", v); code != 2 || !strings.Contains(errs, "[--flow-limits on|off]") {
+			t.Fatalf("--flow-limits %q: exit %d %q", v, code, errs)
 		}
 	}
 }

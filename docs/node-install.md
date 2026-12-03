@@ -77,7 +77,12 @@ The node's firewall tables and checks assume nothing else runs on the host:
   project's traffic needs. That is not recommended for hosting projects you do not trust.
   The module list then names `nf_conntrack_bridge` alone, `supapace node check` carries the row
   `flow-limits` with a warning (it never fails the check), and the daemon logs one line at
-  every start. To turn the limits on later, load the two modules and run the install (or
+  every start. A control plane recovered on such a host takes the flag as well: `supapaced
+  recover --flow-limits off` (it reads no node file, so the flag is its only input), then
+  `supapaced init --flow-limits off`, as its last line says. Run that init, with the same
+  flag, straight after recover and before anything else: until it has run the node does not
+  know the limits are off, `supapaced nft check` reports the limit table absent (exit 3), and
+  the host must not be rebooted. To turn the limits on later, load the two modules and run the install (or
   `supapaced init`) with `--flow-limits on`, then restart the daemon; a run without the flag
   keeps what the node file holds. Turning them off on a node that had them removes the limit
   table and its rules file at the daemon's next start. Restart the daemon right after either

@@ -11155,3 +11155,33 @@ CI.
   a hash already there is never changed.
 - A gap's refusal reads both ends of the gap (`internal/saga/restore_gap.go`): a gap whose two ends name
   different timelines is still a gap.
+
+### 2026-12-03 — recover on a host without the flow-limit table's modules
+
+cmd/supapaced (recover), test/reach (test 27), docs/node-install.md.
+- `supapaced recover` takes init's `--flow-limits on|off` (default on), with init's meaning: off recovers the
+  control plane without the flow-limit table (no `nftables-limit.nft`, no `supapace_limit` table), for a host
+  whose kernel lacks `nft_connlimit` or `nft_reject_inet`. Recover reads no node.json for it, a surviving one
+  included: the flag is its only input.
+- Before it writes or loads anything, recover runs init's kernel-module check (the same function) for its
+  setting: a host without a module of the limit table is refused with init's message and the hint
+  `supapaced recover --flow-limits off`; a module every node needs is refused without that hint.
+- With off the run prints the standing warning (`nodecfg.NoFlowLimitsWarning`, as the node check's row and the
+  daemon's start line) and its last line names `supapaced init --flow-limits off`; init then writes
+  `no_flow_limits` and the node check carries the `flow-limits` warning row from there on.
+- Unit test: off, on and the default against a surviving node.json saying the opposite; the agent's
+  configuration, the limit file, the warning and the next-steps line; a value other than on or off is usage; a missing limit-table module refused before any write, naming
+  the flag, and recovered with it; a missing bridge module refused either way, the flag not offered.
+- Test 27: the LIMITS=0 run passes `--flow-limits off` to every recover; after recover it asserts the limit
+  table absent (and `nft check` only on a node with the limits, whose check needs the node file's setting).
+- Proven on a node with the stand-in: test 27 in full mode (1378 s) and with LIMITS=0 (1261 s), both passing.
+- Test 27 also takes B's fixture functions off-site before the wipe (B's WAL switched, pushed and replicated
+  before its restore is parked): on a fast run the segment holding them was pushed only by that restore and
+  never replicated before the wipe, so B's restore from the object store correctly had no whoami(). After
+  B's restore the function is looked for in the database before the gateway is asked.
+- A wipe that finds a container after its removal names each one (name, image, state, created, labels).
+- After `recover --flow-limits off` the choice is recorded only by the `init --flow-limits off` that
+  follows: until then `supapaced nft check` reports the limit table absent (exit 3) and the host must not be
+  rebooted; the install guide says to run that init with the same flag straight after recover. Test 27
+  with the limits off asserts it (after recover: check exit 3, no limit table loaded; after init: check
+  exit 0). Proven: test 27 with LIMITS=0 passing (1297 s).
