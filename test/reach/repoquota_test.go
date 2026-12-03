@@ -107,13 +107,37 @@ func TestReach34_RepoQuota(t *testing.T) {
 // behind it past a tenth of the disk quota, the disk at 70 % — ends in a
 // drop: the segments leave the spool, a gap of cause spool-drop is listed,
 // the page spool-dropped is open and a full is owed. Fails if the failed
-// pushes do not carry the spool's size (no drop), or the drop leaves no gap.
+// pushes do not carry the spool's size (no drop), or the drop leaves no gap,
+// or a restore to the stop of a set before the gap — the time the refusal
+// prints — fails, whether or not anything was written between that set and
+// the gap.
 func TestReach35_SpoolDrop(t *testing.T) {
 	needBackups(t)
 	needStandin(t)
 	withNodeFile(t, map[string]any{"dev_schedule_day": "1m", "repo_quota_factor": 1})
 	S := fixtureScratch(t, "--disk-quota", "1g")
 	b := writeAndPush(t, S)
+	// A set after the row (a full owed: the schedule's next pass takes it),
+	// then the clock hold, which keeps the schedule's sets off until the gap
+	// is made: from that set to the gap nothing is written, so no commit
+	// follows it in the kept WAL. The create's set has the row after it.
+	ctx := context.Background()
+	rowPushed := time.Now().UTC().Truncate(time.Second)
+	if err := wnStore(t).SetFullDue(ctx, S.Ref, true); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(5 * time.Minute); ; time.Sleep(5 * time.Second) {
+		if bs := backups(t, S.Ref); len(bs.Sets) > 0 && bs.Sets[0].Stop > rowPushed.Format(time.RFC3339) { // newest first
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("no set within 5 minutes of the row")
+		}
+	}
+	if err := wnStore(t).HoldClock(ctx); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cli(t, "node", "lift-clock-hold") }) // a hold not lifted below; none: refused, harmless
 	mounts := []string{repoDir(S.Ref) + ":/repo"}
 	t.Cleanup(func() { asProjectUID(t, S.Ref, mounts, "rm", "-f", "/repo/reach-fill", "/repo/reach-fill2") })
 	wantFilled(t, "S's repository", asProjectUID(t, S.Ref, mounts, "sh", "-c", fillScript("/repo", 0)))
@@ -148,24 +172,19 @@ func TestReach35_SpoolDrop(t *testing.T) {
 	t.Logf("gap %s to %s: %s", gap.FirstSegment, gap.LastSegment, strings.TrimSpace(gap.Detail))
 
 	// A restore across the gap is refused before anything stops, naming the
-	// gap and the opt-in; with the opt-in it ends at the gap.
-	e := wantRefused(t, S.Ref, "conflict", "segments "+gap.FirstSegment+" to "+gap.LastSegment+" were dropped", "--to", "latest")
+	// gap and the opt-in; with the opt-in it ends at the gap. The clock hold
+	// stands from before the fill: no set after the gap is taken meanwhile
+	// (the opt-in names the gap that replay from the newest set meets).
+	refused := wantRefused(t, S.Ref, "conflict", "segments "+gap.FirstSegment+" to "+gap.LastSegment+" were dropped", "--to", "latest")
 	for _, w := range []string{"certainly reachable: ", "--to latest --accept-gap " + gap.FirstSegment} {
-		if !strings.Contains(e.Message, w) {
-			t.Fatalf("the refusal does not say %q: %s", w, hide(e.Message))
+		if !strings.Contains(refused.Message, w) {
+			t.Fatalf("the refusal does not say %q: %s", w, hide(refused.Message))
 		}
 	}
 	if st := projectState(t, S.Ref); st != "active" {
 		t.Fatalf("a refused restore left the project %s", st)
 	}
-	// The repository is emptied of the fill, under the clock hold so that no
-	// set after the gap is taken meanwhile (the opt-in names the gap that
-	// replay from the newest set meets), and pushes pass again.
-	ctx := context.Background()
-	if err := wnStore(t).HoldClock(ctx); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { cli(t, "node", "lift-clock-hold") }) // a hold not lifted below; none: refused, harmless
+	// The repository is emptied of the fill, and pushes pass again.
 	asProjectUID(t, S.Ref, mounts, "rm", "-f", "/repo/reach-fill", "/repo/reach-fill2")
 	waitPush(t, S.Ref)
 	id, e := submitRestore(t, S.Ref, "--to", "latest", "--accept-gap", gap.FirstSegment)
@@ -201,21 +220,52 @@ func TestReach35_SpoolDrop(t *testing.T) {
 	if got := mustSQL(t, S, "postgres", "select count(*) from public.reach_q"); got != strconv.Itoa(want+4) {
 		t.Fatalf("latest after the opt-in's restore: %s rows of reach_q, want %d", got, want+4)
 	}
-	// A time before the gap, along the gap's own timeline, from its newest set
-	// before it: still taken.
-	var before *setJSON
+	// A time before the gap, along the gap's own timeline: the stop of its
+	// newest set before it, which the refusal printed and after which nothing
+	// was written (the row before it, the eight rows in the gap); and the stop
+	// of its oldest set, which the row follows.
+	// Under the clock hold again: each restore takes a full, and with a day of
+	// one minute the schedule would expire timeline 1's sets between the two.
+	if err := wnStore(t).HoldClock(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var newest, oldest *setJSON
 	for _, s := range backups(t, S.Ref).Sets {
-		if s.Timeline == 1 && s.StopSegment < gap.FirstSegment && (before == nil || s.StopSegment > before.StopSegment) {
-			before = &s
+		if s.Timeline == 1 && s.StopSegment < gap.FirstSegment {
+			if newest == nil || s.StopSegment > newest.StopSegment {
+				newest = &s
+			}
+			if oldest == nil || s.StopSegment < oldest.StopSegment {
+				oldest = &s
+			}
 		}
 	}
-	if before == nil {
-		t.Fatal("no set of timeline 1 stops before the gap")
+	if newest == nil || newest.Stop <= rowPushed.Format(time.RFC3339) || oldest.Stop >= rowPushed.Format(time.RFC3339) {
+		t.Fatalf("timeline 1's sets before the gap: newest %+v, oldest %+v; want the newest after the row (%s), the oldest before it", newest, oldest, rowPushed.Format(time.RFC3339))
 	}
-	if id, e = submitRestore(t, S.Ref, "--to", before.Stop, "--timeline", "1"); id == 0 {
-		t.Fatalf("a time before the gap refused: %s %q", e.Code, hide(e.Message))
+	if !strings.Contains(refused.Message, "certainly reachable: "+newest.Stop) {
+		t.Fatalf("the refusal does not print %s (the stop of %s): %s", newest.Stop, newest.Label, hide(refused.Message))
 	}
-	if op = endOf(t, id, restoreWait); op.State != "done" {
-		t.Fatalf("a time before the gap: %s at step %q: %s", op.State, op.Step, hide(op.LastError))
+	for _, c := range []struct {
+		what string
+		set  *setJSON
+		rows string
+	}{
+		{"nothing written after it before the gap", newest, "1"},
+		{"the row written after it", oldest, "none"},
+	} {
+		if id, e = submitRestore(t, S.Ref, "--to", c.set.Stop, "--timeline", "1"); id == 0 {
+			t.Fatalf("the stop of %s (%s) refused: %s %q", c.set.Label, c.what, e.Code, hide(e.Message))
+		}
+		if op = endOf(t, id, restoreWait); op.State != "done" {
+			t.Fatalf("the stop of %s (%s): %s at step %q: %s (project %s)", c.set.Label, c.what, op.State, op.Step, hide(op.LastError), projectState(t, S.Ref))
+		}
+		got := "none"
+		if mustSQL(t, S, "postgres", "select to_regclass('public.reach_q') is not null") == "t" {
+			got = mustSQL(t, S, "postgres", "select count(*) from public.reach_q")
+		}
+		if got != c.rows {
+			t.Fatalf("the stop of %s (%s): reach_q rows %s, want %s", c.set.Label, c.what, got, c.rows)
+		}
 	}
 }

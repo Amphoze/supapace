@@ -214,7 +214,8 @@ func (r *Runner) submitRestore(ctx context.Context, ref string, params json.RawM
 		return 0, fmt.Errorf("%w: replication is paused for the project's daily upload budget until %s; a restore replicates "+
 			"before it wipes: submit it again after then", store.ErrConflict, bs.ReplPausedUntil.UTC().Format(time.RFC3339))
 	}
-	kv := map[string]any{"to": in.To, "timeline": in.Timeline, "from": from, "set": set.Label, "set_start_segment": set.StartSegment}
+	kv := map[string]any{"to": in.To, "timeline": in.Timeline, "from": from, "set": set.Label, "set_start_segment": set.StartSegment,
+		"set_stop": set.StopAt.UTC().Format(time.RFC3339Nano)}
 	if accepted != "" {
 		kv["accept_gap"] = accepted
 	}

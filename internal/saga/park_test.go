@@ -392,7 +392,8 @@ func TestRewind_WithoutFailedJobCountsAnAttempt(t *testing.T) {
 
 // ───────── the replicate step's bound ─────────
 
-var small = store.ProjectConfig{DiskQuotaMB: 1280, MemMB: 512, GUC: map[string]string{}, Layout: 2} // ReplLoopMax 6
+// small's repository quota at the default factor 2 is 1280 MiB: ReplLoopMax 6.
+var small = store.ProjectConfig{DiskQuotaMB: 640, MemMB: 512, GUC: map[string]string{}, Layout: 2}
 
 func replEnd(uploaded, adopted int, complete bool) jobEnd {
 	stopped := `"caps"`
@@ -647,6 +648,28 @@ func TestReplicateStep_FreeJobCountedOnceAcrossAResume(t *testing.T) {
 	op := e.waitState(id, "failed")
 	// One free job and ReplLoopMax (6) counted copies.
 	if n := countKind(e.jobsOf(id), "replicate"); n != 7 || !strings.HasPrefix(op.LastError, "replication_incomplete: ") {
+		t.Fatalf("%d copies, op %+v", n, op)
+	}
+}
+
+// The copy bound is of the repository's quota, repo_quota_factor times the
+// disk quota: at factor 4 small's repository (2560 MiB) gets 8 counted copies,
+// where its disk quota (640 MiB) would give 6.
+func TestReplicateStep_BoundIsOfTheRepositoryQuota(t *testing.T) {
+	c := testConfig()
+	c.RepoQuotaFactor = 4
+	e := newEnvWith(t, c)
+	e.declared()
+	e.lanes(func(j store.Job) jobEnd {
+		if j.Kind == "replicate" {
+			return replEnd(1, 0, false)
+		}
+		return okEnd
+	})
+	_, id := e.create2(small)
+	e.start(e.runner())
+	op := e.waitState(id, "failed")
+	if n := countKind(e.jobsOf(id), "replicate"); n != 8 || !strings.HasPrefix(op.LastError, "replication_incomplete: ") {
 		t.Fatalf("%d copies, op %+v", n, op)
 	}
 }

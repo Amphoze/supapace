@@ -774,6 +774,7 @@ func TestReach29_Replicator(t *testing.T) {
 		withRuleInserted(t, "inet supapace", "forward", rule, func() {
 			start := time.Now()
 			var last *string
+			var due time.Time // the first push in the outage: what is due off-site since
 			for i := range 3 {
 				driftHold(t) // refreshed: the outage may outlast one hold
 				seg := switchWAL(t, A)
@@ -787,6 +788,9 @@ func TestReach29_Replicator(t *testing.T) {
 					if last = backups(t, A.Ref).Replication.LastOK; last == nil {
 						t.Fatal("control: no replication of A was recorded before the outage")
 					}
+					if due, err = time.Parse(time.RFC3339, *b.Push.LastOK); err != nil {
+						t.Fatalf("A's push time %q: %v", *b.Push.LastOK, err)
+					}
 				}
 			}
 			driftHold(t)
@@ -794,12 +798,18 @@ func TestReach29_Replicator(t *testing.T) {
 			if bb := waitPush(t, B.Ref); archived(repoFiles(t, B.Ref), bb.Stanza, seg) == "" {
 				t.Error("B's push did not reach the repository during the outage")
 			}
+			asked := time.Now()
 			b := backups(t, A.Ref)
 			if b.Replication.LastOK == nil || *b.Replication.LastOK != *last {
 				t.Errorf("a replication of A completed during the outage: %s, then %v", *last, b.Replication.LastOK)
 			}
-			if l := b.Replication.LagSeconds; l == nil || time.Duration(*l+1)*time.Second < time.Since(start) {
-				t.Errorf("A's replication lag %v does not cover the outage of %v", l, time.Since(start))
+			// The lag is the age of what is due: from the first push in the
+			// outage (its time is whole seconds, the lag rounded down: 2 s).
+			if l := b.Replication.LagSeconds; l == nil {
+				t.Error("A shows no replication lag during the outage")
+			} else if time.Duration(*l+2)*time.Second < asked.Sub(due) {
+				t.Errorf("A's replication lag %d s does not cover the age of its first push in the outage (%s): %v (outage %v)",
+					*l, due.Format(time.RFC3339), asked.Sub(due).Round(time.Second), asked.Sub(start).Round(time.Second))
 			}
 			if _, code := s3(t, "projects-read", "head"); code != 0 {
 				t.Fatal("control: the store does not answer the suite during the outage")

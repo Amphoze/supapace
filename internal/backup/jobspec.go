@@ -286,21 +286,23 @@ var (
 )
 
 // parseRecoverParams reads a recover job's parameters, written by the
-// restore: {"target":{"time":"<RFC 3339>","lsn":"<hex>/<hex>","timeline":
-// "latest"|"current"|"<decimal>"}}, time and lsn omitted when unset.
+// restore: {"target":{"time":"<RFC 3339>","lsn":"<hex>/<hex>","immediate":
+// true,"timeline":"latest"|"current"|"<decimal>"}}, time, lsn and immediate
+// omitted when unset (RecoveryPins refuses them together).
 func parseRecoverParams(b []byte) (pgconf.RecoveryTarget, error) {
 	var outer struct {
 		Target json.RawMessage `json:"target"`
 	}
 	var t struct {
-		Time     *time.Time `json:"time"`
-		LSN      *string    `json:"lsn"`
-		Timeline string     `json:"timeline"`
+		Time      *time.Time `json:"time"`
+		LSN       *string    `json:"lsn"`
+		Immediate bool       `json:"immediate"`
+		Timeline  string     `json:"timeline"`
 	}
 	err := strictObject(b, &outer, "target")
 	// A missing or null target is no object: the nested call refuses it.
 	if err == nil {
-		err = strictObject(outer.Target, &t, "time", "lsn", "timeline")
+		err = strictObject(outer.Target, &t, "time", "lsn", "immediate", "timeline")
 	}
 	if err == nil && (!paramTimelineRE.MatchString(t.Timeline) || t.LSN != nil && !paramLSNRE.MatchString(*t.LSN) || t.Time != nil && t.Time.IsZero()) {
 		err = errors.New("target out of shape")
@@ -308,7 +310,7 @@ func parseRecoverParams(b []byte) (pgconf.RecoveryTarget, error) {
 	if err != nil {
 		return pgconf.RecoveryTarget{}, fmt.Errorf("recover job parameters: %w", err)
 	}
-	rt := pgconf.RecoveryTarget{Timeline: t.Timeline}
+	rt := pgconf.RecoveryTarget{Timeline: t.Timeline, Immediate: t.Immediate}
 	if t.Time != nil {
 		rt.Time = *t.Time
 	}

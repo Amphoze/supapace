@@ -191,6 +191,9 @@ var tenAM = time.Date(2026, 11, 18, 10, 0, 0, 120000000, time.FixedZone("x", 5*3
 
 func wantRecovery(target, chosen string) []string {
 	out := []string{"recovery_target=", "recovery_target_name=", "recovery_target_xid="}
+	if chosen == "recovery_target=immediate" {
+		out = out[1:]
+	}
 	switch {
 	case strings.HasPrefix(chosen, "recovery_target_time="):
 		out = append(out, "recovery_target_lsn=")
@@ -228,6 +231,14 @@ func TestRecoveryPins_Time(t *testing.T) {
 func TestRecoveryPins_LSN(t *testing.T) {
 	recoveryCase(t, rt(time.Time{}, "0/3000000", "current"), "current", "recovery_target_lsn=0/3000000")
 	recoveryCase(t, rt(time.Time{}, "FFFFFFFF/ffffffff", "current"), "current", "recovery_target_lsn=FFFFFFFF/ffffffff")
+}
+
+// The restored set's consistent point: recovery_target=immediate, last, and
+// not emptied first.
+func TestRecoveryPins_Immediate(t *testing.T) {
+	for _, tl := range []string{"current", "1", "4294967295"} {
+		recoveryCase(t, RecoveryTarget{Immediate: true, Timeline: tl}, tl, "recovery_target=immediate")
+	}
 }
 
 func TestRecoveryPins_Latest(t *testing.T) {
@@ -283,6 +294,10 @@ func TestRecoveryPins_Refusals(t *testing.T) {
 		rt(time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC), "", "current"), // a year the rule refuses
 		rt(time.Date(9999, 12, 31, 23, 0, 0, 0, time.FixedZone("z", -13*3600)), "", "current"), // year 10000 in UTC
 		rt(time.Time{}, "00000000/0", "current"),
+		{Immediate: true, Time: tenAM, Timeline: "current"}, // the consistent point and a time
+		{Immediate: true, LSN: "0/1", Timeline: "current"},  // and a position
+		{Immediate: true, Timeline: "latest"},               // and the end of the archive
+		{Immediate: true, Timeline: "0"},                    //
 	} {
 		got, err := RecoveryPins(c)
 		if !errors.Is(err, ErrGUCValue) || got != nil {
@@ -299,6 +314,7 @@ func TestRecoveryPins_EmptiedTargetsFirst_ChosenTargetLast(t *testing.T) {
 		{rt(tenAM, "", "current"), "recovery_target_time"},
 		{rt(time.Time{}, "0/3000000", "current"), "recovery_target_lsn"},
 		{rt(time.Time{}, "", "latest"), ""},
+		{RecoveryTarget{Immediate: true, Timeline: "current"}, "recovery_target"},
 	} {
 		got, err := RecoveryPins(c.target)
 		if err != nil {
@@ -586,6 +602,7 @@ func TestRecoveryPins_TimeAndPositionTargetsBothStart(t *testing.T) {
 	}{
 		{rt(time.Now().Add(time.Hour), "", "current"), "starting point-in-time recovery to 20"},
 		{rt(time.Time{}, "1/0", "current"), `starting point-in-time recovery to WAL location (LSN) "1/0"`},
+		{RecoveryTarget{Immediate: true, Timeline: "current"}, "starting point-in-time recovery to earliest consistent point"},
 	} {
 		rp, err := RecoveryPins(tc.target)
 		if err != nil {

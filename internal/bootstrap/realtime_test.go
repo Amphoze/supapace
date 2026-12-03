@@ -791,3 +791,23 @@ func TestRealtime_GuardFunctionIsMadeAnew(t *testing.T) {
 		t.Errorf("drift after the last ensure: %q", d)
 	}
 }
+
+// A database restored to before Realtime's enable has no realtime schema:
+// with Realtime on, the assertion reports it as drift and does not fail
+// (its statements must not name a table that is not there).
+func TestAssertSvc_RealtimeOnWithoutTheSchemaIsDrift(t *testing.T) {
+	c := startCluster(t)
+	got, err := AssertSvc(context.Background(), c.dial("supabase_admin"), SvcExpect{Realtime: true})
+	if err != nil {
+		t.Fatalf("assert: %v", err)
+	}
+	var lines []string
+	for _, r := range got {
+		if r.Name == "svc-realtime" {
+			lines = append(lines, r.Detail)
+		}
+	}
+	if !strings.Contains(strings.Join(lines, "\n"), "realtime.schema_migrations holds 0 rows") {
+		t.Fatalf("svc-realtime drift: %q", lines)
+	}
+}

@@ -165,6 +165,7 @@ type fakeAgent struct {
 	repoFree    int64
 	state       func(n int) (promoted, exited bool, err error)
 	ensureErr   error
+	notShort    bool // the recovery start's log lacks the end-before-target line
 	target      pgconf.RecoveryTarget
 	polls       int
 	started     chan agent.JobSpec
@@ -230,6 +231,12 @@ func (f *fakeAgent) RecoveryState(context.Context, agent.Spec) (bool, bool, erro
 	n := f.polls
 	f.mu.Unlock()
 	return f.state(n)
+}
+func (f *fakeAgent) RecoveryEndedShort(_ context.Context, ref string) (bool, error) {
+	f.call("RecoveryEndedShort " + ref)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return !f.notShort, nil
 }
 func (f *fakeAgent) QuotaUse(_ context.Context, uid int) (agent.QuotaUse, error) {
 	f.call(fmt.Sprintf("QuotaUse %d", uid))

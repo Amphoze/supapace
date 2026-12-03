@@ -217,19 +217,32 @@ func TestReach84_RestoreWithServices(t *testing.T) {
 }
 
 // TestReach85_RotationWithARestoreOpen: a service-key rotation while a
-// restore of a project with Realtime on is open is in force once the restore
-// is done: an upgrade with the old key is refused and the new key's socket
-// joins. Control: B's socket and API throughout.
+// restore of a project with Realtime and its service-role opt-in on is open
+// is in force once the restore is done: an upgrade with the old key is
+// refused and the new key joins a private topic, as the old one did before.
+// Control: B's socket and API throughout.
 func TestReach85_RotationWithARestoreOpen(t *testing.T) {
 	needSvcNode(t)
 	needBackups(t)
 	control := bControl(t)
 	S := restoreScratch(t)
-	realtimeOp(t, "enable", S)
+	// The service-role opt-in: without it no service token joins a private topic.
+	out, code := cli(t, "service", "enable", S.Ref, "realtime", "--service-role", "--no-wait")
+	var m mutationJSON
+	decode(t, "service enable", out, &m)
+	if code != 0 {
+		t.Fatalf("service enable --service-role: exit %d", code)
+	}
+	if op := waitOp(t, m.OperationID); op.State != "done" {
+		t.Fatalf("service enable --service-role: %s at %q: %s", op.State, op.Step, op.LastError)
+	}
 	t.Cleanup(func() { cli(t, "service", "disable", S.Ref, "realtime") })
+	if !rtPrivJoin(t, S, "life", S.ServiceKey) {
+		t.Fatal("control: before the rotation the service key joins")
+	}
 	waitPush(t, S.Ref)
 	old := S.ServiceKey
-	op, e := submitRestore(t, S.Ref)
+	op, e := submitRestore(t, S.Ref, "--to", "latest")
 	if op == 0 {
 		t.Fatalf("restore refused: %s %q", e.Code, hide(e.Message))
 	}

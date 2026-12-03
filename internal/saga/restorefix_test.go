@@ -65,6 +65,7 @@ type rx struct {
 	fetchH []string
 	onJob  func(j store.Job, n int) (jobEnd, bool)
 	rekey  func(ctx context.Context, s agent.Spec, pending int) (int, error)
+	last   func() (*time.Time, error) // LastReplayed's answer; nil: replayedAt
 }
 
 func newRx(t *testing.T) *rx { return newRxWith(t, layout2) }
@@ -106,6 +107,24 @@ func newRxWith(t *testing.T, cfg store.ProjectConfig) *rx {
 	must(t, e.st.RecordPush(ctx, ref, store.PushRecord{Complete: true, NewestSegment: seg9, At: time.Now()}))
 	e.ag.reset()
 	return x
+}
+
+// replayedAt is what the fake's LastReplayed answers.
+var replayedAt = time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+
+// LastReplayed is the fake's: replayedAt, recorded as an agent call.
+func (x *rx) LastReplayed(ctx context.Context, s agent.Spec) (*time.Time, error) {
+	if err := x.ag.enter(ctx, call{Method: "LastReplayed", Ref: s.Ref}, nil); err != nil {
+		return nil, err
+	}
+	x.mu.Lock()
+	f := x.last
+	x.mu.Unlock()
+	if f != nil {
+		return f()
+	}
+	at := replayedAt
+	return &at, nil
 }
 
 // Rekey is the fake re-key: it is recorded as an agent call (so the fake's

@@ -12,6 +12,7 @@ import (
 
 	"github.com/Amphoze/supapace/internal/agent"
 	"github.com/Amphoze/supapace/internal/bklimit"
+	"github.com/Amphoze/supapace/internal/nodecfg"
 	"github.com/Amphoze/supapace/internal/pgsock"
 	"github.com/Amphoze/supapace/internal/store"
 )
@@ -49,6 +50,64 @@ func TestRestore_LocalTimeTarget_StepOrder(t *testing.T) {
 	}
 	if tl := x.timelines()[2]; tl.State != "recorded" || tl.OpID != op.ID {
 		t.Fatalf("timeline 2 %+v", tl)
+	}
+}
+
+// A time equal to the chosen set's stop (what a gap refusal prints) ends
+// recovery at that set's consistent point, not at the next commit, which the
+// kept WAL may not hold; one second later is a time target again.
+func TestRestore_TimeAtTheSetsStopIsItsConsistentPoint(t *testing.T) {
+	for _, c := range []struct {
+		after time.Duration
+		want  map[string]any
+	}{
+		{0, map[string]any{"immediate": true, "timeline": "1"}},
+		{time.Second, map[string]any{"time": "", "timeline": "1"}},
+	} {
+		x := newRx(t)
+		to := x.base.Add(time.Hour + c.after).Format(time.RFC3339)
+		if c.want["time"] != nil {
+			c.want["time"] = to
+		}
+		op := x.run(to, 0, "")
+		if op.State != "done" {
+			t.Fatalf("%s: %+v", to, op)
+		}
+		if j := x.jobs(op.ID, "T6")[0]; j.Params["set"] != x.sets[1] {
+			t.Fatalf("%s: restore job %v", to, j.Params)
+		}
+		if j := x.jobs(op.ID, "T7")[0]; fmt.Sprint(j.Params["target"]) != fmt.Sprint(c.want) {
+			t.Fatalf("%s: recover target %v, want %v", to, j.Params["target"], c.want)
+		}
+	}
+}
+
+// An operation recorded without its set's stop keeps the time it was given:
+// with no stop to compare with, no time is taken for the set's consistent
+// point — the restore would hold less than a later time asks for.
+func TestRestore_WithoutAStoredStopATimeStaysATime(t *testing.T) {
+	x := newRx(t)
+	to := x.base.Add(time.Hour).Format(time.RFC3339)
+	id := x.mustSubmit(to, 0, "")
+	p := x.params(id)
+	if _, ok := p["set_stop"]; !ok {
+		t.Fatalf("control: the submit stored no stop: %v", p)
+	}
+	delete(p, "set_stop")
+	b, err := json.Marshal(p)
+	if err == nil {
+		err = x.e.st.SetOperationParams(context.Background(), id, b)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	op := x.finish(id)
+	if op.State != "done" {
+		t.Fatalf("%+v", op)
+	}
+	want := map[string]any{"time": to, "timeline": "1"}
+	if j := x.jobs(op.ID, "T7")[0]; fmt.Sprint(j.Params["target"]) != fmt.Sprint(want) {
+		t.Fatalf("recover target %v, want %v", j.Params["target"], want)
 	}
 }
 
@@ -523,10 +582,10 @@ func TestRestore_OpRetrySubmitsFreshJobs(t *testing.T) {
 
 func TestRestore_ReplicateLoopAfterARewindCountsFromZero(t *testing.T) {
 	cfg := layout2
-	cfg.DiskQuotaMB = 1024 // ReplLoopMax 6
+	cfg.DiskQuotaMB = 1024 // a repository of 2048 MiB at factor 2: ReplLoopMax 8
 	x := newRxWith(t, cfg)
 	x.declare()
-	max := bklimit.ReplLoopMax(cfg.DiskQuotaMB)
+	max := bklimit.ReplLoopMax(nodecfg.RepoQuotaMB(x.e.cfg, cfg.DiskQuotaMB))
 	capped := jobEnd{state: "done", result: `{"ok":true,"mode":"copy","complete":false,"stopped":"caps","uploaded":2,"adopted":0}`}
 	x.on("T4r", "replicate", func(n int) jobEnd {
 		if (n-1)%max == max-1 { // the bound's last job of each pass completes
@@ -1664,5 +1723,267 @@ func TestRestore_ClearsTheReadOnlyRecord(t *testing.T) {
 	}
 	if got, err := x.e.st.ReadOnlySince(context.Background(), x.ref); err != nil || got != nil {
 		t.Fatalf("after the restore: %v %v", got, err)
+	}
+}
+
+// notReached is a recover job that ran out of archive, its serve job having
+// handed over segment last.
+func notReached(last string) jobEnd {
+	e := failEnd("target_not_reached")
+	e.result = `{"ok":false,"promoted":false,"serve":{"ok":true,"served":3,"none":["` + last[:16] + `FF"],"refused":0,"last":"` +
+		last[:16] + `FF","last_none":true,"last_segment":"` + last + `"}}`
+	return e
+}
+
+// A time target the archive ends before — every segment through the archive's
+// newest was handed over — is recovered once more on the same data directory,
+// on the same timeline, with no target, and the restore ends done saying so.
+// Fails if it rewinds (a second wipe), if the second start keeps a target, or
+// if the result has no note.
+func TestRestore_TimeAfterTheArchiveEndsAtItsEnd(t *testing.T) {
+	x := newRx(t)
+	x.on("T7", "recover", func(n int) jobEnd {
+		if n == 1 {
+			return notReached(seg9)
+		}
+		return jobEnd{state: "done", result: recoverRes(seg9)}
+	})
+	op := x.run(x.base.Add(90*time.Minute).Format(time.RFC3339), 0, "")
+	if op.State != "done" {
+		t.Fatalf("%+v", op)
+	}
+	js := x.jobs(op.ID, "T7")
+	if len(js) != 2 || len(x.jobs(op.ID, "T6")) != 1 || fmt.Sprint(js[1].Params["target"]) != fmt.Sprint(map[string]any{"timeline": "1"}) {
+		t.Fatalf("T6 %+v T7 %+v", x.jobs(op.ID, "T6"), js)
+	}
+	var r struct{ Note string }
+	must(t, json.Unmarshal(x.e.op(op.ID).Result, &r))
+	if !strings.Contains(r.Note, "end of the archive") || !strings.Contains(r.Note, "last replayed commit "+replayedAt.Format(time.RFC3339Nano)) {
+		t.Fatalf("note %q", r.Note)
+	}
+}
+
+// What is not a time target's run past the archive's end keeps the rewind:
+// a position target; a replay that stopped at a hole (a segment below the
+// archive's newest was the last handed over); a second start that fails too;
+// a failure of another code, whatever figures came with it.
+func TestRestore_NotReachedOtherwiseRewinds(t *testing.T) {
+	for _, c := range []struct {
+		name, to string
+		end      func(n int) jobEnd
+		t7       int // recover jobs: none of them a second start without a target
+	}{
+		{"position", "lsn:0/7000100", func(n int) jobEnd {
+			if n == 1 {
+				return notReached(seg9)
+			}
+			return jobEnd{state: "done", result: recoverRes(seg9)}
+		}, 2},
+		{"hole", "", func(n int) jobEnd {
+			if n == 1 {
+				return notReached("000000010000000000000008")
+			}
+			return jobEnd{state: "done", result: recoverRes(seg9)}
+		}, 2},
+		{"another timeline's segment", "", func(n int) jobEnd {
+			if n == 1 {
+				return notReached("00000002" + seg9[8:])
+			}
+			return jobEnd{state: "done", result: recoverRes(seg9)}
+		}, 2},
+		{"second start fails", "", func(n int) jobEnd {
+			if n <= 2 {
+				return notReached(seg9)
+			}
+			return jobEnd{state: "done", result: recoverRes(seg9)}
+		}, 3},
+		{"another code", "", func(n int) jobEnd {
+			if n == 1 {
+				e := notReached(seg9)
+				e.code = "recovery_failed"
+				return e
+			}
+			return jobEnd{state: "done", result: recoverRes(seg9)}
+		}, 2},
+	} {
+		x := newRx(t)
+		x.on("T7", "recover", c.end)
+		to := c.to
+		if to == "" {
+			to = x.base.Add(90 * time.Minute).Format(time.RFC3339)
+		}
+		op := x.run(to, 0, "")
+		if op.State != "done" {
+			t.Fatalf("%s: %+v", c.name, op)
+		}
+		if len(x.jobs(op.ID, "T6")) != 2 || len(x.jobs(op.ID, "T7")) != c.t7 {
+			t.Fatalf("%s: no rewind, or a second start: T6 %+v T7 %+v", c.name, x.jobs(op.ID, "T6"), x.jobs(op.ID, "T7"))
+		}
+		var r struct{ Note *string }
+		must(t, json.Unmarshal(x.e.op(op.ID).Result, &r))
+		if r.Note != nil {
+			t.Fatalf("%s: note %q", c.name, *r.Note)
+		}
+	}
+}
+
+// The second start has no target, so what it replayed is checked: a commit
+// after the target time (the first start ended for another reason than the
+// archive's end), or a time that is not read, is no restore that ends done at
+// the end of the archive — it goes back to T3, and the pass that follows,
+// whose recovery reaches the target, ends done without a note. Fails if the
+// restore ends done on the start that replayed past the target.
+func TestRestore_SecondStartPastTheTargetRewinds(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		last func(target time.Time) (*time.Time, error)
+		want string
+	}{
+		{"a commit after the target", func(target time.Time) (*time.Time, error) {
+			at := target.Add(time.Microsecond)
+			return &at, nil
+		}, "after the target time"},
+		{"not read", func(time.Time) (*time.Time, error) { return nil, pgsock.ErrPeer }, "the last replayed commit"},
+	} {
+		x := newRx(t)
+		target := x.base.Add(90 * time.Minute)
+		x.on("T7", "recover", func(n int) jobEnd {
+			if n == 1 {
+				return notReached(seg9)
+			}
+			return jobEnd{state: "done", result: recoverRes(seg9)}
+		})
+		x.set(func() { x.last = func() (*time.Time, error) { return c.last(target) } })
+		op := x.run(target.Format(time.RFC3339), 0, "")
+		var targets []string
+		for _, j := range x.jobs(op.ID, "T7") {
+			targets = append(targets, fmt.Sprint(len(j.Params["target"].(map[string]any))))
+		}
+		// A time target has two members, the second start's one.
+		if op.State != "done" || fmt.Sprint(targets) != "[2 1 2]" || len(x.jobs(op.ID, "T6")) != 2 {
+			t.Fatalf("%s: %s, targets %v, T6 %d", c.name, op.State, targets, len(x.jobs(op.ID, "T6")))
+		}
+		var r struct{ Note *string }
+		must(t, json.Unmarshal(x.e.op(op.ID).Result, &r))
+		if r.Note != nil || !strings.Contains(x.e.logs.String(), c.want) {
+			t.Fatalf("%s: note %v, the log does not say %q", c.name, r.Note, c.want)
+		}
+	}
+}
+
+// A commit at the target time itself is not after it: done, with the note.
+func TestRestore_SecondStartAtTheTargetIsTheEnd(t *testing.T) {
+	x := newRx(t)
+	target := x.base.Add(90 * time.Minute)
+	x.on("T7", "recover", func(n int) jobEnd {
+		if n == 1 {
+			return notReached(seg9)
+		}
+		return jobEnd{state: "done", result: recoverRes(seg9)}
+	})
+	x.set(func() { x.last = func() (*time.Time, error) { return &target, nil } })
+	op := x.run(target.Format(time.RFC3339), 0, "")
+	var r struct{ Note string }
+	must(t, json.Unmarshal(x.e.op(op.ID).Result, &r))
+	if op.State != "done" || len(x.jobs(op.ID, "T7")) != 2 || !strings.Contains(r.Note, "last replayed commit "+target.Format(time.RFC3339Nano)) {
+		t.Fatalf("%s, T7 %d, note %q", op.State, len(x.jobs(op.ID, "T7")), r.Note)
+	}
+}
+
+// The second start is asked once per pass, not once per restore: a pass that
+// went back to T3 after it (here a re-key that failed) is followed by a pass
+// whose first start runs out of archive again, and that one too is started
+// again without a target. Fails if the later pass's failed job only rewinds.
+func TestRestore_EndOfArchiveAgainAfterARewind(t *testing.T) {
+	x := newRx(t)
+	x.on("T7", "recover", func(n int) jobEnd {
+		if n%2 == 1 {
+			return notReached(seg9)
+		}
+		return jobEnd{state: "done", result: recoverRes(seg9)}
+	})
+	x.set(func() {
+		calls := 0
+		x.rekey = func(_ context.Context, _ agent.Spec, pending int) (int, error) {
+			if calls++; calls == 1 {
+				return 0, fmt.Errorf("re-key: %w", pgsock.ErrPeer)
+			}
+			return pending, nil
+		}
+	})
+	op := x.run(x.base.Add(90*time.Minute).Format(time.RFC3339), 0, "")
+	var targets []string
+	for _, j := range x.jobs(op.ID, "T7") {
+		targets = append(targets, fmt.Sprint(len(j.Params["target"].(map[string]any))))
+	}
+	var r struct{ Note string }
+	must(t, json.Unmarshal(x.e.op(op.ID).Result, &r))
+	if op.State != "done" || fmt.Sprint(targets) != "[2 1 2 1]" || len(x.jobs(op.ID, "T6")) != 2 || !strings.Contains(r.Note, "end of the archive") {
+		t.Fatalf("%s, targets %v, T6 %d, note %q", op.State, targets, len(x.jobs(op.ID, "T6")), r.Note)
+	}
+}
+
+// Off-site, the fetch widened as far as it goes (four replays that stopped
+// below the archive's newest segment, each a counted failure), then a replay
+// that took the newest: the end-of-archive start still comes, because the
+// first start's end that hands over to it costs no attempt, and the restore
+// ends done with the note. Fails if that end is counted (the operation then
+// fails target_not_reached before its second start).
+func TestRestore_OffsiteWidenedToTheEndStillEndsAtTheArchivesEnd(t *testing.T) {
+	x := newRx(t)
+	x.declare()
+	x.on("T7", "recover", func(n int) jobEnd {
+		switch {
+		case n <= 4:
+			return notReached("000000010000000000000008")
+		case n == 5:
+			return notReached(seg9)
+		}
+		return jobEnd{state: "done", result: recoverRes(seg9)}
+	})
+	op := x.run(x.base.Add(90*time.Minute).Format(time.RFC3339), 0, "offsite")
+	var r struct{ Note string }
+	if op.State == "done" {
+		must(t, json.Unmarshal(x.e.op(op.ID).Result, &r))
+	}
+	js := x.jobs(op.ID, "T7")
+	if op.State != "done" || len(js) != 6 || len(js[5].Params["target"].(map[string]any)) != 1 || !strings.Contains(r.Note, "end of the archive") {
+		t.Fatalf("%s %q: %d recover jobs, note %q", op.State, op.LastError, len(js), r.Note)
+	}
+}
+
+// A recover job that ends target_not_reached is not counted when it ends: the
+// restore counts it when it rewinds. Every pass that does not end the restore
+// costs one attempt all the same — a hole on every pass, or an end-of-archive
+// start whose second start fails every time, two recover jobs a pass — so the
+// restore fails after five passes. Fails if such a rewind is free (the
+// restore would never end).
+func TestRestore_NotReachedEveryPassFailsAfterFivePasses(t *testing.T) {
+	for _, c := range []struct {
+		name          string
+		first, second jobEnd // a start with a time target; one without
+		t7            int
+		code          string
+	}{
+		{"a hole", notReached("000000010000000000000008"), failEnd("recovery_failed"), 5, "target_not_reached"},
+		{"the second start fails", notReached(seg9), failEnd("recovery_failed"), 10, "recovery_failed"},
+		{"the second start is interrupted", notReached(seg9), failEnd("interrupted"), 10, "interrupted"},
+	} {
+		x := newRx(t)
+		x.set(func() {
+			x.onJob = func(j store.Job, n int) (jobEnd, bool) {
+				switch {
+				case j.OpStep != "T7" || j.Kind != "recover":
+					return jobEnd{}, false
+				case strings.Contains(string(j.Params), `"time"`):
+					return c.first, true
+				}
+				return c.second, true
+			}
+		})
+		op := x.run(x.base.Add(90*time.Minute).Format(time.RFC3339), 0, "")
+		if op.State != "failed" || !strings.HasPrefix(op.LastError, c.code+":") || len(x.jobs(op.ID, "T6")) != 5 || len(x.jobs(op.ID, "T7")) != c.t7 {
+			t.Fatalf("%s: %s %q, %d passes, %d recover jobs", c.name, op.State, op.LastError, len(x.jobs(op.ID, "T6")), len(x.jobs(op.ID, "T7")))
+		}
 	}
 }

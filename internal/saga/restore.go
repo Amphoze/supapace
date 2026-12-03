@@ -12,6 +12,7 @@ import (
 
 	"github.com/Amphoze/supapace/internal/agent"
 	"github.com/Amphoze/supapace/internal/bklimit"
+	"github.com/Amphoze/supapace/internal/jobio"
 	"github.com/Amphoze/supapace/internal/pgconf"
 	"github.com/Amphoze/supapace/internal/pgsock"
 	"github.com/Amphoze/supapace/internal/store"
@@ -75,6 +76,7 @@ type restoreParams struct {
 	From         string            `json:"from"`     // local, offsite
 	Set          string            `json:"set"`
 	SetStart     string            `json:"set_start_segment"`
+	SetStop      *time.Time        `json:"set_stop"` // null: a restore submitted before it was recorded
 	Replaced     bool              `json:"replaced"`
 	N            int               `json:"n"` // the newest recorded timeline at T4r
 	NNewest      string            `json:"n_newest_segment"`
@@ -91,9 +93,12 @@ type restoreParams struct {
 	Times        map[string]int    `json:"times"`
 	Clock        *stepClock        `json:"clock"`
 	Decided      *decision         `json:"decided"`
-	Wiped        bool              `json:"wiped"`      // T5 has begun: the data directory is no longer the one before
-	Switched     string            `json:"switched"`   // why the source became the off-site store, the first time
-	AcceptGap    string            `json:"accept_gap"` // the operator's: the restore ends at this spool-drop gap
+	Wiped        bool              `json:"wiped"`          // T5 has begun: the data directory is no longer the one before
+	Switched     string            `json:"switched"`       // why the source became the off-site store, the first time
+	AcceptGap    string            `json:"accept_gap"`     // the operator's: the restore ends at this spool-drop gap
+	EndOfArchive int64             `json:"end_of_archive"` // the recover job that ran out of archive before a time target
+	EndReached   bool              `json:"end_reached"`    // the done recover job is the second start endOfArchive asked
+	Note         string            `json:"note"`           // said in the result: where an end-of-archive recovery ended
 }
 
 // stepClock is when the step that waits (parked or later) was entered.
@@ -224,7 +229,11 @@ func (x *job) restoreHost(ctx context.Context) error {
 }
 
 // restoreTarget renders the stored target; a refusal is final
-// (invalid_target): no retry renders it otherwise.
+// (invalid_target): no retry renders it otherwise. A time not after the
+// chosen set's stop — the set is the newest that stopped at or before it, so
+// that stop itself — is the set's consistent point: recovery by time ends only
+// at a commit after the target, and when the kept WAL holds none (nothing was
+// written after the set) it would end without reaching it, after the wipe.
 func (x *job) restoreTarget(ctx context.Context, p restoreParams) (pgconf.RecoveryTarget, error) {
 	tls, err := x.r.st.Timelines(ctx, x.op.Ref)
 	if err != nil {
@@ -233,6 +242,9 @@ func (x *job) restoreTarget(ctx context.Context, p restoreParams) (pgconf.Recove
 	t, err := renderTarget(p.To, p.Timeline, tls)
 	if errors.Is(err, pgconf.ErrGUCValue) || errors.Is(err, store.ErrConflict) {
 		return t, final("invalid_target", err)
+	}
+	if err == nil && !t.Time.IsZero() && p.SetStop != nil && !t.Time.After(*p.SetStop) {
+		t.Time, t.Immediate = time.Time{}, true
 	}
 	return t, err
 }
@@ -740,8 +752,10 @@ func (x *job) toT3(ctx context.Context, kv map[string]any, cause error, counted 
 // before each recover job; the job starts the recovery with the target
 // rendered a third time and runs the serve job beside it. A failed or
 // interrupted job goes back to T3 (target_not_reached off-site widens the
-// fetch first). A done job: the last segment the serve job handed over and,
-// for the end of the archive, the shortfall check.
+// fetch first), except once for a time target the archive ran out before
+// (endOfArchive): then the recovery starts again on the same data directory,
+// on the same timeline, without a target. A done job: the last segment the
+// serve job handed over and, for the end of the archive, the shortfall check.
 func (x *job) restoreRecover(ctx context.Context) error {
 	p, err := x.rp()
 	if err != nil {
@@ -754,7 +768,13 @@ func (x *job) restoreRecover(ctx context.Context) error {
 	if ok && j.State == "done" {
 		return x.recovered(ctx, p, j)
 	}
+	again := false
 	if ok {
+		if again, err = x.endOfArchive(ctx, p, j); err != nil {
+			return err
+		}
+	}
+	if ok && !again {
 		cause, counted := jobCause(j)
 		if p.Decided != nil && p.Decided.Job == j.ID {
 			return &rewind{to: "T3", cause: cause, counted: counted}
@@ -786,13 +806,72 @@ func (x *job) restoreRecover(ctx context.Context) error {
 		return err
 	}
 	target := map[string]any{"timeline": t.Timeline}
+	if again {
+		return x.submitParams(ctx, "recover", map[string]any{"target": target})
+	}
 	if !t.Time.IsZero() {
 		target["time"] = t.Time.UTC().Format(time.RFC3339Nano)
 	}
 	if t.LSN != "" {
 		target["lsn"] = t.LSN
 	}
+	if t.Immediate {
+		target["immediate"] = true
+	}
 	return x.submitParams(ctx, "recover", map[string]any{"target": target})
+}
+
+// endOfArchive: recover job j failed target_not_reached for a time target
+// after its replay took every segment of the archive — the serve job handed
+// over the newest segment the archive holds of the timeline followed, and
+// then answered "not in the archive". Every archived commit is then before
+// the target, and the end of the archive is the state at the target. A
+// replay that stopped at a hole (a segment missing below the archive's
+// newest) handed over less, and is not this. Once per pass (the first such
+// job, recorded before its second start; a rewind to T3 raises the job floor
+// above it, and the pass that follows may end so again); a position, the
+// set's consistent point, latest and an accepted gap are never this.
+func (x *job) endOfArchive(ctx context.Context, p restoreParams, j store.Job) (bool, error) {
+	if j.Code != "target_not_reached" || p.AcceptGap != "" {
+		return false, nil
+	}
+	if p.EndOfArchive > jobFloor(x.op.Params) {
+		return p.EndOfArchive == j.ID, nil
+	}
+	t, err := x.restoreTarget(ctx, p)
+	if err != nil || t.Time.IsZero() {
+		return false, err
+	}
+	var r jobio.RecoverResult
+	if json.Unmarshal(j.Result, &r) != nil || r.Serve == nil || !segmentRE.MatchString(r.Serve.LastSegment) {
+		return false, nil
+	}
+	follow, expected, err := x.archiveEnd(ctx, p)
+	if err != nil {
+		return false, err
+	}
+	last := r.Serve.LastSegment
+	if !segmentRE.MatchString(expected) || last[:8] != fmt.Sprintf("%08X", follow) || segNum(last) < segNum(expected) {
+		return false, nil
+	}
+	return true, x.patch(ctx, map[string]any{"end_of_archive": j.ID})
+}
+
+// archiveEnd is the timeline the restore follows and the newest segment of
+// it the archive holds: the last T4p push's, else the record's.
+func (x *job) archiveEnd(ctx context.Context, p restoreParams) (follow int, newest string, err error) {
+	tls, err := x.r.st.Timelines(ctx, x.op.Ref)
+	if err != nil {
+		return 0, "", err
+	}
+	if follow = p.Timeline; follow == 0 {
+		follow = newestRecorded(tls)
+	}
+	if p.Newest == nil {
+		newest, err = x.r.st.NewestRecordedSegment(ctx, x.op.Ref, follow)
+		return follow, newest, err
+	}
+	return follow, p.Newest[fmt.Sprintf("%08X", follow)], nil
 }
 
 // recovered consumes a done recover job.
@@ -810,7 +889,11 @@ func (x *job) recovered(ctx context.Context, p restoreParams, j store.Job) error
 	if r.Serve != nil {
 		reached = r.Serve.LastSegment
 	}
-	kv := map[string]any{"reached_segment": reached}
+	var jp struct {
+		Target map[string]any `json:"target"`
+	}
+	json.Unmarshal(j.Params, &jp)
+	kv := map[string]any{"reached_segment": reached, "end_reached": p.EndOfArchive != 0 && len(jp.Target) == 1}
 	if p.To == "latest" {
 		sf, err := x.shortfall(ctx, p, r.Serve != nil, reached)
 		if err != nil {
@@ -827,21 +910,9 @@ func (x *job) recovered(ctx context.Context, p restoreParams, j store.Job) error
 // first pass). Below it: the figures, and a notice; the restore continues.
 // Without either figure: "not checked", and a notice — never a silent pass.
 func (x *job) shortfall(ctx context.Context, p restoreParams, served bool, reached string) (any, error) {
-	tls, err := x.r.st.Timelines(ctx, x.op.Ref)
+	follow, expected, err := x.archiveEnd(ctx, p)
 	if err != nil {
 		return nil, err
-	}
-	follow := p.Timeline
-	if follow == 0 {
-		follow = newestRecorded(tls)
-	}
-	expected := ""
-	if p.Newest == nil {
-		if expected, err = x.r.st.NewestRecordedSegment(ctx, x.op.Ref, follow); err != nil {
-			return nil, err
-		}
-	} else {
-		expected = p.Newest[fmt.Sprintf("%08X", follow)]
 	}
 	why := ""
 	switch {
@@ -919,7 +990,13 @@ func (x *job) restoreRekey(ctx context.Context) error {
 		}
 		tli, kerr := rc.Rekey(ctx, s)
 		var cerr error
-		if kerr == nil {
+		if kerr == nil && p.EndReached {
+			var note string
+			if note, kerr = x.endNote(ctx, p, rc, s); kerr == nil {
+				cerr = x.patch(ctx, map[string]any{"note": note})
+			}
+		}
+		if kerr == nil && cerr == nil {
 			cerr = x.r.st.ConfirmTimeline(ctx, x.op.Ref, x.op.ID, tli)
 		}
 		// Every outcome stops the recovery start: promoted and, unless the
@@ -955,6 +1032,35 @@ func (x *job) restoreRekey(ctx context.Context) error {
 		return serr
 	}
 	return x.r.ag.StopCluster(ctx, x.op.Ref)
+}
+
+// endNote is the result's note of a restore whose recovery ended at the end
+// of the archive (endOfArchive), with the last commit it replayed. That start
+// had no target, so what it replayed is checked here: a commit after the
+// target time (the start before it ended for another reason than the
+// archive's end) or a time that is not read is an error — a failed re-key's,
+// back to T3 — and never a restore that ends done past its target.
+func (x *job) endNote(ctx context.Context, p restoreParams, rc Recoverer, s agent.Spec) (string, error) {
+	t, err := x.restoreTarget(ctx, p)
+	if err != nil {
+		return "", err
+	}
+	at, err := rc.LastReplayed(ctx, s)
+	if err != nil {
+		return "", fmt.Errorf("the last replayed commit: %w", err)
+	}
+	last := "no commit replayed"
+	if at != nil {
+		// ponytail: the last replayed commit stands for all of them; commit
+		// times that run backwards across the target are not seen. Every
+		// replayed commit's time, from the server's log, if that ever matters.
+		if at.After(t.Time) {
+			return "", &failure{code: "recovery_failed", err: fmt.Errorf("the recovery started without a target replayed a commit of %s, after the target time %s",
+				at.UTC().Format(time.RFC3339Nano), t.Time.UTC().Format(time.RFC3339Nano))}
+		}
+		last = "last replayed commit " + at.UTC().Format(time.RFC3339Nano)
+	}
+	return "recovery ended at the end of the archive before the target time; " + last + "; nothing later is archived", nil
 }
 
 // pending is the restore's pending timeline, 0 when there is none.
@@ -1061,9 +1167,13 @@ func (x *job) restoreResult(ctx context.Context) (json.RawMessage, error) {
 	if len(shortfall) == 0 {
 		shortfall = json.RawMessage("null")
 	}
-	return json.Marshal(map[string]any{"to": p.To, "from": p.From, "set": p.Set, "mode": p.Mode,
+	res := map[string]any{"to": p.To, "from": p.From, "set": p.Set, "mode": p.Mode,
 		"reached_segment": p.Reached, "new_timeline": created, "previous_timeline": p.N,
-		"previous_newest_segment": p.NNewest, "seeded": p.Seeded, "shortfall": shortfall, "steps": steps})
+		"previous_newest_segment": p.NNewest, "seeded": p.Seeded, "shortfall": shortfall, "steps": steps}
+	if p.Note != "" {
+		res["note"] = p.Note
+	}
+	return json.Marshal(res)
 }
 
 // restoreNote adds to the last_error of a restore that ends failed the state

@@ -180,6 +180,7 @@ type restoreResultJSON struct {
 	PreviousNewestSegment string          `json:"previous_newest_segment"`
 	Seeded                bool            `json:"seeded"`
 	Shortfall             json.RawMessage `json:"shortfall"`
+	Note                  string          `json:"note,omitempty"`
 	Steps                 []struct {
 		Step    string `json:"step"`
 		Seconds int64  `json:"seconds"`

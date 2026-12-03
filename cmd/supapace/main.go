@@ -910,6 +910,7 @@ func run(args []string, c client, stdout, stderr io.Writer) int {
 			stdout.Write(b)
 			if op.State == cl.wait {
 				cl.created(stderr, b)
+				noted(stderr, b)
 				return 0
 			}
 			summary(stderr, op)
@@ -950,6 +951,19 @@ func (cl call) created(w io.Writer, body []byte) {
 	if roles := slices.DeleteFunc(slices.Clone(cl.roles), func(s string) bool { return s == "authenticated" }); len(roles) > 0 {
 		fmt.Fprintf(w, "supapace: tokens can use the role(s) %s once each exists in the project's database "+
 			"and is granted to authenticator (see 'supapace project create --help')\n", strings.Join(roles, ", "))
+	}
+}
+
+// noted says the note of an operation's result, if it has one (a restore
+// whose recovery ended at the end of the archive).
+func noted(w io.Writer, body []byte) {
+	var op struct {
+		Result struct {
+			Note string `json:"note"`
+		} `json:"result"`
+	}
+	if json.Unmarshal(body, &op) == nil && op.Result.Note != "" {
+		fmt.Fprintf(w, "supapace: %s\n", op.Result.Note)
 	}
 }
 

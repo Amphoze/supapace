@@ -755,3 +755,13 @@ func TestCLI_EmptyStepWording(t *testing.T) {
 		t.Fatalf("exit %d stderr %q", code, errOut)
 	}
 }
+
+// A done operation whose result has a note says it on stderr; one without, nothing.
+func TestNoted(t *testing.T) {
+	var b bytes.Buffer
+	noted(&b, []byte(`{"id":7,"state":"done","result":{"note":"recovery ended at the end of the archive"}}`))
+	noted(&b, []byte(`{"id":8,"state":"done","result":{"to":"latest"}}`))
+	if b.String() != "supapace: recovery ended at the end of the archive\n" {
+		t.Fatalf("%q", b.String())
+	}
+}

@@ -99,6 +99,7 @@ func TestBackuphelp_GoldenShapes(t *testing.T) {
 		{"restore result with a shortfall", strings.Replace(restoreResultDoc, `"shortfall":null`,
 			`"shortfall":{"expected":"000000010000000000000009","reached":"000000010000000000000007","segments":2}`, 1), &restoreResultJSON{}},
 		{"restore result not checked", strings.Replace(restoreResultDoc, `"shortfall":null`, `"shortfall":"not checked"`, 1), &restoreResultJSON{}},
+		{"restore result with a note", strings.Replace(restoreResultDoc, `"seeded":false`, `"seeded":false,"note":"…"`, 1), &restoreResultJSON{}},
 		{"delete result", `{"final_backup":"ok","final_push":"skipped","final_replication":"interrupted_limit"}`, &deleteResultJSON{}},
 		{"operation with a result", `{"id":12,"ref":"` + selfRef + `","kind":"restore","state":"done","step":"T11","attempts":1,
   "generation":3,"last_error":"","result":` + restoreResultDoc + `}`, &resultOp{}},

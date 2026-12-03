@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/Amphoze/supapace/internal/bklimit"
+	"github.com/Amphoze/supapace/internal/nodecfg"
 	"github.com/Amphoze/supapace/internal/store"
 )
 
@@ -131,7 +132,7 @@ func (x *job) awaitJob(ctx context.Context, kind string) (store.Job, error) {
 // jobCause is a failed job as a rewind's cause, and whether FinishJob counted
 // it.
 func jobCause(j store.Job) (cause error, counted bool) {
-	return &failure{code: j.Code, err: errors.New(j.Message)}, j.Code != "interrupted" && j.Code != "cancelled"
+	return &failure{code: j.Code, err: errors.New(j.Message)}, j.Code != "interrupted" && j.Code != "cancelled" && j.Code != "target_not_reached"
 }
 
 // park submits the job and parks the operation in one transaction; the
@@ -307,7 +308,7 @@ func (x *job) replicate(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if n-free.N >= bklimit.ReplLoopMax(p.Config.DiskQuotaMB) {
+	if n-free.N >= bklimit.ReplLoopMax(nodecfg.RepoQuotaMB(x.r.cfg, p.Config.DiskQuotaMB)) {
 		return final("replication_incomplete", fmt.Errorf("replication not complete after %d copy jobs", n-free.N))
 	}
 	return x.submit(ctx, "replicate")

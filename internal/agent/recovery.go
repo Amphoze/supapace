@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/Amphoze/supapace/internal/bootstrap"
 	"github.com/Amphoze/supapace/internal/pgconf"
@@ -17,6 +18,7 @@ var (
 	bootstrapRekey        = bootstrap.Rekey
 	bootstrapInRecovery   = bootstrap.InRecovery
 	bootstrapReadTimeline = bootstrap.ReadTimeline
+	bootstrapLastReplayed = bootstrap.LastReplayed
 )
 
 // EnsureRecovery starts pg-<ref> on a restored data directory as a recovery
@@ -137,6 +139,27 @@ func (a *Agent) RecoveryState(ctx context.Context, s Spec) (promoted, exited boo
 	return !in, false, nil
 }
 
+// recoveryShortLine is the server's FATAL when its recovery took every
+// segment it was given and the target was still ahead (lc_messages=C is
+// pinned, so the text does not vary).
+const recoveryShortLine = "recovery ended before configured recovery target was reached"
+
+// RecoveryEndedShort reports whether the exited recovery start pg-<ref>
+// logged that its recovery ended before its target: the server's own word,
+// read from the container's last log lines before it is removed. Any other
+// end (a stop point before the consistent point, a crash, a memory limit) is
+// false.
+func (a *Agent) RecoveryEndedShort(ctx context.Context, ref string) (bool, error) {
+	if err := checkRef(ref); err != nil {
+		return false, err
+	}
+	so, se, err := dockerRunOutput(ctx, "logs", "--tail", "50", "--", clusterName(ref))
+	if err != nil {
+		return false, fmt.Errorf("agent: %s: the recovery start's log: %w", ref, err)
+	}
+	return strings.Contains(so, recoveryShortLine) || strings.Contains(se, recoveryShortLine), nil
+}
+
 // Rekey gives the restored cluster the platform's verifiers in one trust
 // session to the recorded recovery start: the verifier statements first
 // (bootstrap.Rekey), then the removal of the quota's read-only
@@ -167,6 +190,25 @@ func (a *Agent) Rekey(ctx context.Context, s Spec) (timeline int, err error) {
 		return 0, fmt.Errorf("agent: %s: timeline: %w", s.Ref, pgsock.Clean(err))
 	}
 	return timeline, nil
+}
+
+// LastReplayed is the commit time of the last transaction the recovery start
+// replayed (nil: it replayed none), read in a session of its own as Rekey's.
+func (a *Agent) LastReplayed(ctx context.Context, s Spec) (*time.Time, error) {
+	st, err := a.recoveryStateFile(s)
+	if err != nil {
+		return nil, err
+	}
+	conn, err := pgDial(ctx, a.clusterTarget(s, st, true))
+	if err != nil {
+		return nil, fmt.Errorf("agent: %s: %w", s.Ref, err)
+	}
+	defer closeSession(conn)
+	at, err := bootstrapLastReplayed(ctx, conn)
+	if err != nil {
+		return nil, fmt.Errorf("agent: %s: %w", s.Ref, pgsock.Clean(err))
+	}
+	return at, nil
 }
 
 // recoveryStateFile is state.json of a recovery start: phase R at the desired

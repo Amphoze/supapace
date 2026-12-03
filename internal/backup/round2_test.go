@@ -286,6 +286,9 @@ func TestParams_DuplicateMemberRefused(t *testing.T) {
 	if _, err := parseRecoverParams([]byte(`{"target":{"timeline":"latest"}}`)); err != nil {
 		t.Fatalf("control: %v", err)
 	}
+	if rt, err := parseRecoverParams([]byte(`{"target":{"immediate":true,"timeline":"1"}}`)); err != nil || !rt.Immediate || !rt.Time.IsZero() {
+		t.Fatalf("the set's consistent point: %+v, %v", rt, err)
+	}
 }
 
 // Each history a push names is a history name; one other name is refused.

@@ -84,3 +84,32 @@ func TestRecoveryStateAndRekey_InvalidSpecOpensNoSession(t *testing.T) {
 		t.Fatal("dialled")
 	}
 }
+
+// The end-before-target line of the server (on stdout or stderr) is the
+// only "ended short"; another FATAL is not, and the log read failing is an
+// error.
+func TestRecoveryEndedShort_TheServersOwnWord(t *testing.T) {
+	out := dockerRunOutput
+	t.Cleanup(func() { dockerRunOutput = out })
+	a := &Agent{}
+	for _, c := range []struct {
+		so, se string
+		err    error
+		want   bool
+	}{
+		{"", "2026-01-01 00:00:00 UTC [1] FATAL:  recovery ended before configured recovery target was reached\n", nil, true},
+		{"FATAL:  recovery ended before configured recovery target was reached\n", "", nil, true},
+		{"", "LOG:  recovery stopping before commit of transaction 750\nFATAL:  requested recovery stop point is before consistent recovery point\n", nil, false},
+		{"", "", errors.New("no such container"), false},
+	} {
+		var args []string
+		dockerRunOutput = func(_ context.Context, a ...string) (string, string, error) {
+			args = a
+			return c.so, c.se, c.err
+		}
+		got, err := a.RecoveryEndedShort(context.Background(), "abcdefghijklmnopqrst")
+		if got != c.want || (err != nil) != (c.err != nil) || strings.Join(args, " ") != "logs --tail 50 -- pg-abcdefghijklmnopqrst" {
+			t.Fatalf("%q %q: %v %v %q", c.so, c.se, got, err, args)
+		}
+	}
+}

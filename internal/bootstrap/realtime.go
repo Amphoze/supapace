@@ -255,7 +255,7 @@ func realtimeDiff(ctx context.Context, c *pgx.Conn, on, serviceRole bool) ([]str
 	err = querySQL(ctx, c, sqlRealtimeMessages, []any{realtimeLoginCheck}, func(rows pgx.Rows) error {
 		n++
 		var rls, force, ins, sel bool
-		if err := rows.Scan(&rls, &force, &ins, &sel, &count); err != nil {
+		if err := rows.Scan(&rls, &force, &ins, &sel); err != nil {
 			return err
 		}
 		if !rls || !force {
@@ -271,6 +271,14 @@ func realtimeDiff(ctx context.Context, c *pgx.Conn, on, serviceRole bool) ([]str
 	}
 	if n != 1 {
 		d = append(d, "realtime.messages is absent")
+	}
+	// Counted apart: a statement naming the table fails to parse without it
+	// (a database restored to before the enable has none).
+	if migrations {
+		err = querySQL(ctx, c, sqlRealtimeMigrationCount, nil, func(rows pgx.Rows) error { return rows.Scan(&count) })
+		if err != nil {
+			return nil, err
+		}
 	}
 	if !migrations || deref(count) != realtimeMigrations {
 		d = append(d, fmt.Sprintf("realtime.schema_migrations holds %d rows, expected %d", deref(count), realtimeMigrations))
@@ -406,16 +414,14 @@ select (select pg_catalog.count(*)::int from l),
 
 	// sqlRealtimeMessages reads the row-level security of realtime.messages,
 	// whether each policy of the login is exactly as made ($1: the expression
-	// as the server renders it), and the migration count; no row without the
-	// table.
+	// as the server renders it); no row without the table.
 	sqlRealtimeMessages = `select c.relrowsecurity, c.relforcerowsecurity,
   exists(select from pg_catalog.pg_policy p where p.polrelid = c.oid and p.polname = 'supapace_rt_login_ins'
     and p.polcmd = 'a' and p.polpermissive and p.polroles = array[(select oid from pg_catalog.pg_roles where rolname = 'supapace_realtime')]
     and p.polqual is null and pg_catalog.pg_get_expr(p.polwithcheck, p.polrelid) = $1),
   exists(select from pg_catalog.pg_policy p where p.polrelid = c.oid and p.polname = 'supapace_rt_login_sel'
     and p.polcmd = 'r' and p.polpermissive and p.polroles = array[(select oid from pg_catalog.pg_roles where rolname = 'supapace_realtime')]
-    and p.polwithcheck is null and pg_catalog.pg_get_expr(p.polqual, p.polrelid) = $1),
-  (select pg_catalog.count(*)::int from realtime.schema_migrations)
+    and p.polwithcheck is null and pg_catalog.pg_get_expr(p.polqual, p.polrelid) = $1)
 from pg_catalog.pg_class c where c.oid = pg_catalog.to_regclass('realtime.messages')`
 )
 

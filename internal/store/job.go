@@ -163,7 +163,9 @@ func (s *Store) NextJob(ctx context.Context, lane string) (j Job, ok bool, err e
 // FinishJob ends a running job done or failed. When its operation is
 // waiting_job, that operation becomes pending, due now; a failure counts one
 // attempt and becomes last_error ("<code>: <message>"), unless its code is
-// interrupted or cancelled. An operation in any other state is not touched.
+// interrupted or cancelled, or target_not_reached: whether that one costs an
+// attempt is the restore's to say (a recovery that ran out at the archive's
+// end and is started again without a target costs none). An operation in any other state is not touched.
 // A failure needs a code. A result that is not valid JSON ends the job failed
 // with code crashed instead, and the call returns an error naming the job.
 func (s *Store) FinishJob(ctx context.Context, id int64, state, code, message string, result json.RawMessage) error {
@@ -197,7 +199,7 @@ func (s *Store) finishJob(ctx context.Context, id int64, state, code, message st
 		if err != nil || op == nil {
 			return err
 		}
-		return resumeOp(ctx, tx, *op, state == "failed" && code != "interrupted" && code != "cancelled", code+": "+message)
+		return resumeOp(ctx, tx, *op, state == "failed" && code != "interrupted" && code != "cancelled" && code != "target_not_reached", code+": "+message)
 	})
 }
 

@@ -39,6 +39,7 @@ type Agent interface {
 	SetReplicatorQuota(context.Context, int) error
 	EnsureRecovery(context.Context, agent.Spec, pgconf.RecoveryTarget) error
 	RecoveryState(context.Context, agent.Spec) (promoted, exited bool, err error)
+	RecoveryEndedShort(context.Context, string) (bool, error)
 	QuotaUse(context.Context, int) (agent.QuotaUse, error)
 	RepoSpace(context.Context) (sizeMB, freeMB int64, err error)
 	RemoveFetch(context.Context, agent.Spec) error
@@ -389,11 +390,27 @@ func (r *Runner) recoverJob(ctx context.Context, j store.Job, s subject) outcome
 		}
 		return outcome{state: "done", result: res}
 	}
+	// Short: the server said its recovery ended before the target, and the
+	// serve job's last answer was "not in the archive". Read from the log
+	// before the cluster is removed; any other end stays recovery_failed (a
+	// read-ahead may have asked past the archive's end long before the replay
+	// got there).
+	short := false
+	if code == "recovery_failed" && sv != nil && sv.LastNone {
+		var err error
+		if short, err = r.ag.RecoveryEndedShort(context.WithoutCancel(ctx), s.name); err != nil {
+			r.log.Error("reading the recovery start's log", "subject", s.name, "job", j.ID, "err", clean(err.Error()))
+		}
+	}
 	if err := r.ag.StopCluster(context.WithoutCancel(ctx), s.name); err != nil {
 		r.log.Error("removing a recovery cluster", "subject", s.name, "job", j.ID, "err", clean(err.Error()))
 	}
-	if code == "recovery_failed" && sv != nil && sv.LastNone {
-		code = "target_not_reached"
+	if short {
+		// The serve job's figures go with it: the restore reads from them
+		// whether the replay ran out at the archive's end or at a hole.
+		out := failed("target_not_reached", msg)
+		out.result, _ = jobio.MarshalResult(jobio.RecoverResult{Serve: sv})
+		return out
 	}
 	return failed(code, msg)
 }

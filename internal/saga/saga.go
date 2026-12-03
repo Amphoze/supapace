@@ -113,9 +113,12 @@ type Jobs interface {
 	Offsite() string                                                                             // "undeclared", "partial" or "declared"
 }
 
-// Recoverer re-keys a restored cluster and returns its timeline (restore T8).
+// Recoverer re-keys a restored cluster and returns its timeline (restore T8);
+// LastReplayed is the commit time of the last transaction its recovery
+// replayed (nil: none).
 type Recoverer interface {
 	Rekey(context.Context, agent.Spec) (timeline int, err error)
+	LastReplayed(context.Context, agent.Spec) (*time.Time, error)
 }
 
 const (

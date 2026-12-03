@@ -377,8 +377,27 @@ func TestRecover_LastNoneIsTargetNotReached(t *testing.T) {
 	e.serveScript(&jobio.ServeResult{OK: true, None: []string{"000000010000000000000009"}, Last: "000000010000000000000009", LastNone: true})
 	e.ag.state = func(n int) (bool, bool, error) { return false, true, nil }
 	_, id := e.recoverJob()
-	if got := e.job(id); got.Code != "target_not_reached" {
-		t.Fatalf("job = %+v, want target_not_reached", got)
+	if got := e.job(id); got.Code != "target_not_reached" || !strings.Contains(string(got.Result), `"last_none": true`) {
+		t.Fatalf("job = %+v, want target_not_reached with the serve job's figures", got)
+	}
+}
+
+// The serve job's last answer "none" alone is not the archive's end: the
+// read-ahead asks past it before the replay ends. Without the server's own
+// end-before-target line the job stays recovery_failed; the log is read
+// before the cluster is removed.
+func TestRecover_LastNoneWithoutTheServersWordIsRecoveryFailed(t *testing.T) {
+	e := newEnv(t)
+	e.serveScript(&jobio.ServeResult{OK: true, None: []string{"000000010000000000000009"}, Last: "000000010000000000000009", LastNone: true})
+	e.ag.state = func(n int) (bool, bool, error) { return false, true, nil }
+	e.ag.notShort = true
+	ref, id := e.recoverJob()
+	if got := e.job(id); got.Code != "recovery_failed" {
+		t.Fatalf("job = %+v, want recovery_failed", got)
+	}
+	c := e.ag.called()
+	if i, k := slices.Index(c, "RecoveryEndedShort "+ref), slices.Index(c, "StopCluster "+ref); i < 0 || k < i {
+		t.Fatalf("calls %q: the log is read before the removal", c)
 	}
 }
 

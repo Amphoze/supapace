@@ -102,14 +102,18 @@ func Deadline(kind string, diskMB, repoMB int) (time.Duration, error) {
 // of segments.
 func PushLoopMax(diskMB int) int { return int(ceilDiv(int64(diskMB), PushMaxEntries*16)) + 2 }
 
-// ReplLoopMax bounds the copy jobs one step submits to replicate until complete.
+// ReplLoopMax bounds the copy jobs one step submits to replicate until
+// complete: twice the copies of ReplMaxBytes that the repository's quota
+// holds, and four.
 func ReplLoopMax(repoMB int) int { return 2*int(ceilDiv(int64(repoMB), ReplMaxBytes>>20)) + 4 }
 
 // Budgets is a project's daily upload budget: overrideMB MiB, else twice the
-// repository quota; overrideObjects objects, else one per 0.5 MiB of the byte
-// budget and at least 7,500.
-func Budgets(repoMB, overrideMB, overrideObjects int) (bytes int64, objects int) {
-	bytes = 2 * int64(repoMB) << 20
+// disk quota; overrideObjects objects, else one per 0.5 MiB of the byte
+// budget and at least 7,500. A replication that meets it pauses until the
+// next UTC day; an operation's replication step that meets it fails
+// (replication_stopped).
+func Budgets(diskMB, overrideMB, overrideObjects int) (bytes int64, objects int) {
+	bytes = 2 * int64(diskMB) << 20
 	if overrideMB > 0 {
 		bytes = int64(overrideMB) << 20
 	}

@@ -96,13 +96,15 @@ func PinnedNames(layout int) []string {
 }
 
 // RecoveryTarget is where a restore stops: at Time, at the position LSN
-// ("hex/hex"), or — both unset — at the end of the archive. Timeline is
+// ("hex/hex"), with Immediate at the restored set's consistent point (the
+// end of its own WAL), or — none set — at the end of the archive. Timeline is
 // "latest" or a decimal timeline id for the end of the archive (the end of
 // that timeline's archive), "current" or a decimal timeline id otherwise.
 type RecoveryTarget struct {
-	Time     time.Time
-	LSN      string
-	Timeline string
+	Time      time.Time
+	LSN       string
+	Immediate bool
+	Timeline  string
 }
 
 // RecoveryPins returns the -c flags of a recovery start. The order is
@@ -122,16 +124,21 @@ func RecoveryPins(t RecoveryTarget) ([]string, error) {
 	switch {
 	case hasTime && hasLSN:
 		return bad("a time and a position")
+	case t.Immediate && (hasTime || hasLSN):
+		return bad("the set's consistent point and a time or position")
 	case hasTime && (t.Time.UTC().Year() < 1 || t.Time.UTC().Year() > 9999):
 		return bad("want a year 1 to 9999")
-	case !hasTime && !hasLSN && t.Timeline != "latest" && !timelineID(t.Timeline):
+	case !hasTime && !hasLSN && !t.Immediate && t.Timeline != "latest" && !timelineID(t.Timeline):
 		return bad("no target needs timeline latest or a decimal id 1–4294967295")
-	case (hasTime || hasLSN) && t.Timeline != "current" && !timelineID(t.Timeline):
+	case (hasTime || hasLSN || t.Immediate) && t.Timeline != "current" && !timelineID(t.Timeline):
 		return bad("want timeline current or a decimal id 1–4294967295")
 	case hasLSN && !lsn(t.LSN):
 		return bad("want a position hex/hex, at most 8 digits each")
 	}
-	out := []string{"-c", "recovery_target=", "-c", "recovery_target_name=", "-c", "recovery_target_xid="}
+	out := []string{"-c", "recovery_target_name=", "-c", "recovery_target_xid="}
+	if !t.Immediate {
+		out = append([]string{"-c", "recovery_target="}, out...)
+	}
 	if !hasTime {
 		out = append(out, "-c", "recovery_target_time=")
 	}
@@ -150,6 +157,8 @@ func RecoveryPins(t RecoveryTarget) ([]string, error) {
 		out = append(out, "-c", "recovery_target_time="+t.Time.UTC().Format("2006-01-02 15:04:05.999999+00"))
 	case hasLSN:
 		out = append(out, "-c", "recovery_target_lsn="+t.LSN)
+	case t.Immediate:
+		out = append(out, "-c", "recovery_target=immediate")
 	}
 	return out, nil
 }

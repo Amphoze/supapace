@@ -65,6 +65,7 @@ type nodeAgent interface {
 	ArchiveFailing(context.Context, agent.Spec) (bool, error)
 	Timeline(context.Context, agent.Spec) (int, error)
 	Rekey(context.Context, agent.Spec) (timeline int, err error)
+	LastReplayed(context.Context, agent.Spec) (*time.Time, error)
 	DiskUsage(context.Context, agent.Spec) (int64, error)
 	QuotaUse(context.Context, int) (agent.QuotaUse, error)
 	RepoSpace(context.Context) (sizeMB, freeMB int64, err error)

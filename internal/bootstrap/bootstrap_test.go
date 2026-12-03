@@ -2142,7 +2142,7 @@ func TestStatements_NamesOutsideTheCatalogSayWhy(t *testing.T) {
 		"sqlReadOnlyJobsPass": "the job table: locked in exclusive mode, then sqlCheckJobs reads it back from the catalogue as the " +
 			"scheduler extension's own before the delete, in the same transaction; anything else ends the pass before the delete",
 		"sqlRealtimeForceRLS": rtDDL, "sqlRealtimeLoginInsert": rtPolicy, "sqlRealtimeLoginSelect": rtPolicy, "sqlRealtimeGuard": rtGuard,
-		"sqlRealtimeMessages": rtRead, "sqlRealtimeMigrationCount": rtRead,
+		"sqlRealtimeMigrationCount": rtRead,
 	}
 	sent := sentStatements(t)
 	if len(sent) < 60 {

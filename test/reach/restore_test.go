@@ -504,6 +504,8 @@ func TestReach30_Restore(t *testing.T) {
 		t.Run("killed_at_"+fp, func(t *testing.T) { killedAt(t, fp, false) })
 	}
 	t.Run("time_and_position", timeAndPosition)
+	t.Run("time_after_the_archive", timeAfterTheArchive)
+	t.Run("time_inside_the_sets_stop_second", timeInsideTheStopSecond)
 	t.Run("spool_and_shortfall", spoolAndShortfall)
 	t.Run("restored_settings_file", restoredSettingsFile)
 	t.Run("rekey_on_restored_content", rekeyOnRestoredContent)
@@ -705,6 +707,92 @@ func timeAndPosition(t *testing.T) {
 	archiveClean(t, S)
 	if got := rows(t, S); got != "a,b" {
 		t.Errorf("restore to position %s on timeline %d: rows %q, want a,b", lsn, tl0, got)
+	}
+}
+
+// timeAfterTheArchive: an idle project — nothing written since its last row,
+// no gap — restored to a time after its last commit: no commit after the time
+// is archived, so the recovery runs out of archive before it, is started again
+// without a target and ends at the end of the archive. Fails if the restore
+// does not end done, the project is not served with its rows, or the result
+// does not say where the recovery ended.
+func timeAfterTheArchive(t *testing.T) {
+	S := restoreScratch(t)
+	addRow(t, S, "a")
+	switchWAL(t, S)
+	waitPush(t, S.Ref)
+	time.Sleep(4 * time.Minute)
+	r := restoreDone(t, S, "--to", utc(time.Now().Add(-2*time.Minute)))
+	archiveClean(t, S)
+	if st := projectState(t, S.Ref); st != "active" {
+		t.Errorf("project %s after the restore, want active", st)
+	}
+	if got := rows(t, S); got != "a" {
+		t.Errorf("rows %q, want a", got)
+	}
+	if !strings.HasPrefix(r.Note, "recovery ended at the end of the archive before the target time; last replayed commit 20") {
+		t.Errorf("note %q", r.Note)
+	}
+	t.Logf("note: %s", r.Note)
+}
+
+// timeInsideTheStopSecond: rows are committed every 20 ms while a full
+// backup runs, and the project is restored to 1 ms after that set's stop,
+// which is cut to whole seconds: a time before the backup's consistent
+// point, with commits between the two. The server's recovery then ends
+// with "requested recovery stop point is before consistent recovery point",
+// not at the archive's end, and a start without a target would replay
+// commits after the time. The restore ends done with no row after the
+// time, or fails and leaves the project restoring (retryable); never done
+// with a later row.
+func timeInsideTheStopSecond(t *testing.T) {
+	S := restoreScratch(t)
+	mustSQL(t, S, "postgres", "create table public.reach_b1(at timestamptz not null default clock_timestamp()); create table public.reach_b1_stop()")
+	done := make(chan error, 1)
+	go func() {
+		loop := "do $$ begin for i in 1..45000 loop exit when exists(select from public.reach_b1_stop); " +
+			"insert into public.reach_b1 default values; commit; perform pg_sleep(0.02); end loop; end $$"
+		r, err := run(16*time.Minute, []string{"PGPASSWORD=" + S.PostgresPassword}, psqlArgv(S.Ref, "postgres", loop)...)
+		if err == nil && r.code != 0 {
+			err = fmt.Errorf("psql exit %d: %s", r.code, redact(brief(r.stderr)))
+		}
+		done <- err
+	}()
+	set := forceFull(t, S)
+	mustSQL(t, S, "postgres", "insert into public.reach_b1_stop select")
+	if err := <-done; err != nil {
+		t.Fatalf("the writer: %v", err)
+	}
+	waitPush(t, S.Ref)
+	stop, err := time.Parse(time.RFC3339, set.Stop)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := stop.Add(time.Millisecond)
+	n := mustSQL(t, S, "postgres", "select count(*) from public.reach_b1 where at > '"+at.Format(time.RFC3339Nano)+"' and at < '"+stop.Add(2*time.Second).Format(time.RFC3339Nano)+"'")
+	t.Logf("set %s stops at %s; rows in the 2 s after the target: %s", set.Label, set.Stop, n)
+	id, e := submitRestore(t, S.Ref, "--to", at.Format(time.RFC3339Nano), "--timeline", strconv.Itoa(set.Timeline))
+	if id == 0 {
+		t.Fatalf("refused: %s %q", e.Code, hide(e.Message))
+	}
+	op := endOf(t, id, restoreWait)
+	switch op.State {
+	case "done":
+		if later := mustSQL(t, S, "postgres", "select count(*) from public.reach_b1 where at > '"+at.Format(time.RFC3339Nano)+"'"); later != "0" {
+			t.Fatalf("done with %s rows after the target %s", later, at.Format(time.RFC3339Nano))
+		}
+		t.Logf("done, no row after the target")
+	case "failed":
+		if st := projectState(t, S.Ref); st != "restoring" {
+			t.Fatalf("failed, project %s, want restoring", st)
+		}
+		// Only as a recovery that did not promote: any other failure is not this case.
+		if !strings.HasPrefix(op.LastError, "recovery_failed:") {
+			t.Fatalf("failed at %q: %s; want recovery_failed", op.Step, hide(op.LastError))
+		}
+		t.Logf("failed at %q, project restoring: %s", op.Step, hide(op.LastError))
+	default:
+		t.Fatalf("%s at %q: %s", op.State, op.Step, hide(op.LastError))
 	}
 }
 
@@ -1135,8 +1223,13 @@ func concurrentFetches(t *testing.T) {
 
 	b := backups(t, S.Ref)
 	dir := repoArchive(t, S.Ref, b.Stanza)
+	if b.Quota == nil || b.Quota.RepoQuotaMB <= 0 {
+		t.Fatalf("no repository quota of %s: %+v", S.Ref, b.Quota)
+	}
+	// One segment of 16 MiB a row: eight past the quota in force, whatever
+	// its factor.
 	var forged []store.ObjectRow
-	for i := range 1024/16 + 8 {
+	for i := range b.Quota.RepoQuotaMB/16 + 8 {
 		seg := fmt.Sprintf("00000001%08X%08X", 0x40, i)
 		sum := make([]byte, 32)
 		rand.Read(sum)

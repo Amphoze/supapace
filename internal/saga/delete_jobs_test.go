@@ -13,6 +13,7 @@ import (
 
 	"github.com/Amphoze/supapace/internal/agent"
 	"github.com/Amphoze/supapace/internal/bklimit"
+	"github.com/Amphoze/supapace/internal/nodecfg"
 	"github.com/Amphoze/supapace/internal/store"
 )
 
@@ -718,7 +719,7 @@ func TestDelete_ReplicateLoopBoundRecorded(t *testing.T) {
 			n++
 		}
 	}
-	if n != bklimit.ReplLoopMax(small.DiskQuotaMB) || e.resultOf(id)["final_replication"] != "replication_incomplete" {
+	if n != bklimit.ReplLoopMax(nodecfg.RepoQuotaMB(e.cfg, small.DiskQuotaMB)) || e.resultOf(id)["final_replication"] != "replication_incomplete" {
 		t.Fatalf("%d copies, result %v", n, e.resultOf(id))
 	}
 }

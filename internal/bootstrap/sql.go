@@ -33,8 +33,9 @@ const (
 // The re-key's caller, after the re-key: the timeline. The recovery read runs
 // in a session of its own.
 const (
-	sqlInRecovery = "select pg_catalog.pg_is_in_recovery()"
-	sqlTimeline   = "select pg_catalog.substr(pg_catalog.pg_walfile_name(pg_catalog.pg_current_wal_lsn()), 1, 8)"
+	sqlInRecovery   = "select pg_catalog.pg_is_in_recovery()"
+	sqlTimeline     = "select pg_catalog.substr(pg_catalog.pg_walfile_name(pg_catalog.pg_current_wal_lsn()), 1, 8)"
+	sqlLastReplayed = "select pg_catalog.pg_last_xact_replay_timestamp()"
 )
 
 // The auth helper functions. Their bodies run under the caller's search_path,

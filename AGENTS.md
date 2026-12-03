@@ -11630,3 +11630,61 @@ Open
 - studio/record.expect.json: `mcp_chunk_importers` is now `[]`: no server module imports the MCP library statically (the platform module imports only its type; the route loads it on demand).
 - studio/env.tsv: the rows LOGFLARE_PRIVATE_ACCESS_TOKEN, LOGFLARE_URL (unset) and the ENABLED_FEATURES_* dynamic row of the MCP platform module are gone: that module no longer reads logs or feature overrides.
 - studio/origins.txt and public.tsv: the feedback operations are no longer bundled, so upstream .env NEXT_PUBLIC_SUPABASE_URL is in no server chunk and one more server origin is gone.
+
+### 2026-12-03 — A restore to a time no commit follows ends at the end of the archive; to a set's stop, at the set; three backup tests to the schedule's semantics
+
+pgconf (RecoveryPins), saga (restore submit, T1, T7, T8; the replicate step's bound), backup (the
+recover job's parameters; target_not_reached keeps the serve figures), agent (LastReplayed),
+bootstrap (LastReplayed), CLI (a done operation's note), bklimit (comments), adminapi (a comment),
+docs/operations.md, test/reach (tests 29, 30, 35).
+- A restore to a time after the last archived commit (an idle project restored to a few minutes
+  ago) failed `target_not_reached` after the wipe: recovery by time stops only at a commit after
+  the target. Every archived commit is then before the target, so the end of the archive is the
+  state there. When the failed recover job's serve job handed over the archive's newest segment
+  of the timeline followed (the push's newest at T4p, else the record's), T7 records the job
+  (`end_of_archive`) and starts the recovery once more on the same data directory and timeline
+  with no target; T8 reads `pg_last_xact_replay_timestamp()` and the result carries
+  `note`: "recovery ended at the end of the archive before the target time; last replayed commit
+  T; nothing later is archived", which the CLI prints as its last line. A replay that stopped at a
+  missing segment below the newest (it handed over less), a position target, the set's
+  consistent point, an accepted gap, and a second start that fails keep the rewind and the old
+  failure. The runner now stores the serve job's figures with `target_not_reached`. The
+  set's-stop rule below stays: in a gap's case the archive holds segments past the gap, so the
+  end-of-archive rule does not apply there.
+- A restore whose time target is not after its chosen set's stop (the set is the newest that stopped at
+  or before the time, so that is the stop itself, the time a gap refusal prints as certainly reachable)
+  recovers to that set's consistent point: `recovery_target=immediate`, last on the command line, not
+  emptied before it. Before, recovery by time ended only at a commit after the target; a project that
+  wrote nothing between that set and a spool-drop gap had none in the kept WAL, and the restore failed
+  `target_not_reached` after the wipe, the project left restoring. The set's stop is kept in the
+  restore's parameters at submit (`set_stop`); an operation without it keeps the time target. The recover
+  job's target takes `"immediate": true`, alone with its timeline. RecoveryPins refuses it with a time, a
+  position or `latest`. Proven against the server: a recovery start with it logs "starting point-in-time
+  recovery to earliest consistent point"; with the target moved first it is refused.
+- Test 35 makes the case deterministic: after its row it owes a full (SetFullDue; the schedule's next
+  pass takes it: the set after the row is certain, where waiting for the day's differential was not)
+  and takes the clock hold before the fill, so nothing is written between that set and the gap; the
+  gap refusal is kept in its own variable; the clock is held again before the last two restores. It then restores, on
+  timeline 1, to that set's stop (the time the refusal printed; the row there) and to the oldest set's
+  stop (the row written after it; no table there).
+- Test 29 (offsite_outage): the replication lag is the age of what is due, so it is held against the age
+  of A's first push in the outage (2 s for whole-second times), and the failure prints the value.
+- Test 30 (time_after_the_archive): an idle project restored to two minutes ago ends done, served,
+  with its rows and the note.
+- Test 30 (concurrent_fetches): the forged record holds the project's repository quota in force, in
+  16 MiB rows, plus eight, whatever repo_quota_factor is.
+- An operation's replicate step (create's and a switch's first copy, a restore's before the wipe, a
+  delete's last) counts its copies against `ReplLoopMax` of the repository quota (`repo_quota_factor`
+  times the disk quota), as its doc says; it was given the disk quota. At factor 3 or more a full
+  repository needs more copies of 1280 MiB than the disk-quota bound allowed (a 24 GiB repository: 20
+  against 18), and the step ended `replication_incomplete` though each copy made progress. At factor 2
+  the old bound held by bytes, so nothing changed in practice there.
+- The daily upload budget stays twice the disk quota, as `project create --help` says; bklimit's comment
+  said twice the repository quota (equal when the two quotas were). A replication that meets the budget
+  pauses until the next UTC day, and an operation's replicate step that meets it fails
+  `replication_stopped`.
+- Proof on the node (final tree): test 35 passes (1321 s; gap 0B..12, 8 segments; restore to latest
+  replays through 0A, 1 of 9 rows); a time between the set's stop and the gap is refused at submit
+  with the gap conflict and the certainly reachable time. Test 30 time_after_the_archive passes (489 s;
+  restore 1m47s, the note with the last replayed commit). Before the change, the idle-project case
+  failed `target_not_reached` at T6 after 2m41s, the project left restoring.

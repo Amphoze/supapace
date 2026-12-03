@@ -341,7 +341,7 @@ func (a *api) backups(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	// The repository's quota is the disk quota in this release.
+	// The budgets as the replication figures them: from the disk quota.
 	bytesBudget, objectsBudget := bklimit.Budgets(p.Config.DiskQuotaMB, p.Config.UploadMBPerDay, p.Config.UploadObjectsPerDay)
 	// The lag is how long the repository has held something the off-site
 	// store has not: 0 once a replication took everything.

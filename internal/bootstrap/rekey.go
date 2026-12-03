@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"slices"
 	"strconv"
+	"time"
 
 	"github.com/Amphoze/supapace/internal/pgsock"
 	"github.com/jackc/pgx/v5"
@@ -76,6 +77,24 @@ func InRecovery(ctx context.Context, c *pgx.Conn) (bool, error) {
 }
 
 var timelineRE = regexp.MustCompile(`^[0-9A-F]{8}$`)
+
+// LastReplayed returns the commit time of the last transaction the server's
+// recovery replayed; nil when it replayed none.
+func LastReplayed(ctx context.Context, c *pgx.Conn) (*time.Time, error) {
+	var at *time.Time
+	n := 0
+	err := querySQL(ctx, c, sqlLastReplayed, nil, func(rows pgx.Rows) error {
+		n++
+		return rows.Scan(&at)
+	})
+	if err == nil && n != 1 {
+		err = errors.New("not one row")
+	}
+	if err != nil {
+		return nil, fmt.Errorf("bootstrap: last replayed: %w", err)
+	}
+	return at, nil
+}
 
 // ReadTimeline returns the server's current timeline: the first eight hex
 // digits of the name of the current WAL file. A value that is not eight upper

@@ -277,6 +277,9 @@ func (a *fakeAgent) Timeline(ctx context.Context, s agent.Spec) (int, error) {
 func (a *fakeAgent) Rekey(context.Context, agent.Spec) (int, error) {
 	return 0, errors.New("no recovery start")
 }
+func (a *fakeAgent) LastReplayed(context.Context, agent.Spec) (*time.Time, error) {
+	return nil, errors.New("no recovery start")
+}
 func (a *fakeAgent) DiskUsage(_ context.Context, s agent.Spec) (int64, error) {
 	a.c.add(fmt.Sprintf("DiskUsage:%s:%d:%d", s.Ref, s.UID, s.Layout))
 	return max(a.quota.DiskUsedKB, a.quota.RepoUsedKB) << 10, a.quotaErr

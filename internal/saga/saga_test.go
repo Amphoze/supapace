@@ -693,6 +693,9 @@ func (f *fakeJobs) Offsite() string { return f.offsite.Load().(string) }
 type fakeRecoverer struct{}
 
 func (fakeRecoverer) Rekey(context.Context, agent.Spec) (int, error) { return 2, nil }
+func (fakeRecoverer) LastReplayed(context.Context, agent.Spec) (*time.Time, error) {
+	return nil, nil
+}
 
 // jobEnd is how the fake lanes end a job.
 type jobEnd struct {
