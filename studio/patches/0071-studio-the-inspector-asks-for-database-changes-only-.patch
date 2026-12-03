@@ -1,0 +1,459 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Amphoze <184834775+Amphoze@users.noreply.github.com>
+Date: Thu, 19 Nov 2026 00:00:00 +0000
+Subject: [PATCH 71/71] studio: the inspector asks for database changes only
+ where the project allows them
+
+The inspector listens as service_role. On a project whose Realtime does
+not serve service_role subscriptions to database changes, one such
+subscription stops the changes for every client of the project. The
+control plane says whether the project has the operator's opt-in; without
+it the inspector does not ask, its database-changes switch is off and
+disabled, and a notice names the operator's command.
+---
+ .../RealtimeFilterPopover.test.tsx            | 67 +++++++++++++++++++
+ .../Inspector/RealtimeFilterPopover/index.tsx | 20 +++++-
+ .../Inspector/RealtimeInspector.test.tsx      | 33 ++++++++-
+ .../interfaces/Realtime/Inspector/index.tsx   | 16 +++--
+ .../Realtime/Inspector/useDbChangesAllowed.ts | 20 ++++++
+ .../misc/enabled-features-override-query.ts   |  2 +
+ .../studio/lib/api/self-hosted/dash-socket.ts |  9 ++-
+ .../lib/api/self-hosted/project-context.ts    |  8 ++-
+ .../lib/api/self-hosted/secrets.test.ts       |  2 +
+ .../lib/api/self-hosted/services.test.ts      | 14 ++++
+ apps/studio/lib/api/self-hosted/services.ts   |  7 ++
+ .../routes/api/enabled-features-overrides.ts  |  1 +
+ 12 files changed, 188 insertions(+), 11 deletions(-)
+ create mode 100644 apps/studio/components/interfaces/Realtime/Inspector/RealtimeFilterPopover/RealtimeFilterPopover.test.tsx
+ create mode 100644 apps/studio/components/interfaces/Realtime/Inspector/useDbChangesAllowed.ts
+
+diff --git a/apps/studio/components/interfaces/Realtime/Inspector/RealtimeFilterPopover/RealtimeFilterPopover.test.tsx b/apps/studio/components/interfaces/Realtime/Inspector/RealtimeFilterPopover/RealtimeFilterPopover.test.tsx
+new file mode 100644
+index 00000000..d592d9f3
+--- /dev/null
++++ b/apps/studio/components/interfaces/Realtime/Inspector/RealtimeFilterPopover/RealtimeFilterPopover.test.tsx
+@@ -0,0 +1,67 @@
++// SPDX-License-Identifier: Apache-2.0
++import { screen } from '@testing-library/react'
++import { beforeEach, describe, expect, test, vi } from 'vitest'
++
++import type { RealtimeConfig } from '../useRealtimeMessages'
++import { RealtimeFilterPopover } from '.'
++import { customRender } from '@/tests/lib/custom-render'
++
++const state = vi.hoisted(() => ({ allowed: false }))
++
++vi.mock('common', async (original) => ({
++  ...(await original<typeof import('common')>()),
++  useParams: () => ({ ref: 'abcdefghij0123456789' }),
++}))
++vi.mock('../useDbChangesAllowed', async (original) => ({
++  ...(await original<typeof import('../useDbChangesAllowed')>()),
++  useDbChangesAllowed: () => state.allowed,
++}))
++vi.mock('@/data/database-publications/database-publications-query', () => ({
++  useDatabasePublicationsQuery: () => ({ data: [] }),
++}))
++vi.mock('./FilterSchema', () => ({ FilterSchema: () => null }))
++vi.mock('./FilterTable', () => ({ FilterTable: () => null }))
++vi.mock('@/hooks/misc/useSelectedProject', () => ({ useSelectedProjectQuery: () => ({ data: undefined }) }))
++vi.mock('@/lib/telemetry/track', () => ({ useTrack: () => vi.fn() }))
++
++const config = (enableDbChanges: boolean): RealtimeConfig => ({
++  enabled: false,
++  projectRef: 'abcdefghij0123456789',
++  channelName: 'room',
++  logLevel: 'info',
++  token: '',
++  schema: 'public',
++  table: '*',
++  isChannelPrivate: false,
++  filter: undefined,
++  bearer: null,
++  enablePresence: true,
++  enableDbChanges,
++  enableBroadcast: true,
++})
++
++beforeEach(() => {
++  state.allowed = false
++})
++
++describe('RealtimeFilterPopover database changes', () => {
++  test('without the opt-in: the switch is off and disabled, and the notice names the command', () => {
++    customRender(<RealtimeFilterPopover config={config(false)} onChangeConfig={vi.fn()} open />)
++
++    const toggle = screen.getByRole('switch', { name: 'Database changes' })
++    expect(toggle).toBeDisabled()
++    expect(toggle).not.toBeChecked()
++    expect(screen.getByText(/which this project.s Realtime does not serve/)).toBeInTheDocument()
++    expect(
++      screen.getByText('supapace service enable abcdefghij0123456789 realtime --service-role')
++    ).toBeInTheDocument()
++  })
++
++  test('with the opt-in: no notice, the switch may be used', () => {
++    state.allowed = true
++    customRender(<RealtimeFilterPopover config={config(true)} onChangeConfig={vi.fn()} open />)
++
++    expect(screen.getByRole('switch', { name: 'Database changes' })).toBeEnabled()
++    expect(screen.queryByText(/--service-role/)).not.toBeInTheDocument()
++  })
++})
+diff --git a/apps/studio/components/interfaces/Realtime/Inspector/RealtimeFilterPopover/index.tsx b/apps/studio/components/interfaces/Realtime/Inspector/RealtimeFilterPopover/index.tsx
+index 178fb68d..7d58bb51 100644
+--- a/apps/studio/components/interfaces/Realtime/Inspector/RealtimeFilterPopover/index.tsx
++++ b/apps/studio/components/interfaces/Realtime/Inspector/RealtimeFilterPopover/index.tsx
+@@ -17,6 +17,7 @@ import {
+ } from 'ui'
+ import ConfirmationModal from 'ui-patterns/Dialogs/ConfirmationModal'
+ 
++import { dbChangesCommand, useDbChangesAllowed } from '../useDbChangesAllowed'
+ import { RealtimeConfig } from '../useRealtimeMessages'
+ import { FilterSchema } from './FilterSchema'
+ import { FilterTable } from './FilterTable'
+@@ -58,6 +59,7 @@ export const RealtimeFilterPopover = ({
+   const [tempConfig, setTempConfig] = useState(config)
+ 
+   const { ref } = useParams()
++  const isDbChangesAllowed = useDbChangesAllowed()
+   const { data: project } = useSelectedProjectQuery()
+   const track = useTrack()
+ 
+@@ -188,7 +190,7 @@ export const RealtimeFilterPopover = ({
+                 id="toggle-db-changes"
+                 size="small"
+                 checked={tempConfig.enableDbChanges}
+-                disabled={!config.enableDbChanges}
++                disabled={!config.enableDbChanges || !isDbChangesAllowed}
+                 onCheckedChange={(checked) =>
+                   setTempConfig((current) => ({ ...current, enableDbChanges: checked }))
+                 }
+@@ -197,7 +199,19 @@ export const RealtimeFilterPopover = ({
+             <p className="text-xs text-foreground-light pt-1">
+               Listen for Database inserts, updates, deletes and more
+             </p>
+-            {!config.enableDbChanges && (
++            {!isDbChangesAllowed && (
++              // supapace: the inspector joins as service_role; without the operator's opt-in its
++              // subscription would stop database changes for every client of the project
++              <div className="text-xs text-foreground-light mt-2 flex flex-col gap-1">
++                <p>
++                  Not available for this project: the inspector listens as service_role, which
++                  this project's Realtime does not serve, and asking would stop database changes
++                  for every client of the project. The platform’s operator can allow it with:
++                </p>
++                <code className="text-xs">{dbChangesCommand(ref)}</code>
++              </div>
++            )}
++            {isDbChangesAllowed && !config.enableDbChanges && (
+               <p className="text-xs text-foreground-light mt-2">
+                 Enable{' '}
+                 <InlineLink
+@@ -210,7 +224,7 @@ export const RealtimeFilterPopover = ({
+             )}
+           </div>
+ 
+-          {tempConfig.enableDbChanges && config.enableDbChanges && (
++          {tempConfig.enableDbChanges && config.enableDbChanges && isDbChangesAllowed && (
+             <>
+               <div className="border-b border-overlay text-xs px-4 py-3 text-foreground">
+                 Filter messages from database changes
+diff --git a/apps/studio/components/interfaces/Realtime/Inspector/RealtimeInspector.test.tsx b/apps/studio/components/interfaces/Realtime/Inspector/RealtimeInspector.test.tsx
+index 22a606bd..68282454 100644
+--- a/apps/studio/components/interfaces/Realtime/Inspector/RealtimeInspector.test.tsx
++++ b/apps/studio/components/interfaces/Realtime/Inspector/RealtimeInspector.test.tsx
+@@ -13,11 +13,19 @@ import type { ProjectDetail } from '@/data/projects/project-detail-query'
+ import { customRender } from '@/tests/lib/custom-render'
+ import { addAPIMock, type APIErrorBody } from '@/tests/lib/msw'
+ 
+-const realtime = vi.hoisted(() => ({ logData: [] as LogData[] }))
++const realtime = vi.hoisted(() => ({
++  logData: [] as LogData[],
++  dbChangesAllowed: false,
++  asked: [] as boolean[],
++}))
+ 
+ vi.mock('./useRealtimeMessages', () => ({
+-  useRealtimeMessages: () => ({ logData: realtime.logData, sendMessage: vi.fn() }),
++  useRealtimeMessages: (config: RealtimeConfig) => {
++    if (config.enabled) realtime.asked.push(config.enableDbChanges)
++    return { logData: realtime.logData, sendMessage: vi.fn() }
++  },
+ }))
++vi.mock('./useDbChangesAllowed', () => ({ useDbChangesAllowed: () => realtime.dbChangesAllowed }))
+ vi.mock('./useRealtimeInspectorShortcuts', () => ({ useRealtimeInspectorShortcuts: vi.fn() }))
+ vi.mock('@/lib/telemetry/track', () => ({ useTrack: () => vi.fn() }))
+ vi.mock('./Header', () => ({
+@@ -99,6 +107,8 @@ async function waitForPublications(queryClient: QueryClient, status = 'success')
+ 
+ beforeEach(() => {
+   realtime.logData = []
++  realtime.dbChangesAllowed = false
++  realtime.asked = []
+   addAPIMock({ method: 'get', path: '/platform/projects/:ref', response: PROJECT })
+ })
+ 
+@@ -180,3 +190,22 @@ describe('Realtime Inspector setup guidance', () => {
+     expect(screen.queryByRole('button', { name: 'Set up realtime for me' })).not.toBeInTheDocument()
+   })
+ })
++
++describe('Realtime Inspector database changes', () => {
++  test.each([
++    [false, false],
++    [true, true],
++  ])(
++    'asks for database changes on a published table only as the project allows (%s)',
++    async (allowed, asked) => {
++      realtime.dbChangesAllowed = allowed
++      mockPublications([publication([{ id: 1, name: 'books', schema: 'public' }])])
++      await waitForPublications(renderInspector())
++
++      await userEvent.click(screen.getByRole('button', { name: 'Join a channel' }))
++
++      expect(realtime.asked.length).toBeGreaterThan(0)
++      expect(new Set(realtime.asked)).toEqual(new Set([asked]))
++    }
++  )
++})
+diff --git a/apps/studio/components/interfaces/Realtime/Inspector/index.tsx b/apps/studio/components/interfaces/Realtime/Inspector/index.tsx
+index 9043ce97..7448082c 100644
+--- a/apps/studio/components/interfaces/Realtime/Inspector/index.tsx
++++ b/apps/studio/components/interfaces/Realtime/Inspector/index.tsx
+@@ -6,6 +6,7 @@ import { EmptyRealtime } from './EmptyRealtime'
+ import { Header } from './Header'
+ import MessagesTable from './MessagesTable'
+ import { SendMessageModal } from './SendMessageModal'
++import { useDbChangesAllowed } from './useDbChangesAllowed'
+ import { useRealtimeInspectorShortcuts } from './useRealtimeInspectorShortcuts'
+ import { RealtimeConfig, useRealtimeMessages } from './useRealtimeMessages'
+ import { useDatabasePublicationsQuery } from '@/data/database-publications/database-publications-query'
+@@ -30,6 +31,9 @@ export const RealtimeInspector = () => {
+   const isRealtimeAvailable =
+     !!realtimePublication &&
+     ((realtimePublication?.tables ?? []).length > 0 || realtimePublication?.tables === null)
++  // supapace: database changes only where the control plane says the project allows them
++  const isDbChangesAllowed = useDbChangesAllowed()
++  const canDbChanges = isRealtimeAvailable && isDbChangesAllowed
+ 
+   const [sendMessageShown, setSendMessageShown] = useState(false)
+   const [channelPopoverOpen, setChannelPopoverOpen] = useState(false)
+@@ -46,12 +50,16 @@ export const RealtimeInspector = () => {
+     filter: undefined,
+     bearer: null,
+     enablePresence: true,
+-    enableDbChanges: isRealtimeAvailable, // Initialize based on publications availability
++    enableDbChanges: canDbChanges, // Initialize based on publications availability
+     enableBroadcast: true,
+   })
+ 
+   const track = useTrack()
+-  const { logData, sendMessage } = useRealtimeMessages(realtimeConfig, setRealtimeConfig)
++  // what is asked of Realtime never includes database changes the project does not allow
++  const { logData, sendMessage } = useRealtimeMessages(
++    { ...realtimeConfig, enableDbChanges: realtimeConfig.enableDbChanges && canDbChanges },
++    setRealtimeConfig
++  )
+ 
+   const hasChannel = realtimeConfig.channelName.length > 0
+   const isListening = realtimeConfig.enabled
+@@ -89,8 +97,8 @@ export const RealtimeInspector = () => {
+ 
+   // Update enableDbChanges when publications change
+   useEffect(() => {
+-    setRealtimeConfig((prev) => ({ ...prev, enableDbChanges: isRealtimeAvailable }))
+-  }, [isRealtimeAvailable])
++    setRealtimeConfig((prev) => ({ ...prev, enableDbChanges: canDbChanges }))
++  }, [canDbChanges])
+ 
+   return (
+     <div className="flex flex-col grow h-full">
+diff --git a/apps/studio/components/interfaces/Realtime/Inspector/useDbChangesAllowed.ts b/apps/studio/components/interfaces/Realtime/Inspector/useDbChangesAllowed.ts
+new file mode 100644
+index 00000000..2c377720
+--- /dev/null
++++ b/apps/studio/components/interfaces/Realtime/Inspector/useDbChangesAllowed.ts
+@@ -0,0 +1,20 @@
++// SPDX-License-Identifier: Apache-2.0
++import { IS_PLATFORM } from 'common'
++
++import { useEnabledFeaturesOverrideQuery } from '@/data/misc/enabled-features-override-query'
++
++/**
++ * Whether the inspector may ask for database changes. Self-hosted, the control plane says so: the
++ * inspector joins as service_role, and a project whose Realtime does not serve service_role (the
++ * operator's opt-in) would stop delivering database changes to every client of the project while
++ * the inspector's subscription stands. Unknown is no.
++ */
++export function useDbChangesAllowed(): boolean {
++  const { data } = useEnabledFeaturesOverrideQuery()
++  return IS_PLATFORM || data?.realtime_db_changes === true
++}
++
++/** The operator's command that lets the inspector ask for database changes. */
++export function dbChangesCommand(ref: string | undefined): string {
++  return `supapace service enable ${ref && /^[a-z0-9]{20}$/.test(ref) ? ref : '<project ref>'} realtime --service-role`
++}
+diff --git a/apps/studio/data/misc/enabled-features-override-query.ts b/apps/studio/data/misc/enabled-features-override-query.ts
+index b41d84e2..d70d249f 100644
+--- a/apps/studio/data/misc/enabled-features-override-query.ts
++++ b/apps/studio/data/misc/enabled-features-override-query.ts
+@@ -10,6 +10,8 @@ type EnabledFeaturesOverride = {
+   disabled_features: string[]
+   services_off?: string[]
+   services_read_only?: string[]
++  /** the Realtime inspector may ask for database changes (self-hosted: the operator's opt-in) */
++  realtime_db_changes?: boolean
+ }
+ 
+ export async function getEnabledFeaturesOverride(signal?: AbortSignal) {
+diff --git a/apps/studio/lib/api/self-hosted/dash-socket.ts b/apps/studio/lib/api/self-hosted/dash-socket.ts
+index b959fcc6..fc6730ea 100644
+--- a/apps/studio/lib/api/self-hosted/dash-socket.ts
++++ b/apps/studio/lib/api/self-hosted/dash-socket.ts
+@@ -237,7 +237,14 @@ const resolveSchema = z.object({
+     max_rows: count.nullable(),
+   }),
+   generation: count,
+-  services: z.object({ storage: z.boolean(), realtime: z.boolean(), functions: z.boolean() }),
++  // realtime_service_role: the operator's opt-in to service_role subscriptions to database changes;
++  // an answer without it is read as off
++  services: z.object({
++    storage: z.boolean(),
++    realtime: z.boolean(),
++    functions: z.boolean(),
++    realtime_service_role: z.boolean().optional(),
++  }),
+   at: z.string().regex(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{1,9})?Z$/),
+ })
+ 
+diff --git a/apps/studio/lib/api/self-hosted/project-context.ts b/apps/studio/lib/api/self-hosted/project-context.ts
+index ce202c58..f8ecc474 100644
+--- a/apps/studio/lib/api/self-hosted/project-context.ts
++++ b/apps/studio/lib/api/self-hosted/project-context.ts
+@@ -41,7 +41,13 @@ export type ResolveAnswer = {
+   }
+   generation: number
+   /** the services the project has on */
+-  services: Readonly<{ storage: boolean; realtime: boolean; functions: boolean }>
++  services: Readonly<{
++    storage: boolean
++    realtime: boolean
++    functions: boolean
++    /** Realtime serves service_role subscriptions to database changes (the operator's opt-in) */
++    realtime_service_role?: boolean
++  }>
+   at: string
+ }
+ 
+diff --git a/apps/studio/lib/api/self-hosted/secrets.test.ts b/apps/studio/lib/api/self-hosted/secrets.test.ts
+index 8e11a3b2..e670c848 100644
+--- a/apps/studio/lib/api/self-hosted/secrets.test.ts
++++ b/apps/studio/lib/api/self-hosted/secrets.test.ts
+@@ -648,6 +648,7 @@ describe('secrets and keys', () => {
+         disabled_features: [FEATURE.storage, FEATURE.realtime, FEATURE.functions],
+         services_off: ['storage', 'realtime', 'functions'],
+         services_read_only: [],
++        realtime_db_changes: false,
+       })
+       expect(a.response.headers.get('cache-control')).toBe('no-store')
+       // B has Storage and Realtime: their features are off for read_only alone
+@@ -659,6 +660,7 @@ describe('secrets and keys', () => {
+             : [FEATURE.functions],
+         services_off: ['functions'],
+         services_read_only: role === 'read_only' ? ['storage', 'realtime'] : [],
++        realtime_db_changes: false,
+       })
+     })
+ 
+diff --git a/apps/studio/lib/api/self-hosted/services.test.ts b/apps/studio/lib/api/self-hosted/services.test.ts
+index fa35c682..8053133b 100644
+--- a/apps/studio/lib/api/self-hosted/services.test.ts
++++ b/apps/studio/lib/api/self-hosted/services.test.ts
+@@ -13,12 +13,14 @@ describe('api/self-hosted/services', () => {
+         disabled_features: ['project_storage:all', 'realtime:all', 'project_edge_function:all'],
+         services_off: ['storage', 'realtime', 'functions'],
+         services_read_only: [],
++        realtime_db_changes: false,
+       })
+     }
+     expect(serviceOverrides({ services: { ...none, realtime: true }, role: 'developer' })).toEqual({
+       disabled_features: ['project_storage:all', 'project_edge_function:all'],
+       services_off: ['storage', 'functions'],
+       services_read_only: [],
++      realtime_db_changes: false,
+     })
+   })
+ 
+@@ -28,6 +30,7 @@ describe('api/self-hosted/services', () => {
+         disabled_features: [],
+         services_off: [],
+         services_read_only: [],
++        realtime_db_changes: false,
+       })
+     }
+   })
+@@ -37,10 +40,21 @@ describe('api/self-hosted/services', () => {
+       disabled_features: ['project_storage:all', 'realtime:all'],
+       services_off: [],
+       services_read_only: ['storage', 'realtime'],
++      realtime_db_changes: false,
+     })
+     expect(serviceOverrides({ services: { ...all, storage: false }, role: 'read_only' })).toMatchObject({
+       services_off: ['storage'],
+       services_read_only: ['realtime'],
+     })
+   })
++
++  it('lets the inspector ask for database changes only with Realtime on, its opt-in, and a role that may use it', () => {
++    const optIn = { ...all, realtime_service_role: true }
++    for (const role of ['owner', 'developer'] as const) {
++      expect(serviceOverrides({ services: optIn, role }).realtime_db_changes).toBe(true)
++      expect(serviceOverrides({ services: all, role }).realtime_db_changes).toBe(false)
++      expect(serviceOverrides({ services: { ...optIn, realtime: false }, role }).realtime_db_changes).toBe(false)
++    }
++    expect(serviceOverrides({ services: optIn, role: 'read_only' }).realtime_db_changes).toBe(false)
++  })
+ })
+diff --git a/apps/studio/lib/api/self-hosted/services.ts b/apps/studio/lib/api/self-hosted/services.ts
+index 437ce60e..1a21398e 100644
+--- a/apps/studio/lib/api/self-hosted/services.ts
++++ b/apps/studio/lib/api/self-hosted/services.ts
+@@ -20,11 +20,16 @@ export type Service = keyof typeof SERVICE_FEATURES
+  * each off service's, and for read_only also Storage's and Realtime's, whose pages need a token
+  * a read_only member is not given. `services_read_only`: the services that are on whose pages
+  * the member's role may not use (they show a notice in place of the page).
++ * `realtime_db_changes`: the Realtime inspector may ask for database changes. It joins as
++ * service_role, and Realtime serves a project's subscriptions together: on a project whose
++ * Realtime does not serve service_role (the operator's opt-in), one such subscription would stop
++ * database changes for every client of the project.
+  */
+ export function serviceOverrides(context: Pick<ProjectContext, 'services' | 'role'>): {
+   disabled_features: string[]
+   services_off: Service[]
+   services_read_only: Service[]
++  realtime_db_changes: boolean
+ } {
+   const off = (Object.keys(SERVICE_FEATURES) as Service[]).filter((s) => !context.services[s])
+   const hidden = new Set<Service>(off)
+@@ -40,5 +45,7 @@ export function serviceOverrides(context: Pick<ProjectContext, 'services' | 'rol
+     services_read_only: (Object.keys(SERVICE_FEATURES) as Service[]).filter(
+       (s) => hidden.has(s) && !off.includes(s)
+     ),
++    realtime_db_changes:
++      !hidden.has('realtime') && context.services.realtime_service_role === true,
+   }
+ }
+diff --git a/apps/studio/routes/api/enabled-features-overrides.ts b/apps/studio/routes/api/enabled-features-overrides.ts
+index 36b65a5d..b600a1f1 100644
+--- a/apps/studio/routes/api/enabled-features-overrides.ts
++++ b/apps/studio/routes/api/enabled-features-overrides.ts
+@@ -27,6 +27,7 @@ function handler(req: NextApiRequest, res: NextApiResponse) {
+     ],
+     services_off: services.services_off,
+     services_read_only: services.services_read_only,
++    realtime_db_changes: services.realtime_db_changes,
+   })
+ }
+ 

@@ -23,7 +23,9 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os/exec"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -65,7 +67,7 @@ const dashFnTester = `(async () => {
 
 // dashFnSends clicks the sheet's Send Request, each after the last one's answer, until the sheet
 // shows the tester's allowance refused, and returns the number of Sends, the time they took and
-// what the sheet shows.
+// what the sheet shows (the refusal titled as the dashboard's).
 const dashFnSends = `(async () => {
   const send = () => [...document.querySelectorAll('button')].find((b) => b.innerText.trim() === 'Send Request')
   const pause = (ms) => new Promise((r) => setTimeout(r, ms))
@@ -79,8 +81,49 @@ const dashFnSends = `(async () => {
   }
   const text = document.body.innerText
   return { sends: n, ms: Math.round(performance.now() - t0), allowance: text.includes('Too many tests: 20 at once'),
-    status: [...document.querySelectorAll('div,span')].some((e) => e.children.length === 0 && e.innerText.trim() === '429') }
+    status: text.includes('Not sent') && !text.includes('Function responded') }
 })()`
+
+// dashFnSettingsPage reads a function's settings page: the cURL snippet as the page shows it, whether
+// the navigation has Edge Functions and Realtime, and the page's text (for the delete command).
+const dashFnSettingsPage = `({ curl: [...document.querySelectorAll('pre, code')].map((e) => e.innerText).find((t) => t.trim().startsWith('curl ')) || '',
+  nav: [!!document.querySelector('a[href$="/functions"]'), !!document.querySelector('a[href$="/realtime/inspector"]')],
+  del: document.body.innerText })`
+
+// dashFnRunCopiedCurl sends the request a copy of the page's cURL snippet makes, with the project's
+// anon key put where the snippet names it: its method, address, headers and body, through the
+// gateway. The snippet's own headers are enough (200); without its apikey line the gateway refuses
+// the request, so the line is what makes the copy work.
+func dashFnRunCopiedCurl(t *testing.T, S Project, curl string) {
+	t.Helper()
+	m := regexp.MustCompile(`^curl -L -X (\w+) '([^']+)'`).FindStringSubmatch(strings.TrimSpace(curl))
+	if m == nil {
+		t.Fatalf("no cURL snippet on the page: %q", curl)
+	}
+	u, err := url.Parse(m[2])
+	if err != nil || u.Host != S.Ref+".sp.test" {
+		t.Fatalf("the snippet's address %q: %v", m[2], err)
+	}
+	h := http.Header{}
+	for _, hm := range regexp.MustCompile(`-H '([^:']+): ([^']*)'`).FindAllStringSubmatch(curl, -1) {
+		h.Set(hm[1], strings.ReplaceAll(hm[2], "SUPABASE_ANON_KEY", S.AnonKey))
+	}
+	var body []byte
+	if bm := regexp.MustCompile(`--data '([^']*)'`).FindStringSubmatch(curl); bm != nil {
+		body = []byte(bm[1])
+	}
+	if h.Get("apikey") == "" {
+		t.Errorf("the cURL snippet has no apikey line: %q", curl)
+	}
+	resp := gatewayDo(t, S, m[1], u.RequestURI(), h, body)
+	if resp.StatusCode != 200 {
+		t.Errorf("the copied cURL: %s, want 200", describe(resp))
+	}
+	h.Del("apikey")
+	if resp := gatewayDo(t, S, m[1], u.RequestURI(), h, body); resp.StatusCode != 401 {
+		t.Errorf("control: without its apikey line: %d, want 401", resp.StatusCode)
+	}
+}
 
 type dashFnCase struct {
 	Route  int             `json:"route"`
@@ -142,6 +185,17 @@ func TestDash26_FunctionsPages_Browser(t *testing.T) {
 				{"op": "wait", "url": fns + "/hello/logs", "text": dashFnGuard},
 				// 20 what the origin keeps
 				{"op": "eval", "expr": dashStorageDump},
+				// 21-24 a function's settings: the cURL snippet as copied, the navigation, the delete command
+				// (the page's sections render one after the other: wait for the last of them)
+				{"op": "goto", "url": fns + "/hello"},
+				{"op": "wait", "contains": "/functions/hello/details", "text": "supapace functions delete " + S.Ref + " hello"},
+				{"op": "wait", "contains": "/functions/hello/details", "text": "curl -L -X"},
+				{"op": "eval", "expr": dashFnSettingsPage},
+				// 25-28 the pages that are not served name the command that does their work
+				{"op": "goto", "url": fns + "/hello/code"},
+				{"op": "wait", "url": fns + "/hello/code", "text": "supapace functions deploy " + S.Ref + " hello --bundle <file>"},
+				{"op": "goto", "url": fns + "/hello/logs"},
+				{"op": "wait", "url": fns + "/hello/logs", "text": "supapace project logs " + S.Ref + " --container functions"},
 			})
 			if got := string(v[2]); got != "[true,false,false]" {
 				t.Errorf("the list: [open listed, guard notice, deploy offered] = %s, want [true,false,false]", got)
@@ -181,6 +235,22 @@ func TestDash26_FunctionsPages_Browser(t *testing.T) {
 			if json.Unmarshal(v[20], &dump) != nil || len(dump.Local)+len(dump.Session) > 0 {
 				t.Errorf("a token-like value is kept in the browser's storage: %s", v[20])
 			}
+			var page struct {
+				Curl string
+				Nav  []bool
+				Del  string `json:"del"`
+			}
+			if err := json.Unmarshal(v[24], &page); err != nil {
+				t.Fatalf("the settings page: %v: %s", err, v[24])
+			}
+			// Edge Functions is on and Realtime off: the one in the navigation, the other not
+			if fmt.Sprint(page.Nav) != "[true false]" {
+				t.Errorf("the navigation: [Edge Functions, Realtime] = %v, want [true false]", page.Nav)
+			}
+			if want := "supapace functions delete " + S.Ref + " hello"; !strings.Contains(page.Del, want) {
+				t.Errorf("the settings page does not name %q", want)
+			}
+			dashFnRunCopiedCurl(t, S, page.Curl)
 		})
 
 		t.Run(engine+"/read_only", func(t *testing.T) {
@@ -192,18 +262,50 @@ func TestDash26_FunctionsPages_Browser(t *testing.T) {
 				{"op": "wait", "url": fns, "text": "hello"},
 				{"op": "goto", "url": fns + "/hello"},
 				{"op": "wait", "contains": "/functions/hello/details", "text": "Verify JWT"},
-				{"op": "eval", "expr": "[...document.querySelectorAll('button')].some((b) => b.innerText.trim() === 'Test')"},
+				{"op": "eval", "expr": "[[...document.querySelectorAll('button')].some((b) => b.innerText.trim() === 'Test'), document.body.innerText.includes('testing needs the developer or owner role'), !!document.querySelector('a[href$=\"/functions\"]'), !!document.querySelector('a[href$=\"/realtime/inspector\"]')]"},
 				// the route refuses the role, whatever the page shows
 				{"op": "eval", "expr": "fetch('/api/edge-functions/test', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({url: '/functions/v1/open?t=mark', method: 'GET'})}).then(async (r) => [r.status, (await r.json()).code])"},
 			})
-			if string(v[4]) != "false" {
-				t.Errorf("a read-only member is offered the tester")
+			// no Test, and why; Edge Functions in the navigation (Realtime is off)
+			if string(v[4]) != "[false,true,true,false]" {
+				t.Errorf("a read-only member's function page: [Test, why not, Edge Functions, Realtime] = %s, want [false,true,true,false]", v[4])
 			}
 			if string(v[5]) != `[403,"read_only"]` {
 				t.Errorf("a read-only member's call of the tester: %s, want [403,\"read_only\"]", v[5])
 			}
 		})
 	}
+
+	// the command menu as an owner: of the functions, "Create…" offers only a new secret, which opens
+	// the secrets page; a typed ?create=cli opens no dialog of upstream's command line
+	t.Run("owner/command_menu", func(t *testing.T) {
+		engine, sub := dashEngines[0], "reach-fn-menu"
+		dashMemberLive(t, S.Ref, sub, dashcfg.RoleOwner)
+		t.Cleanup(func() { cli(t, "member", "remove", S.Ref, "--subject", sub) })
+		open := `document.dispatchEvent(new KeyboardEvent('keydown', {key: 'k', ctrlKey: true, bubbles: true}))`
+		v := dashDoorRun(t, engine, sub, hosts, []map[string]any{
+			{"op": "goto", "url": fns},
+			{"op": "wait", "url": fns, "text": "hello"},
+			{"op": "eval", "expr": open},
+			{"op": "click", "selector": `[cmdk-item]:has-text("Create...")`},
+			{"op": "wait", "url": fns, "text": "Create Edge Function Secret"},
+			// 5
+			{"op": "eval", "expr": "['Create Edge Function via Editor', 'Create Edge Function via CLI', 'Create Edge Function via AI'].map((t) => document.body.innerText.includes(t))"},
+			{"op": "click", "selector": `[cmdk-item]:has-text("Create Edge Function Secret")`},
+			{"op": "wait", "url": fns + "/secrets", "text": "MY_VAR"},
+			{"op": "goto", "url": fns + "?create=cli"},
+			{"op": "wait", "contains": "/functions?create=cli", "text": "hello"},
+			{"op": "pause", "ms": 3000},
+			// 11
+			{"op": "eval", "expr": "[!!document.querySelector('[role=dialog]'), document.body.innerText.includes('supabase functions new')]"},
+		})
+		if got := string(v[5]); got != "[false,false,false]" {
+			t.Errorf("the menu's Create…: [via Editor, via CLI, via AI] = %s, want none", got)
+		}
+		if got := string(v[11]); got != "[false,false]" {
+			t.Errorf("?create=cli: [a dialog, upstream's command] = %s, want [false,false]", got)
+		}
+	})
 
 	// quick Sends from the sheet by one developer: twenty at once, then one a second; the one
 	// refused is shown in the sheet with its status; another developer of the project is served
@@ -230,7 +332,7 @@ func TestDash26_FunctionsPages_Browser(t *testing.T) {
 		allowance = r.Sends - 1
 		// twenty at once, and at most one more for each second the Sends took
 		if served := r.Sends - 1; served < 20 || served > 20+r.Ms/1000+1 || !r.Allowance || !r.Status {
-			t.Errorf("Sends until refused: %+v, want 20 served (plus one a second) then a 429 shown with the tester's allowance", r)
+			t.Errorf("Sends until refused: %+v, want 20 served (plus one a second) then the allowance shown as not sent", r)
 		}
 		other := "reach-fn-al2"
 		dashMemberLive(t, S.Ref, other, dashcfg.RoleDeveloper)
@@ -368,10 +470,11 @@ func TestDash26_FunctionsPages_Browser(t *testing.T) {
 			{"op": "wait", "url": fns + "/hello/details", "text": "Send Request"},
 			{"op": "click", "selector": `button:has-text("Send Request")`},
 			{"op": "wait", "url": fns + "/hello/details", "text": "Too many tests running"},
-			{"op": "eval", "expr": "[...document.querySelectorAll('div,span')].some((e) => e.children.length === 0 && e.innerText.trim() === '429')"},
+			{"op": "eval", "expr": "[document.body.innerText.includes('Not sent'), document.body.innerText.includes('Function responded')]"},
 		})
-		if string(v[6]) != "true" {
-			t.Errorf("the sheet does not show the 429")
+		// the dashboard's own refusal, never titled as the function's answer
+		if string(v[6]) != "[true,false]" {
+			t.Errorf("the sheet's title of the refusal: [Not sent, Function responded] = %s, want [true,false]", v[6])
 		}
 		served := post(dashFnClient(t, S.Ref, signIn(t, S.Ref, other)), "/functions/v1/hello?t=mark")
 		again := post(busyClient, "/functions/v1/hello?t=mark")
@@ -384,7 +487,7 @@ func TestDash26_FunctionsPages_Browser(t *testing.T) {
 		if served != "200/200 " {
 			t.Errorf("another developer's test while the four ran: %q, want 200/200", served)
 		}
-		if !strings.HasPrefix(again, "429/429 Too many tests running: 4 per person, 48 in all.") {
+		if !strings.HasPrefix(again, "429/429 Too many tests running: you have 4 running, 4 per person.") {
 			t.Errorf("the person's fifth: %q, want 429 tests_busy", again)
 		}
 		for range 4 {

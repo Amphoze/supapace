@@ -12,6 +12,7 @@ import (
 	"github.com/Amphoze/supapace/internal/dashcfg"
 	"github.com/Amphoze/supapace/internal/dashfile"
 	"github.com/Amphoze/supapace/internal/dashsock"
+	"github.com/Amphoze/supapace/internal/store"
 )
 
 // TestDashProjects_FactsPasswordsKeys: an active project's facts, its two
@@ -172,5 +173,33 @@ func TestPurge_DashboardDataAfterTheProjectLeftTheFile(t *testing.T) {
 	stop()
 	if ag.count() != 4 {
 		t.Fatalf("the purge did not remove the dashboard data: %d", ag.count())
+	}
+}
+
+// TestDashProjects_FactsRealtimeServiceRole: the facts say Realtime's
+// service_role opt-in only as the stored settings have it, and never while
+// Realtime is off.
+func TestDashProjects_FactsRealtimeServiceRole(t *testing.T) {
+	e := newSvcEnv(t)
+	ref := e.active()
+	r := e.runner()
+	defer e.start(r)()
+	ctx := context.Background()
+	d := r.DashProjects()
+	for _, tc := range []struct {
+		set      *store.RealtimeSettings
+		on, role bool
+	}{{&store.RealtimeSettings{}, true, false}, {&store.RealtimeSettings{ServiceRole: true}, true, true}, {nil, false, false}} {
+		base, err := e.st.GetSettings(ctx, ref)
+		must(t, err)
+		target := base
+		target.Services.Realtime = tc.set
+		id, err := e.st.SubmitService(ctx, ref, "realtime", base, target)
+		must(t, err)
+		e.waitState(id, "done")
+		f, err := d.Facts(ctx, ref)
+		if err != nil || f.Services.Realtime != tc.on || f.Services.RealtimeServiceRole != tc.role {
+			t.Fatalf("settings %+v: services %+v, %v", tc.set, f.Services, err)
+		}
 	}
 }

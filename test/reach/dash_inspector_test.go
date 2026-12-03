@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/Amphoze/supapace/internal/dashcfg"
+	"github.com/Amphoze/supapace/internal/svccfg"
 )
 
 const (
@@ -395,6 +396,144 @@ func TestDash25_RealtimeInspector_Browser(t *testing.T) {
 		out, _ := exec.Command("docker", "logs", "--since", since.UTC().Format(time.RFC3339), c).CombinedOutput()
 		if strings.Contains(string(out), "eyJ") {
 			t.Errorf("the log of %s holds a JWT", c)
+		}
+	}
+}
+
+// TestDash27_InspectorKeepsAppsDatabaseChanges: an app's client with the anon
+// key subscribed to a table's inserts keeps receiving them while a member's
+// inspector listens, in three engines, with and without the operator's
+// service-role opt-in. Without it the inspector does not ask for database
+// changes (it shows none, Realtime logs no refused role) and its filter says
+// why and names the command; with it the inspector shows the inserts too.
+func TestDash27_InspectorKeepsAppsDatabaseChanges(t *testing.T) {
+	needSvcNode(t)
+	S := scratchServed(t)
+	realtimeOn(t, S)
+	studio := needDash(t)
+	origin := "https://" + S.Ref + "." + studio
+	hosts := map[string]bool{S.Ref + "." + studio: true}
+	for _, stmt := range []string{
+		"create table public.rt_items(id bigserial primary key, v text)",
+		"grant select, insert on public.rt_items to anon",
+		"alter table public.rt_items enable row level security",
+		"create policy rt_items_read on public.rt_items for select to anon using (true)",
+		"alter publication supabase_realtime add table public.rt_items",
+	} {
+		if _, err := adminSQL(t, S, stmt); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+	insert := func(v string) {
+		if _, err := adminSQL(t, S, "insert into public.rt_items(v) values ('"+v+"')"); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+	}
+	cmd := "supapace service enable " + S.Ref + " realtime --service-role"
+
+	for _, optIn := range []bool{false, true} {
+		if optIn {
+			out, code := cli(t, "service", "enable", S.Ref, "realtime", "--service-role", "--no-wait")
+			var m mutationJSON
+			decode(t, "service enable --service-role", out, &m)
+			if code != 0 || m.OperationID == 0 {
+				t.Fatalf("service enable --service-role: exit %d: %s", code, brief(out))
+			}
+			if op := waitOp(t, m.OperationID); op.State != "done" {
+				t.Fatalf("service enable --service-role: %s at %q: %s", op.State, op.Step, op.LastError)
+			}
+			// the dashboard's server keeps a project's answer in memory this long: past it, the page
+			// learns the opt-in (the docs give the same bound)
+			time.Sleep(time.Duration(dashcfg.Limits.ResolveMemorySecs+1) * time.Second)
+		}
+		for _, engine := range dashEngines {
+			name := map[bool]string{false: "/without_opt_in", true: "/with_opt_in"}[optIn]
+			t.Run(engine+name, func(t *testing.T) {
+				since := time.Now()
+				sub := "reach-inspector-db-" + engine
+				dashMemberLive(t, S.Ref, sub, dashcfg.RoleDeveloper)
+				// the app: the anon key, a channel with the table's inserts
+				app, resp := rtOpen(t, S, S.AnonKey)
+				if app == nil {
+					t.Fatalf("the app's socket: %s", describe(resp))
+				}
+				defer app.ws.rw.Close()
+				app.send(t, rtJoin("app-"+engine, "1", false, "", `,"postgres_changes":[{"event":"INSERT","schema":"public","table":"rt_items"}]`))
+				if !app.wait(45*time.Second, joinOK("1"), "Subscribed to PostgreSQL") {
+					t.Fatalf("the app's join: %s", brief(app.text()))
+				}
+				stop := make(chan struct{})
+				defer close(stop)
+				go func() { // the app's heartbeat
+					for {
+						select {
+						case <-stop:
+							return
+						case <-time.After(20 * time.Second):
+							app.ws.Send(`{"topic":"phoenix","event":"heartbeat","payload":{},"ref":"hb"}`)
+						}
+					}
+				}()
+				control := "control-" + rtMark()
+				insert(control)
+				if !app.wait(30*time.Second, control) {
+					t.Fatalf("control: the app did not receive an insert before the inspector: %s", brief(app.text()))
+				}
+
+				// while the inspector listens (its socket open at the gateway, then its join),
+				// a row whose value the page and the app look for
+				mark := "listening-" + rtMark()
+				inserted := make(chan string, 1)
+				go func() {
+					deadline := time.Now().Add(150 * time.Second)
+					for time.Now().Before(deadline) {
+						out, _ := exec.Command("docker", "logs", "--since", since.UTC().Format(time.RFC3339), "sp-gateway").CombinedOutput()
+						if strings.Contains(string(out), `"sub":"`+sub+`"`) && strings.Contains(string(out), `"door":"realtime","event":"open"`) {
+							time.Sleep(10 * time.Second)
+							_, err := adminSQL(t, S, "insert into public.rt_items(v) values ('"+mark+"')")
+							inserted <- fmt.Sprint(err)
+							return
+						}
+						time.Sleep(time.Second)
+					}
+					inserted <- "the inspector's socket was not seen"
+				}()
+				page := origin + "/project/" + S.Ref + "/realtime/inspector"
+				steps := dashInspectorJoin(origin, S.Ref, "reach-db-"+engine)
+				steps = append(steps,
+					// Realtime on and Edge Functions off: the one in the navigation, the other not
+					map[string]any{"op": "eval", "expr": `[!!document.querySelector('a[href$="/functions"]'), !!document.querySelector('a[href$="/realtime/inspector"]')]`},
+					map[string]any{"op": "pause", "ms": 30000},
+					map[string]any{"op": "eval", "expr": "document.body.textContent.includes(" + strconv.Quote(mark) + ")"},
+					map[string]any{"op": "click", "selector": `button:has-text("Filter messages")`},
+					map[string]any{"op": "wait", "url": page, "text": "Database changes"},
+					map[string]any{"op": "eval", "expr": "[document.getElementById('toggle-db-changes').disabled, document.body.textContent.includes(" + strconv.Quote(cmd) + ")]"},
+				)
+				v := dashDoorRun(t, engine, sub, hosts, steps)
+				select {
+				case r := <-inserted:
+					if r != "<nil>" {
+						t.Fatalf("the insert while the inspector listens: %s", r)
+					}
+				case <-time.After(60 * time.Second):
+					t.Fatal("the insert while the inspector listens did not end")
+				}
+				if !app.wait(30*time.Second, mark) {
+					t.Errorf("the app did not receive the insert made while the inspector listened: %s", brief(app.text()))
+				}
+				shown, filter := string(v[len(v)-4]), string(v[len(v)-1])
+				if nav := string(v[len(v)-6]); nav != "[false,true]" {
+					t.Errorf("the navigation: [Edge Functions, Realtime] = %s, want [false,true]", nav)
+				}
+				want := map[bool][2]string{false: {"false", "[true,true]"}, true: {"true", "[false,false]"}}[optIn]
+				if shown != want[0] || filter != want[1] {
+					t.Errorf("the inspector: the insert shown %s, want %s; [switch disabled, command named] %s, want %s", shown, want[0], filter, want[1])
+				}
+				logs, _ := exec.Command("docker", "logs", "--since", since.UTC().Format(time.RFC3339), svccfg.RealtimeName).CombinedOutput()
+				if strings.Contains(string(logs), `permission denied to set role`) {
+					t.Errorf("Realtime refused a role while the inspector listened")
+				}
+			})
 		}
 	}
 }

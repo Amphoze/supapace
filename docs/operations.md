@@ -933,6 +933,15 @@ The guide for developers is `docs/functions.md`. For the operator:
   its broadcasts, presence and database changes, broadcast a message). It acts as `service_role`, with the
   token above, over the gateway's browser door on the dashboard's own address; the page renews the token
   before it ends and keeps it in memory only.
+- Database changes are shown only for a project whose Realtime serves `service_role` tokens (`service enable
+  REF realtime --service-role`). Realtime serves a project's subscriptions to database changes together: without
+  that opt-in a `service_role` subscription would stop them for every client of the project. Without it the
+  inspector shows broadcast and presence only, and its filter says why and names the command. The inspector
+  reads the setting anew when it opens and each minute while it is open; the dashboard's server keeps a project's answer up to 60 s, so a change reaches an open inspector within about two minutes. This is the inspector's own restraint,
+  a convenience and not a boundary: an owner or a developer holding a `service_role` token can make such a
+  subscription by hand.
+- The project's clients on a channel the inspector joins see it as a presence member named after its role
+  (`service_role_` and a number).
 - The inspector stops, and says so, when the member's session ends (a log-out in any tab), when the member is
   removed or their role changes (within the gateway's 15 s re-check), when the connection drops for another
   reason (with that reason), or when no new token can be had. It does not reconnect by itself; Start listening
@@ -947,13 +956,19 @@ The guide for developers is `docs/functions.md`. For the operator:
 
 ### The Edge Functions pages
 
+- Edge Functions and Realtime are in the project's navigation while the service is on (Realtime not for a
+  read-only member, whose pages it would not serve); a service that is off has no entry, as the hosted
+  dashboard does for a product that is switched off, and a typed address of its pages names the operator's
+  command that enables it. The command menu's "Create…" offers, of the functions, only a new secret; the
+  ways to create a function are the command line's (`supapace functions deploy`).
 - With Edge Functions on, every member sees the project's functions (name, version, URL, whether a request
   needs the project's key) and the names of their environment's variables; no value is shown, to anyone.
 - An owner or a developer can test a function: the dashboard's server sends one request to one of the
   project's functions, to the gateway's platform address under the project's own host name, as `service_role`
   with the token above, which it adds itself and never sends to the page (a request that sets `Authorization`
   or `apikey` is refused). The method is one of GET, POST, PUT, DELETE, PATCH, HEAD and OPTIONS; the body is at
-  most 64 KiB, the response at most 1 MiB, the whole call at most 60 s; a redirect is shown, not followed; of
+  most 64 KiB, the response at most 1 MiB; the function must begin its answer within 30 s (the platform answers 504
+  `upstream_timeout` then) and the whole call ends within 60 s; a redirect is shown, with its target, not followed; of
   the response's headers only `Cache-Control`, `Content-Language`, `Content-Length`, `Content-Type`, `Date`,
   `ETag`, `Last-Modified`, `Location`, `Retry-After`, `sb-error-code` and `Vary` are shown. The call counts
   against the function's limits as any other caller's, and before them against the dashboard's own: at most 32
@@ -962,21 +977,24 @@ The guide for developers is `docs/functions.md`. For the operator:
   64 at once (see [measurements](measurements.md#the-functions-tester-at-once)). Tests that are running count
   apart: at most 4 of one person (whatever the project) and 48 on the node, since each holds a connection from
   the dashboard's one address to the gateway, which closes that address's connections past 64; another test is
-  refused at once, 429 `tests_busy` ("Too many tests running"), before a token is asked or anything is
-  recorded, and the sheet shows it with its status. Each test asks a new token on
+  refused at once, 429 `tests_busy`, whose message says which bound was met ("you have 4 running, 4 per
+  person" or "48 in all"), before a token is asked or anything is recorded. The sheet titles what the
+  dashboard refused before sending "Not sent", and a call it cut (the response too long, the 60 s) "The
+  dashboard stopped this test"; only the function's own answer is shown with its status. Each test asks a new token on
   the tester's own allowance above: after twenty in a row a member's next test is refused 429 ("Too many
   tests") until a second has passed, the other members of the project and the member's own pages are not held
-  back, and each test is one `dashboard token issued` line. The sheet shows any 429 with its status and says to
-  wait a moment. The function is called as `service_role`, so row level security does not apply to what it does
+  back, and each test is one `dashboard token issued` line. The sheet says to wait a moment. The function is called as `service_role`, so row level security does not apply to what it does
   with that token; a function that echoes its request's headers shows the token to the member, who as an owner
-  or a developer can obtain one anyway. Each call is on the
+  or a developer can obtain one anyway; the sheet says both. Each call is on the
   dashboard's statement record twice, with the member, the role, the function's name and the method: kind
   `function_test` before the request leaves (if it cannot be written, nothing is sent), and kind
   `function_result`, with the status, after its answer or its failure; never the path below the function, the
   query, a header or the body. If the second record cannot be written the answer is refused 503
-  `audit_unavailable`, and the function has run all the same. A read-only member is not
-  offered the tester and is refused it.
-- Not in the dashboard yet; each page shows that it is not available, and the command line does it:
+  `result_unrecorded`, and the function has run all the same; the sheet titles it "The test was sent; its
+  result could not be recorded". A read-only member is not
+  offered the tester, is told it needs the developer or owner role, and is refused it.
+- Not in the dashboard yet; each page shows that it is not available and names the command, with the project's
+  ref filled in:
   - deploying a function: `supapace functions deploy REF NAME --bundle FILE`;
   - deleting one: `supapace functions delete REF NAME`;
   - setting or removing a secret: `supapace functions env set REF NAME=VALUE` and `env unset REF NAME`;

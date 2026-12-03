@@ -26,11 +26,14 @@ type ResolveAnswer struct {
 	At         string   `json:"at"` // RFC 3339, UTC
 }
 
-// Services tells which of the project's services are on.
+// Services tells which of the project's services are on, and whether
+// Realtime serves service_role tokens' subscriptions to database changes
+// (the operator's opt-in; never on while Realtime is off).
 type Services struct {
-	Storage   bool `json:"storage"`
-	Realtime  bool `json:"realtime"`
-	Functions bool `json:"functions"`
+	Storage             bool `json:"storage"`
+	Realtime            bool `json:"realtime"`
+	Functions           bool `json:"functions"`
+	RealtimeServiceRole bool `json:"realtime_service_role"`
 }
 
 // TokenAnswer is the answer to POST /v1/token: a service_role token of the

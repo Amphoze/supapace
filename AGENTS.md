@@ -11505,3 +11505,39 @@ Open
   wiped-node restore; a daemon that fails at
   `resuming operations` or `admin socket` (logged, no remedy in code); repairing cluster drift
   rows.
+
+### 2026-12-03 — The dashboard's Functions and Realtime pages after the end-user pass
+
+- **The Realtime inspector and database changes.** The inspector listens as `service_role`. A project's Realtime serves that role only with `supapace service enable REF realtime --service-role`, and without it a subscriber asking for database changes as that role stops them for every client of the project.
+  - The inspector now asks for database changes only where the project has that setting. Elsewhere the "Database changes" switch is off and cannot be turned on, and a notice says why and names the command with the project's ref.
+  - The page learns the setting from the control plane: `/v1/resolve` gives the dashboard's server `realtime_service_role` with the other service facts, and Studio's overrides route (which already says which services are off) gives the page `realtime_db_changes`. It is true only for a role the Realtime pages are served to, with Realtime on and the setting present; an unknown or failed read is no.
+  - Owners and developers can still make such a subscription by hand with a `service_role` token; the inspector's restraint does not prevent that. The platform's own guard is separate work.
+- **Navigation.** Edge Functions and Realtime appear in a project's navigation while the service is on (Realtime not for a read-only member). A service that is off has no entry, as the hosted dashboard does for a switched-off product; a typed address of its pages shows the service notice. Studio's build no longer freezes the two products off. The command menu's "Create…" offers, of the functions, only "Create Edge Function Secret": the editor, command-line and assistant ways lead to pages or tools this platform does not serve, and a typed `?create=cli` opens nothing.
+- **The tester sheet.**
+  - The dashboard's own refusals are titled "Not sent" (a refused header, the busy and allowance limits, an unknown function) or "The dashboard stopped this test" (the response too long, the 60 s). A failed connection is "The test failed". A test whose result could not be recorded (503 `result_unrecorded`; the function has run) is "The test was sent; its result could not be recorded", and a server error without a code "The test's outcome is unknown". Only the function's answer is "Function responded with N".
+  - `tests_busy` says which bound was met: "you have 4 running, 4 per person" or "48 in all".
+  - The sheet says that row level security does not apply, that a function echoing its request shows the token, and that a function must begin its answer within 30 s and end within 60 s.
+  - A redirect's body tab says "Redirect to X (not followed)".
+  - A read-only member sees why there is no Test button.
+- **Commands with the ref filled in.**
+  - The "Invoke function" cURL snippet carries `apikey`, so a copy works as it stands.
+  - Each guarded page names its own command: deploying for the new-function page; the deploy command with the function's name for the code page (the node keeps the bundle, not the source); `supapace project logs REF --container functions` for logs and invocations; `supapace service enable REF realtime [--max-sockets N] [--service-role]` for the Realtime settings.
+  - The Secrets page names `functions env set` and `env unset`, the settings page names `functions delete`, and the empty list names `functions deploy`, all with the ref.
+- **Other pages.**
+  - The platform's own two policies on `realtime.messages` (`supapace_rt_login_ins`, `supapace_rt_login_sel`, matched by exact name so that no project policy is hidden) are not listed, with a note naming them; listing them with Edit and Delete invited breaking the platform's Realtime.
+  - "Default secrets" lists the variables the runtime is given: `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_FUNCTION_SLUG`.
+  - A closed inspector gives a plain cause before the raw close code (for example 1012: Realtime restarted the project's connections because its keys or settings changed).
+  - The JSON editor's worker loads from an absolute address.
+  - Docs and Examples links on the Functions and Realtime pages are labelled "Upstream Supabase docs" and "Upstream examples".
+- **Docs:** `docs/operations.md` covers the inspector's setting, how clients see the inspector (a presence entry `service_role_N`), the navigation, the sheet's titles and the guarded pages' commands.
+- **Tests:**
+  - Go: `TestDashProjects_FactsRealtimeServiceRole` (the fact through real service operations: off, on, Realtime off).
+  - Studio units: the overrides, the hook, the filter popover, the guarded pages' commands, the cURL snippet, the sheet's titles, the redirect, the default secrets, the policies list, the close causes, and the busy and record-refused cases of the tester route (the second record refused gives 503).
+  - Browser, three engines:
+    - `TestDash27_InspectorKeepsAppsDatabaseChanges`: an anon app client keeps receiving inserts while the inspector listens; without the setting the inspector shows none and the notice; with it the inspector shows them. It also checks the navigation.
+    - `TestDash26`: runs the copied cURL against the node (200, and 401 without its `apikey` line), checks the navigation, the commands and the sheet's titles.
+  - The inspector reads the setting anew when it opens and each minute while it is open (in a hidden tab too), and says no until its own read has said yes; a setting withdrawn while it listens rebuilds the channel without database changes.
+- **Open:**
+  - Until the project's answer to the dashboard arrives (and while it fails), Edge Functions and Realtime show in the navigation whatever the project has; each page still ends in a notice.
+  - The command menu's "Create…" page is not passed through the route filter the other commands go through.
+  - Up to a minute in which an open inspector may still ask after the setting is withdrawn; no browser case of a page open across a change of the setting.

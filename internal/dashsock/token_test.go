@@ -157,11 +157,11 @@ func TestResolve_Services(t *testing.T) {
 	r.f.facts[refA] = fa
 	r.f.mu.Unlock()
 	_, raw := resolve(t, r, refA, "ro-1", dashcfg.RoleReadOnly)
-	if string(raw["services"]) != `{"storage":false,"realtime":true,"functions":false}` {
+	if string(raw["services"]) != `{"storage":false,"realtime":true,"functions":false,"realtime_service_role":false}` {
 		t.Fatalf("services %s", raw["services"])
 	}
 	_, raw = resolve(t, r, refB, "ro-1", dashcfg.RoleReadOnly)
-	if string(raw["services"]) != `{"storage":false,"realtime":false,"functions":false}` {
+	if string(raw["services"]) != `{"storage":false,"realtime":false,"functions":false,"realtime_service_role":false}` {
 		t.Fatalf("services %s", raw["services"])
 	}
 }

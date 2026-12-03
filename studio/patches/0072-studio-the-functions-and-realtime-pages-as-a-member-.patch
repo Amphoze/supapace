@@ -1,0 +1,1503 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Amphoze <184834775+Amphoze@users.noreply.github.com>
+Date: Thu, 19 Nov 2026 00:00:00 +0000
+Subject: [PATCH 72/72] studio: the functions and realtime pages as a member
+ meets them
+
+Edge Functions and Realtime are in the navigation while the service is on
+and the member's role may use it. The inspector reads whether the project allows database changes
+anew when it opens and each minute while it is open, and says no until its
+own read has said yes. The cURL snippet sends the key as
+apikey too. The tester titles the dashboard's own refusals as such, never
+as the function's answer; a busy refusal says which bound was met; the
+sheet says that row level security does not apply, that an echo shows the
+token, and the function's 30 s to begin; a redirect says its target. A
+guarded page names the command that does its work, and the commands name
+the page's project. The platform's own Realtime policies are not listed;
+the default secrets are the variables the platform gives. A closed
+inspector gives a plain cause before the close code; the JSON editor's
+worker loads; upstream's documentation is labelled as upstream's.
+---
+ .../CreateCommands.selfhosted.test.tsx        | 55 +++++++++++
+ .../App/CommandMenu/CreateCommands.tsx        |  6 +-
+ .../EdgeFunctionDetails.constants.test.ts     | 15 +++
+ .../EdgeFunctionDetails.constants.ts          |  5 +-
+ .../EdgeFunctionDetails.tsx                   | 20 ++++
+ .../EdgeFunctionDetails.types.ts              |  2 +
+ .../EdgeFunctionTesterSheet.tsx               | 38 ++++++--
+ .../EdgeFunctionTesterSheet.utils.ts          | 30 ++++++
+ .../DefaultEdgeFunctionSecrets.utils.test.ts  | 32 ++++++-
+ .../DefaultEdgeFunctionSecrets.utils.ts       | 31 ++++++
+ .../EdgeFunctionSecretNames.tsx               |  8 +-
+ .../EdgeFunctionSecrets.tsx                   |  4 +-
+ .../Functions/FunctionsEmptyState.tsx         |  8 +-
+ .../Realtime/Inspector/EmptyRealtime.tsx      |  3 +-
+ .../Realtime/Inspector/MessagesTable.tsx      |  4 +-
+ .../Inspector/NoChannelEmptyState.tsx         |  4 +-
+ .../RealtimeFilterPopover.test.tsx            | 11 +--
+ .../Inspector/RealtimeFilterPopover/index.tsx |  3 +-
+ .../Inspector/RealtimeInspector.test.tsx      | 16 ++++
+ .../Inspector/useDbChangesAllowed.test.tsx    | 94 +++++++++++++++++++
+ .../Realtime/Inspector/useDbChangesAllowed.ts | 18 +++-
+ .../interfaces/Realtime/Policies.test.tsx     | 47 ++++++++++
+ .../interfaces/Realtime/Policies.tsx          | 28 +++++-
+ .../EdgeFunctionDetailsLayout.tsx             |  9 +-
+ apps/studio/components/ui/DocsButton.tsx      |  8 ++
+ .../edge-function-test-mutation.ts            |  4 +-
+ .../api/self-hosted/edge-functions.test.ts    | 17 +++-
+ .../lib/api/self-hosted/edge-functions.ts     | 27 ++++--
+ apps/studio/lib/configure-monaco-loader.ts    |  3 +-
+ apps/studio/lib/guarded-pages.test.ts         | 36 +++++++
+ apps/studio/lib/guarded-pages.ts              | 55 ++++++++++-
+ apps/studio/lib/realtime-door.test.ts         | 13 ++-
+ apps/studio/lib/realtime-door.ts              | 17 +++-
+ apps/studio/routes/api/edge-functions/test.ts |  4 +-
+ apps/studio/routes/project/$ref.tsx           | 11 ++-
+ .../routes/project/$ref/functions/index.tsx   |  9 +-
+ .../routes/project/$ref/functions/secrets.tsx |  6 +-
+ .../routes/project/$ref/realtime/policies.tsx |  4 +-
+ .../EdgeFunctionTesterSheet.utils.test.ts     | 32 +++++++
+ apps/studio/vite.config.ts                    |  4 +-
+ 40 files changed, 678 insertions(+), 63 deletions(-)
+ create mode 100644 apps/studio/components/interfaces/App/CommandMenu/CreateCommands.selfhosted.test.tsx
+ create mode 100644 apps/studio/components/interfaces/Functions/EdgeFunctionDetails/EdgeFunctionDetails.constants.test.ts
+ create mode 100644 apps/studio/components/interfaces/Realtime/Inspector/useDbChangesAllowed.test.tsx
+ create mode 100644 apps/studio/components/interfaces/Realtime/Policies.test.tsx
+
+diff --git a/apps/studio/components/interfaces/App/CommandMenu/CreateCommands.selfhosted.test.tsx b/apps/studio/components/interfaces/App/CommandMenu/CreateCommands.selfhosted.test.tsx
+new file mode 100644
+index 00000000..d12c4912
+--- /dev/null
++++ b/apps/studio/components/interfaces/App/CommandMenu/CreateCommands.selfhosted.test.tsx
+@@ -0,0 +1,55 @@
++// SPDX-License-Identifier: Apache-2.0
++// The commands that create a function, on a project whose Edge Functions are on: self-hosted, only
++// the one that leads to a page this dashboard serves.
++import { renderHook } from '@testing-library/react'
++import type { ICommand } from 'ui-patterns/CommandMenu'
++import { describe, expect, test, vi } from 'vitest'
++
++import { useCreateCommands } from './CreateCommands'
++
++type Section = { id: string; commands: ICommand[] }
++const registered = vi.hoisted(() => ({ sections: [] as unknown[] }))
++
++vi.mock('ui-patterns/CommandMenu', async (original) => ({
++  ...(await original<typeof import('ui-patterns/CommandMenu')>()),
++  useRegisterCommands: () => {},
++  useRegisterPage: (_name: string, page: { sections: unknown[] }) => {
++    registered.sections = page.sections
++  },
++  useSetCommandMenuOpen: () => () => {},
++}))
++
++vi.mock('@/components/layouts/ProjectLayout/LayoutSidebar/LayoutSidebarProvider', () => ({
++  SIDEBAR_KEYS: { AI_ASSISTANT: 'ai-assistant' },
++}))
++
++vi.mock('./CreateCommands.utils', () => ({
++  getIntegrationCommandName: () => '',
++  getIntegrationRoute: () => '',
++  useCreateCommandsConfig: () => ({
++    ref: 'abcdefghij0123456789',
++    setPage: () => {},
++    openSidebar: () => {},
++    snap: { newChat: () => {} },
++    authEnabled: false,
++    edgeFunctionsEnabled: true,
++    storageEnabled: false,
++    reportsEnabled: false,
++    installedIntegrationIds: [],
++    allIntegrations: [],
++  }),
++}))
++
++describe('the commands that create a function, self-hosted', () => {
++  test('only the secrets page: no editor, no upstream command line, no assistant', () => {
++    renderHook(() => useCreateCommands())
++
++    const functions = (registered.sections as Section[]).find(
++      (s) => s.id === 'create-edge-functions'
++    )
++    expect(functions?.commands.map((c) => c.id)).toEqual(['create-edge-function-secret'])
++    expect(functions?.commands[0]).toMatchObject({
++      route: '/project/abcdefghij0123456789/functions/secrets',
++    })
++  })
++})
+diff --git a/apps/studio/components/interfaces/App/CommandMenu/CreateCommands.tsx b/apps/studio/components/interfaces/App/CommandMenu/CreateCommands.tsx
+index 300cb72a..5dad771f 100644
+--- a/apps/studio/components/interfaces/App/CommandMenu/CreateCommands.tsx
++++ b/apps/studio/components/interfaces/App/CommandMenu/CreateCommands.tsx
+@@ -268,7 +268,11 @@ export function useCreateCommands(options?: CommandOptions) {
+               route: `/project/${ref}/functions/secrets`,
+               icon: () => <LockKeyholeIcon />,
+             },
+-          ].filter(Boolean) as ICommand[])
++          ]
++            // supapace: self-hosted, a function is deployed with the platform's command line, which
++            // the functions pages name: upstream's editor is not served, its instructions are for
++            // another command line, and there is no assistant
++            .filter((c) => IS_PLATFORM || c.id === 'create-edge-function-secret') as ICommand[])
+         : [],
+     [ref, edgeFunctionsEnabled, openSidebar, snap, setIsOpen]
+   )
+diff --git a/apps/studio/components/interfaces/Functions/EdgeFunctionDetails/EdgeFunctionDetails.constants.test.ts b/apps/studio/components/interfaces/Functions/EdgeFunctionDetails/EdgeFunctionDetails.constants.test.ts
+new file mode 100644
+index 00000000..a7d7ec4f
+--- /dev/null
++++ b/apps/studio/components/interfaces/Functions/EdgeFunctionDetails/EdgeFunctionDetails.constants.test.ts
+@@ -0,0 +1,15 @@
++// SPDX-License-Identifier: Apache-2.0
++import { describe, expect, it } from 'vitest'
++
++import { INVOCATION_TABS } from './EdgeFunctionDetails.constants'
++
++describe('the invocation snippets, self-hosted', () => {
++  it('the cURL one sends the key as apikey too, as the gateway wants it', () => {
++    const curl = INVOCATION_TABS.find((t) => t.id === 'curl')!
++    const props = { functionUrl: 'https://p.example/functions/v1/f', functionName: 'f', apiKey: 'eyJk' }
++    expect(curl.code({ ...props, showKey: false })).toContain(
++      "-H 'Authorization: Bearer SUPABASE_ANON_KEY' \\\n  -H 'apikey: SUPABASE_ANON_KEY' \\\n"
++    )
++    expect(curl.code({ ...props, showKey: true })).toContain("-H 'apikey: eyJk' \\\n")
++  })
++})
+diff --git a/apps/studio/components/interfaces/Functions/EdgeFunctionDetails/EdgeFunctionDetails.constants.ts b/apps/studio/components/interfaces/Functions/EdgeFunctionDetails/EdgeFunctionDetails.constants.ts
+index 0af0084c..d3ce1be7 100644
+--- a/apps/studio/components/interfaces/Functions/EdgeFunctionDetails/EdgeFunctionDetails.constants.ts
++++ b/apps/studio/components/interfaces/Functions/EdgeFunctionDetails/EdgeFunctionDetails.constants.ts
+@@ -1,3 +1,5 @@
++import { IS_PLATFORM } from '@/lib/constants'
++
+ interface InvocationTab {
+   id: string
+   label: string
+@@ -22,8 +24,9 @@ export const INVOCATION_TABS: InvocationTab[] = [
+         : 'SUPABASE_ANON_KEY'
+       const keyValue = showKey ? apiKey : obfuscatedName
+ 
++      // supapace: self-hosted, the gateway wants the key as apikey too (the client libraries send it)
+       return `curl -L -X POST '${functionUrl}' \\
+-  -H 'Authorization: Bearer ${keyValue}' \\${apiKey.includes('publishable') ? `\n  -H 'apikey: ${keyValue}' \\` : ''}
++  -H 'Authorization: Bearer ${keyValue}' \\${!IS_PLATFORM || apiKey.includes('publishable') ? `\n  -H 'apikey: ${keyValue}' \\` : ''}
+   -H 'Content-Type: application/json' \\
+   --data '{"name":"Functions"}'`
+     },
+diff --git a/apps/studio/components/interfaces/Functions/EdgeFunctionDetails/EdgeFunctionDetails.tsx b/apps/studio/components/interfaces/Functions/EdgeFunctionDetails/EdgeFunctionDetails.tsx
+index 3167f90e..13bf2f41 100644
+--- a/apps/studio/components/interfaces/Functions/EdgeFunctionDetails/EdgeFunctionDetails.tsx
++++ b/apps/studio/components/interfaces/Functions/EdgeFunctionDetails/EdgeFunctionDetails.tsx
+@@ -53,6 +53,8 @@ import { useEdgeFunctionUpdateMutation } from '@/data/edge-functions/edge-functi
+ import { FGA_PERMISSIONS, useAsyncCheckPermissionsV2 } from '@/hooks/misc/useCheckPermissionsV2'
+ import { useIsFeatureEnabled } from '@/hooks/misc/useIsFeatureEnabled'
+ import { useGrant } from '@/lib/grants'
++import { commandRef } from '@/lib/guarded-pages'
++import { hostRef } from '@/lib/project-host'
+ 
+ const FormSchema = z.object({
+   name: z.string().min(0, 'Name is required'),
+@@ -440,6 +442,24 @@ export const EdgeFunctionDetails = () => {
+           />
+         </>
+       )}
++      {/* supapace: a function is deleted by the platform's operator, with the command line */}
++      {!IS_PLATFORM && (
++        <PageSection>
++          <PageSectionMeta>
++            <PageSectionSummary>
++              <PageSectionTitle>Delete function</PageSectionTitle>
++            </PageSectionSummary>
++          </PageSectionMeta>
++          <PageSectionContent>
++            <p className="text-sm text-foreground-light">
++              The platform’s operator deletes a function, with:{' '}
++              <code>
++                supapace functions delete {commandRef(hostRef())} {selectedFunction?.slug ?? '<name>'}
++              </code>
++            </p>
++          </PageSectionContent>
++        </PageSection>
++      )}
+     </PageContainer>
+   )
+ }
+diff --git a/apps/studio/components/interfaces/Functions/EdgeFunctionDetails/EdgeFunctionDetails.types.ts b/apps/studio/components/interfaces/Functions/EdgeFunctionDetails/EdgeFunctionDetails.types.ts
+index d305bd8c..0eb09266 100644
+--- a/apps/studio/components/interfaces/Functions/EdgeFunctionDetails/EdgeFunctionDetails.types.ts
++++ b/apps/studio/components/interfaces/Functions/EdgeFunctionDetails/EdgeFunctionDetails.types.ts
+@@ -7,5 +7,7 @@ export type ResponseData = {
+ export type ErrorWithStatus = Error & {
+   cause?: {
+     status: number
++    /** supapace: the dashboard route's code of a refusal */
++    code?: string
+   }
+ }
+diff --git a/apps/studio/components/interfaces/Functions/EdgeFunctionDetails/EdgeFunctionTesterSheet.tsx b/apps/studio/components/interfaces/Functions/EdgeFunctionDetails/EdgeFunctionTesterSheet.tsx
+index f7ca3ad4..9c740e05 100644
+--- a/apps/studio/components/interfaces/Functions/EdgeFunctionDetails/EdgeFunctionTesterSheet.tsx
++++ b/apps/studio/components/interfaces/Functions/EdgeFunctionDetails/EdgeFunctionTesterSheet.tsx
+@@ -38,7 +38,11 @@ import * as z from 'zod'
+ import { HTTP_METHODS } from './EdgeFunctionDetails.constants'
+ import { ErrorWithStatus, ResponseData } from './EdgeFunctionDetails.types'
+ import { getEdgeFunctionErrorDocs } from './EdgeFunctionDetails.utils'
+-import { buildEdgeFunctionTestHeaders } from './EdgeFunctionTesterSheet.utils'
++import {
++  buildEdgeFunctionTestHeaders,
++  redirectTarget,
++  testerRefusalTitle,
++} from './EdgeFunctionTesterSheet.utils'
+ import { buildEdgeFunctionHeaderAddActions } from '@/components/interfaces/Functions/httpHeaderAddActions'
+ import { ApiKeysAccessNote } from '@/components/ui/ApiKeysAccessNote'
+ import { ShortcutTooltip } from '@/components/ui/ShortcutTooltip'
+@@ -83,6 +87,7 @@ export const EdgeFunctionTesterSheet = ({ visible, onClose }: EdgeFunctionTester
+ 
+   const [response, setResponse] = useState<ResponseData | null>(null)
+   const [error, setError] = useState<string | null>(null)
++  const [errorCode, setErrorCode] = useState<string | undefined>(undefined)
+   const errorDocs = response ? getEdgeFunctionErrorDocs(response.headers) : undefined
+ 
+   const apiKeysGrant = useGrant(
+@@ -119,6 +124,7 @@ export const EdgeFunctionTesterSheet = ({ visible, onClose }: EdgeFunctionTester
+       setError(err instanceof Error ? err.message : 'An unknown error occurred')
+       if (err instanceof Error) {
+         const errorWithStatus = err as ErrorWithStatus
++        setErrorCode(errorWithStatus.cause?.code)
+         setResponse({
+           status: errorWithStatus.cause?.status || 500,
+           headers: {},
+@@ -153,6 +159,7 @@ export const EdgeFunctionTesterSheet = ({ visible, onClose }: EdgeFunctionTester
+ 
+   const onSubmit = async (values: FormValues) => {
+     setError(null)
++    setErrorCode(undefined)
+     setResponse(null)
+ 
+     // Validate that the body is valid JSON
+@@ -287,7 +294,10 @@ export const EdgeFunctionTesterSheet = ({ visible, onClose }: EdgeFunctionTester
+                     ) : (
+                       <p className="text-xs text-foreground-light">
+                         The request is sent as service_role: the dashboard sets Authorization and
+-                        apikey itself, and a header of either name is refused.
++                        apikey itself, and a header of either name is refused. Row level security
++                        does not apply to it, and a function that echoes its request shows the
++                        token. The function must begin its answer within 30 s; the whole answer
++                        must end within 60 s.
+                       </p>
+                     )}
+                   </div>
+@@ -314,12 +324,17 @@ export const EdgeFunctionTesterSheet = ({ visible, onClose }: EdgeFunctionTester
+                     <div className="h-full bg-surface-100 flex flex-col overflow-hidden">
+                       {error ? (
+                         <>
+-                          <div className="flex gap-2 items-center p-5 text-sm pb-3">
+-                            Function responded with
+-                            <Badge variant={response.status >= 400 ? 'destructive' : 'success'}>
+-                              {response.status}
+-                            </Badge>
+-                          </div>
++                          {IS_PLATFORM ? (
++                            <div className="flex gap-2 items-center p-5 text-sm pb-3">
++                              Function responded with
++                              <Badge variant={response.status >= 400 ? 'destructive' : 'success'}>
++                                {response.status}
++                              </Badge>
++                            </div>
++                          ) : (
++                            // supapace: the dashboard's own refusal, never titled as the function's
++                            <div className="p-5 text-sm pb-3">{testerRefusalTitle(errorCode, response?.status)}</div>
++                          )}
+                           <p className="px-5 text-sm text-foreground-light">{error}</p>
+                         </>
+                       ) : (
+@@ -360,6 +375,13 @@ export const EdgeFunctionTesterSheet = ({ visible, onClose }: EdgeFunctionTester
+                             </div>
+                           </TabsList>
+                           <TabsContent value="body" className="mt-0 flex-1 overflow-auto p-0">
++                            {!IS_PLATFORM &&
++                              redirectTarget(response.status, response.headers) !== undefined && (
++                                <p className="px-5 pt-3 text-sm text-foreground-light">
++                                  Redirect to {redirectTarget(response.status, response.headers)}{' '}
++                                  (not followed)
++                                </p>
++                              )}
+                             <CodeBlock
+                               language="json"
+                               hideLineNumbers
+diff --git a/apps/studio/components/interfaces/Functions/EdgeFunctionDetails/EdgeFunctionTesterSheet.utils.ts b/apps/studio/components/interfaces/Functions/EdgeFunctionDetails/EdgeFunctionTesterSheet.utils.ts
+index 52759fe1..4a2c3cd0 100644
+--- a/apps/studio/components/interfaces/Functions/EdgeFunctionDetails/EdgeFunctionTesterSheet.utils.ts
++++ b/apps/studio/components/interfaces/Functions/EdgeFunctionDetails/EdgeFunctionTesterSheet.utils.ts
+@@ -44,3 +44,33 @@ export const buildEdgeFunctionTestHeaders = ({
+ 
+   return Object.fromEntries([...headers.values()].map(({ name, value }) => [name, value]))
+ }
++
++/**
++ * supapace: the title of a test the dashboard's own route refused or ended, by the route's code:
++ * never "Function responded", which only an answer of the function is titled. A refusal before
++ * the request was sent is "Not sent"; a request the dashboard cut is "The dashboard stopped this
++ * test"; one that reached no function is "The test failed"; one sent whose result could not be
++ * recorded says so; a server error with no code says nothing of whether it was sent.
++ */
++export function testerRefusalTitle(code: string | undefined, status?: number): string {
++  if (code === 'response_too_large' || code === 'function_timeout') {
++    return 'The dashboard stopped this test'
++  }
++  if (code === 'function_unreachable') return 'The test failed'
++  if (code === 'result_unrecorded') return 'The test was sent; its result could not be recorded'
++  if (code === undefined && status !== undefined && status >= 500) {
++    return 'The test’s outcome is unknown'
++  }
++  return 'Not sent'
++}
++
++/** supapace: a redirect's target, from the answer's headers (the tester does not follow it). */
++export function redirectTarget(
++  status: number,
++  headers: Record<string, string | string[]>
++): string | undefined {
++  if (status < 300 || status > 399) return undefined
++  const key = Object.keys(headers).find((k) => k.toLowerCase() === 'location')
++  const value = key === undefined ? undefined : headers[key]
++  return Array.isArray(value) ? value[0] : value
++}
+diff --git a/apps/studio/components/interfaces/Functions/EdgeFunctionSecrets/DefaultEdgeFunctionSecrets.utils.test.ts b/apps/studio/components/interfaces/Functions/EdgeFunctionSecrets/DefaultEdgeFunctionSecrets.utils.test.ts
+index 8e84ff83..b814c985 100644
+--- a/apps/studio/components/interfaces/Functions/EdgeFunctionSecrets/DefaultEdgeFunctionSecrets.utils.test.ts
++++ b/apps/studio/components/interfaces/Functions/EdgeFunctionSecrets/DefaultEdgeFunctionSecrets.utils.test.ts
+@@ -1,11 +1,24 @@
+-import { describe, expect, it } from 'vitest'
++import { afterEach, describe, expect, it, vi } from 'vitest'
+ 
+ import {
+   DEFAULT_EDGE_FUNCTION_SECRETS,
++  SELF_HOSTED_EDGE_FUNCTION_SECRETS,
+   getVisibleDefaultEdgeFunctionSecrets,
+   isInternalEdgeFunctionSecret,
+ } from './DefaultEdgeFunctionSecrets.utils'
+ 
++// supapace: upstream's cases are the hosted platform's; self-hosted has its own list
++const platform = vi.hoisted(() => ({ on: true }))
++vi.mock('@/lib/constants', async (original) => ({
++  ...(await original<typeof import('@/lib/constants')>()),
++  get IS_PLATFORM() {
++    return platform.on
++  },
++}))
++afterEach(() => {
++  platform.on = true
++})
++
+ describe('isInternalEdgeFunctionSecret', () => {
+   it.each(['SUPABASE_URL', 'SUPABASE_ANON_KEY', 'SUPABASE_THIS_DOES_NOT_EXIST_YET'])(
+     'treats SUPABASE_-prefixed names as internal (%s)',
+@@ -59,3 +72,20 @@ describe('getVisibleDefaultEdgeFunctionSecrets', () => {
+     expect(result.map((secret) => secret.name)).not.toContain('MY_USER_SECRET')
+   })
+ })
++
++describe('getVisibleDefaultEdgeFunctionSecrets, self-hosted', () => {
++  it('lists the variables the platform gives every function, whatever the API lists', () => {
++    platform.on = false
++    for (const names of [new Set<string>(), new Set(['SUPABASE_URL', 'MY_USER_SECRET'])]) {
++      const result = getVisibleDefaultEdgeFunctionSecrets(names)
++      expect(result).toBe(SELF_HOSTED_EDGE_FUNCTION_SECRETS)
++      expect(result.map((s) => s.name)).toEqual([
++        'SUPABASE_URL',
++        'SUPABASE_ANON_KEY',
++        'SUPABASE_SERVICE_ROLE_KEY',
++        'SUPABASE_FUNCTION_SLUG',
++      ])
++      expect(result.some((s) => s.isDeprecated || /deprecated|JWT Signing/i.test(s.description))).toBe(false)
++    }
++  })
++})
+diff --git a/apps/studio/components/interfaces/Functions/EdgeFunctionSecrets/DefaultEdgeFunctionSecrets.utils.ts b/apps/studio/components/interfaces/Functions/EdgeFunctionSecrets/DefaultEdgeFunctionSecrets.utils.ts
+index 3dc0ceb1..35b6f061 100644
+--- a/apps/studio/components/interfaces/Functions/EdgeFunctionSecrets/DefaultEdgeFunctionSecrets.utils.ts
++++ b/apps/studio/components/interfaces/Functions/EdgeFunctionSecrets/DefaultEdgeFunctionSecrets.utils.ts
+@@ -1,3 +1,5 @@
++import { IS_PLATFORM } from '@/lib/constants'
++
+ export interface DefaultEdgeFunctionSecret {
+   name: string
+   description: string
+@@ -80,7 +82,36 @@ export const isInternalEdgeFunctionSecret = (name: string) =>
+ // SUPABASE_* ones are filtered to those actually present in the API response.
+ // If the API returned none of the static defaults (brand-new project state),
+ // fall back to showing the full hardcoded list so the page stays educational.
++/**
++ * supapace: the variables this platform gives every function, as its functions guide says; the
++ * hosted platform's keys and per-request variables are not given here.
++ */
++export const SELF_HOSTED_EDGE_FUNCTION_SECRETS: DefaultEdgeFunctionSecret[] = [
++  {
++    name: 'SUPABASE_URL',
++    description: 'The project’s API address, the one its clients use.',
++    isRuntime: false,
++  },
++  {
++    name: 'SUPABASE_ANON_KEY',
++    description: 'The project’s anon key: a request with it acts as anon, under row level security.',
++    isRuntime: false,
++  },
++  {
++    name: 'SUPABASE_SERVICE_ROLE_KEY',
++    description:
++      'The project’s service_role key: row level security does not apply to it. Never send it to a browser. A rotation of the project’s service key changes it from the next request on.',
++    isRuntime: false,
++  },
++  {
++    name: 'SUPABASE_FUNCTION_SLUG',
++    description: 'The name of the function that runs.',
++    isRuntime: false,
++  },
++]
++
+ export const getVisibleDefaultEdgeFunctionSecrets = (apiSecretNames: Set<string>) => {
++  if (!IS_PLATFORM) return SELF_HOSTED_EDGE_FUNCTION_SECRETS
+   const staticDefaults = DEFAULT_EDGE_FUNCTION_SECRETS.filter((secret) => !secret.isRuntime)
+   const runtimeDefaults = DEFAULT_EDGE_FUNCTION_SECRETS.filter((secret) => secret.isRuntime)
+ 
+diff --git a/apps/studio/components/interfaces/Functions/EdgeFunctionSecrets/EdgeFunctionSecretNames.tsx b/apps/studio/components/interfaces/Functions/EdgeFunctionSecrets/EdgeFunctionSecretNames.tsx
+index 8a945c94..7c7c0003 100644
+--- a/apps/studio/components/interfaces/Functions/EdgeFunctionSecrets/EdgeFunctionSecretNames.tsx
++++ b/apps/studio/components/interfaces/Functions/EdgeFunctionSecrets/EdgeFunctionSecretNames.tsx
+@@ -5,6 +5,8 @@ import { GenericSkeletonLoader } from 'ui-patterns/ShimmeringLoader'
+ 
+ import { AlertError } from '@/components/ui/AlertError'
+ import { useSecretsQuery } from '@/data/secrets/secrets-query'
++import { commandRef } from '@/lib/guarded-pages'
++import { hostRef } from '@/lib/project-host'
+ 
+ /**
+  * The names of the project's functions' environment, as the control plane lists them. No value
+@@ -13,6 +15,8 @@ import { useSecretsQuery } from '@/data/secrets/secrets-query'
+ export const EdgeFunctionSecretNames = () => {
+   const { ref: projectRef } = useParams()
+   const { data, error, isPending, isError, isSuccess } = useSecretsQuery({ projectRef })
++  // the commands name the page's project, from its host
++  const ref = commandRef(hostRef())
+ 
+   return (
+     <section className="space-y-4">
+@@ -21,8 +25,8 @@ export const EdgeFunctionSecretNames = () => {
+         <p className="text-sm text-foreground-light">
+           Every function of the project reads these with <code>Deno.env.get</code>. Values are
+           never shown. They are set with{' '}
+-          <code>supapace functions env set &lt;project ref&gt; NAME=VALUE</code> and removed with{' '}
+-          <code>supapace functions env unset</code>.
++          <code>supapace functions env set {ref} NAME=VALUE</code> and removed with{' '}
++          <code>supapace functions env unset {ref} NAME</code>.
+         </p>
+       </div>
+       {isPending && <GenericSkeletonLoader />}
+diff --git a/apps/studio/components/interfaces/Functions/EdgeFunctionSecrets/EdgeFunctionSecrets.tsx b/apps/studio/components/interfaces/Functions/EdgeFunctionSecrets/EdgeFunctionSecrets.tsx
+index 5a918c8f..406d40ca 100644
+--- a/apps/studio/components/interfaces/Functions/EdgeFunctionSecrets/EdgeFunctionSecrets.tsx
++++ b/apps/studio/components/interfaces/Functions/EdgeFunctionSecrets/EdgeFunctionSecrets.tsx
+@@ -17,7 +17,7 @@ import {
+ import EdgeFunctionSecret from './EdgeFunctionSecret'
+ import { EditSecretSheet } from './EditSecretSheet'
+ import { AlertError } from '@/components/ui/AlertError'
+-import { DocsButton } from '@/components/ui/DocsButton'
++import { DocsButton, UPSTREAM_DOCS } from '@/components/ui/DocsButton'
+ import { NoPermission } from '@/components/ui/NoPermission'
+ import { TableRowNoResults } from '@/components/ui/TableRowNoResults'
+ import { useSecretsDeleteMutation } from '@/data/secrets/secrets-delete-mutation'
+@@ -200,7 +200,7 @@ export const EdgeFunctionSecrets = () => {
+                       Reserved secrets available in every project
+                     </p>
+                   </div>
+-                  <DocsButton href={`${DOCS_URL}/guides/functions/secrets#default-secrets`} />
++                  <DocsButton label={UPSTREAM_DOCS} href={`${DOCS_URL}/guides/functions/secrets#default-secrets`} />
+                 </div>
+                 <DefaultEdgeFunctionSecrets secrets={visibleDefaultSecrets} />
+               </section>
+diff --git a/apps/studio/components/interfaces/Functions/FunctionsEmptyState.tsx b/apps/studio/components/interfaces/Functions/FunctionsEmptyState.tsx
+index e62f600f..7b524f1f 100644
+--- a/apps/studio/components/interfaces/Functions/FunctionsEmptyState.tsx
++++ b/apps/studio/components/interfaces/Functions/FunctionsEmptyState.tsx
+@@ -14,6 +14,8 @@ import { ResourceList } from '@/components/ui/Resource/ResourceList'
+ import { useDeploymentMode } from '@/hooks/misc/useDeploymentMode'
+ import { useIsFeatureEnabled } from '@/hooks/misc/useIsFeatureEnabled'
+ import { IS_PLATFORM } from '@/lib/constants'
++import { commandRef } from '@/lib/guarded-pages'
++import { hostRef } from '@/lib/project-host'
+ import { useTrack } from '@/lib/telemetry/track'
+ import { useAiAssistantStateSnapshot } from '@/state/ai-assistant-state'
+ import { useSidebarManagerSnapshot } from '@/state/sidebar-manager-state'
+@@ -177,6 +179,7 @@ export const FunctionsEmptyState = () => {
+ }
+ 
+ const SelfHostedManualFunctionContent = () => (
++  // the command names the page's project, from its host
+   <div className="p-8">
+     <div className="flex items-center gap-2">
+       <ServerIcon strokeWidth={1.5} size={20} />
+@@ -184,7 +187,10 @@ const SelfHostedManualFunctionContent = () => (
+     </div>
+     <p className="text-sm text-foreground-light mt-1">
+       Functions are deployed with the platform&apos;s command line:{' '}
+-      <code>supapace functions deploy &lt;project ref&gt; &lt;name&gt; --bundle &lt;file&gt;</code>.
++      <code>
++        supapace functions deploy {commandRef(hostRef())} &lt;name&gt; --bundle &lt;file&gt;
++      </code>
++      .
+       Each one deployed is listed here.
+     </p>
+   </div>
+diff --git a/apps/studio/components/interfaces/Realtime/Inspector/EmptyRealtime.tsx b/apps/studio/components/interfaces/Realtime/Inspector/EmptyRealtime.tsx
+index aaf30701..a06c6e9b 100644
+--- a/apps/studio/components/interfaces/Realtime/Inspector/EmptyRealtime.tsx
++++ b/apps/studio/components/interfaces/Realtime/Inspector/EmptyRealtime.tsx
+@@ -4,7 +4,7 @@ import { AiIconAnimation, Button, Card, cn } from 'ui'
+ import { SuspensionNotice } from '../../Settings/SuspensionNotice'
+ import { AnimatedCursors } from './AnimatedCursors'
+ import { SIDEBAR_KEYS } from '@/components/layouts/ProjectLayout/LayoutSidebar/LayoutSidebarProvider'
+-import { DocsButton } from '@/components/ui/DocsButton'
++import { DocsButton, UPSTREAM_DOCS } from '@/components/ui/DocsButton'
+ import { useRealtimeConfigurationQuery } from '@/data/realtime/realtime-config-query'
+ import { DOCS_URL } from '@/lib/constants'
+ import { useAiAssistantStateSnapshot } from '@/state/ai-assistant-state'
+@@ -100,6 +100,7 @@ export const EmptyRealtime = ({ projectRef }: { projectRef: string }) => {
+               Receive realtime messages in your application by listening to a channel
+             </p>
+             <DocsButton
++              label={UPSTREAM_DOCS}
+               abbrev={false}
+               href={`${DOCS_URL}/guides/realtime/subscribing-to-database-changes#listening-on-client-side`}
+             />
+diff --git a/apps/studio/components/interfaces/Realtime/Inspector/MessagesTable.tsx b/apps/studio/components/interfaces/Realtime/Inspector/MessagesTable.tsx
+index 46bbb1d1..aed78f40 100644
+--- a/apps/studio/components/interfaces/Realtime/Inspector/MessagesTable.tsx
++++ b/apps/studio/components/interfaces/Realtime/Inspector/MessagesTable.tsx
+@@ -11,7 +11,7 @@ import type { LogData } from './Messages.types'
+ import MessageSelection from './MessageSelection'
+ import NoChannelEmptyState from './NoChannelEmptyState'
+ import { ColumnRenderer } from './RealtimeMessageColumnRenderer'
+-import { DocsButton } from '@/components/ui/DocsButton'
++import { DocsButton, UPSTREAM_DOCS } from '@/components/ui/DocsButton'
+ import { NoPermission } from '@/components/ui/NoPermission'
+ import ShimmerLine from '@/components/ui/ShimmerLine'
+ import { ShortcutTooltip } from '@/components/ui/ShortcutTooltip'
+@@ -106,7 +106,7 @@ const NoResultAlert = ({
+                 <p className="text-foreground">Not sure what to do?</p>
+                 <p className="text-foreground-lighter text-xs">Browse our documentation</p>
+               </div>
+-              <DocsButton href={`${DOCS_URL}/guides/realtime`} />
++              <DocsButton label={UPSTREAM_DOCS} href={`${DOCS_URL}/guides/realtime`} />
+             </div>
+           </div>
+         </>
+diff --git a/apps/studio/components/interfaces/Realtime/Inspector/NoChannelEmptyState.tsx b/apps/studio/components/interfaces/Realtime/Inspector/NoChannelEmptyState.tsx
+index d64cde17..8bd2d7a7 100644
+--- a/apps/studio/components/interfaces/Realtime/Inspector/NoChannelEmptyState.tsx
++++ b/apps/studio/components/interfaces/Realtime/Inspector/NoChannelEmptyState.tsx
+@@ -1,6 +1,6 @@
+ import { cn } from 'ui'
+ 
+-import { DocsButton } from '@/components/ui/DocsButton'
++import { DocsButton, UPSTREAM_DOCS } from '@/components/ui/DocsButton'
+ import { DOCS_URL } from '@/lib/constants'
+ 
+ const NoChannelEmptyState = () => {
+@@ -20,7 +20,7 @@ const NoChannelEmptyState = () => {
+           <p className="text-foreground">Not sure what to do?</p>
+           <p className="text-foreground-lighter text-xs">Browse our documentation</p>
+         </div>
+-        <DocsButton href={`${DOCS_URL}/guides/realtime`} />
++        <DocsButton label={UPSTREAM_DOCS} href={`${DOCS_URL}/guides/realtime`} />
+       </div>
+     </div>
+   )
+diff --git a/apps/studio/components/interfaces/Realtime/Inspector/RealtimeFilterPopover/RealtimeFilterPopover.test.tsx b/apps/studio/components/interfaces/Realtime/Inspector/RealtimeFilterPopover/RealtimeFilterPopover.test.tsx
+index d592d9f3..1628ba73 100644
+--- a/apps/studio/components/interfaces/Realtime/Inspector/RealtimeFilterPopover/RealtimeFilterPopover.test.tsx
++++ b/apps/studio/components/interfaces/Realtime/Inspector/RealtimeFilterPopover/RealtimeFilterPopover.test.tsx
+@@ -8,10 +8,7 @@ import { customRender } from '@/tests/lib/custom-render'
+ 
+ const state = vi.hoisted(() => ({ allowed: false }))
+ 
+-vi.mock('common', async (original) => ({
+-  ...(await original<typeof import('common')>()),
+-  useParams: () => ({ ref: 'abcdefghij0123456789' }),
+-}))
++vi.mock('@/lib/project-host', () => ({ hostRef: () => 'abcdefghij0123456789' }))
+ vi.mock('../useDbChangesAllowed', async (original) => ({
+   ...(await original<typeof import('../useDbChangesAllowed')>()),
+   useDbChangesAllowed: () => state.allowed,
+@@ -45,12 +42,12 @@ beforeEach(() => {
+ })
+ 
+ describe('RealtimeFilterPopover database changes', () => {
+-  test('without the opt-in: the switch is off and disabled, and the notice names the command', () => {
+-    customRender(<RealtimeFilterPopover config={config(false)} onChangeConfig={vi.fn()} open />)
++  test('without the opt-in: the switch is disabled, and the notice names the command', () => {
++    // a configuration that asks for database changes: the flag alone disables the switch
++    customRender(<RealtimeFilterPopover config={config(true)} onChangeConfig={vi.fn()} open />)
+ 
+     const toggle = screen.getByRole('switch', { name: 'Database changes' })
+     expect(toggle).toBeDisabled()
+-    expect(toggle).not.toBeChecked()
+     expect(screen.getByText(/which this project.s Realtime does not serve/)).toBeInTheDocument()
+     expect(
+       screen.getByText('supapace service enable abcdefghij0123456789 realtime --service-role')
+diff --git a/apps/studio/components/interfaces/Realtime/Inspector/RealtimeFilterPopover/index.tsx b/apps/studio/components/interfaces/Realtime/Inspector/RealtimeFilterPopover/index.tsx
+index 7d58bb51..4b960958 100644
+--- a/apps/studio/components/interfaces/Realtime/Inspector/RealtimeFilterPopover/index.tsx
++++ b/apps/studio/components/interfaces/Realtime/Inspector/RealtimeFilterPopover/index.tsx
+@@ -26,6 +26,7 @@ import { ShortcutTooltip } from '@/components/ui/ShortcutTooltip'
+ import { useDatabasePublicationsQuery } from '@/data/database-publications/database-publications-query'
+ import { useSelectedProjectQuery } from '@/hooks/misc/useSelectedProject'
+ import { DOCS_URL } from '@/lib/constants'
++import { hostRef } from '@/lib/project-host'
+ import { useTrack } from '@/lib/telemetry/track'
+ import { SHORTCUT_IDS } from '@/state/shortcuts/registry'
+ 
+@@ -208,7 +209,7 @@ export const RealtimeFilterPopover = ({
+                   this project's Realtime does not serve, and asking would stop database changes
+                   for every client of the project. The platform’s operator can allow it with:
+                 </p>
+-                <code className="text-xs">{dbChangesCommand(ref)}</code>
++                <code className="text-xs">{dbChangesCommand(hostRef())}</code>
+               </div>
+             )}
+             {isDbChangesAllowed && !config.enableDbChanges && (
+diff --git a/apps/studio/components/interfaces/Realtime/Inspector/RealtimeInspector.test.tsx b/apps/studio/components/interfaces/Realtime/Inspector/RealtimeInspector.test.tsx
+index 68282454..947b864b 100644
+--- a/apps/studio/components/interfaces/Realtime/Inspector/RealtimeInspector.test.tsx
++++ b/apps/studio/components/interfaces/Realtime/Inspector/RealtimeInspector.test.tsx
+@@ -208,4 +208,20 @@ describe('Realtime Inspector database changes', () => {
+       expect(new Set(realtime.asked)).toEqual(new Set([asked]))
+     }
+   )
++
++  test('stops asking for database changes once the project no longer allows them', async () => {
++    realtime.dbChangesAllowed = true
++    mockPublications([publication([{ id: 1, name: 'books', schema: 'public' }])])
++    await waitForPublications(renderInspector())
++    await userEvent.click(screen.getByRole('button', { name: 'Join a channel' }))
++    expect(realtime.asked.at(-1)).toBe(true)
++
++    // the configuration still says yes; the flag, read anew, says no
++    realtime.dbChangesAllowed = false
++    realtime.asked = []
++    await userEvent.click(screen.getByRole('button', { name: 'Join a channel' }))
++
++    expect(realtime.asked.length).toBeGreaterThan(0)
++    expect(new Set(realtime.asked)).toEqual(new Set([false]))
++  })
+ })
+diff --git a/apps/studio/components/interfaces/Realtime/Inspector/useDbChangesAllowed.test.tsx b/apps/studio/components/interfaces/Realtime/Inspector/useDbChangesAllowed.test.tsx
+new file mode 100644
+index 00000000..38f5f748
+--- /dev/null
++++ b/apps/studio/components/interfaces/Realtime/Inspector/useDbChangesAllowed.test.tsx
+@@ -0,0 +1,94 @@
++// SPDX-License-Identifier: Apache-2.0
++import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
++import { renderHook, waitFor } from '@testing-library/react'
++import { http, HttpResponse } from 'msw'
++import type { PropsWithChildren } from 'react'
++import { afterEach, describe, expect, test, vi } from 'vitest'
++
++import { useDbChangesAllowed } from './useDbChangesAllowed'
++import { miscKeys } from '@/data/misc/keys'
++import { mswServer } from '@/tests/lib/msw'
++
++// what the route answers now, and how often it was asked
++const route: { answer: () => Response; asked: number } = {
++  answer: () => HttpResponse.json({ disabled_features: [] }),
++  asked: 0,
++}
++const serve = (answer: () => Response) => {
++  route.answer = answer
++  route.asked = 0
++  mswServer.use(
++    http.get('*/api/enabled-features-overrides', () => {
++      route.asked++
++      return route.answer()
++    })
++  )
++}
++const says = (realtime_db_changes: boolean) => () =>
++  HttpResponse.json({ disabled_features: [], realtime_db_changes })
++
++/** The hook in a page whose own read, at its load, said `before`. */
++function open(before?: boolean) {
++  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
++  if (before !== undefined) {
++    client.setQueryData(miscKeys.enabledFeaturesOverride(), {
++      disabled_features: [],
++      realtime_db_changes: before,
++    })
++  }
++  const seen: boolean[] = []
++  const wrapper = ({ children }: PropsWithChildren) => (
++    <QueryClientProvider client={client}>{children}</QueryClientProvider>
++  )
++  const { result } = renderHook(
++    () => {
++      const allowed = useDbChangesAllowed()
++      seen.push(allowed)
++      return allowed
++    },
++    { wrapper }
++  )
++  return { result, seen }
++}
++
++afterEach(() => vi.useRealTimers())
++
++describe('useDbChangesAllowed', () => {
++  test('says yes only once its own read has said so', async () => {
++    serve(says(true))
++    const { result, seen } = open()
++    expect(seen[0]).toBe(false)
++    await waitFor(() => expect(result.current).toBe(true))
++  })
++
++  test('does not take the page’s earlier read: the opt-in withdrawn since is seen at once', async () => {
++    serve(says(false))
++    const { seen } = open(true)
++    await waitFor(() => expect(route.asked).toBe(1))
++    await new Promise((r) => setTimeout(r, 50))
++    expect(new Set(seen)).toEqual(new Set([false]))
++  })
++
++  test.each([
++    ['fails', () => new HttpResponse('no', { status: 503 })],
++    ['says nothing of it', () => HttpResponse.json({ disabled_features: [] })],
++    ['says something else', () => HttpResponse.json({ disabled_features: [], realtime_db_changes: 'true' })],
++  ])('says no when the read %s, whatever the page read before', async (_, answer) => {
++    serve(answer)
++    const { seen } = open(true)
++    await waitFor(() => expect(route.asked).toBe(1))
++    await new Promise((r) => setTimeout(r, 50))
++    expect(new Set(seen)).toEqual(new Set([false]))
++  })
++
++  test('reads again each minute while it is open, and follows the answer', async () => {
++    vi.useFakeTimers({ shouldAdvanceTime: true })
++    serve(says(true))
++    const { result } = open()
++    await waitFor(() => expect(result.current).toBe(true))
++    route.answer = says(false)
++    await vi.advanceTimersByTimeAsync(61_000)
++    await waitFor(() => expect(result.current).toBe(false))
++    expect(route.asked).toBe(2)
++  })
++})
+diff --git a/apps/studio/components/interfaces/Realtime/Inspector/useDbChangesAllowed.ts b/apps/studio/components/interfaces/Realtime/Inspector/useDbChangesAllowed.ts
+index 2c377720..213942f7 100644
+--- a/apps/studio/components/interfaces/Realtime/Inspector/useDbChangesAllowed.ts
++++ b/apps/studio/components/interfaces/Realtime/Inspector/useDbChangesAllowed.ts
+@@ -2,19 +2,29 @@
+ import { IS_PLATFORM } from 'common'
+ 
+ import { useEnabledFeaturesOverrideQuery } from '@/data/misc/enabled-features-override-query'
++import { commandRef } from '@/lib/guarded-pages'
+ 
+ /**
+  * Whether the inspector may ask for database changes. Self-hosted, the control plane says so: the
+  * inspector joins as service_role, and a project whose Realtime does not serve service_role (the
+  * operator's opt-in) would stop delivering database changes to every client of the project while
+  * the inspector's subscription stands. Unknown is no.
++ *
++ * The page reads its overrides once, at its load. The inspector reads them anew when it opens and
++ * each minute while it is open, in a hidden tab too: a tab that was open before the opt-in was
++ * withdrawn would otherwise go on asking. Until its own read has answered, and after one that
++ * failed, the answer is no.
+  */
+ export function useDbChangesAllowed(): boolean {
+-  const { data } = useEnabledFeaturesOverrideQuery()
+-  return IS_PLATFORM || data?.realtime_db_changes === true
++  const { data, isSuccess, isFetchedAfterMount } = useEnabledFeaturesOverrideQuery({
++    refetchOnMount: 'always',
++    refetchInterval: 60_000,
++    refetchIntervalInBackground: true,
++  })
++  return IS_PLATFORM || (isSuccess && isFetchedAfterMount && data?.realtime_db_changes === true)
+ }
+ 
+-/** The operator's command that lets the inspector ask for database changes. */
++/** The operator's command that lets the inspector ask for database changes (`ref`: the page's host's). */
+ export function dbChangesCommand(ref: string | undefined): string {
+-  return `supapace service enable ${ref && /^[a-z0-9]{20}$/.test(ref) ? ref : '<project ref>'} realtime --service-role`
++  return `supapace service enable ${commandRef(ref)} realtime --service-role`
+ }
+diff --git a/apps/studio/components/interfaces/Realtime/Policies.test.tsx b/apps/studio/components/interfaces/Realtime/Policies.test.tsx
+new file mode 100644
+index 00000000..2954bbf3
+--- /dev/null
++++ b/apps/studio/components/interfaces/Realtime/Policies.test.tsx
+@@ -0,0 +1,47 @@
++// SPDX-License-Identifier: Apache-2.0
++import { render } from '@testing-library/react'
++import { describe, expect, it, vi } from 'vitest'
++
++import { isPlatformRealtimePolicy, RealtimePolicies } from './Policies'
++
++const at = (name: string, schema = 'realtime', table = 'messages') => ({ name, schema, table })
++const listed = vi.hoisted(() => ({ names: [] as string[] }))
++
++vi.mock('@/hooks/misc/useSelectedProject', () => ({
++  useSelectedProjectQuery: () => ({ data: { ref: 'abcdefghij0123456789', connectionString: '' } }),
++}))
++vi.mock('@/data/tables/tables-query', () => ({
++  useTablesQuery: () => ({ data: [{ id: 1, name: 'messages' }], isPending: false, isSuccess: true }),
++}))
++vi.mock('@/data/database-policies/database-policies-query', () => ({
++  useDatabasePoliciesQuery: () => ({
++    data: [at('supapace_rt_login_ins'), at('supapace_rt_login_sel'), at('supapace_rt_own'), at('members_read')],
++    isPending: false,
++  }),
++}))
++vi.mock('@/components/interfaces/Database/Policies/PoliciesDataContext', () => ({
++  PoliciesDataProvider: ({ policies }: { policies: { name: string }[] }) => {
++    listed.names = policies.map((p) => p.name)
++    return null
++  },
++}))
++vi.mock('@/components/interfaces/Database/Policies/Policies', () => ({ Policies: () => null }))
++vi.mock('@/components/interfaces/Database/Policies/PolicyEditorPanel', () => ({
++  PolicyEditorPanel: () => null,
++}))
++
++describe('the Realtime policies listed', () => {
++  it('leave out the platform’s own two on realtime.messages, and only those', () => {
++    expect(isPlatformRealtimePolicy(at('supapace_rt_login_sel'))).toBe(true)
++    expect(isPlatformRealtimePolicy(at('supapace_rt_login_ins'))).toBe(true)
++    expect(isPlatformRealtimePolicy(at('supapace_rt_own'))).toBe(false)
++    expect(isPlatformRealtimePolicy(at('members_read'))).toBe(false)
++    expect(isPlatformRealtimePolicy(at('supapace_rt_login_sel', 'public', 'messages'))).toBe(false)
++    expect(isPlatformRealtimePolicy(at('supapace_rt_login_sel', 'realtime', 'other'))).toBe(false)
++  })
++
++  it('the page lists every policy but the platform’s two', () => {
++    render(<RealtimePolicies />)
++    expect(listed.names).toEqual(['supapace_rt_own', 'members_read'])
++  })
++})
+diff --git a/apps/studio/components/interfaces/Realtime/Policies.tsx b/apps/studio/components/interfaces/Realtime/Policies.tsx
+index fc407c36..d0829521 100644
+--- a/apps/studio/components/interfaces/Realtime/Policies.tsx
++++ b/apps/studio/components/interfaces/Realtime/Policies.tsx
+@@ -9,6 +9,20 @@ import { AlertError } from '@/components/ui/AlertError'
+ import { useDatabasePoliciesQuery } from '@/data/database-policies/database-policies-query'
+ import { useTablesQuery } from '@/data/tables/tables-query'
+ import { useSelectedProjectQuery } from '@/hooks/misc/useSelectedProject'
++import { IS_PLATFORM } from '@/lib/constants'
++
++/**
++ * supapace: the platform's own policies on realtime.messages (its Realtime login's), which the
++ * platform keeps: not listed, so that no Edit or Delete is offered for them. By their exact names,
++ * so that a project's own policy is never hidden.
++ */
++const PLATFORM_REALTIME_POLICIES = new Set(['supapace_rt_login_ins', 'supapace_rt_login_sel'])
++
++export const isPlatformRealtimePolicy = (policy: Pick<Policy, 'schema' | 'table' | 'name'>) =>
++  !IS_PLATFORM &&
++  policy.schema === 'realtime' &&
++  policy.table === 'messages' &&
++  PLATFORM_REALTIME_POLICIES.has(policy.name)
+ 
+ export const RealtimePolicies = () => {
+   const { data: project } = useSelectedProjectQuery()
+@@ -45,6 +59,10 @@ export const RealtimePolicies = () => {
+     projectRef: project?.ref,
+     connectionString: project?.connectionString,
+   })
++  const listedPolicies = useMemo(
++    () => (policies ?? []).filter((policy) => !isPlatformRealtimePolicy(policy)),
++    [policies]
++  )
+   // realtime is never in PostgREST's db_schema — skip the config query to avoid a false warning
+   const exposedSchemas = useMemo(() => ['realtime'], [])
+ 
+@@ -54,9 +72,17 @@ export const RealtimePolicies = () => {
+ 
+       {isError && <AlertError error={error} subject="Failed to retrieve tables" />}
+ 
++      {!IS_PLATFORM && isSuccess && (
++        <p className="text-sm text-foreground-light mb-4">
++          The platform’s own policies on this table (supapace_rt_login_ins and
++          supapace_rt_login_sel) are not listed: they let the platform’s Realtime serve the
++          project, and the platform keeps them.
++        </p>
++      )}
++
+       {isSuccess && (
+         <PoliciesDataProvider
+-          policies={policies ?? []}
++          policies={listedPolicies}
+           isPoliciesLoading={isLoadingPolicies}
+           isPoliciesError={isPoliciesError}
+           policiesError={policiesError ?? undefined}
+diff --git a/apps/studio/components/layouts/EdgeFunctionsLayout/EdgeFunctionDetailsLayout.tsx b/apps/studio/components/layouts/EdgeFunctionsLayout/EdgeFunctionDetailsLayout.tsx
+index f0255a1e..250f5077 100644
+--- a/apps/studio/components/layouts/EdgeFunctionsLayout/EdgeFunctionDetailsLayout.tsx
++++ b/apps/studio/components/layouts/EdgeFunctionsLayout/EdgeFunctionDetailsLayout.tsx
+@@ -29,7 +29,7 @@ import EdgeFunctionsLayout from './EdgeFunctionsLayout'
+ import { useUnifiedLogsPreview } from '@/components/interfaces/App/FeaturePreview/FeaturePreviewContext'
+ import { EdgeFunctionTesterSheet } from '@/components/interfaces/Functions/EdgeFunctionDetails/EdgeFunctionTesterSheet'
+ import { useFunctionsDetailShortcuts } from '@/components/interfaces/Functions/useFunctionsDetailShortcuts'
+-import { DocsButton } from '@/components/ui/DocsButton'
++import { DocsButton, UPSTREAM_DOCS } from '@/components/ui/DocsButton'
+ import { NoPermission } from '@/components/ui/NoPermission'
+ import { ShortcutTooltip } from '@/components/ui/ShortcutTooltip'
+ import { useProjectApiUrl } from '@/data/config/project-endpoint-query'
+@@ -253,7 +253,7 @@ const EdgeFunctionDetailsLayout = ({
+           <PageBreadcrumbs
+             actions={
+               <PageBreadcrumbsActions>
+-                <DocsButton href={`${DOCS_URL}/guides/functions`} />
++                <DocsButton label={UPSTREAM_DOCS} href={`${DOCS_URL}/guides/functions`} />
+                 {!IS_PLATFORM && !!functionUrl && (
+                   <ShortcutTooltip shortcutId={SHORTCUT_IDS.FUNCTION_DETAIL_COPY_URL} side="bottom">
+                     <Button icon={<CopyIcon />} onClick={copyFunctionUrl}>
+@@ -313,6 +313,11 @@ const EdgeFunctionDetailsLayout = ({
+                     </Button>
+                   </ShortcutTooltip>
+                 )}
++                {!!functionSlug && isReadOnlyMember && (
++                  <span className="text-xs text-foreground-light">
++                    Read-only access: testing needs the developer or owner role
++                  </span>
++                )}
+               </PageBreadcrumbsActions>
+             }
+           >
+diff --git a/apps/studio/components/ui/DocsButton.tsx b/apps/studio/components/ui/DocsButton.tsx
+index c1f8b753..b5d6a669 100644
+--- a/apps/studio/components/ui/DocsButton.tsx
++++ b/apps/studio/components/ui/DocsButton.tsx
+@@ -1,6 +1,14 @@
+ import { BookOpenIcon } from 'lucide-react'
+ import { Button } from 'ui'
+ 
++import { IS_PLATFORM } from '@/lib/constants'
++
++/**
++ * supapace: the label of a docs button on this platform's pages, whose links lead to upstream's
++ * documentation (written for the hosted platform and its command line, not for this one).
++ */
++export const UPSTREAM_DOCS = IS_PLATFORM ? undefined : 'Upstream Supabase docs'
++
+ interface DocsButtonProps {
+   href: string
+   abbrev?: boolean
+diff --git a/apps/studio/data/edge-functions/edge-function-test-mutation.ts b/apps/studio/data/edge-functions/edge-function-test-mutation.ts
+index 2f35210a..4d95d505 100644
+--- a/apps/studio/data/edge-functions/edge-function-test-mutation.ts
++++ b/apps/studio/data/edge-functions/edge-function-test-mutation.ts
+@@ -39,7 +39,9 @@ export async function testEdgeFunction({ url, method, body, headers }: EdgeFunct
+     // still says its status, and a 429 says what the member can do
+     const status = typeof data?.status === 'number' ? data.status : response.status
+     const fallback = status === 429 ? 'Too many tests: wait a moment' : 'Failed to test edge function'
+-    throw new Error(data?.error?.message || fallback, { cause: { status } })
++    // the route's code says whether the dashboard refused the test or cut it (never the function)
++    const code = typeof data?.error?.code === 'string' ? data.error.code : undefined
++    throw new Error(data?.error?.message || fallback, { cause: { status, code } })
+   }
+ 
+   return data as ResponseData
+diff --git a/apps/studio/lib/api/self-hosted/edge-functions.test.ts b/apps/studio/lib/api/self-hosted/edge-functions.test.ts
+index 404e8d02..28f7a163 100644
+--- a/apps/studio/lib/api/self-hosted/edge-functions.test.ts
++++ b/apps/studio/lib/api/self-hosted/edge-functions.test.ts
+@@ -440,7 +440,7 @@ describe('the running tests', () => {
+     await expect(run('u-1', held)).rejects.toMatchObject({
+       status: 429,
+       code: 'tests_busy',
+-      message: 'Too many tests running: 4 per person, 48 in all. Wait for one to finish.',
++      message: 'Too many tests running: you have 4 running, 4 per person. Wait for one to finish.',
+     })
+     // refused before a token is asked or a record written
+     expect(token).not.toHaveBeenCalled()
+@@ -463,7 +463,11 @@ describe('the running tests', () => {
+     const running = Array.from({ length: 48 }, (_, i) => run(`p-${i % 12}`, held))
+     await until(48)
+     expect(runningTests(ISS, 'p-0')).toEqual({ node: 48, person: 4 })
+-    await expect(run('u-1', held)).rejects.toMatchObject({ status: 429, code: 'tests_busy' })
++    await expect(run('u-1', held)).rejects.toMatchObject({
++      status: 429,
++      code: 'tests_busy',
++      message: 'Too many tests running on this dashboard: 48 in all. Wait for one to finish.',
++    })
+     await endAll(running)
+     expect(runningTests(ISS, 'p-0')).toEqual({ node: 0, person: 0 })
+   })
+@@ -520,5 +524,14 @@ describe('the running tests', () => {
+       vi.mocked(writeAudit).mockRejectedValueOnce(new Error('no record'))
+       await ended(held, { message: 'no record' })
+     })
++    it('the answer’s record refused: the answer is refused 503 result_unrecorded, the count released', async () => {
++      const { ProjectError } = await import('./project-context')
++      const answered = await over((_r, res) => res.end('ok'))
++      vi.mocked(writeAudit)
++        .mockResolvedValueOnce(undefined)
++        .mockRejectedValueOnce(new ProjectError(503, 'audit_unavailable', 'unavailable'))
++      await ended(answered, { status: 503, code: 'result_unrecorded' })
++      expect(vi.mocked(writeAudit).mock.calls.map(([r]) => r.kind)).toEqual(['function_test', 'function_result'])
++    })
+   })
+ })
+diff --git a/apps/studio/lib/api/self-hosted/edge-functions.ts b/apps/studio/lib/api/self-hosted/edge-functions.ts
+index 71ded69c..f0fc6169 100644
+--- a/apps/studio/lib/api/self-hosted/edge-functions.ts
++++ b/apps/studio/lib/api/self-hosted/edge-functions.ts
+@@ -212,7 +212,7 @@ export function send(
+       },
+     })
+     const timer = setTimeout(
+-      () => finish(new ProjectError(504, 'function_timeout', 'The function did not answer within 60 s')),
++      () => finish(new ProjectError(504, 'function_timeout', 'The function’s answer did not end within 60 s')),
+       deadline
+     )
+     out.on('response', (res) => {
+@@ -313,11 +313,19 @@ function startTest(iss: string, sub: string): () => void {
+   const { tests_per_person: perPerson, tests_on_node: onNode } = limits()
+   const person = `${iss}\n${sub}`
+   const mine = runningOf.get(person) ?? 0
+-  if (mine >= perPerson || runningAll >= onNode) {
++  // the bound that was met, the person's first
++  if (mine >= perPerson) {
+     throw new ProjectError(
+       429,
+       'tests_busy',
+-      `Too many tests running: ${perPerson} per person, ${onNode} in all. Wait for one to finish.`
++      `Too many tests running: you have ${mine} running, ${perPerson} per person. Wait for one to finish.`
++    )
++  }
++  if (runningAll >= onNode) {
++    throw new ProjectError(
++      429,
++      'tests_busy',
++      `Too many tests running on this dashboard: ${onNode} in all. Wait for one to finish.`
+     )
+   }
+   runningOf.set(person, mine + 1)
+@@ -383,14 +391,21 @@ async function testCounted(
+     ...testerRecord(req),
+   }
+   await writeAudit({ ...record, kind: 'function_test' })
++  // the request has left: a result that cannot be recorded is said as such, never as not sent
++  const result = (status: number) =>
++    writeAudit({ ...record, kind: 'function_result', status: String(status) }).catch(() => {
++      throw new ProjectError(503, 'result_unrecorded', RESULT_UNRECORDED)
++    })
+   let answer: TesterAnswer
+   try {
+     answer = await sender(req, host, bearer)
+   } catch (error) {
+-    const status = error instanceof ProjectError ? error.status : 502
+-    await writeAudit({ ...record, kind: 'function_result', status: String(status) })
++    await result(error instanceof ProjectError ? error.status : 502)
+     throw error
+   }
+-  await writeAudit({ ...record, kind: 'function_result', status: String(answer.status) })
++  await result(answer.status)
+   return answer
+ }
++
++export const RESULT_UNRECORDED =
++  'The test was sent, but its result could not be recorded, so it is not shown'
+diff --git a/apps/studio/lib/configure-monaco-loader.ts b/apps/studio/lib/configure-monaco-loader.ts
+index 756e77ec..cdc6cdd3 100644
+--- a/apps/studio/lib/configure-monaco-loader.ts
++++ b/apps/studio/lib/configure-monaco-loader.ts
+@@ -12,7 +12,8 @@ export function configureMonacoLoader() {
+       paths: {
+         vs: IS_PLATFORM
+           ? 'https://cdnjs.cloudflare.com/ajax/libs/monaco-editor/0.52.2/min/vs'
+-          : `${BASE_PATH}/monaco-editor/vs`,
++          : // supapace: absolute, so that a worker (which resolves no relative address) loads it
++            `${window.location.origin}${BASE_PATH}/monaco-editor/vs`,
+       },
+     })
+   }
+diff --git a/apps/studio/lib/guarded-pages.test.ts b/apps/studio/lib/guarded-pages.test.ts
+index da70d42c..f5655040 100644
+--- a/apps/studio/lib/guarded-pages.test.ts
++++ b/apps/studio/lib/guarded-pages.test.ts
+@@ -4,10 +4,13 @@
+ import { describe, expect, it } from 'vitest'
+ 
+ import {
++  GUARD_NOTICE,
+   GUARDED_PREFIXES,
+   isGuardedPage,
+   isOfferedLink,
+   serviceNotice,
++  guardNotice,
++  commandRef,
+   serviceOfPage,
+ } from './guarded-pages'
+ 
+@@ -170,3 +173,36 @@ describe('serviceNotice', () => {
+     }
+   })
+ })
++
++describe('guardNotice', () => {
++  const REF = 'abcdefghijklmnopqrst'
++  it('names the command that does a guarded page’s work, with the page’s project', () => {
++    expect(guardNotice(`/project/${REF}/functions/new`, REF).command).toBe(
++      `supapace functions deploy ${REF} <name> --bundle <file>`
++    )
++    expect(guardNotice(`/project/${REF}/functions/Hello-1/code`, REF)).toMatchObject({
++      detail: expect.stringContaining('keeps a function’s bundle, not its source'),
++      command: `supapace functions deploy ${REF} Hello-1 --bundle <file>`,
++    })
++    for (const page of ['logs', 'invocations']) {
++      expect(guardNotice(`/project/${REF}/functions/hello/${page}`, REF).command).toBe(
++        `supapace project logs ${REF} --container functions`
++      )
++    }
++    expect(guardNotice(`/project/${REF}/realtime/settings`, REF).command).toBe(
++      `supapace service enable ${REF} realtime [--max-sockets N] [--service-role]`
++    )
++    expect(guardNotice(`/project/${REF}/advisors`, REF)).toEqual({ title: GUARD_NOTICE })
++  })
++
++  it('writes what is not a ref or a function’s name as a placeholder', () => {
++    expect(guardNotice('/project/x/functions/new', 'not a ref').command).toBe(
++      'supapace functions deploy <project ref> <name> --bundle <file>'
++    )
++    expect(guardNotice(`/project/${REF}/functions/a%20b;rm/code`, REF).command).toBe(
++      `supapace functions deploy ${REF} <name> --bundle <file>`
++    )
++    expect(commandRef(undefined)).toBe('<project ref>')
++    expect(commandRef(REF)).toBe(REF)
++  })
++})
+diff --git a/apps/studio/lib/guarded-pages.ts b/apps/studio/lib/guarded-pages.ts
+index 842d9652..3409f106 100644
+--- a/apps/studio/lib/guarded-pages.ts
++++ b/apps/studio/lib/guarded-pages.ts
+@@ -48,6 +48,59 @@ export const GUARDED_PREFIXES: readonly string[] = [
+ /** The notice a guarded page shows. */
+ export const GUARD_NOTICE = 'Not available on this platform yet'
+ 
++/**
++ * A project's ref as a command names it: `ref` when it has a ref's shape, else `<project ref>`.
++ * Pass the page's project (the first label of its host), never a part of the address: the command
++ * is read out to whoever holds a shell on the node.
++ */
++export function commandRef(ref: string | undefined): string {
++  return ref !== undefined && /^[a-z0-9]{20}$/.test(ref) ? ref : '<project ref>'
++}
++
++/**
++ * What a guarded page shows: the notice, and for a page whose work the command line does, why and
++ * the command, with the page's project (`ref`, as `commandRef` takes it) filled in.
++ */
++export function guardNotice(
++  pathname: string,
++  ref: string
++): { title: string; detail?: string; command?: string } {
++  const rest = projectPath(pathname) ?? ''
++  const r = commandRef(ref)
++  if (under(rest, '/functions/new$')) {
++    return {
++      title: GUARD_NOTICE,
++      detail: 'A function is deployed by the platform’s operator, with:',
++      command: `supapace functions deploy ${r} <name> --bundle <file>`,
++    }
++  }
++  if (under(rest, '/functions/*/code')) {
++    // the function's name as typed (the comparison above lower-cases it); any other text is <name>
++    const name = pathname.split('/').filter(Boolean)[3] ?? ''
++    return {
++      title: GUARD_NOTICE,
++      detail:
++        'The node keeps a function’s bundle, not its source. A new version is deployed by the platform’s operator, with:',
++      command: `supapace functions deploy ${r} ${/^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(name) ? name : '<name>'} --bundle <file>`,
++    }
++  }
++  if (under(rest, '/functions/*/logs') || under(rest, '/functions/*/invocations')) {
++    return {
++      title: GUARD_NOTICE,
++      detail: 'The functions’ logs are read on the node by the platform’s operator, with:',
++      command: `supapace project logs ${r} --container functions`,
++    }
++  }
++  if (under(rest, '/realtime/settings')) {
++    return {
++      title: GUARD_NOTICE,
++      detail: 'Realtime’s settings are set by the platform’s operator, with:',
++      command: `supapace service enable ${r} realtime [--max-sockets N] [--service-role]`,
++    }
++  }
++  return { title: GUARD_NOTICE }
++}
++
+ /**
+  * Whether `pathname` is a guarded page of a project: `/project/<any ref>` followed by a guarded
+  * prefix, compared without regard to case, as the server's router matches.
+@@ -106,7 +159,7 @@ export function serviceNotice(service: Service, ref: string) {
+   return {
+     title: `${SERVICE_PAGES[service].name} is not enabled for this project`,
+     detail: 'The platform’s operator can enable it with:',
+-    command: `supapace service enable ${/^[a-z0-9]{20}$/.test(ref) ? ref : '<project ref>'} ${service}`,
++    command: `supapace service enable ${commandRef(ref)} ${service}`,
+   }
+ }
+ 
+diff --git a/apps/studio/lib/realtime-door.test.ts b/apps/studio/lib/realtime-door.test.ts
+index e3c4795c..0b00fd03 100644
+--- a/apps/studio/lib/realtime-door.test.ts
++++ b/apps/studio/lib/realtime-door.test.ts
+@@ -26,11 +26,20 @@ describe('doorUrl', () => {
+ 
+ describe('droppedText', () => {
+   it('says the reason when there is one, and how to go on', () => {
+-    expect(droppedText('socket closed: 1012')).toBe(
+-      'The connection was closed: socket closed: 1012. Start listening again to reconnect.'
++    expect(droppedText('the join was refused')).toBe(
++      'The connection was closed: the join was refused. Start listening again to reconnect.'
+     )
+     expect(droppedText()).toBe('The connection was closed. Start listening again to reconnect.')
+   })
++
++  it('puts a plain cause before a known close code, which stays as detail', () => {
++    expect(droppedText('socket closed: 1012')).toBe(
++      'The connection was closed: Realtime restarted the project’s connections (its keys or its settings changed) (socket closed: 1012). Start listening again to reconnect.'
++    )
++    expect(droppedText('channel error: transport failure')).toBe(
++      'The connection was closed: the connection to Realtime was lost (Realtime restarted, or the network dropped) (channel error: transport failure). Start listening again to reconnect.'
++    )
++  })
+ })
+ 
+ describe('followTheDoor', () => {
+diff --git a/apps/studio/lib/realtime-door.ts b/apps/studio/lib/realtime-door.ts
+index c26f3ad9..63ecd1e8 100644
+--- a/apps/studio/lib/realtime-door.ts
++++ b/apps/studio/lib/realtime-door.ts
+@@ -19,9 +19,24 @@ export const DOOR_END_TEXT: Record<DoorEnd, string> = {
+   token: 'The connection was closed: a new token for this project could not be obtained.',
+ }
+ 
++/** A plain cause for the client's reason of a close, where one is known; the reason stays as detail. */
++function plainCause(reason: string): string | undefined {
++  if (/\b1012\b/.test(reason)) {
++    return 'Realtime restarted the project’s connections (its keys or its settings changed)'
++  }
++  if (/\b1001\b/.test(reason)) return 'Realtime is restarting'
++  if (/transport failure|\b1006\b/.test(reason)) {
++    return 'the connection to Realtime was lost (Realtime restarted, or the network dropped)'
++  }
++  if (/\b1013\b|\b1011\b/.test(reason)) return 'Realtime could not serve the connection'
++  return undefined
++}
++
+ /** The notice of a channel that ended otherwise (the socket dropped, the join refused): its reason. */
+ export function droppedText(reason?: string): string {
+-  return `The connection was closed${reason ? `: ${reason}` : ''}. Start listening again to reconnect.`
++  const cause = reason ? plainCause(reason) : undefined
++  const why = cause ? `: ${cause} (${reason})` : reason ? `: ${reason}` : ''
++  return `The connection was closed${why}. Start listening again to reconnect.`
+ }
+ 
+ /**
+diff --git a/apps/studio/routes/api/edge-functions/test.ts b/apps/studio/routes/api/edge-functions/test.ts
+index dcadc269..829e5f60 100644
+--- a/apps/studio/routes/api/edge-functions/test.ts
++++ b/apps/studio/routes/api/edge-functions/test.ts
+@@ -29,7 +29,9 @@ const handlePost = async (req: NextApiRequest, res: NextApiResponse) => {
+     return res.status(200).json(await testFunction(req.body))
+   } catch (error) {
+     if (!(error instanceof ProjectError)) throw error
+-    return res.status(error.status).json({ status: error.status, error: { message: error.message } })
++    return res
++      .status(error.status)
++      .json({ status: error.status, error: { message: error.message, code: error.code } })
+   }
+ }
+ 
+diff --git a/apps/studio/routes/project/$ref.tsx b/apps/studio/routes/project/$ref.tsx
+index d2b84e06..da361b22 100644
+--- a/apps/studio/routes/project/$ref.tsx
++++ b/apps/studio/routes/project/$ref.tsx
+@@ -5,6 +5,7 @@ import { useEnabledFeaturesOverrideQuery } from '@/data/misc/enabled-features-ov
+ import { useSelectedProjectQuery } from '@/hooks/misc/useSelectedProject'
+ import {
+   GUARD_NOTICE,
++  guardNotice,
+   isGuardedPage,
+   serviceNotice,
+   serviceOfPage,
+@@ -72,11 +73,17 @@ function ProjectShell() {
+   }
+   // A typed address of a page this dashboard does not serve: the notice, not the page
+   if (isGuardedPage(pathname) || unanswered) {
++    // the page's project, from its host, as above; the command, for a page whose work it does
++    const notice = unanswered ? { title: GUARD_NOTICE } : guardNotice(pathname, hostRef())
+     return (
+       <DefaultLayout>
+         {title}
+-        <div className="flex h-full w-full items-center justify-center p-8">
+-          <p className="text-sm text-foreground-light">{GUARD_NOTICE}</p>
++        <div className="flex h-full w-full flex-col items-center justify-center gap-2 p-8">
++          <p className="text-sm text-foreground-light">{notice.title}</p>
++          {notice.detail && <p className="text-sm text-foreground-light">{notice.detail}</p>}
++          {notice.command && (
++            <code className="text-sm text-foreground-light">{notice.command}</code>
++          )}
+         </div>
+       </DefaultLayout>
+     )
+diff --git a/apps/studio/routes/project/$ref/functions/index.tsx b/apps/studio/routes/project/$ref/functions/index.tsx
+index c68349f1..804b3af1 100644
+--- a/apps/studio/routes/project/$ref/functions/index.tsx
++++ b/apps/studio/routes/project/$ref/functions/index.tsx
+@@ -30,7 +30,7 @@ import { FunctionsEmptyState } from '@/components/interfaces/Functions/Functions
+ import { TerminalInstructionsDialog } from '@/components/interfaces/Functions/TerminalInstructionsDialog'
+ import { useFunctionsListShortcuts } from '@/components/interfaces/Functions/useFunctionsListShortcuts'
+ import { AlertError } from '@/components/ui/AlertError'
+-import { DocsButton } from '@/components/ui/DocsButton'
++import { DocsButton, UPSTREAM_DOCS } from '@/components/ui/DocsButton'
+ import { ShortcutTooltip } from '@/components/ui/ShortcutTooltip'
+ import { TableRowNoResults } from '@/components/ui/TableRowNoResults'
+ import { useEdgeFunctionsQuery } from '@/data/edge-functions/edge-functions-query'
+@@ -240,14 +240,14 @@ const EdgeFunctionsIndexPageWrapper = ({ children }: PropsWithChildren) => (
+             <PageHeaderDescription>Run server-side logic close to your users</PageHeaderDescription>
+           </PageHeaderSummary>
+           <PageHeaderAside>
+-            <DocsButton href={`${DOCS_URL}/guides/functions`} />
++            <DocsButton label={UPSTREAM_DOCS} href={`${DOCS_URL}/guides/functions`} />
+             <Button asChild icon={<ExternalLinkIcon />}>
+               <a
+                 target="_blank"
+                 rel="noreferrer"
+                 href="https://github.com/supabase/supabase/tree/master/examples/edge-functions/supabase/functions"
+               >
+-                Examples
++                {IS_PLATFORM ? 'Examples' : 'Upstream examples'}
+               </a>
+             </Button>
+             {IS_PLATFORM && <DeployEdgeFunctionButton />}
+@@ -257,6 +257,7 @@ const EdgeFunctionsIndexPageWrapper = ({ children }: PropsWithChildren) => (
+ 
+       {children}
+     </div>
+-    <TerminalInstructionsDialog />
++    {/* supapace: upstream command line; a typed ?create=cli opens nothing here */}
++    {IS_PLATFORM && <TerminalInstructionsDialog />}
+   </>
+ )
+diff --git a/apps/studio/routes/project/$ref/functions/secrets.tsx b/apps/studio/routes/project/$ref/functions/secrets.tsx
+index 700b0e09..3b2db8e5 100644
+--- a/apps/studio/routes/project/$ref/functions/secrets.tsx
++++ b/apps/studio/routes/project/$ref/functions/secrets.tsx
+@@ -15,7 +15,7 @@ import { DefaultEdgeFunctionSecrets } from '@/components/interfaces/Functions/Ed
+ import { DEFAULT_EDGE_FUNCTION_SECRETS } from '@/components/interfaces/Functions/EdgeFunctionSecrets/DefaultEdgeFunctionSecrets.utils'
+ import { EdgeFunctionSecretNames } from '@/components/interfaces/Functions/EdgeFunctionSecrets/EdgeFunctionSecretNames'
+ import { EdgeFunctionSecrets } from '@/components/interfaces/Functions/EdgeFunctionSecrets/EdgeFunctionSecrets'
+-import { DocsButton } from '@/components/ui/DocsButton'
++import { DocsButton, UPSTREAM_DOCS } from '@/components/ui/DocsButton'
+ import { useDeploymentMode } from '@/hooks/misc/useDeploymentMode'
+ import { DOCS_URL, IS_PLATFORM } from '@/lib/constants'
+ 
+@@ -55,7 +55,7 @@ function SecretsPage() {
+                     <code>--env-file</code> to <code>supabase functions serve</code>.
+                   </p>
+                 }
+-                actions={<DocsButton href={`${DOCS_URL}/guides/functions/secrets#using-the-cli`} />}
++                actions={<DocsButton label={UPSTREAM_DOCS} href={`${DOCS_URL}/guides/functions/secrets#using-the-cli`} />}
+               />
+             )}
+             {isSelfHosted && <EdgeFunctionSecretNames />}
+@@ -68,7 +68,7 @@ function SecretsPage() {
+                   </p>
+                 </div>
+                 {!isSelfHosted && (
+-                  <DocsButton href={`${DOCS_URL}/guides/functions/secrets#default-secrets`} />
++                  <DocsButton label={UPSTREAM_DOCS} href={`${DOCS_URL}/guides/functions/secrets#default-secrets`} />
+                 )}
+               </div>
+               <DefaultEdgeFunctionSecrets
+diff --git a/apps/studio/routes/project/$ref/realtime/policies.tsx b/apps/studio/routes/project/$ref/realtime/policies.tsx
+index 93253610..493df102 100644
+--- a/apps/studio/routes/project/$ref/realtime/policies.tsx
++++ b/apps/studio/routes/project/$ref/realtime/policies.tsx
+@@ -11,7 +11,7 @@ import {
+ import { PageSection, PageSectionContent } from 'ui-patterns/PageSection'
+ 
+ import { RealtimePolicies } from '@/components/interfaces/Realtime/Policies'
+-import { DocsButton } from '@/components/ui/DocsButton'
++import { DocsButton, UPSTREAM_DOCS } from '@/components/ui/DocsButton'
+ import { DOCS_URL } from '@/lib/constants'
+ 
+ export const Route = createFileRoute('/project/$ref/realtime/policies')({
+@@ -31,7 +31,7 @@ function RealtimePoliciesPage() {
+             <PageHeaderDescription>Control access to your realtime channels</PageHeaderDescription>
+           </PageHeaderSummary>
+           <PageHeaderAside>
+-            <DocsButton href={`${DOCS_URL}/guides/realtime/authorization`} />
++            <DocsButton label={UPSTREAM_DOCS} href={`${DOCS_URL}/guides/realtime/authorization`} />
+           </PageHeaderAside>
+         </PageHeaderMeta>
+       </PageHeader>
+diff --git a/apps/studio/tests/components/Functions/EdgeFunctionTesterSheet.utils.test.ts b/apps/studio/tests/components/Functions/EdgeFunctionTesterSheet.utils.test.ts
+index b1885192..aa32cbed 100644
+--- a/apps/studio/tests/components/Functions/EdgeFunctionTesterSheet.utils.test.ts
++++ b/apps/studio/tests/components/Functions/EdgeFunctionTesterSheet.utils.test.ts
+@@ -82,3 +82,35 @@ describe('buildEdgeFunctionTestHeaders', () => {
+     })
+   })
+ })
++
++describe('the dashboard’s own answers to a test', () => {
++  it('are never titled as the function’s', async () => {
++    const { testerRefusalTitle } = await import(
++      '@/components/interfaces/Functions/EdgeFunctionDetails/EdgeFunctionTesterSheet.utils'
++    )
++    for (const code of ['bad_request', 'tests_limited', 'tests_busy', 'not_found', undefined]) {
++      expect(testerRefusalTitle(code)).toBe('Not sent')
++    }
++    expect(testerRefusalTitle('response_too_large')).toBe('The dashboard stopped this test')
++    expect(testerRefusalTitle('function_timeout')).toBe('The dashboard stopped this test')
++    expect(testerRefusalTitle('function_unreachable')).toBe('The test failed')
++    // the request had left: never "Not sent"
++    expect(testerRefusalTitle('result_unrecorded', 503)).toBe(
++      'The test was sent; its result could not be recorded'
++    )
++    expect(testerRefusalTitle(undefined, 500)).toBe('The test’s outcome is unknown')
++    // a refusal before sending, with a code, stays "Not sent" whatever its status
++    expect(testerRefusalTitle('audit_unavailable', 503)).toBe('Not sent')
++    expect(testerRefusalTitle(undefined, 429)).toBe('Not sent')
++  })
++
++  it('a redirect says where it leads', async () => {
++    const { redirectTarget } = await import(
++      '@/components/interfaces/Functions/EdgeFunctionDetails/EdgeFunctionTesterSheet.utils'
++    )
++    expect(redirectTarget(302, { Location: '/next' })).toBe('/next')
++    expect(redirectTarget(301, { location: ['/a', '/b'] })).toBe('/a')
++    expect(redirectTarget(200, { location: '/next' })).toBeUndefined()
++    expect(redirectTarget(302, {})).toBeUndefined()
++  })
++})
+diff --git a/apps/studio/vite.config.ts b/apps/studio/vite.config.ts
+index 5ada773e..d737f91f 100644
+--- a/apps/studio/vite.config.ts
++++ b/apps/studio/vite.config.ts
+@@ -569,9 +569,11 @@ export default defineConfig(({ command, mode }) => {
+ 
+   // The dashboard's build, whatever the build host's environment: never the hosted platform, and
+   // the runtime-only features it does not serve switched off (a define reaches every environment).
++  // Edge Functions and Realtime are served per project: the project's answer switches them off
++  // where the service is off or the member's role may not use it.
+   publicEnvDefines['process.env.NEXT_PUBLIC_IS_PLATFORM'] = JSON.stringify('false')
+   publicEnvDefines['process.env.NEXT_PUBLIC_DISABLED_FEATURES'] = JSON.stringify(
+-    'project_auth:all,project_storage:all,project_edge_function:all,realtime:all'
++    'project_auth:all,project_storage:all'
+   )
+ 
+   // Vite's public base keeps asset requests under www's `/dashboard` proxy.
