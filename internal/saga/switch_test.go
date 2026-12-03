@@ -13,6 +13,7 @@ import (
 
 	"github.com/Amphoze/supapace/internal/agent"
 	"github.com/Amphoze/supapace/internal/bklimit"
+	"github.com/Amphoze/supapace/internal/poolcfg"
 	"github.com/Amphoze/supapace/internal/store"
 )
 
@@ -871,5 +872,44 @@ func TestSwitch_FailedS1PutsTheStoredQuotaBack(t *testing.T) {
 	e.waitState(id, "done")
 	if qs = spy.of("SetQuota"); qs[len(qs)-1].DiskQuotaMB != next.DiskQuotaMB || qs[len(qs)-1].Layout != 2 {
 		t.Fatalf("after the retry: SetQuota specs %+v", qs)
+	}
+}
+
+// A restart with a larger disk quota that ends failed at its drain, before
+// its own bump (here the node's connection ceiling, taken by another restart
+// since the submit), puts the stored quota back: S1 had set the larger one
+// while the project served. Fails if the larger limit stays in force on a
+// served project whose configuration names the old one.
+func TestRestart_RefusedAtTheDrainPutsTheStoredQuotaBack(t *testing.T) {
+	e := poolerEnv(t)
+	e.lanes(nil)
+	a, b := e.active(), e.activeWith(layout1)
+	must(t, e.st.SetNodeAllocs(context.Background(), poolcfg.ProxyFixedConns+2*72+80, 1<<40))
+	r, spy := e.spyRunner()
+	next := to2(layout1)
+	next.DiskQuotaMB = 2 * layout1.DiskQuotaMB
+	ida, idb := e.restart(r, a, gucs("200")), e.restart(r, b, next)
+	e.start(r)
+	e.waitState(ida, "done")
+	if op := e.waitState(idb, "failed"); op.Step != "S1" || !strings.HasPrefix(op.LastError, "node_full: ") {
+		t.Fatalf("the second restart at %q: %q", op.Step, op.LastError)
+	}
+	if p := e.project(b); p.State != "active" || p.Config.DiskQuotaMB != layout1.DiskQuotaMB {
+		t.Fatalf("project %+v", p)
+	}
+	var qs []int
+	for _, q := range spy.of("SetQuota") {
+		if q.Ref == b {
+			if q.Layout != 0 {
+				t.Fatalf("SetQuota at layout %d before the cluster stopped", q.Layout)
+			}
+			qs = append(qs, q.DiskQuotaMB)
+		}
+	}
+	if !slices.Equal(qs, []int{next.DiskQuotaMB, layout1.DiskQuotaMB}) {
+		t.Fatalf("disk quotas set %v: want the larger one, then the stored one put back", qs)
+	}
+	if m := e.ag.methods(b); slices.Contains(m, "SetRoute") || slices.Contains(m, "StopCluster") {
+		t.Fatalf("the refused restart touched its project: %v", m)
 	}
 }

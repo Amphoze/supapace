@@ -134,6 +134,25 @@ func TestForbidden_CoversBaseline(t *testing.T) {
 	}
 }
 
+// docs/operations.md's "Project check rows" names every drift row a project
+// check can carry: a row added to the set without its line fails here.
+func TestOperationsDoc_NamesEveryDriftRow(t *testing.T) {
+	b, err := os.ReadFile("../../docs/operations.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, sec, ok := strings.Cut(string(b), "\n## Project check rows\n")
+	if !ok {
+		t.Fatal(`docs/operations.md has no section "Project check rows"`)
+	}
+	sec, _, _ = strings.Cut(sec, "\n## ")
+	for _, n := range checkNames {
+		if !strings.Contains(sec, "`"+n+"`") {
+			t.Errorf("drift row %q is not named in the section", n)
+		}
+	}
+}
+
 func TestAssert_NamesAreFrozen(t *testing.T) {
 	if !slices.Equal(checkNames, frozenNames) {
 		t.Fatalf("check names %v, frozen %v", checkNames, frozenNames)

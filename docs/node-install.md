@@ -574,7 +574,9 @@ the issuer's log-out on the signed-out page; nothing is sent to it.
 and a `sub` with a role, `owner`, `developer` or `read_only` (`supapace member add REF
 --subject SUB --role ROLE`; `--issuer` defaults to the dashboard issuer). Only the dashboard
 issuer's ID tokens sign anyone in, so a member stored under another issuer is not admitted
-while that issuer is not the dashboard's. A session lasts `--session-hours` (1 to 8) on the
+to the dashboard while that issuer is not the dashboard's (a token of the
+[project MCP endpoint](operations.md#the-project-mcp-endpoint) issued for such a member is
+taken all the same: revoke it or remove the member). A session lasts `--session-hours` (1 to 8) on the
 host it was made for; `supapace dashboard revoke ISSUER SUB` ends every session of a person
 on the node. What a removal or a lowered role rotates is in `supapace member remove --help`.
 

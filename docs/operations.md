@@ -480,7 +480,10 @@ failing host-side row with a passing session: message `host-side: <row>: <detail
 remaining drift rows compare the cluster with what the platform expects: `presence`,
 `superuser`, `attributes`, `memberships-reserved`, `memberships-dangerous`,
 `role-settings`, `schema-acl`, `event-triggers`, `auth-functions`, `configuration`,
-`source-file`, `hba`, `service-passwords`. **The drift list is advisory**: it describes that
+`source-file`, `hba`, `service-passwords`, `service-logins` (a node with a pooler: the
+pooler's manager role and its helper) and `scheduled-jobs` (a relation named `cron.job` that
+is not the scheduler extension's own table; the clean-up of the read-only login's scheduled
+jobs leaves such a table alone). **The drift list is advisory**: it describes that
 project only, it is not a security signal, and nothing on the node acts on it after the
 create. Failing host-side rows are repaired by the next repair round (within 60 s).
 
@@ -778,10 +781,12 @@ Operations in progress resume after the restart.
 ### A project without backups, after an upgrade
 
 A project created by a release without backups (or by this release's development node with
-`--layout 1`) is at layout 1: no archiving, no backup. Upgrading the daemon changes nothing
-about it: the daemon's start adopts it as it is, and `node check` (row `real-data-ready`)
-counts it: `no: N active projects still at layout 1 (not archived, not backed up)`. **The
-operator's upgrade step is one restart of each such project**, at a time of their choosing:
+`--layout 1`) is at layout 1: no archiving, no backup. Upgrading the daemon leaves it at
+layout 1 (the first start of this release re-creates each project's cluster once, whatever
+its layout: every cluster's arguments gained two settings), and `node check` (row
+`real-data-ready`) counts it: `no: N active projects still at layout 1 (not archived, not
+backed up)`. **The operator's upgrade step is one restart of each such project**, at a time
+of their choosing:
 
 ```sh
 supapace project list --state active          # those whose config has no "layout" member

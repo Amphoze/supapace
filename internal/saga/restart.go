@@ -601,6 +601,36 @@ func (x *job) stranded(ctx context.Context, msg string) string {
 	return pgsock.Sanitize(msg, maxLastError-len(note)) + note
 }
 
+// quotaBack puts the stored disk quota back when a restart ends failed after
+// S1 set a larger one and before its own bump (R2 refused for the node's
+// connection ceiling, or its attempts spent there): the project is as stored
+// and keeps serving, so it stays under the limit its configuration names, as
+// after a failed S1. A project another operation has bumped since is left to
+// that operation. A retry's R3 sets the larger quota again.
+func (x *job) quotaBack(ctx context.Context) {
+	if x.op.Kind != "restart" || x.op.Step != "S1" {
+		return
+	}
+	rp, err := x.restartParams()
+	if err != nil || rp.RollbackGen != 0 || rp.Next.DiskQuotaMB <= rp.Prev.DiskQuotaMB {
+		return
+	}
+	p, err := x.r.st.GetProject(ctx, x.op.Ref)
+	if err != nil || p.Generation >= x.op.Generation || p.Config.DiskQuotaMB >= rp.Next.DiskQuotaMB {
+		return
+	}
+	s, err := x.candidate(ctx)
+	if err == nil {
+		s.Layout, s.DiskQuotaMB = 0, p.Config.DiskQuotaMB
+		bctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		err = x.r.ag.SetQuota(bctx, s)
+	}
+	if err != nil {
+		x.r.log.Error("putting the stored disk quota back", "op", x.op.ID, "ref", x.op.Ref, "err", x.r.text(err))
+	}
+}
+
 // R6: the read-only login's platform password, once. A project that has its
 // secret completes the step at once. One that has none gets a new password:
 // the verifier first (SetReadOnlyLogin), then the secret. Nothing is written
