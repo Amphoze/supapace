@@ -591,7 +591,8 @@ A replay that stopped at a missing segment below the archive's newest, a restore
 the set the restore starts from ends at that set's consistent point. A set's stop is recorded
 to the second, so a time inside the second a set stopped in is restored from the set before
 it, replayed forward; with no set before it, the restore is refused at once, naming the set's
-stop and the next second as the times that can certainly be reached.
+stop, and the next second unless a spool-drop gap refuses it, as the times that can certainly be
+reached.
 
 Per project, a setting that needs no restart:
 

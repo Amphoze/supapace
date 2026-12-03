@@ -129,6 +129,15 @@ func (r *Runner) submitRestore(ctx context.Context, ref string, params json.RawM
 	if len(named) > 0 {
 		window.From = named[0].StopAt
 	}
+	gaps, ats, err := r.st.ListGaps(ctx, ref)
+	if err != nil {
+		return 0, err
+	}
+	// clear: a time a set serves is not refused for a spool-drop gap.
+	clear := func(s store.BackupSet, at time.Time) bool {
+		_, err := gapCheck(gaps, ats, named, s, follow, pgconf.RecoveryTarget{Time: at}, false, "")
+		return err == nil
+	}
 	if !t.Time.IsZero() && t.Time.After(time.Now()) {
 		return 0, window
 	}
@@ -145,9 +154,9 @@ func (r *Runner) submitRestore(ctx context.Context, ref string, params json.RawM
 			}
 			switch {
 			case !anyOK && in.From != "local" && offState == "declared":
-				return 0, unserved(t, window, local, offsite)
+				return 0, unserved(t, window, clear, local, offsite)
 			case !anyOK:
-				return 0, unserved(t, window, local)
+				return 0, unserved(t, window, clear, local)
 			case preSeed(s) && in.From == "local":
 				return 0, fmt.Errorf("%w: this backup set is restorable from the off-site store only; restore without --from local", store.ErrConflict)
 			case keptOK:
@@ -172,7 +181,7 @@ func (r *Runner) submitRestore(ctx context.Context, ref string, params json.RawM
 		}
 		ok := false
 		if set, ok = chooseSet(offsite, t); !ok {
-			return 0, unserved(t, window, offsite)
+			return 0, unserved(t, window, clear, offsite)
 		}
 	}
 	// A spool drop that is running records its gap only at its end: after the
@@ -183,12 +192,8 @@ func (r *Runner) submitRestore(ctx context.Context, ref string, params json.RawM
 	} else if ok && j.State == "running" {
 		return 0, fmt.Errorf("%w: a drop of the project's spool is running; submit the restore again when it has ended (within a minute)", store.ErrConflict)
 	}
-	// A spool-drop gap the replay would cross: refused here, before anything
-	// is stopped or wiped (gapCheck).
-	gaps, ats, err := r.st.ListGaps(ctx, ref)
-	if err != nil {
-		return 0, err
-	}
+	// A spool-drop gap the replay would cross (gaps, read above): refused
+	// here, before anything is stopped or wiped (gapCheck).
 	accepted, err := gapCheck(gaps, ats, named, set, follow, t, in.To == "latest", in.AcceptGap)
 	if err != nil {
 		return 0, err
@@ -288,15 +293,23 @@ func insideStopSecond(s store.BackupSet, at time.Time) bool {
 // unserved is the refusal of a time no set of the source serves: inside the
 // stop second of the oldest set of lists (each oldest first, searched in
 // order) that could (no set before it serves the time), with the times that
-// can certainly be reached; else the window.
-func unserved(t pgconf.RecoveryTarget, window error, lists ...[]store.BackupSet) error {
+// can certainly be reached, those clear of a spool-drop gap; else the window.
+func unserved(t pgconf.RecoveryTarget, window error, clear func(store.BackupSet, time.Time) bool, lists ...[]store.BackupSet) error {
+	if t.Time.IsZero() {
+		return window
+	}
 	for _, sets := range lists {
 		for _, s := range sets {
-			if !t.Time.IsZero() && insideStopSecond(s, t.Time) {
-				return fmt.Errorf("%w: the target lies inside the second in which backup set %s stopped (%s): the repository records a set's end to the second, and the backup's real end may lie after the target, before which no recovery from that set can stop; no earlier set serves the target; certainly reachable: %s (the consistent point of set %s) and from %s on",
-					store.ErrConflict, s.Label, s.StopAt.UTC().Format(time.RFC3339), s.StopAt.UTC().Format(time.RFC3339), s.Label,
-					s.StopAt.Add(stopGrain).UTC().Format(time.RFC3339))
+			if !insideStopSecond(s, t.Time) || !clear(s, s.StopAt) {
+				continue
 			}
+			stop, next := s.StopAt.UTC().Format(time.RFC3339), s.StopAt.Add(stopGrain)
+			later := "; not the next second: replay from that set meets a spool-drop gap"
+			if clear(s, next) {
+				later = " and from " + next.UTC().Format(time.RFC3339) + " on"
+			}
+			return fmt.Errorf("%w: the target lies inside the second in which backup set %s stopped (%s): the repository records a set's end to the second, and the backup's real end may lie after the target, before which no recovery from that set can stop; no earlier set serves the target; certainly reachable: %s (the consistent point of set %s)%s",
+				store.ErrConflict, s.Label, stop, stop, s.Label, later)
 		}
 	}
 	return window

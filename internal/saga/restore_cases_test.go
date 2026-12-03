@@ -2,6 +2,7 @@ package saga
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
@@ -239,36 +240,112 @@ func TestRestoreSubmit_ATimeInsideASetsStopSecond(t *testing.T) {
 	}
 }
 
-// Every time a stop-second refusal names is accepted by a second submit from
-// the same source: local, off-site with every set there, and off-site with
-// the oldest set not there (the refusal then names the oldest set that is).
-func TestRestoreSubmit_TheTimesARefusalNamesAreAccepted(t *testing.T) {
-	named := regexp.MustCompile(`certainly reachable: (\S+) \(the consistent point of set (\S+)\) and from (\S+) on`)
-	check := func(x *rx, at time.Time, from, set string) {
-		t.Helper()
-		_, err := x.submit(at.Format(time.RFC3339Nano), 0, from)
-		m := named.FindStringSubmatch(fmt.Sprint(err))
-		if !errors.Is(err, store.ErrConflict) || m == nil || m[2] != set {
-			t.Fatalf("%s from %q: %v, want a refusal naming set %s", at.Format(time.RFC3339Nano), from, err, set)
+// refusalOffers are the phrases by which a restore refusal offers a target, a
+// time or the opt-in line; refusalMentions those by which it names a time it
+// does not offer. Every time in a refusal must be read by one of them, so a
+// new refusal text that names a time fails the test below until it is put in
+// one list or the other.
+const refusalT = `(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z)`
+
+var (
+	refusalOffers = []*regexp.Regexp{
+		regexp.MustCompile(`certainly reachable: ` + refusalT),
+		regexp.MustCompile(`and from ` + refusalT + ` on`),
+		regexp.MustCompile(`restore with --to ` + refusalT),
+		regexp.MustCompile(`the oldest time after the gap: ` + refusalT),
+		regexp.MustCompile(`restorable window from ` + refusalT),
+		regexp.MustCompile(`--to (latest) --accept-gap ([0-9A-F]{24})`),
+	}
+	refusalMentions = []*regexp.Regexp{
+		regexp.MustCompile(`dropped from the spool at ` + refusalT), // when the gap was made
+		regexp.MustCompile(`stopped \(` + refusalT + `\)`),          // the set's stop, offered beside it
+		// The window's far end is the last push: where the archive ends, not a
+		// target the rule promises (a gap before it has its own refusal).
+		regexp.MustCompile(`restorable window from \S+ to ` + refusalT),
+		regexp.MustCompile(`daily upload budget until ` + refusalT),
+	}
+	refusalTime = regexp.MustCompile(refusalT)
+)
+
+// Every target a restore refusal offers is accepted by a second submit from the
+// same source, for every refusal a probe of each set's stop second, the times
+// around the sets, before them, in the future and latest draws: locally, off-site
+// with every set there, off-site with the oldest not there, local falling to
+// off-site for an expired set, and around a spool-drop gap locally and off-site.
+func TestRestoreSubmit_WhatARefusalOffersIsAccepted(t *testing.T) {
+	x := newRx(t)
+	stops := func() (ts []time.Time) {
+		for i := range x.sets {
+			ts = append(ts, x.base.Add(time.Duration(i)*time.Hour))
 		}
-		for _, to := range []string{m[1], m[3]} {
-			id, err := x.submit(to, 0, from)
-			if err != nil {
-				t.Fatalf("named %s from %q: %v", to, from, err)
-			}
+		return ts
+	}
+	taken := func(to, from, gap string) error {
+		b, _ := json.Marshal(map[string]any{"to": to, "from": from, "accept_gap": gap})
+		id, err := x.r.Submit(context.Background(), "restore", x.ref, b)
+		if err == nil {
 			sql(t, "update operation set state = 'failed' where id = $1", id) // never run: the next submit is taken
 		}
+		return err
 	}
-	x := newRx(t)
-	check(x, x.base.Add(500*time.Millisecond), "", x.sets[0])
+	offered := 0
+	probe := func(state, from string) {
+		t.Helper()
+		probes := []string{"latest", x.base.Add(-time.Minute).Format(time.RFC3339), time.Now().Add(time.Hour).Format(time.RFC3339)}
+		for _, s := range stops() {
+			for _, d := range []time.Duration{-time.Second, 0, time.Millisecond, 500 * time.Millisecond, time.Second, 30 * time.Minute} {
+				probes = append(probes, s.Add(d).Format(time.RFC3339Nano))
+			}
+		}
+		for _, to := range probes {
+			err := taken(to, from, "")
+			if err == nil {
+				continue
+			}
+			msg := err.Error()
+			read := map[int]bool{} // the start of every time a phrase reads
+			for _, re := range refusalOffers {
+				for _, m := range re.FindAllStringSubmatchIndex(msg, -1) {
+					read[m[2]] = true
+					gap := ""
+					if len(m) == 6 {
+						gap = msg[m[4]:m[5]]
+					}
+					offered++
+					if err := taken(msg[m[2]:m[3]], from, gap); err != nil {
+						t.Errorf("%s, from %q, to %s: refused with %q; its offer %s %s is refused: %v", state, from, to, msg, msg[m[2]:m[3]], gap, err)
+					}
+				}
+			}
+			for _, re := range refusalMentions {
+				for _, m := range re.FindAllStringSubmatchIndex(msg, -1) {
+					read[m[2]] = true
+				}
+			}
+			for _, m := range refusalTime.FindAllStringIndex(msg, -1) {
+				if !read[m[0]] {
+					t.Errorf("%s, from %q, to %s: the refusal %q names %s by no phrase the test knows", state, from, to, msg, msg[m[0]:m[1]])
+				}
+			}
+		}
+	}
+	probe("local", "")
 	x.declare()
-	check(x, x.base.Add(500*time.Millisecond), "offsite", x.sets[0])
+	probe("every set off-site", "offsite")
+	probe("every set off-site", "")
 	sql(t, "update backup_set set listed_at = null where subject = $1 and label = $2", x.ref, x.sets[0])
-	check(x, x.base.Add(time.Hour+500*time.Millisecond), "offsite", x.sets[1])
-	// Inside the stop second of a set not off-site: no time of it is named.
-	_, err := x.submit(x.base.Add(500*time.Millisecond).Format(time.RFC3339Nano), 0, "offsite")
-	var w *store.WindowError
-	if !errors.As(err, &w) {
-		t.Fatalf("inside a set not off-site: %v, want the window", err)
+	probe("the oldest set not off-site", "offsite")
+	sql(t, "update backup_set set listed_at = stop_at, expired_local_at = now() where subject = $1 and label = $2", x.ref, x.sets[0])
+	probe("the oldest set expired here, off-site", "")
+	sql(t, "update backup_set set expired_local_at = null where subject = $1", x.ref)
+	const g6 = "000000010000000000000006"
+	sql(t, "update backup_set set start_segment = '000000010000000000000008', stop_segment = '000000010000000000000009' where subject = $1 and label = $2",
+		x.ref, x.sets[2])
+	x.gap(g6, g6) // after B's stop, before C's start
+	probe("a gap between B and C", "")
+	sql(t, "update backup_set set listed_at = null where subject = $1 and label <> $2", x.ref, x.sets[1])
+	probe("a gap between B and C, B alone off-site", "offsite")
+	if offered < 10 {
+		t.Fatalf("control: %d offers read", offered)
 	}
 }
