@@ -148,6 +148,8 @@ type fakeOps struct {
 	usedErr      error
 	usedUIDs     []int // uids DiskUsage was asked for
 	usedHang     bool  // DiskUsage returns only when its context ends
+	repoFree     int64 // MiB free RepoSpace reports
+	repoErr      error
 }
 
 func (f *fakeOps) record(s string) {
@@ -214,6 +216,12 @@ func (f *fakeOps) NodeCheck(context.Context) []nodecfg.CheckResult {
 
 func (f *fakeOps) ContainmentOK() bool { return !f.failed }
 
+func (f *fakeOps) RepoSpace(context.Context) (int64, int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return 1 << 20, f.repoFree, f.repoErr
+}
+
 func (f *fakeOps) DiskUsage(ctx context.Context, uid int) (int64, error) {
 	f.mu.Lock()
 	f.usedUIDs = append(f.usedUIDs, uid)
@@ -261,7 +269,7 @@ func newEnv(t *testing.T) *env {
 	}
 	var kek secrets.KEK
 	rand.Read(kek[:])
-	ops := &fakeOps{st: st}
+	ops := &fakeOps{st: st, repoFree: 1 << 20}
 	p := nodecfg.Paths{Root: t.TempDir()}
 	return &env{st: st, ops: ops, kek: kek, h: New(st, kek, ops, "sp.test", p), p: p}
 }
@@ -535,7 +543,7 @@ func TestAPI_CreateValidates(t *testing.T) {
 	strict(t, e.wantOK(t, "POST", "/v1/projects", `{"name":"demo two","issuer_jwks":`+jwks(t, 16)+
 		`,"user_roles":["authenticated","editor"],"disk_quota_mb":16384}`, http.StatusAccepted), &m)
 	p := e.project(t, m.Ref)
-	want := store.ProjectConfig{DiskQuotaMB: 16384, MemMB: 512, GUC: map[string]string{}}
+	want := store.ProjectConfig{DiskQuotaMB: 16384, MemMB: 512, GUC: map[string]string{}, Layout: 2}
 	if p.Name != "demo two" || p.State != "provisioning" || !reflect.DeepEqual(p.Config, want) ||
 		!reflect.DeepEqual(p.UserRoles, []string{"authenticated", "editor"}) {
 		t.Fatalf("stored project %+v", p)
@@ -716,6 +724,7 @@ type (
 		DiskQuotaMB int               `json:"disk_quota_mb"`
 		MemMB       int               `json:"mem_mb"`
 		GUC         map[string]string `json:"guc"`
+		Layout      int               `json:"layout,omitempty"` // 2, the default; omitted at 1
 	}
 	projectShape struct {
 		Ref           string      `json:"ref"`
@@ -995,6 +1004,7 @@ func TestAPI_RestartSet(t *testing.T) {
 		e2.wantOK(t, "POST", pr, c.body, 202)
 		var got restartShape
 		strict(t, e2.ops.params, &got)
+		c.want.Layout = 2 // the project was created at the default and keeps it
 		if !reflect.DeepEqual(got, restartShape{1, c.want}) {
 			t.Errorf("%s: params %+v, want %+v", c.body, got, c.want)
 		}

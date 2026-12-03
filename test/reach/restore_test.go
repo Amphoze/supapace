@@ -738,13 +738,13 @@ func timeAfterTheArchive(t *testing.T) {
 
 // timeInsideTheStopSecond: rows are committed every 20 ms while a full
 // backup runs, and the project is restored to 1 ms after that set's stop,
-// which is cut to whole seconds: a time before the backup's consistent
-// point, with commits between the two. The server's recovery then ends
-// with "requested recovery stop point is before consistent recovery point",
-// not at the archive's end, and a start without a target would replay
-// commits after the time. The restore ends done with no row after the
-// time, or fails and leaves the project restoring (retryable); never done
-// with a later row.
+// which the repository records to the second: the backup's real end lies
+// later in that second, so the target is before that set's consistent point.
+// The restore takes the set before it (the create's) and replays forward: it
+// ends done with every row committed by the target and none after it. Fails
+// if the restore is refused, fails, or keeps a row after the target or loses
+// one before it (a 100 ms margin for the time between a row's insert and its
+// commit).
 func timeInsideTheStopSecond(t *testing.T) {
 	S := restoreScratch(t)
 	mustSQL(t, S, "postgres", "create table public.reach_b1(at timestamptz not null default clock_timestamp()); create table public.reach_b1_stop()")
@@ -771,29 +771,32 @@ func timeInsideTheStopSecond(t *testing.T) {
 	at := stop.Add(time.Millisecond)
 	n := mustSQL(t, S, "postgres", "select count(*) from public.reach_b1 where at > '"+at.Format(time.RFC3339Nano)+"' and at < '"+stop.Add(2*time.Second).Format(time.RFC3339Nano)+"'")
 	t.Logf("set %s stops at %s; rows in the 2 s after the target: %s", set.Label, set.Stop, n)
+	if n == "0" {
+		t.Fatal("control: no row was committed after the target")
+	}
+	// Counted before the submit: the restore stops the cluster.
+	before := at.Add(-100 * time.Millisecond).Format(time.RFC3339Nano)
+	upTo := mustSQL(t, S, "postgres", "select count(*) from public.reach_b1 where at <= '"+before+"'")
 	id, e := submitRestore(t, S.Ref, "--to", at.Format(time.RFC3339Nano), "--timeline", strconv.Itoa(set.Timeline))
 	if id == 0 {
 		t.Fatalf("refused: %s %q", e.Code, hide(e.Message))
 	}
 	op := endOf(t, id, restoreWait)
-	switch op.State {
-	case "done":
-		if later := mustSQL(t, S, "postgres", "select count(*) from public.reach_b1 where at > '"+at.Format(time.RFC3339Nano)+"'"); later != "0" {
-			t.Fatalf("done with %s rows after the target %s", later, at.Format(time.RFC3339Nano))
-		}
-		t.Logf("done, no row after the target")
-	case "failed":
-		if st := projectState(t, S.Ref); st != "restoring" {
-			t.Fatalf("failed, project %s, want restoring", st)
-		}
-		// Only as a recovery that did not promote: any other failure is not this case.
-		if !strings.HasPrefix(op.LastError, "recovery_failed:") {
-			t.Fatalf("failed at %q: %s; want recovery_failed", op.Step, hide(op.LastError))
-		}
-		t.Logf("failed at %q, project restoring: %s", op.Step, hide(op.LastError))
-	default:
+	if op.State != "done" {
 		t.Fatalf("%s at %q: %s", op.State, op.Step, hide(op.LastError))
 	}
+	var r restoreResultJSON
+	decode(t, "restore result", string(op.Result), &r)
+	if r.Set == set.Label {
+		t.Errorf("restored from set %s, whose stop second holds the target", set.Label)
+	}
+	if later := mustSQL(t, S, "postgres", "select count(*) from public.reach_b1 where at > '"+at.Format(time.RFC3339Nano)+"'"); later != "0" {
+		t.Errorf("%s rows after the target %s", later, at.Format(time.RFC3339Nano))
+	}
+	if got := mustSQL(t, S, "postgres", "select count(*) from public.reach_b1 where at <= '"+before+"'"); got != upTo {
+		t.Errorf("rows committed by the target: %s, want %s", got, upTo)
+	}
+	t.Logf("done from set %s: %s rows by the target, none after", r.Set, upTo)
 }
 
 // spoolAndShortfall: (1) more segments than two push jobs take are spooled
@@ -1421,8 +1424,9 @@ func TestReach31_RestoreDrill(t *testing.T) {
 // TestReach32_Switch: a project made as before backups (fixture: project
 // create --layout 1 on a development node; the grant a cluster of that
 // release lacked is revoked) is adopted unchanged by a daemon restart, then
-// switched by one restart that names layout 2. Each sub-test says what makes
-// it fail.
+// switched by one restart that names no layout, as an operator's after an
+// upgrade: it raises the project to the default, 2. Each sub-test says what
+// makes it fail.
 func TestReach32_Switch(t *testing.T) {
 	needBackups(t)
 
@@ -1475,12 +1479,13 @@ func TestReach32_Switch(t *testing.T) {
 			t.Errorf("after the daemon restart the project is at layout %d, want 1 until a restart", l)
 		}
 
-		out, code := cli(t, "project", "restart", S.Ref, "--layout", "2", "--no-wait")
-		var m mutationJSON
-		decode(t, "project restart", out, &m)
-		if code != 0 {
-			t.Fatalf("project restart: exit %d", code)
+		// Not through cli, which names the project's own layout on a restart.
+		r, err := run(cliTimeout, nil, cliBin, "project", "restart", S.Ref, "--no-wait")
+		if err != nil || r.code != 0 {
+			t.Fatalf("project restart: %v exit %d %s", err, r.code, brief(r.stderr))
 		}
+		var m mutationJSON
+		decode(t, "project restart", r.stdout, &m)
 		sawBackup, servedDuring := false, false
 		for deadline := time.Now().Add(restoreWait); ; time.Sleep(500 * time.Millisecond) {
 			if jobRunning(t, jobName(S.Ref, "backup")) != "" {
@@ -1551,11 +1556,58 @@ func TestReach32_Switch(t *testing.T) {
 		}
 	})
 
-	// Fails if a create that names layout 2 — the plain create of the CLI —
-	// ends without the layout or without a backup set. (A create without
-	// the member takes the node's default, 1, until backups are scheduled.)
+	// Fails if a layout-1 project at its quota's inode limit is not raised by
+	// the runbook's restart with a larger quota (the restart that turns
+	// backups on makes the spool directories at the project's uid, which
+	// needs room under the quota), or ends unserved, without the quota or
+	// without backups. The inodes are filled in the project directory beside
+	// its data, where the backup does not read them, and removed at the end.
+	t.Run("raise_at_the_quota", func(t *testing.T) {
+		const quotaMB = 1024
+		S := fixtureScratch(t, "--layout", "1", "--disk-quota", "1g")
+		addRow(t, S, "x")
+		f := imageContainer(t, "reach-fill-"+S.Ref, imageOf(t, pgName(S)), "--network", "none",
+			"--user", fmt.Sprintf("%d:%d", S.UID, S.UID), "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+			"--read-only", "--memory", "512m", "--pids-limit", "64", "-v", paths.ProjectDir(S.Ref)+":/p")
+		t.Cleanup(func() { inAt(t, f, S.UID, `rm -rf /p/reach-inodes`) })
+		q := quotaOf(t, S.UID)
+		r := inAt(t, f, S.UID, `mkdir /p/reach-inodes && cd /p/reach-inodes && i=0
+while [ $i -lt "$1" ] && true 2>/dev/null >f$i; do i=$((i+1)); done
+echo $i`, strconv.FormatInt(q.InodesHard-q.InodesUsed+1024, 10))
+		at := quotaOf(t, S.UID)
+		if r.code != 0 || at.InodesUsed < q.InodesHard-64 {
+			t.Fatalf("control: the fill stopped at %d of %d inodes: exit %d %s", at.InodesUsed, q.InodesHard, r.code, brief(r.stderr))
+		}
+		t.Logf("filled: %s files; inodes used %d → %d, limit %d", strings.TrimSpace(r.stdout), q.InodesUsed, at.InodesUsed, q.InodesHard)
+		if r := asUID(t, S, `mkdir /var/lib/postgresql/data/reach-dir`); r.code == 0 {
+			t.Fatal("control: a directory was made at the project's uid with its inodes at the limit")
+		}
+		// Not through cli, which names the project's own layout on a restart.
+		res, err := run(cliTimeout, nil, cliBin, "project", "restart", S.Ref, "--set", fmt.Sprintf("disk_quota_mb=%d", 2*quotaMB), "--no-wait")
+		if err != nil || res.code != 0 {
+			t.Fatalf("project restart: %v exit %d %s", err, res.code, brief(res.stderr))
+		}
+		var m mutationJSON
+		decode(t, "project restart", res.stdout, &m)
+		if op := endOf(t, m.OperationID, restoreWait); op.State != "done" {
+			t.Fatalf("the raise of a project at its quota ended %s at %q: %s", op.State, op.Step, hide(op.LastError))
+		}
+		if l := layoutOf(t, S.Ref); l != 2 {
+			t.Fatalf("after the restart the project is at layout %d, want 2", l)
+		}
+		if q := quotaOf(t, S.UID); q.BlocksHard != int64(2*quotaMB)<<10 {
+			t.Errorf("block limit %d KiB, want %d", q.BlocksHard, 2*quotaMB<<10)
+		}
+		waitREST(t, S, rowsPath, hdr("apikey", S.AnonKey))
+		if b := waitPush(t, S.Ref); b.Stanza == "" || len(b.Sets) != 1 || b.Push.LastOK == nil {
+			t.Errorf("after the raise: stanza %q, %d sets, last push %v; want a stanza, one set, pushes", b.Stanza, len(b.Sets), b.Push.LastOK)
+		}
+	})
+
+	// Fails if a create that names no layout — the plain create of the CLI —
+	// ends without the default layout, 2, or without a backup set.
 	t.Run("create_at_layout_2", func(t *testing.T) {
-		S := fixtureScratch(t, "--layout", "2")
+		S := fixtureScratch(t) // at the suite's layout, 2 for a backup test: no layout named
 		if l := layoutOf(t, S.Ref); l != 2 {
 			t.Fatalf("the project is at layout %d, want 2", l)
 		}

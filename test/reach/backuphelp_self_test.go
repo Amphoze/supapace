@@ -64,9 +64,8 @@ func stubCLI(t *testing.T, body string) {
 // withFixtureA makes fixture A (and B) the self-test's ref.
 func withFixtureA(t *testing.T) {
 	old1, old2 := fixA, fixB
-	old3 := fixLayout
-	fixA, fixB, fixLayout = &Project{Ref: selfRef}, &Project{Ref: selfRef}, 1
-	t.Cleanup(func() { fixA, fixB, fixLayout = old1, old2, old3 })
+	fixA, fixB = &Project{Ref: selfRef}, &Project{Ref: selfRef}
+	t.Cleanup(func() { fixA, fixB = old1, old2 })
 }
 
 const backupsDoc = `{"ref":"` + selfRef + `","stanza":"` + selfRef + `-1","incarnation":"1","layout":2,
@@ -161,8 +160,9 @@ func TestBackuphelp_AdminAPIGoldens(t *testing.T) {
 }
 
 // TestBackuphelp_LayoutAndNeedBackups: an absent layout is 1, a written one
-// 2, anything else fails; needBackups skips unless SUPAPACE_BACKUP=1, and
-// from it on the test's projects are at layout 2 (testLayout, withLayout).
+// 2, anything else fails; the suite's layout is 2 unless SUPAPACE_LAYOUT=1,
+// and a create names it; needBackups skips unless SUPAPACE_BACKUP=1, and
+// fails at the suite's layout 1.
 func TestBackuphelp_LayoutAndNeedBackups(t *testing.T) {
 	for _, c := range []struct {
 		config string
@@ -175,29 +175,34 @@ func TestBackuphelp_LayoutAndNeedBackups(t *testing.T) {
 		}
 	}
 	for _, c := range []struct {
-		env     string
-		skipped bool
-	}{{"", true}, {"0", true}, {"1", false}} {
-		t.Setenv(backupEnv, c.env)
-		backupTests.Delete("TestMain")
-		layout := 0
-		skipped, failed, msg := ran(func(tb testing.TB) { needBackups(tb); layout = testLayout(tb) })
-		if skipped != c.skipped || failed || !skipped && layout != 2 {
-			t.Errorf("%s=%q: needBackups skipped %v failed %v, layout %d (%s)", backupEnv, c.env, skipped, failed, layout, msg)
+		backup, layout  string
+		skipped, failed bool
+		suite           int
+		args            string
+	}{
+		{"", "", true, false, 2, "[--no-wait]"},
+		{"0", "2", true, false, 2, "[--no-wait]"},
+		{"1", "", false, false, 2, "[--no-wait]"},
+		{"1", "1", false, true, 1, "[--no-wait --layout 1]"},
+		{"", "1", true, false, 1, "[--no-wait --layout 1]"},
+	} {
+		t.Setenv(backupEnv, c.backup)
+		t.Setenv(layoutEnv, c.layout)
+		skipped, failed, msg := ran(func(tb testing.TB) { needBackups(tb) })
+		if skipped != c.skipped || failed != c.failed {
+			t.Errorf("%s=%q %s=%q: needBackups skipped %v failed %v (%s)", backupEnv, c.backup, layoutEnv, c.layout, skipped, failed, msg)
 		}
 		if skipped && !strings.Contains(msg, backupEnv+"=1") {
 			t.Errorf("the skip does not name the switch: %q", msg)
 		}
+		if suiteLayout() != c.suite {
+			t.Errorf("%s=%q: suite layout %d, want %d", layoutEnv, c.layout, suiteLayout(), c.suite)
+		}
+		if args := withLayout([]string{"--no-wait"}); fmt.Sprint(args) != c.args {
+			t.Errorf("%s=%q: withLayout: %v", layoutEnv, c.layout, args)
+		}
 	}
-	backupTests.Delete("TestMain")
-	// Control: a test that did not call it is at layout 1, and a create names it.
-	var args []string
-	ran(func(tb testing.TB) { args = withLayout(tb, []string{"--no-wait"}) })
-	if fmt.Sprint(args) != "[--no-wait --layout 1]" {
-		t.Errorf("withLayout: %v", args)
-	}
-	ran(func(tb testing.TB) { args = withLayout(tb, []string{"--layout", "2"}) })
-	if fmt.Sprint(args) != "[--layout 2]" {
+	if args := withLayout([]string{"--layout", "1"}); fmt.Sprint(args) != "[--layout 1]" {
 		t.Errorf("withLayout with a layout given: %v", args)
 	}
 	stubCLI(t, `"project show") echo '{"ref":"other"}' ;;`)

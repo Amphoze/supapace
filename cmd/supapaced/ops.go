@@ -127,6 +127,12 @@ func (o ops) DiskUsage(ctx context.Context, uid int) (int64, error) {
 	return nodefs.DiskUsage(ctx, o.d.p, uid)
 }
 
+// RepoSpace is the repository filesystem's size and free room, in MiB: a
+// create and the raise of a project to layout 2 are refused without room.
+func (o ops) RepoSpace(ctx context.Context) (sizeMB, freeMB int64, err error) {
+	return o.d.ag.RepoSpace(ctx)
+}
+
 // Offsite is the state of the off-site declaration as it is on disk now:
 // undeclared, partial or declared. While the declaration cannot be read, the
 // state the job runner was last given.

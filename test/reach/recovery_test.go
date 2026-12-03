@@ -253,7 +253,7 @@ func wnPause(t testing.TB) (resume func()) {
 func wnCreate(t testing.TB, wait bool) (Project, int64) {
 	t.Helper()
 	priv, kid, jwks := newIssuer(t)
-	out, code := cli(t, withLayout(t, []string{"project", "create", "--name", scratchName, "--issuer-jwks", jwks, "--no-wait"})...)
+	out, code := cli(t, withLayout([]string{"project", "create", "--name", scratchName, "--issuer-jwks", jwks, "--no-wait"})...)
 	var m mutationJSON
 	if json.Unmarshal([]byte(out), &m) != nil || m.Ref == "" || code != 0 {
 		t.Fatalf("project create: exit %d, no ref", code)
@@ -1148,7 +1148,7 @@ func TestReach27_WipedNode(t *testing.T) {
 		t.Fatalf("the recovered store lists A as %s, want active", pj)
 	}
 	_, _, jwks := newIssuer(t)
-	cr, err := run(cliTimeout, nil, append([]string{cliBin}, withLayout(t, []string{"project", "create", "--name", scratchName, "--issuer-jwks", jwks, "--no-wait"})...)...)
+	cr, err := run(cliTimeout, nil, append([]string{cliBin}, withLayout([]string{"project", "create", "--name", scratchName, "--issuer-jwks", jwks, "--no-wait"})...)...)
 	if err != nil {
 		t.Fatal(err)
 	}

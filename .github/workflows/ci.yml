@@ -3,21 +3,32 @@
 #   public      the content gate over the tree and over the pushed or proposed commits
 #   unit        gofmt, go vet (also with the reach tag), go test -race
 #   reach       the end-to-end suite in the test node container, as `make reach` locally,
-#               with the object-store stand-in beside the node; the object-store
-#               client's tests against the stand-in image; the release (make dist) as an artefact
-#   reach-backup the backup tests at layout 2 (tests name it on a development node; the default
-#               is still 1), in two legs on nodes with the stand-in, the wiped-node drill last;
-#               each leg fails on a skipped test or a test of its list that did not pass
+#               with the object-store stand-in beside the node, its projects at the default
+#               layout, 2 (backed up), except test 14 (see below); the object-store client's
+#               tests against the stand-in image; the release (make dist) as an artefact
+#   reach-backup the backup tests (SUPAPACE_BACKUP=1), in two legs on nodes with the stand-in,
+#               the wiped-node drill last; each leg fails on a skipped test or a test of its
+#               list that did not pass. Leg 1 runs tests 06 and 14 at layout 2
 #   reach-host  the suite on the runner VM itself, installed by scripts/install-node.sh
-#               (no stand-in)
+#               (no stand-in), at layout 2, except test 14
 #   dash        the dashboard: the Studio image (cached), the browser harness's own
 #               tests in a bare node, then the suite on a node with a studio domain,
-#               for a studio domain off the public suffix list and one on it
+#               for a studio domain off the public suffix list and one on it. Its projects
+#               are at layout 1 (SUPAPACE_LAYOUT=1): projects without backups stay a state
+#               nodes hold until an operator restarts them, so the one whole run at layout 1
+#               is here, and with it the layout-1 paths of tests 06 and 14 (the cluster's
+#               mounts, the create steps and their failpoints); a dashboard node with
+#               projects at layout 2 is the svc job's
+#
+# Test 14 (the create saga, its steps and their failpoints) runs whole twice: at layout 2 in
+# reach-backup's leg 1, at layout 1 in dash's unlisted run. reach and reach-host skip it.
 #   svc         the services: a node started DASH=1 SVC=1 (the three service images
-#               loaded) and the services' suite tests (TestReach70 to TestReach89), then
+#               loaded) and the services' suite tests (TestReach70 to TestReach89) at
+#               layout 2 with the backup tests on (the restores with services, 84 and 85), then
 #               the dashboard's tests that need a service and a browser engine: the
 #               browser door (TestDash23), the Realtime inspector (TestDash25) and the
-#               Edge Functions pages (TestDash26)
+#               Edge Functions pages (TestDash26); and TestDash13, whose restore clauses
+#               (restore_parked) need a dashboard node with projects at layout 2
 #   lab-limits  by dispatch and on master only: the connection-limit experiment, the
 #               ruleset package's own node tests and the suite's reboot run, on a
 #               runner that has loaded the limit table's kernel modules. On a dispatch
@@ -181,7 +192,7 @@ jobs:
     concurrency:
       group: reach-${{ github.ref }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-    timeout-minutes: 75
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
         with:
@@ -203,6 +214,12 @@ jobs:
           # The limit table's count and its reset need these two; every node's tables hold that table.
           sudo modprobe -a nft_connlimit nft_reject_inet
           test -e /sys/module/nft_connlimit && test -e /sys/module/nft_reject_inet && echo "nft_connlimit, nft_reject_inet: loaded"
+      # Every project is backed up: the node's sparse disk images and its volume grow as in the
+      # backup legs. These are tool sets no step here uses.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h / /mnt 2>/dev/null || df -h /
       # Archives by digest need the containerd image store (scripts/cache-images.sh).
       - name: Containerd image store
         run: |
@@ -232,7 +249,7 @@ jobs:
       - name: make reach
         run: |
           set -o pipefail
-          make reach 2>&1 | tee "$RUNNER_TEMP/reach.log"
+          make reach REACH_ARGS="-test.skip '^TestReach14_'" 2>&1 | tee "$RUNNER_TEMP/reach.log"
       - name: Skipped suite tests
         if: always()
         run: echo "::notice title=skipped suite tests (reach)::$(grep -c -- '--- SKIP' "$RUNNER_TEMP/reach.log" 2>/dev/null) skipped"
@@ -245,10 +262,10 @@ jobs:
         if: always()
         run: make node-down
 
-  # The backup tests at layout 2, in two legs, each on a node of its own with the object-store
-  # stand-in: tests 6, 14 and 49 with their layout-2 paths and 20 to 28; then 29 to 32 and the
-  # wiped-node drill alone and last, in a second invocation on the same node. Every other job
-  # keeps layout-1 fixtures and skips the backup tests.
+  # The backup tests, in two legs, each on a node of its own with the object-store stand-in:
+  # 06 and 14, 20 to 26, 28, 33 to 35 and 49 (its restore); then
+  # 29 to 32 and the wiped-node drill alone and last, in a second invocation on the same node.
+  # The other jobs skip the backup tests, but svc runs 84 and 85.
   reach-backup:
     needs: [public, unit]
     runs-on: ubuntu-24.04
@@ -441,7 +458,7 @@ jobs:
       - name: make reach-host
         run: |
           set -o pipefail
-          sudo env "PATH=$PATH" make reach-host 2>&1 | tee "$RUNNER_TEMP/reach.log"
+          sudo env "PATH=$PATH" make reach-host REACH_ARGS="-test.skip '^TestReach14_'" 2>&1 | tee "$RUNNER_TEMP/reach.log"
       - name: Skipped suite tests
         if: always()
         run: echo "::notice title=skipped suite tests (reach-host)::$(grep -c -- '--- SKIP' "$RUNNER_TEMP/reach.log" 2>/dev/null) skipped"
@@ -677,6 +694,8 @@ jobs:
     timeout-minutes: 150
     env:
       CONFIG: ${{ matrix.config }}
+      # The suite's projects at layout 1: see the header.
+      SUPAPACE_LAYOUT: 1
     steps:
       - uses: actions/checkout@v4
         with:
@@ -824,17 +843,22 @@ jobs:
       - name: the services' suite tests
         run: |
           set -o pipefail
-          make reach DASH=1 SVC=1 REACH_ARGS="-test.run 'TestReach(7[0-9]|8[0-9])_'" 2>&1 | tee "$RUNNER_TEMP/reach.log"
-          grep -q -- '--- PASS: TestReach70_' "$RUNNER_TEMP/reach.log" || { echo "TestReach70 did not pass" >&2; exit 1; }
+          make reach DASH=1 SVC=1 SUPAPACE_BACKUP=1 REACH_ARGS="-test.run 'TestReach(7[0-9]|8[0-9])_'" 2>&1 | tee "$RUNNER_TEMP/reach.log"
+          for t in TestReach70_ TestReach84_ TestReach85_; do
+            grep -q -- "^--- PASS: $t" "$RUNNER_TEMP/reach.log" || { echo "$t did not pass" >&2; exit 1; }
+          done
       # The dash jobs' nodes have no service: these run only here. The node's default 10 GiB
       # holds the services, Studio and the 4 GiB browser container; one engine runs at a time.
       - name: the dashboard's service tests in a browser
         run: |
           set -o pipefail
-          make reach-dash DASH=1 SVC=1 REACH_ARGS="-test.run '^(TestDash23_|TestDash25_|TestDash26_)' -test.timeout 60m" 2>&1 | tee "$RUNNER_TEMP/reach-dash.log"
-          for t in TestDash23_Door_Browser TestDash25_RealtimeInspector_Browser TestDash26_FunctionsPages_Browser; do
+          make reach-dash DASH=1 SVC=1 REACH_ARGS="-test.run '^(TestDash13_|TestDash23_|TestDash25_|TestDash26_)' -test.timeout 60m" 2>&1 | tee "$RUNNER_TEMP/reach-dash.log"
+          for t in TestDash13_MembershipChanges TestDash23_Door_Browser TestDash25_RealtimeInspector_Browser TestDash26_FunctionsPages_Browser; do
             grep -q -- "^--- PASS: $t " "$RUNNER_TEMP/reach-dash.log" || { echo "$t did not pass" >&2; exit 1; }
           done
+          # Its restore clauses need layout 2, which the dash jobs' projects are not at.
+          grep -q -- "--- PASS: TestDash13_MembershipChanges/restore_parked " "$RUNNER_TEMP/reach-dash.log" ||
+            { echo "TestDash13_MembershipChanges/restore_parked did not pass" >&2; exit 1; }
       - name: Node logs
         if: failure()
         run: |

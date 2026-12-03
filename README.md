@@ -6,9 +6,11 @@ service_role keys). Each project gets its own hardened Postgres cluster containe
 PostgREST container; one shared gateway in front of them checks every request's keys and
 tokens. A root daemon, `supapaced`, owns the node; operators drive it with the `supapace` CLI.
 
-> **Status: first release (path and containment).** Do not host real data yet: **projects on a
-> production node have no backups.** A deleted project is kept for the retention period (7 days), then purged for good;
-> a lost node loses every project on it.
+> **Status: first release (path and containment).** Do not host real data yet. Every project
+> is backed up (a full a week, a differential a day, its WAL continuously, off-site where a
+> store is declared), but the backups are new and not proven in service. A deleted project is
+> kept for the retention period (7 days), then purged for good with its backups on the node
+> (its off-site copies stay: nothing is deleted off-site yet).
 
 ## What it is today
 
@@ -29,8 +31,7 @@ tokens. A root daemon, `supapaced`, owns the node; operators drive it with the `
 
 ## What it is not yet
 
-Later phases, not in this release: **backups** of projects on a production node and
-point-in-time recovery for them, several nodes, and published database ports (schema changes go
+Later phases, not in this release: several nodes, and published database ports (schema changes go
 through `docker exec` on the node, see below). Opt-in features of this release, each off until
 the operator turns it on ([node-install](docs/node-install.md)): a connection pooler, a
 dashboard, and per project Storage, Realtime and Edge Functions. There is no built-in auth

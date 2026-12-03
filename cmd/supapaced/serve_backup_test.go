@@ -723,6 +723,9 @@ func TestOps_OffsiteStates(t *testing.T) {
 	}
 	f := w.withOffsite(offsite.StateUndeclared, nil, nil)
 	var _ interface{ Offsite() string } = o // what the admin API asserts at use
+	var _ interface {
+		RepoSpace(context.Context) (int64, int64, error)
+	} = o // likewise: a create and a raise are refused without the repository's room
 	for _, st := range []offsite.State{offsite.StateUndeclared, offsite.StatePartial, offsite.StateDeclared} {
 		f.set(func(f *offsiteFake) { f.state = st })
 		if got := o.Offsite(); got != string(st) {

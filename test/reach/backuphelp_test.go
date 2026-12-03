@@ -27,7 +27,8 @@ import (
 )
 
 const (
-	backupEnv  = "SUPAPACE_BACKUP"  // set: a node below layout 2 fails the backup tests
+	backupEnv  = "SUPAPACE_BACKUP"  // =1: the backup tests run (at the suite's layout, which must be 2)
+	layoutEnv  = "SUPAPACE_LAYOUT"  // =1: the suite's projects are at layout 1 (suiteLayout)
 	standinEnv = "SUPAPACE_STANDIN" // set by `make reach` when the node's stand-in exists
 	spoolInPG  = "/opt/supapace/spool"
 	rspoolInPG = "/opt/supapace/rspool"
@@ -221,19 +222,20 @@ func layoutOf(t testing.TB, ref string) int {
 }
 
 // needBackups is the first line of every backup test. The backup tests run
-// where SUPAPACE_BACKUP=1 asks for them, and skip elsewhere; from it on the
-// test's fixtures and the projects it creates are at layout 2 (testLayout).
+// where SUPAPACE_BACKUP=1 asks for them, and skip elsewhere; they need the
+// suite's projects at layout 2, the default (SUPAPACE_LAYOUT=1 fails them).
 func needBackups(t testing.TB) {
 	t.Helper()
 	if os.Getenv(backupEnv) != "1" {
-		t.Skip("a backup test: it runs, at layout 2, with " + backupEnv + "=1")
+		t.Skip("a backup test: it runs with " + backupEnv + "=1")
 	}
-	top, _, _ := strings.Cut(t.Name(), "/")
-	backupTests.Store(top, true)
+	if suiteLayout() != 2 {
+		t.Fatalf("a backup test: %s=1 with %s=1; the backup tests need the suite's projects at layout 2", backupEnv, layoutEnv)
+	}
 }
 
-// backupsRun reports whether this run includes the backup tests: a test of
-// the first layout then also takes its paths at layout 2.
+// backupsRun reports whether this run includes the backup tests: a test
+// that is not one then also takes its backup paths (test 49's restore).
 func backupsRun() bool { return os.Getenv(backupEnv) == "1" }
 
 // needStandin skips where the harness declares no object-store stand-in — or

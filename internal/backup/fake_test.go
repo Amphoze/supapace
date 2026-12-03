@@ -232,11 +232,14 @@ func (f *fakeAgent) RecoveryState(context.Context, agent.Spec) (bool, bool, erro
 	f.mu.Unlock()
 	return f.state(n)
 }
-func (f *fakeAgent) RecoveryEndedShort(_ context.Context, ref string) (bool, error) {
-	f.call("RecoveryEndedShort " + ref)
+func (f *fakeAgent) RecoveryEnd(_ context.Context, ref string) (string, error) {
+	f.call("RecoveryEnd " + ref)
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return !f.notShort, nil
+	if f.notShort {
+		return "FATAL: requested recovery stop point is before consistent recovery point", nil
+	}
+	return "FATAL: " + agent.RecoveryShortLine, nil
 }
 func (f *fakeAgent) QuotaUse(_ context.Context, uid int) (agent.QuotaUse, error) {
 	f.call(fmt.Sprintf("QuotaUse %d", uid))

@@ -139,25 +139,39 @@ func (a *Agent) RecoveryState(ctx context.Context, s Spec) (promoted, exited boo
 	return !in, false, nil
 }
 
-// recoveryShortLine is the server's FATAL when its recovery took every
+// RecoveryShortLine is the server's FATAL when its recovery took every
 // segment it was given and the target was still ahead (lc_messages=C is
 // pinned, so the text does not vary).
-const recoveryShortLine = "recovery ended before configured recovery target was reached"
+const RecoveryShortLine = "recovery ended before configured recovery target was reached"
 
-// RecoveryEndedShort reports whether the exited recovery start pg-<ref>
-// logged that its recovery ended before its target: the server's own word,
-// read from the container's last log lines before it is removed. Any other
-// end (a stop point before the consistent point, a crash, a memory limit) is
-// false.
-func (a *Agent) RecoveryEndedShort(ctx context.Context, ref string) (bool, error) {
+// RecoveryEnd is the last FATAL or PANIC line the exited recovery start
+// pg-<ref> logged ("" when none), read from the container's last log lines
+// before it is removed: the server's own word on why it ended. Recovery
+// ended short of its target only with RecoveryShortLine; any other end (a
+// stop point before the consistent point, a crash, a memory limit) is not.
+// A connection the server refused while it was starting or going down is
+// logged at the same level ("the database system is ..."), the platform's
+// own poll included, and may follow the line that ended the recovery: it is
+// not the server's end and is passed over.
+func (a *Agent) RecoveryEnd(ctx context.Context, ref string) (string, error) {
 	if err := checkRef(ref); err != nil {
-		return false, err
+		return "", err
 	}
 	so, se, err := dockerRunOutput(ctx, "logs", "--tail", "50", "--", clusterName(ref))
 	if err != nil {
-		return false, fmt.Errorf("agent: %s: the recovery start's log: %w", ref, err)
+		return "", fmt.Errorf("agent: %s: the recovery start's log: %w", ref, err)
 	}
-	return strings.Contains(so, recoveryShortLine) || strings.Contains(se, recoveryShortLine), nil
+	last := ""
+	for l := range strings.Lines(so + se) {
+		if _, m, ok := strings.Cut(l, "FATAL:"); ok {
+			if m = strings.TrimSpace(m); !strings.HasPrefix(m, "the database system is ") {
+				last = "FATAL: " + m
+			}
+		} else if _, m, ok := strings.Cut(l, "PANIC:"); ok {
+			last = "PANIC: " + strings.TrimSpace(m)
+		}
+	}
+	return pgsock.Sanitize(last, 256), nil
 }
 
 // Rekey gives the restored cluster the platform's verifiers in one trust

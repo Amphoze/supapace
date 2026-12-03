@@ -196,7 +196,7 @@ func TestReach40_ConnectionsAndAdmission(t *testing.T) {
 			where uid is not null and state in ('provisioning', 'active', 'restarting', 'restoring', 'deleting'))`)
 		t.Cleanup(func() { holdDaemon(t)() })
 		_, _, jwks := newIssuer(t)
-		out, code := cli(t, withLayout(t, []string{"project", "create", "--name", "reach-ceiling", "--issuer-jwks", jwks})...)
+		out, code := cli(t, withLayout([]string{"project", "create", "--name", "reach-ceiling", "--issuer-jwks", jwks})...)
 		if code == 0 || !strings.Contains(out, "node_full") {
 			t.Errorf("a create at the node's connection ceiling: exit %d: %s", code, brief(out))
 		}

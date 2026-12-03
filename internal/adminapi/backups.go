@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -22,10 +23,11 @@ import (
 )
 
 // DefaultLayout is the layout a create gets and a restart raises a project
-// to: 1, a project without backups, as built; 2, with backups. Layout 1 is
-// stored as 0 (the member omitted), so a configuration stored at layout 1 is
-// the one stored before layouts existed.
-var DefaultLayout = 1
+// to: 2, with backups (1 is a project without them). Layout 1 is stored as 0
+// (the member omitted), so a configuration stored at layout 1 is the one
+// stored before layouts existed, and the first restart after an upgrade
+// raises it.
+var DefaultLayout = 2
 
 // now is the clock of the lag figures and the day counters; tests replace it.
 var now = time.Now
@@ -520,6 +522,40 @@ func layoutMember(l *int, dev bool) error {
 	}
 	return nil
 }
+
+// repoRoom refuses a create or a restart that starts a project's repository
+// when the repository filesystem has less room free than need says (in MiB,
+// see repoNeedMB). need is asked only when the room is known: an Ops that
+// does not tell it refuses nothing. The room is that of the filesystem
+// holding the repository root, whatever is mounted there; a root that
+// cannot be read refuses (503 repository_unavailable).
+func (a *api) repoRoom(ctx context.Context, what string, need func() (int64, error)) error {
+	o, ok := a.ops.(interface {
+		RepoSpace(context.Context) (sizeMB, freeMB int64, err error)
+	})
+	if !ok {
+		return nil
+	}
+	_, free, err := o.RepoSpace(ctx)
+	if err != nil {
+		return &apiError{http.StatusServiceUnavailable, "repository_unavailable",
+			fmt.Sprintf("the repository root %s cannot be read: %v", a.paths.RepoRoot(), err)}
+	}
+	n, err := need()
+	if err != nil || free >= n {
+		return err
+	}
+	return &apiError{http.StatusConflict, "repository_full", fmt.Sprintf("the repository filesystem %s has %d MiB free; %s needs %d MiB",
+		a.paths.RepoRoot(), free, what, n)}
+}
+
+// repoNeedMB is the room a project's repository needs to start: its first
+// full set, which is at most its data (usedBytes, as the quota charges it;
+// a full is about a third of that, docs/measurements.md), plus the room of
+// the next pushes that the repository quota keeps above its usage
+// (store.QuotaHeadroomMB). A new project's data is a fresh cluster, well
+// inside that room: usedBytes 0.
+func repoNeedMB(usedBytes int64) int64 { return (usedBytes+1<<20-1)>>20 + store.QuotaHeadroomMB }
 
 // schedule is the project's schedule as the daemon's pass computes it, from
 // the store's records; nil without a row in the schedule (no backup state).

@@ -64,6 +64,23 @@ supapace project create --name NAME --issuer-jwks FILE [--ref REF] [--user-role 
 - `--disk-quota`: MiB, or a number with suffix `m`, `g` or `t`; default `8g`, from `1g` to
   `16t`. The cluster's memory is fixed at 512 MiB.
 
+What a new project gets, besides its database, REST API and keys: **backups** (layout 2, the
+`"layout":2` of its configuration). Its cluster archives every WAL segment into a spool
+inside its own disk quota; the daemon pushes the spool into the project's repository on the
+repository filesystem, whose quota is `repo_quota_factor` (default 2) times the disk quota
+(16 GiB at the default `8g`); the create takes the first full backup and a check, and copies
+both off-site when an off-site store is declared, before it ends `done` (a waited create
+takes one to two minutes instead of about 12 s). From then on the schedule below runs on its
+own. There is no way to create a project without backups, or to take a project's backups
+away: `--layout 1` is accepted at a create only on a development node, for tests. A create
+is refused at once, with nothing made (`409 repository_full`, naming the repository
+filesystem, its free MiB and the 256 MiB a new repository needs), while the repository
+filesystem has less than 256 MiB free. What is measured is the filesystem that holds the
+repository root, `/var/lib/supapace/repo`, whatever is mounted there: a node whose
+repository is a separate disk must have it mounted before a create. A root that is absent or
+cannot be read refuses the create (`503 repository_unavailable`, naming the path and the
+error), and likewise the raise below.
+
 ```
 $ supapace project create --name demo --issuer-jwks /root/issuer.jwks
 operation 1: running, after step 2
@@ -91,7 +108,7 @@ supapace: project ff28roktc6kx72erl1lb is being created; follow it with 'supapac
 ```
 $ supapace project show qg6zivyo8iazv6bzkb5r
 {"ref":"qg6zivyo8iazv6bzkb5r","name":"demo","state":"active","generation":1,"applied_gen":1,
- "uid":700000,"subnet_index":0,"config":{"disk_quota_mb":8192,"mem_mb":512,"guc":{}},
+ "uid":700000,"subnet_index":0,"config":{"disk_quota_mb":8192,"mem_mb":512,"guc":{},"layout":2},
  "user_roles":["authenticated"],"created_at":"2026-11-18T19:37:26Z","deleted_at":null,
  "purge_after":null,"url":"https://qg6zivyo8iazv6bzkb5r.sp.test",
  "ca_cert":"/etc/supapace/ca/ca.pem","disk_used_bytes":2624581632}
@@ -426,6 +443,16 @@ exit 1): fix it before the next daemon start, which would otherwise flag the nod
   paused`, or `stale, ignored: age Ns, honoured below 900s`.
 - `backup-schedule` — informational, never failing: the subjects whose scheduled backup,
   check or verify is overdue (see [the schedule](#backups-the-schedule)).
+- `real-data-ready`, `backup-lag`, `repo-capacity` — informational, never failing.
+  `real-data-ready` is `yes`, or `no:` and its reasons, among them `N active projects still at
+  layout 1 (not archived, not backed up)` (projects of an older release, until their restart:
+  [the upgrade](#a-project-without-backups-after-an-upgrade)) and `repository filesystem
+  overcommitted`. `repo-capacity` sums the quotas that can fill the repository filesystem —
+  every project's repository quota, the control plane's, and twice the largest project's for
+  a fetch — against its size and free space; past the size it says `overcommitted by N MiB`.
+  Overcommitting is allowed (a repository holds what its project's data and changes need, not
+  its quota), but a filesystem that fills fails every project's pushes at once: give it room,
+  or lower `repo_quota_factor`.
 - `control-plane-db`, `gateway` — the platform containers run with this daemon's
   configuration (and the gateway at its addresses). They **fail without blocking**: `ok` is
   false and the exit code 1, but the node stays contained; the repair round re-creates them
@@ -459,9 +486,9 @@ create. Failing host-side rows are repaired by the next repair round (within 60 
 
 ## Backups: the schedule
 
-A project created with backups (layout 2; the default layout is still 1, and layout 2 is
-taken only with `project create --layout 2` on a development node until the schedule has run
-in service) and the control plane are backed up by the daemon on its own. What runs, and when:
+Every project (layout 2, what a create gives; a project of an older release is raised by
+its first restart, see [the upgrade](#a-project-without-backups-after-an-upgrade)) and the
+control plane are backed up by the daemon on its own. What runs, and when:
 
 | Kind | When | What it does |
 |---|---|---|
@@ -561,7 +588,10 @@ archived`. That commit's time is read before the restore ends: a commit after th
 or a time that cannot be read, is a failed attempt, and the restore starts over from its set.
 A replay that stopped at a missing segment below the archive's newest, a restore to a position
 (`lsn:`), or a second start that fails too are failures as before. A time equal to the stop of
-the set the restore starts from ends at that set's consistent point.
+the set the restore starts from ends at that set's consistent point. A set's stop is recorded
+to the second, so a time inside the second a set stopped in is restored from the set before
+it, replayed forward; with no set before it, the restore is refused at once, naming the set's
+stop and the next second as the times that can certainly be reached.
 
 Per project, a setting that needs no restart:
 
@@ -701,6 +731,13 @@ repository filesystem: `repo_quota_factor` (default 2) times its disk quota. `pr
 REF` shows the use under `quota` (`repo_used_mb`, `repo_quota_mb`). The daemon compares the
 two at each push's quota report (a push that fails at the quota, and an expire, report too):
 
+What the operator sees, in order: the alert `repo-quota-warn` (warn) from 80 %; from 95 %
+the page `repo-quota-full`, the schedule's expire in place of a backup, and `node check`'s
+`backup-schedule` row naming the project's backup as overdue; at 100 % `project backups REF`
+shows push failures (`repository_quota`) and a growing `spool_entries`/`spool_bytes`, and
+the project's disk usage (`project show`, `disk_used_bytes`) grows by its spool until a push
+succeeds again. The marks:
+
 - From 80 %: alert `repo-quota-warn` (warn). It clears below 80 %.
 - From 95 %: no scheduled backup is submitted (a backup would fail at the quota and leave
   partial files); an expire runs first, which removes what retention no longer needs. If
@@ -733,6 +770,55 @@ upgrade that changes a container's arguments, rendered files or seccomp profile 
 container once, cleanly. In a test, `kill -TERM` of the daemon left the cluster's start time
 unchanged; the new daemon served after about 2 s and logged `adopted ref=… generation=4`.
 Operations in progress resume after the restart.
+
+### A project without backups, after an upgrade
+
+A project created by a release without backups (or by this release's development node with
+`--layout 1`) is at layout 1: no archiving, no backup. Upgrading the daemon changes nothing
+about it: the daemon's start adopts it as it is, and `node check` (row `real-data-ready`)
+counts it: `no: N active projects still at layout 1 (not archived, not backed up)`. **The
+operator's upgrade step is one restart of each such project**, at a time of their choosing:
+
+```sh
+supapace project list --state active          # those whose config has no "layout" member
+supapace project restart REF                  # no flag: the restart raises it to layout 2
+supapace project restart REF --layout 1 ...   # a restart that keeps it without backups
+```
+
+Any restart without `--layout 1` raises such a project, including one made for a setting,
+the image, the disk quota or the IO limits. `--layout 1`, on any node, restarts a project at
+layout 1 and keeps it there: use it when a restart must not turn backups on yet. It is
+refused for a project at layout 2: there is no way back to a project without backups.
+
+The raise is refused at once, with nothing changed and the project serving (`409
+repository_full`), while the repository filesystem has less room free than the project's
+data (its disk usage, the most its first full set can take; a full is about a third of it,
+docs/measurements.md) plus 256 MiB for the pushes that follow. The refusal names the
+filesystem, what is free, what is needed and the `--layout 1` restart.
+
+A restart of a layout-1 project raises it to layout 2, for good (no restart lowers a layout),
+with nothing else changed. Its steps, as `op show` reports them while it runs: `S1` makes the
+project's spool and repository directories and its stanza passphrase while the project still
+serves (a larger disk quota given with the same restart is set first, for a project with no
+room left for the directories, and the stored one put back if `S1` fails); `R2` to `R5` are
+the usual restart (about 8 s of `503 project_restarting`), the
+cluster now archiving; then, with the project serving again, `S2` grants the backup role,
+`S3` creates the stanza (at most 180 s), `S4` takes the first full backup (at most 300 s plus
+1 s per 20 MiB of the disk quota: 710 s at `8g`), `S5` the check (at most 180 s), `S6` the
+first off-site copy when a store is declared (at most 300 s). The operation ends `done` after
+them: on the test node, for a project of 61 MiB, 64 s in all, of which the API answered `503`
+for about 4 s. The data is untouched (the cluster restarts as at any restart; the backup
+reads it). If a backup step fails, the operation ends `failed` with the project serving at
+layout 2 and no set; the next `project restart REF` takes the first backup again. Before
+raising many projects, check `repo-capacity`: each adds its repository quota to the sum.
+
+If the repository filesystem fills after the raise, the project keeps serving: its pushes
+fail (`repository`, or `repository_quota` at the project's own quota), the archived WAL
+stays in its spool on its disk quota, and its backups fail (`backup-failed`, then the pages
+`full-failing` and `backup-deadman`). When the spool holds 10 % of the disk quota with the
+disk at 70 % of it, the daemon drops the spool to keep the database writable: page
+`spool-dropped`, and a gap in the archive. Give the filesystem room; the next push takes
+what the spool holds.
 
 ### The control-plane database's move, and going back to an older build
 
@@ -1035,7 +1121,8 @@ whatever the switches.
   stored, and turning it back on brings them back. Revoke them first when that is not wanted.
   A control-plane restore brings back the tokens revoked since its backup: revoke them again.
 - **The project's switch**: `supapace service enable REF mcp` (no settings), `supapace service disable
-  REF mcp`. The disable deletes the project's tokens.
+  REF mcp`. The disable deletes the project's tokens. A project restore leaves its tokens and
+  its switch as they are: they are kept in the node's store, not in the project's database.
 
 ### Tokens
 
@@ -1201,9 +1288,10 @@ delivered test.
 
 ## Known limits
 
-- No backups of projects on a production node (a project with backups, layout 2, is accepted
-  on a development node only), no restore of a deleted project, one node (see
+- No restore of a deleted project, one node (see
   [several nodes](node-install.md#several-nodes)).
+- Every project is backed up: no create without backups, and no way to remove a project's
+  backups or its repository quota short of deleting it.
 - Ports and address ranges are fixed; the admission ceiling counts 768 MiB per project, and
   the node's connection ceiling (2,144) holds at most 28 projects at the default
   `max_connections`, fewer above it, whatever the memory: the next create is refused with

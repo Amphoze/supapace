@@ -18,6 +18,7 @@ import (
 	"math/rand/v2"
 	"net/netip"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -39,7 +40,7 @@ type Agent interface {
 	SetReplicatorQuota(context.Context, int) error
 	EnsureRecovery(context.Context, agent.Spec, pgconf.RecoveryTarget) error
 	RecoveryState(context.Context, agent.Spec) (promoted, exited bool, err error)
-	RecoveryEndedShort(context.Context, string) (bool, error)
+	RecoveryEnd(context.Context, string) (string, error)
 	QuotaUse(context.Context, int) (agent.QuotaUse, error)
 	RepoSpace(context.Context) (sizeMB, freeMB int64, err error)
 	RemoveFetch(context.Context, agent.Spec) error
@@ -395,12 +396,16 @@ func (r *Runner) recoverJob(ctx context.Context, j store.Job, s subject) outcome
 	// before the cluster is removed; any other end stays recovery_failed (a
 	// read-ahead may have asked past the archive's end long before the replay
 	// got there).
+	// The server's own last word is kept in the message of every exit.
 	short := false
-	if code == "recovery_failed" && sv != nil && sv.LastNone {
-		var err error
-		if short, err = r.ag.RecoveryEndedShort(context.WithoutCancel(ctx), s.name); err != nil {
+	if code == "recovery_failed" && msg == exitedMsg {
+		line, err := r.ag.RecoveryEnd(context.WithoutCancel(ctx), s.name)
+		if err != nil {
 			r.log.Error("reading the recovery start's log", "subject", s.name, "job", j.ID, "err", clean(err.Error()))
+		} else if line != "" {
+			msg += "; the server: " + line
 		}
+		short = sv != nil && sv.LastNone && strings.Contains(line, agent.RecoveryShortLine)
 	}
 	if err := r.ag.StopCluster(context.WithoutCancel(ctx), s.name); err != nil {
 		r.log.Error("removing a recovery cluster", "subject", s.name, "job", j.ID, "err", clean(err.Error()))
@@ -415,6 +420,9 @@ func (r *Runner) recoverJob(ctx context.Context, j store.Job, s subject) outcome
 	return failed(code, msg)
 }
 
+// exitedMsg is the failure of a recovery start that exited before it promoted.
+const exitedMsg = "the recovery cluster exited before it promoted"
+
 // awaitRecovery polls until promotion (code ""), exit, an error, the deadline
 // or the end of ctx.
 func (r *Runner) awaitRecovery(ctx context.Context, s subject, deadline time.Time) (code, msg string) {
@@ -428,7 +436,7 @@ func (r *Runner) awaitRecovery(ctx context.Context, s subject, deadline time.Tim
 		case promoted:
 			return "", ""
 		case exited:
-			return "recovery_failed", "the recovery cluster exited before it promoted"
+			return "recovery_failed", exitedMsg
 		case !r.now().Before(deadline):
 			return "deadline", "the recovery did not promote within the job's deadline"
 		}

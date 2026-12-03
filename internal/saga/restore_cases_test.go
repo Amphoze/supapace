@@ -2,7 +2,9 @@ package saga
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -198,5 +200,75 @@ func TestRestore_SeedOnlyAfterACopyOfThisPass(t *testing.T) {
 	}
 	if op.State != "done" {
 		t.Fatalf("%s %q", op.State, op.LastError)
+	}
+}
+
+// A time inside a set's stop second is not served by that set (the
+// repository records its stop to the second; its real end may lie after the
+// time): the set before it is chosen and replayed forward. From the next
+// whole second on, and at the stop itself, the set serves it. Inside the
+// oldest set's stop second, with no set before it, the restore is refused
+// at the submit naming the times that can certainly be reached; nothing is
+// stopped.
+func TestRestoreSubmit_ATimeInsideASetsStopSecond(t *testing.T) {
+	x := newRx(t)
+	second := x.base.Add(time.Hour)
+	for _, c := range []struct {
+		at   time.Time
+		want string
+	}{
+		{second.Add(time.Millisecond), x.sets[0]},
+		{second.Add(999 * time.Millisecond), x.sets[0]},
+		{second, x.sets[1]},
+		{second.Add(time.Second), x.sets[1]},
+	} {
+		id := x.mustSubmit(c.at.Format(time.RFC3339Nano), 0, "")
+		if got := raw(x.params(id), "set"); got != `"`+c.want+`"` {
+			t.Fatalf("%s: set %s, want %q", c.at.Format(time.RFC3339Nano), got, c.want)
+		}
+		sql(t, "update operation set state = 'failed' where id = $1", id) // never run: the next submit is taken
+	}
+	x.ag.reset()
+	_, err := x.submit(x.base.Add(500*time.Millisecond).Format(time.RFC3339Nano), 0, "")
+	if !errors.Is(err, store.ErrConflict) || !strings.Contains(err.Error(), "certainly reachable: "+x.base.Format(time.RFC3339)+
+		" (the consistent point of set "+x.sets[0]+") and from "+x.base.Add(time.Second).Format(time.RFC3339)+" on") {
+		t.Fatalf("inside the oldest set's stop second: %v", err)
+	}
+	if c := x.calls(); !slices.Equal(c, []string{"HostState"}) {
+		t.Fatalf("calls %v", c)
+	}
+}
+
+// Every time a stop-second refusal names is accepted by a second submit from
+// the same source: local, off-site with every set there, and off-site with
+// the oldest set not there (the refusal then names the oldest set that is).
+func TestRestoreSubmit_TheTimesARefusalNamesAreAccepted(t *testing.T) {
+	named := regexp.MustCompile(`certainly reachable: (\S+) \(the consistent point of set (\S+)\) and from (\S+) on`)
+	check := func(x *rx, at time.Time, from, set string) {
+		t.Helper()
+		_, err := x.submit(at.Format(time.RFC3339Nano), 0, from)
+		m := named.FindStringSubmatch(fmt.Sprint(err))
+		if !errors.Is(err, store.ErrConflict) || m == nil || m[2] != set {
+			t.Fatalf("%s from %q: %v, want a refusal naming set %s", at.Format(time.RFC3339Nano), from, err, set)
+		}
+		for _, to := range []string{m[1], m[3]} {
+			id, err := x.submit(to, 0, from)
+			if err != nil {
+				t.Fatalf("named %s from %q: %v", to, from, err)
+			}
+			sql(t, "update operation set state = 'failed' where id = $1", id) // never run: the next submit is taken
+		}
+	}
+	x := newRx(t)
+	check(x, x.base.Add(500*time.Millisecond), "", x.sets[0])
+	x.declare()
+	check(x, x.base.Add(500*time.Millisecond), "offsite", x.sets[0])
+	sql(t, "update backup_set set listed_at = null where subject = $1 and label = $2", x.ref, x.sets[0])
+	check(x, x.base.Add(time.Hour+500*time.Millisecond), "offsite", x.sets[1])
+	// Inside the stop second of a set not off-site: no time of it is named.
+	_, err := x.submit(x.base.Add(500*time.Millisecond).Format(time.RFC3339Nano), 0, "offsite")
+	var w *store.WindowError
+	if !errors.As(err, &w) {
+		t.Fatalf("inside a set not off-site: %v, want the window", err)
 	}
 }

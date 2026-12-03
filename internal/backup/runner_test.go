@@ -392,11 +392,11 @@ func TestRecover_LastNoneWithoutTheServersWordIsRecoveryFailed(t *testing.T) {
 	e.ag.state = func(n int) (bool, bool, error) { return false, true, nil }
 	e.ag.notShort = true
 	ref, id := e.recoverJob()
-	if got := e.job(id); got.Code != "recovery_failed" {
-		t.Fatalf("job = %+v, want recovery_failed", got)
+	if got := e.job(id); got.Code != "recovery_failed" || !strings.HasSuffix(got.Message, "; the server: FATAL: requested recovery stop point is before consistent recovery point") {
+		t.Fatalf("job = %+v, want recovery_failed with the server's line", got)
 	}
 	c := e.ag.called()
-	if i, k := slices.Index(c, "RecoveryEndedShort "+ref), slices.Index(c, "StopCluster "+ref); i < 0 || k < i {
+	if i, k := slices.Index(c, "RecoveryEnd "+ref), slices.Index(c, "StopCluster "+ref); i < 0 || k < i {
 		t.Fatalf("calls %q: the log is read before the removal", c)
 	}
 }

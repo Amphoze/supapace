@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"maps"
 	"strings"
+	"time"
 
 	"github.com/Amphoze/supapace/internal/agent"
 	"github.com/Amphoze/supapace/internal/bklimit"
@@ -419,10 +420,42 @@ func (x *job) rollForward(ctx context.Context, rf *rollForward) error {
 // repository directory with its quota, the backup state and the stanza
 // passphrase; each is left as it is when it exists. A failure leaves the
 // project serving, as one of R1's.
-func (x *job) prepareBackups(ctx context.Context) error {
+func (x *job) prepareBackups(ctx context.Context) (err error) {
 	s, err := x.candidate(ctx)
 	if err != nil {
 		return err
+	}
+	// A larger disk quota is set first: a project at its old quota's block or
+	// inode limit has no room for the spool directories, and without S1 the
+	// restart that raises the quota (R3) is never reached. Only the disk
+	// quota (layout 0 in the spec): the repository's comes with its directory.
+	// A smaller one waits for R3, with the cluster stopped. When the step fails
+	// after it, the stored quota is put back: the project keeps serving, and
+	// under a limit larger than its configuration's it would grow past that
+	// one, which the next restart's R3 sets, unchecked, with the cluster
+	// stopped (a cluster does not start above its quota). A retry sets the
+	// larger one again.
+	p, err := x.r.st.GetProject(ctx, x.op.Ref)
+	if err != nil {
+		return err
+	}
+	if s.DiskQuotaMB > p.Config.DiskQuotaMB {
+		q := s
+		q.Layout = 0
+		if err := x.r.ag.SetQuota(ctx, q); err != nil {
+			return err
+		}
+		defer func() {
+			if err == nil {
+				return
+			}
+			bctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			defer cancel()
+			q.DiskQuotaMB = p.Config.DiskQuotaMB
+			if berr := x.r.ag.SetQuota(bctx, q); berr != nil {
+				err = errors.Join(err, berr)
+			}
+		}()
 	}
 	if err := x.r.ag.EnsureSpoolDirs(ctx, s); err != nil {
 		return err

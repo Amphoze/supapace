@@ -64,3 +64,17 @@ func TestCLI_UsageRolesQuotaAndRestart(t *testing.T) {
 		t.Error("restart's own usage lacks its notes")
 	}
 }
+
+// The help says what a create and a plain restart do about backups: a create
+// gives them, and a restart of a project without them turns them on.
+func TestUsage_BackupsByDefault(t *testing.T) {
+	flat := func(verb string) string { return strings.Join(strings.Fields(commandUsage(verb)), " ") }
+	if u := flat("project create"); !strings.Contains(u, "2, what a create gives: a project with backups") {
+		t.Errorf("project create: %s", u)
+	}
+	if u := flat("project restart"); !strings.Contains(u, "A restart of a project without backups (one of an older release) turns them on, for good") ||
+		!strings.Contains(u, "1 restarts a project without backups and keeps it so, on any node (refused for a project with backups: there is no way back)") ||
+		strings.Contains(u, "2 turns backups on") {
+		t.Errorf("project restart: %s", u)
+	}
+}

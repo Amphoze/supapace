@@ -711,6 +711,11 @@ func (a *api) create(r *http.Request) (any, error) {
 	} else if err != nil {
 		return nil, err
 	}
+	if layout == 2 {
+		if err := a.repoRoom(r.Context(), "a new project's repository", func() (int64, error) { return repoNeedMB(0), nil }); err != nil {
+			return nil, err
+		}
+	}
 	afterAdmission()
 	for range refAttempts {
 		if req.Ref == "" {
@@ -889,7 +894,10 @@ func (a *api) restart(r *http.Request) (any, error) {
 	if err := decode(r, &req); err != nil {
 		return nil, err
 	}
-	if err := layoutMember(req.Layout, a.devNode()); err != nil {
+	// Layout 1 keeps a project without backups so, on any node (a restart for
+	// a setting, the image or the quota without turning backups on); 2 is
+	// what a restart does without the member, named on a development node.
+	if err := layoutMember(req.Layout, a.devNode() || req.Layout != nil && *req.Layout == 1); err != nil {
 		return nil, err
 	}
 	if err := uploadSettings(req.UploadMB, req.UploadObj); err != nil {
@@ -905,9 +913,9 @@ func (a *api) restart(r *http.Request) (any, error) {
 	next := p.Config
 	next.Layout = stored(max(layoutOf(p.Config), DefaultLayout))
 	if req.Layout != nil {
-		// The suite keeps a project without backups so; a layout is never lowered.
 		if *req.Layout < layoutOf(p.Config) {
-			return nil, conflict("project %s is at layout %d; a restart never lowers a project's layout", ref, layoutOf(p.Config))
+			return nil, conflict("project %s is at layout %d (with backups); a restart never lowers a project's layout: "+
+				"there is no way back to a project without backups", ref, layoutOf(p.Config))
 		}
 		next.Layout = stored(*req.Layout)
 	}
@@ -945,6 +953,24 @@ func (a *api) restart(r *http.Request) (any, error) {
 		if err := store.CheckQuota(next.DiskQuotaMB, used); err != nil {
 			return nil, &apiError{http.StatusConflict, "quota_below_usage",
 				strings.TrimPrefix(err.Error(), store.ErrQuotaBelowUsage.Error()+": ")}
+		}
+	}
+	// The raise to layout 2 starts the project's repository: refused before
+	// anything changes when the repository filesystem lacks the room.
+	if layoutOf(p.Config) == 1 && layoutOf(next) == 2 {
+		need := func() (int64, error) {
+			if p.UID == nil {
+				return repoNeedMB(0), nil
+			}
+			used, err := a.ops.DiskUsage(r.Context(), *p.UID)
+			return repoNeedMB(used), err
+		}
+		if err := a.repoRoom(r.Context(), fmt.Sprintf("turning backups on for project %s (its first full set and the next pushes)", ref), need); err != nil {
+			var e *apiError
+			if errors.As(err, &e) {
+				e.Message += fmt.Sprintf("; 'supapace project restart %s --layout 1' restarts it without turning them on", ref)
+			}
+			return nil, err
 		}
 	}
 	// The worker refuses the restart when the project's generation is no

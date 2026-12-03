@@ -46,7 +46,7 @@ func (r *Runner) submitRestore(ctx context.Context, ref string, params json.RawM
 		return 0, fmt.Errorf("%w: restore needs an active project; it is %s", store.ErrConflict, p.State)
 	}
 	if p.Config.Layout != 2 {
-		return 0, fmt.Errorf("%w: no completed backup yet; the first full backup follows the project's stanza; see 'supapace project backups %s'", store.ErrConflict, ref)
+		return 0, fmt.Errorf("%w: the project has no backups (layout 1): nothing of it can be restored; 'supapace project restart %s' turns them on", store.ErrConflict, ref)
 	}
 	tls, err := r.st.Timelines(ctx, ref)
 	if err != nil {
@@ -94,20 +94,12 @@ func (r *Runner) submitRestore(ctx context.Context, ref string, params json.RawM
 	if err != nil {
 		return 0, err
 	}
-	// This node's repository keeps only the sets its expire left: a target
-	// that only an expired set serves is restored from off-site, or refused
-	// from local.
-	set, ok := chooseSet(slices.DeleteFunc(slices.Clone(sets), func(s store.BackupSet) bool { return s.ExpiredLocalAt != nil }), t, false)
-	expired := false
-	if !ok {
-		if set, ok = chooseSet(sets, t, false); !ok {
-			return 0, window
-		}
-		expired = true
-	}
-
-	// Source: forced off-site on a node that holds nothing of the project,
-	// and for a set that stopped before the stanza was seeded.
+	// The source is decided before a set is chosen, so that a refusal names
+	// only times the same rule accepts: off-site when chosen, or on a node that
+	// holds nothing of the project (no cluster of it was ever started here; T1
+	// makes the directory); else local, which falls to off-site for a target
+	// only a set this node's expire removed, or one that stopped before the
+	// stanza was seeded, serves.
 	spec, err := r.SpecFor(ctx, ref)
 	if err != nil {
 		return 0, err
@@ -116,46 +108,60 @@ func (r *Runner) submitRestore(ctx context.Context, ref string, params json.RawM
 	if err != nil {
 		return 0, err
 	}
+	offState := "undeclared"
+	if r.jobs != nil {
+		offState = r.jobs.Offsite()
+	}
 	from := in.From
 	if from == "" {
 		from = "local"
 	}
-	if !hs.StateFile { // no cluster of the project was ever started here (T1 makes the directory)
+	if !hs.StateFile {
 		from = "offsite"
 	}
-	if bs.SeededAt != nil && set.StopAt.Before(*bs.SeededAt) {
-		if in.From == "local" {
-			return 0, fmt.Errorf("%w: this backup set is restorable from the off-site store only; restore without --from local", store.ErrConflict)
+	preSeed := func(s store.BackupSet) bool { return bs.SeededAt != nil && s.StopAt.Before(*bs.SeededAt) }
+	offsite := slices.DeleteFunc(slices.Clone(sets), func(s store.BackupSet) bool { return !s.Replicated || s.ListedAt == nil })
+	var set store.BackupSet
+	if from == "local" {
+		local := slices.DeleteFunc(slices.Clone(sets), func(s store.BackupSet) bool { return s.ExpiredLocalAt != nil || preSeed(s) })
+		ok := false
+		if set, ok = chooseSet(local, t); !ok {
+			const gone = "this node no longer keeps the backup set this target needs (expired by retention)"
+			s, keptOK := chooseSet(slices.DeleteFunc(slices.Clone(sets), func(s store.BackupSet) bool { return s.ExpiredLocalAt != nil }), t)
+			anyOK := keptOK
+			if !keptOK {
+				s, anyOK = chooseSet(sets, t)
+			}
+			switch {
+			case !anyOK && in.From != "local" && offState == "declared":
+				return 0, unserved(t, window, local, offsite)
+			case !anyOK:
+				return 0, unserved(t, window, local)
+			case preSeed(s) && in.From == "local":
+				return 0, fmt.Errorf("%w: this backup set is restorable from the off-site store only; restore without --from local", store.ErrConflict)
+			case keptOK:
+			case in.From == "local":
+				return 0, fmt.Errorf("%w: %s; restore without --from local", store.ErrConflict, gone)
+			case offState != "declared":
+				return 0, fmt.Errorf("%w: %s, and no off-site store is declared", store.ErrConflict, gone)
+			}
+			from = "offsite"
 		}
-		from = "offsite"
-	}
-	if expired {
-		const gone = "this node no longer keeps the backup set this target needs (expired by retention)"
-		switch {
-		case in.From == "local":
-			return 0, fmt.Errorf("%w: %s; restore without --from local", store.ErrConflict, gone)
-		case r.jobs == nil || r.jobs.Offsite() != "declared":
-			return 0, fmt.Errorf("%w: %s, and no off-site store is declared", store.ErrConflict, gone)
-		}
-		from = "offsite"
 	}
 	if from == "offsite" {
-		state := "undeclared"
-		if r.jobs != nil {
-			state = r.jobs.Offsite()
-		}
-		switch state {
+		switch offState {
 		case "declared":
 		case "partial":
 			return 0, fmt.Errorf("%w: off-site store partly declared; run 'supapaced offsite set' on this node to give the projects' bucket its credentials", store.ErrConflict)
 		default:
 			return 0, fmt.Errorf("%w: off-site store not declared; restore without --from offsite, or declare it with 'supapaced offsite set'", store.ErrConflict)
 		}
-		if _, any := chooseSet(sets, pgconf.RecoveryTarget{}, true); !any {
+		if len(offsite) == 0 {
 			return 0, fmt.Errorf("%w: no backup of the project is completely off-site yet", store.ErrConflict)
 		}
-		if set, ok = chooseSet(sets, t, true); !ok {
-			return 0, window
+		ok := false
+		if set, ok = chooseSet(offsite, t); !ok {
+			return 0, unserved(t, window, offsite)
 		}
 	}
 	// A spool drop that is running records its gap only at its end: after the
@@ -238,19 +244,51 @@ func (r *Runner) submitRestore(ctx context.Context, ref string, params json.RawM
 
 // chooseSet is the newest of sets (oldest first) that serves target t: any
 // for the end of the archive, else the newest that stopped at or before the
-// time or position. offsite: only sets replicated and listed.
-func chooseSet(sets []store.BackupSet, t pgconf.RecoveryTarget, offsite bool) (store.BackupSet, bool) {
+// time or position. For a time, a set serves it at its stop (its consistent
+// point) or from the next whole second on, never inside its stop second:
+// the repository records the stop to the second, the backup's real end lies
+// later in that second, and a time before it is before the set's consistent
+// point, which no recovery from that set reaches. The recorded stop is the
+// whole second of a server clock reading taken after the backup's stop call
+// returned, so the next second is after the backup's end unless that clock
+// stepped back in between.
+func chooseSet(sets []store.BackupSet, t pgconf.RecoveryTarget) (store.BackupSet, bool) {
 	for i := len(sets) - 1; i >= 0; i-- {
 		s := sets[i]
 		switch {
-		case offsite && (!s.Replicated || s.ListedAt == nil):
-		case !t.Time.IsZero() && s.StopAt.After(t.Time):
+		case !t.Time.IsZero() && (s.StopAt.After(t.Time) || insideStopSecond(s, t.Time)):
 		case t.LSN != "" && lsnValue(s.StopLSN) > lsnValue(t.LSN):
 		default:
 			return s, true
 		}
 	}
 	return store.BackupSet{}, false
+}
+
+// stopGrain is how finely the repository records a set's stop time.
+const stopGrain = time.Second
+
+// insideStopSecond: at is after set s's recorded stop and before the next
+// whole second, where the backup's real end may still lie after it.
+func insideStopSecond(s store.BackupSet, at time.Time) bool {
+	return at.After(s.StopAt) && at.Before(s.StopAt.Add(stopGrain))
+}
+
+// unserved is the refusal of a time no set of the source serves: inside the
+// stop second of the oldest set of lists (each oldest first, searched in
+// order) that could (no set before it serves the time), with the times that
+// can certainly be reached; else the window.
+func unserved(t pgconf.RecoveryTarget, window error, lists ...[]store.BackupSet) error {
+	for _, sets := range lists {
+		for _, s := range sets {
+			if !t.Time.IsZero() && insideStopSecond(s, t.Time) {
+				return fmt.Errorf("%w: the target lies inside the second in which backup set %s stopped (%s): the repository records a set's end to the second, and the backup's real end may lie after the target, before which no recovery from that set can stop; no earlier set serves the target; certainly reachable: %s (the consistent point of set %s) and from %s on",
+					store.ErrConflict, s.Label, s.StopAt.UTC().Format(time.RFC3339), s.StopAt.UTC().Format(time.RFC3339), s.Label,
+					s.StopAt.Add(stopGrain).UTC().Format(time.RFC3339))
+			}
+		}
+	}
+	return window
 }
 
 // lsnValue is a position hex/hex as a number; a malformed one is the

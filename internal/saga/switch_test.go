@@ -68,6 +68,10 @@ func (a *spyAgent) EnsureSpoolDirs(ctx context.Context, s agent.Spec) error {
 	a.seen("EnsureSpoolDirs", s)
 	return a.fakeAgent.EnsureSpoolDirs(ctx, s)
 }
+func (a *spyAgent) SetQuota(ctx context.Context, s agent.Spec) error {
+	a.seen("SetQuota", s)
+	return a.fakeAgent.SetQuota(ctx, s)
+}
 func (a *spyAgent) EnsureRepoDir(ctx context.Context, s agent.Spec) error {
 	a.seen("EnsureRepoDir", s)
 	return a.fakeAgent.EnsureRepoDir(ctx, s)
@@ -243,6 +247,40 @@ func TestSwitch_S1BeforeStart_TaskNotRoot(t *testing.T) {
 		if len(ss) != 1 || ss[0].UID != uid || uid == 0 || ss[0].GID != uid || ss[0].Layout != 2 || ss[0].Ref != ref {
 			t.Fatalf("%s specs %+v (uid %d)", method, ss, uid)
 		}
+	}
+}
+
+// A switch that also raises the disk quota sets the larger quota before S1
+// makes the spool directories at the project's uid (a project at its old
+// quota's limit has no room for them), the disk quota only; R3 sets both
+// quotas as before. Fails if S1's task runs under the old quota.
+func TestSwitch_LargerQuotaBeforeTheSpoolDirectories(t *testing.T) {
+	e := newEnv(t)
+	e.lanes(nil)
+	ref := e.activeWith(layout1)
+	r, spy := e.spyRunner()
+	next := to2(layout1)
+	next.DiskQuotaMB = 2 * layout1.DiskQuotaMB
+	id := e.restart(r, ref, next)
+	e.start(r)
+	e.waitState(id, "done")
+	m := e.ag.methods(ref)
+	if q, d, r2 := slices.Index(m, "SetQuota"), slices.Index(m, "EnsureSpoolDirs"), slices.Index(m, "SetRoute"); q < 0 || q > d || d > r2 {
+		t.Fatalf("calls %v: want SetQuota, then EnsureSpoolDirs, before R2", m)
+	}
+	qs := spy.of("SetQuota")
+	if len(qs) != 2 || qs[0].DiskQuotaMB != next.DiskQuotaMB || qs[0].Layout != 0 || qs[0].UID != *e.project(ref).UID ||
+		qs[1].DiskQuotaMB != next.DiskQuotaMB || qs[1].Layout != 2 || qs[1].RepoQuotaMB <= 0 {
+		t.Fatalf("SetQuota specs %+v", qs)
+	}
+	// A smaller quota waits for R3: nothing set before the cluster stops.
+	smaller := to2(withGUC("max_connections", "300"))
+	smaller.DiskQuotaMB = layout1.DiskQuotaMB
+	e.ag.reset()
+	id = e.restart(r, ref, smaller)
+	e.waitState(id, "done")
+	if m := e.ag.methods(ref); slices.Index(m, "SetQuota") < slices.Index(m, "StopCluster") {
+		t.Fatalf("a smaller quota set before the cluster stopped: %v", m)
 	}
 }
 
@@ -793,5 +831,45 @@ func TestRestart_DrainPushWithoutAStanzaIsSkipped(t *testing.T) {
 	op := e.waitState(id, "done")
 	if n := len(e.ag.callsOf(ref, "Jobs.PushNow")); n != 0 || paramOf(op, "drain_push") != "skipped" {
 		t.Fatalf("%d pushes, params %s", n, op.Params)
+	}
+}
+
+// A switch with a larger disk quota whose S1 fails after that quota was set
+// puts the stored one back: the project keeps serving under the limit its
+// configuration names, and the retry sets the larger one again. Fails if the
+// larger limit stays on a served project whose restart failed (it would grow
+// past the stored quota, which the next restart sets with the cluster
+// stopped).
+func TestSwitch_FailedS1PutsTheStoredQuotaBack(t *testing.T) {
+	e := newEnv(t)
+	e.lanes(nil)
+	ref := e.activeWith(layout1)
+	r, spy := e.spyRunner()
+	next := to2(layout1)
+	next.DiskQuotaMB = 2 * layout1.DiskQuotaMB
+	e.ag.setErr(failOn("EnsureRepoDir"))
+	id := e.restart(r, ref, next)
+	e.start(r)
+	if op := e.waitState(id, "failed"); op.Step != "R1" || !strings.Contains(op.LastError, errBoom.Error()) { // the last step done
+		t.Fatalf("op at %q: %s", op.Step, op.LastError)
+	}
+	qs := spy.of("SetQuota")
+	if len(qs) == 0 || len(qs)%2 != 0 {
+		t.Fatalf("SetQuota specs %+v: want the larger quota and the stored one, by attempt", qs)
+	}
+	for i, q := range qs {
+		if want := []int{next.DiskQuotaMB, layout1.DiskQuotaMB}[i%2]; q.DiskQuotaMB != want || q.Layout != 0 {
+			t.Fatalf("SetQuota %d: quota %d at layout %d, want %d at 0 (%+v)", i, q.DiskQuotaMB, q.Layout, want, qs)
+		}
+	}
+	if p := e.project(ref); p.State != "active" || p.Config.DiskQuotaMB != layout1.DiskQuotaMB || p.Config.Layout == 2 {
+		t.Fatalf("project %+v", p)
+	}
+	// The retry: the larger quota again, and it stays.
+	e.ag.setErr(nil)
+	must(t, e.st.RetryOperation(context.Background(), id))
+	e.waitState(id, "done")
+	if qs = spy.of("SetQuota"); qs[len(qs)-1].DiskQuotaMB != next.DiskQuotaMB || qs[len(qs)-1].Layout != 2 {
+		t.Fatalf("after the retry: SetQuota specs %+v", qs)
 	}
 }

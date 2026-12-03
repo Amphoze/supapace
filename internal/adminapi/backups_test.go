@@ -232,6 +232,7 @@ func TestBackups_Golden(t *testing.T) {
 	// A layout-1 project: the layout and empty lists; the store's backup
 	// tables are not read for it.
 	other := "lay10000000000000000"
+	withLayout(t, 1)
 	e.active(t, other)
 	checkGolden(t, "backups_layout1", e.wantOK(t, "GET", "/v1/projects/"+other+"/backups", "", 200), &backupsShape{})
 	e.wantCode(t, "GET", "/v1/projects/zzzz0000000000000000/backups", "", 404, "not_found")
@@ -862,9 +863,10 @@ func TestRestore_WindowWithoutStartIsNull(t *testing.T) {
 	}
 }
 
-// A restart's layout member, on a development node only: 2 raises a project
-// without backups to them — the only way a restart raises a layout — 1 keeps
-// one so; a layout is never lowered.
+// A restart's layout member, on a development node only: 1 keeps a project
+// without backups so, 2 raises it; without the member a restart raises it to
+// the default, 2 (the first restart after an upgrade); a layout is never
+// lowered.
 func TestRestart_LayoutOnlyOnDevelopmentNodeAndNeverLowered(t *testing.T) {
 	pr := "/v1/projects/" + demoRef + "/restart"
 	layoutAfter := func(t *testing.T, e *env, body string) int {
@@ -880,7 +882,9 @@ func TestRestart_LayoutOnlyOnDevelopmentNodeAndNeverLowered(t *testing.T) {
 	}
 	atLayout1 := func(t *testing.T, onDev bool) *env {
 		e := newEnv(t)
+		withLayout(t, 1)
 		e.active(t, demoRef)
+		withLayout(t, 2)
 		if onDev {
 			dev(e)
 		}
@@ -894,14 +898,14 @@ func TestRestart_LayoutOnlyOnDevelopmentNodeAndNeverLowered(t *testing.T) {
 	if calls := e.ops.Calls(); len(calls) != 0 {
 		t.Fatalf("a refused restart reached Ops: %v", calls)
 	}
-	// Control: without the member a restart keeps the layout.
-	if l := layoutAfter(t, e, `{}`); l != 1 {
+	// Control: without the member a restart raises it to the default.
+	if l := layoutAfter(t, e, `{}`); l != 2 {
 		t.Fatalf("without the member: layout %d", l)
 	}
 	for _, c := range []struct {
 		body string
 		want int
-	}{{`{"layout":1}`, 1}, {`{"layout":2}`, 2}, {`{}`, 1}} {
+	}{{`{"layout":1}`, 1}, {`{"layout":2}`, 2}, {`{}`, 2}} {
 		if l := layoutAfter(t, atLayout1(t, true), c.body); l != c.want {
 			t.Errorf("%s: layout %d, want %d", c.body, l, c.want)
 		}
@@ -926,5 +930,154 @@ func TestRestart_LayoutOnlyOnDevelopmentNodeAndNeverLowered(t *testing.T) {
 		if l := layoutAfter(t, atLayout2(t), body); l != 2 {
 			t.Fatalf("%s: layout %d", body, l)
 		}
+	}
+}
+
+// A create at layout 2 is refused at once, nothing made, when the repository
+// filesystem has less than the room a new repository needs (the headroom of
+// the repository quota); at layout 1, or with that room, it is accepted.
+func TestCreate_RefusedWithoutRepositoryRoom(t *testing.T) {
+	e := newEnv(t)
+	withLayout(t, 2)
+	e.ops.repoFree = store.QuotaHeadroomMB - 1
+	one := jwks(t, 1)
+	eb := e.wantCode(t, "POST", "/v1/projects", `{"name":"demo","issuer_jwks":`+one+`}`, 409, "repository_full")
+	want := fmt.Sprintf("the repository filesystem %s has %d MiB free; a new project's repository needs %d MiB",
+		e.p.RepoRoot(), store.QuotaHeadroomMB-1, store.QuotaHeadroomMB)
+	if eb.Message != want {
+		t.Errorf("message %q, want %q", eb.Message, want)
+	}
+	if ps, err := e.st.ListProjects(context.Background()); err != nil || len(ps) != 0 {
+		t.Fatalf("a refused create left %d projects (%v)", len(ps), err)
+	}
+	// A repository root that cannot be read (absent, say): refused as such.
+	e.ops.repoErr = errors.New("agent: repository filesystem: no such file or directory")
+	eb = e.wantCode(t, "POST", "/v1/projects", `{"name":"demo","issuer_jwks":`+one+`}`, 503, "repository_unavailable")
+	if want := "the repository root " + e.p.RepoRoot() + " cannot be read: repository filesystem: no such file or directory"; eb.Message != want {
+		t.Errorf("message %q, want %q", eb.Message, want)
+	}
+	if ps, err := e.st.ListProjects(context.Background()); err != nil || len(ps) != 0 {
+		t.Fatalf("a refused create left %d projects (%v)", len(ps), err)
+	}
+	e.ops.repoErr = nil
+	// Controls: layout 1 needs no repository; the room itself is enough.
+	withLayout(t, 1)
+	e.wantOK(t, "POST", "/v1/projects", `{"name":"demo","issuer_jwks":`+one+`}`, 202)
+	withLayout(t, 2)
+	e.ops.repoFree = store.QuotaHeadroomMB
+	e.wantOK(t, "POST", "/v1/projects", `{"name":"demo","issuer_jwks":`+one+`}`, 202)
+}
+
+// The raise of a layout-1 project by a restart is refused before anything is
+// submitted when the repository filesystem has less than its data plus the
+// headroom free; the message names the filesystem, both figures and the
+// restart that keeps the project without backups. A layout-2 project's
+// restart and a restart with layout 1 need no room.
+func TestRestart_RaiseRefusedWithoutRepositoryRoom(t *testing.T) {
+	e := newEnv(t)
+	withLayout(t, 1)
+	e.active(t, demoRef)
+	withLayout(t, 2)
+	e.ops.used = 100<<20 + 1 // 101 MiB, rounded up
+	e.ops.repoFree = 101 + store.QuotaHeadroomMB - 1
+	pr := "/v1/projects/" + demoRef + "/restart"
+	eb := e.wantCode(t, "POST", pr, `{"set":{"work_mem":"8MB"}}`, 409, "repository_full")
+	want := fmt.Sprintf("the repository filesystem %s has %d MiB free; turning backups on for project %s (its first full set and the next pushes) needs %d MiB; "+
+		"'supapace project restart %s --layout 1' restarts it without turning them on", e.p.RepoRoot(), 101+store.QuotaHeadroomMB-1, demoRef, 101+store.QuotaHeadroomMB, demoRef)
+	if eb.Message != want {
+		t.Errorf("message %q\nwant %q", eb.Message, want)
+	}
+	if calls := e.ops.Calls(); len(calls) != 0 {
+		t.Fatalf("a refused raise reached Ops: %v", calls)
+	}
+	if p := e.project(t, demoRef); p.State != "active" || p.Generation != 1 || p.Config.Layout != 0 {
+		t.Fatalf("after the refusal: %+v", p)
+	}
+	// The way the message names: layout 1, on this node that is no
+	// development node, without the room.
+	e.ops.submitErr = errors.New("stop here")
+	e.do(t, "POST", pr, `{"set":{"work_mem":"8MB"},"layout":1}`)
+	if c := restartConfig(t, e); c.Layout != 0 || c.GUC["work_mem"] != "8MB" {
+		t.Fatalf("restart with layout 1: %s", e.ops.params)
+	}
+	// With the room, the raise.
+	e.ops.repoFree++
+	e.do(t, "POST", pr, `{}`)
+	if c := restartConfig(t, e); c.Layout != 2 {
+		t.Fatalf("with the room: %s", e.ops.params)
+	}
+	// A layout-2 project's restart starts nothing: no room asked.
+	other := "lay20000000000000000"
+	e.layout2(t, other)
+	e.ops.repoFree = 0
+	e.do(t, "POST", "/v1/projects/"+other+"/restart", `{}`)
+	if c := restartConfig(t, e); c.Layout != 2 {
+		t.Fatalf("layout 2 without room: %s", e.ops.params)
+	}
+}
+
+// Layout 1 on a node that is no development node: accepted for a project at
+// layout 1 (kept so); for a project at layout 2 refused, saying there is no
+// way back; 2 is still refused there (a restart without the member raises).
+func TestRestart_Layout1OnAnyNodeForALayout1Project(t *testing.T) {
+	e := newEnv(t)
+	withLayout(t, 1)
+	e.active(t, demoRef)
+	withLayout(t, 2)
+	pr := "/v1/projects/" + demoRef + "/restart"
+	e.wantOK(t, "POST", pr, `{"layout":1}`, 202)
+	if c := restartConfig(t, e); c.Layout != 0 {
+		t.Fatalf("layout 1 kept: %s", e.ops.params)
+	}
+	e.wantCode(t, "POST", pr, `{"layout":2}`, 400, "bad_request")
+	other := "lay20000000000000000"
+	e.layout2(t, other)
+	eb := e.wantCode(t, "POST", "/v1/projects/"+other+"/restart", `{"layout":1}`, 409, "conflict")
+	if !strings.Contains(eb.Message, "never lowers") || !strings.Contains(eb.Message, "no way back to a project without backups") {
+		t.Errorf("message %q", eb.Message)
+	}
+}
+
+// The raise's preflight when the repository root cannot be read: 503
+// repository_unavailable naming the path and the error, with the restart that
+// keeps the project without backups; when the project's usage cannot be read:
+// refused too. Nothing is submitted. A layout-2 project's restart and a restart
+// with layout 1 ask nothing of the repository.
+func TestRestart_RaiseRefusedWhenTheRepositoryCannotBeRead(t *testing.T) {
+	e := newEnv(t)
+	withLayout(t, 1)
+	e.active(t, demoRef)
+	withLayout(t, 2)
+	pr := "/v1/projects/" + demoRef + "/restart"
+	e.ops.repoErr = errors.New("agent: repository filesystem: no such file or directory")
+	eb := e.wantCode(t, "POST", pr, `{}`, 503, "repository_unavailable")
+	want := "the repository root " + e.p.RepoRoot() + " cannot be read: repository filesystem: no such file or directory; " +
+		"'supapace project restart " + demoRef + " --layout 1' restarts it without turning them on"
+	if eb.Message != want {
+		t.Errorf("message %q\nwant %q", eb.Message, want)
+	}
+	e.ops.repoErr = nil
+	e.ops.usedErr = errors.New("quota report failed")
+	e.wantCode(t, "POST", pr, `{}`, 500, "internal")
+	if calls := e.ops.Calls(); len(calls) != 0 {
+		t.Fatalf("a refused raise reached Ops: %v", calls)
+	}
+	if p := e.project(t, demoRef); p.Generation != 1 || p.Config.Layout != 0 {
+		t.Fatalf("after the refusals: %+v", p)
+	}
+	// Unaffected: layout 1 kept, and a layout-2 project.
+	e.ops.repoErr = errors.New("agent: repository filesystem: no such file or directory")
+	e.ops.submitErr = errors.New("stop here")
+	e.do(t, "POST", pr, `{"layout":1}`)
+	if c := restartConfig(t, e); c.Layout != 0 {
+		t.Fatalf("layout 1 with the root unreadable: %s", e.ops.params)
+	}
+	other := "lay20000000000000000"
+	e.ops.repoErr, e.ops.submitErr = nil, nil
+	e.layout2(t, other)
+	e.ops.repoErr, e.ops.submitErr = errors.New("agent: repository filesystem: no such file or directory"), errors.New("stop here")
+	e.do(t, "POST", "/v1/projects/"+other+"/restart", `{}`)
+	if c := restartConfig(t, e); c.Layout != 2 {
+		t.Fatalf("layout 2 with the root unreadable: %s", e.ops.params)
 	}
 }

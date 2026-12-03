@@ -567,7 +567,11 @@ func TestDash13_MembershipChanges(t *testing.T) {
 	jobs.stoppedAfterTheSecondRun(t)
 
 	t.Run("restore_parked", func(t *testing.T) {
-		t.Skip("marked: the clauses with a parked or failed restore follow the backup phase's layout switch, as their own commit")
+		// A restore needs backups: the dash jobs' projects are at layout 1
+		// (SUPAPACE_LAYOUT=1); the svc job runs this test at layout 2.
+		if l := layoutOf(t, S.Ref); l != 2 {
+			t.Skipf("the project is at layout %d: no backups to restore (the svc job runs this at layout 2)", l)
+		}
 		restoreClauses(t, S)
 	})
 }
@@ -678,7 +682,7 @@ func restoreClauses(t *testing.T, S Project) {
 	sub := "reach-owner-restore"
 	memberOn(t, S.Ref, sub, dashcfg.RoleOwner)
 	old := serviceKey(t, S.Ref)
-	op := parkRestore(t, S)
+	op, resume := parkRestore(t, S)
 	d, out, code := memberCLI(t, "member", "remove", S.Ref, "--subject", sub)
 	if code != 0 || d.ServiceKey != "rotated" || strings.Contains(strings.ToLower(out), "pending") {
 		t.Fatalf("removal with a restore parked: exit %d: %s", code, brief(out))
@@ -686,6 +690,7 @@ func restoreClauses(t *testing.T, S Project) {
 	if apiStatus(t, S.Ref, old) == http.StatusOK {
 		t.Fatal("the old key passes the gateway with a restore parked")
 	}
+	resume()
 	if st := waitOp(t, op); st.State != "done" {
 		t.Fatalf("the parked restore: %s", st.State)
 	}
@@ -694,15 +699,29 @@ func restoreClauses(t *testing.T, S Project) {
 }
 
 // parkRestore starts a restore of p and returns its operation once it is
-// parked; it needs a project at the second layout.
-func parkRestore(t *testing.T, p Project) int64 {
+// parked: the push job it waits on before the wipe (T4p) is paused, with the
+// project restoring and its route draining; resume lets it on. It needs a
+// project at the second layout.
+func parkRestore(t *testing.T, p Project) (id int64, resume func()) {
 	t.Helper()
-	out, code := cli(t, "project", "restore", p.Ref, "--no-wait")
-	var m mutationJSON
-	if json.Unmarshal([]byte(out), &m) != nil || code != 0 {
-		t.Fatalf("project restore: exit %d: %s", code, brief(out))
+	_, resume = catchJob(t, "push", 5*time.Minute, func() string {
+		if id != 0 {
+			t.Fatal("the restore's push ended before it could be paused")
+		}
+		out, code := cli(t, "project", "restore", p.Ref, "--to", "latest", "--no-wait")
+		var m mutationJSON
+		if json.Unmarshal([]byte(out), &m) != nil || code != 0 || m.OperationID == 0 {
+			t.Fatalf("project restore: exit %d: %s", code, brief(out))
+		}
+		id = m.OperationID
+		return p.Ref
+	})
+	// The push caught may be one the restore waits behind: the drain is then
+	// a moment later.
+	if !waitUntil(30*time.Second, func() bool { return projectState(t, p.Ref) == "restoring" }) {
+		t.Fatalf("with the restore parked the project is %s, want restoring", projectState(t, p.Ref))
 	}
-	return m.OperationID
+	return id, resume
 }
 
 // scratchServed is fixtureScratch with the fixture functions installed and

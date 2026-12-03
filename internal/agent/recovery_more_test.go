@@ -85,31 +85,38 @@ func TestRecoveryStateAndRekey_InvalidSpecOpensNoSession(t *testing.T) {
 	}
 }
 
-// The end-before-target line of the server (on stdout or stderr) is the
-// only "ended short"; another FATAL is not, and the log read failing is an
-// error.
-func TestRecoveryEndedShort_TheServersOwnWord(t *testing.T) {
+// The recovery start's last FATAL (or PANIC) line, from stdout or stderr,
+// is its end; none is ""; the log read failing is an error.
+func TestRecoveryEnd_TheServersLastWord(t *testing.T) {
 	out := dockerRunOutput
 	t.Cleanup(func() { dockerRunOutput = out })
 	a := &Agent{}
 	for _, c := range []struct {
 		so, se string
 		err    error
-		want   bool
+		want   string
 	}{
-		{"", "2026-01-01 00:00:00 UTC [1] FATAL:  recovery ended before configured recovery target was reached\n", nil, true},
-		{"FATAL:  recovery ended before configured recovery target was reached\n", "", nil, true},
-		{"", "LOG:  recovery stopping before commit of transaction 750\nFATAL:  requested recovery stop point is before consistent recovery point\n", nil, false},
-		{"", "", errors.New("no such container"), false},
+		{"", "2026-01-01 00:00:00 UTC [1] LOG:  redo starts\n2026-01-01 00:00:00 UTC [1] FATAL:  recovery ended before configured recovery target was reached\n", nil,
+			"FATAL: " + RecoveryShortLine},
+		{"FATAL:  recovery ended before configured recovery target was reached\n", "", nil, "FATAL: " + RecoveryShortLine},
+		{"", "LOG:  recovery stopping before commit of transaction 750\nFATAL:  requested recovery stop point is before consistent recovery point\nLOG:  startup process (PID 9) exited with exit code 1\n", nil,
+			"FATAL: requested recovery stop point is before consistent recovery point"},
+		{"", "LOG:  database system is shut down\n", nil, ""},
+		// A connection refused before or after the end is not the end.
+		{"", "FATAL:  the database system is not yet accepting connections\nDETAIL:  Consistent recovery state has not been yet reached.\n" +
+			"FATAL:  recovery ended before configured recovery target was reached\nFATAL:  the database system is in recovery mode\n" +
+			"LOG:  shutting down due to startup process failure\n", nil, "FATAL: " + RecoveryShortLine},
+		{"", "FATAL:  the database system is starting up\n", nil, ""},
+		{"", "", errors.New("no such container"), ""},
 	} {
 		var args []string
 		dockerRunOutput = func(_ context.Context, a ...string) (string, string, error) {
 			args = a
 			return c.so, c.se, c.err
 		}
-		got, err := a.RecoveryEndedShort(context.Background(), "abcdefghijklmnopqrst")
+		got, err := a.RecoveryEnd(context.Background(), "abcdefghijklmnopqrst")
 		if got != c.want || (err != nil) != (c.err != nil) || strings.Join(args, " ") != "logs --tail 50 -- pg-abcdefghijklmnopqrst" {
-			t.Fatalf("%q %q: %v %v %q", c.so, c.se, got, err, args)
+			t.Fatalf("%q %q: %q %v %q", c.so, c.se, got, err, args)
 		}
 	}
 }

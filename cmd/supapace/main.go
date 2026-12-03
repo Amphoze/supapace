@@ -73,8 +73,11 @@ Projects:
       --upload-objects-per-day N
                            the files they may copy per day (default: one per
                            512 KiB of the daily size, at least 7500)
-      --layout N           1: a project without backups; 2: with backups.
-                           Accepted on a development node only, for tests
+      --layout N           2, what a create gives: a project with backups;
+                           1: one without. Accepted on a development node
+                           only, for tests. A create with backups is
+                           refused while the repository filesystem has
+                           less than 256 MiB free
       User tokens: there is no shared secret. The issuer signs each token
       with RS256 and a private key of the set; the header carries
       "alg":"RS256" and that key's "kid"; the claims carry "role"
@@ -137,10 +140,16 @@ Projects:
                            (100 to 100000); repeatable
       Each takes a restart: pooled and database sessions are cut while
       the cluster stops and starts.
-      --layout N           2 turns backups on for a project without them,
-                           for good; 1 keeps one without them and is
-                           refused for a project with backups.
-                           Development node only, for tests
+      A restart of a project without backups (one of an older release)
+      turns them on, for good: the project serves again, then its first
+      full backup is taken before the operation is done. Refused, with
+      nothing changed, while the repository filesystem has less room
+      free than the project's data plus 256 MiB.
+      --layout N           1 restarts a project without backups and keeps
+                           it so, on any node (refused for a project with
+                           backups: there is no way back); 2, what a
+                           restart does without it, on a development node
+                           only, for tests
   project backups REF      the project's backups: full backup sets, the
                            window a restore may target, the last push of
                            WAL and the last copy to the off-site store,

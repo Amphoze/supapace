@@ -308,9 +308,11 @@ node-down:
 
 # With the node's stand-in present the suite is told so (SUPAPACE_STANDIN=1): a test
 # that needs it then fails instead of skipping.
-# SUPAPACE_BACKUP, when set, is passed on as set: =1 runs the backup tests (at layout 2) instead
-# of skipping them (reach, reach-dash, reach-reboot).
-backup_env = $(if $(SUPAPACE_BACKUP),--env SUPAPACE_BACKUP=$(SUPAPACE_BACKUP))
+# SUPAPACE_BACKUP, when set, is passed on as set: =1 runs the backup tests instead of skipping
+# them (reach, reach-dash, reach-reboot). SUPAPACE_LAYOUT likewise: =1 creates the suite's
+# projects at layout 1 (without backups) instead of the default, 2; the backup tests then fail.
+backup_env = $(if $(SUPAPACE_BACKUP),--env SUPAPACE_BACKUP=$(SUPAPACE_BACKUP)) \
+	$(if $(SUPAPACE_LAYOUT),--env SUPAPACE_LAYOUT=$(SUPAPACE_LAYOUT))
 # SUPAPACE_WIPE_NODE=1 lets the wiped-node drill run (alone and last, in an invocation of its own);
 # SUPAPACE_MEASURE=1 the measurements of the backup repository (TestMeasure_).
 wipe_env = $(if $(SUPAPACE_WIPE_NODE),--env SUPAPACE_WIPE_NODE=$(SUPAPACE_WIPE_NODE)) \

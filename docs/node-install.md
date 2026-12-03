@@ -5,9 +5,8 @@ projects. This page covers a real host. For a disposable node in a container, se
 start in the [README](../README.md); everything there runs the same daemon in development
 mode.
 
-> Do not host real data yet: on a production node this release takes **no backups of
-> projects**. A project with backups (layout 2) is accepted on a development node only; the
-> node's own control-plane database is backed up on every node.
+> Do not host real data yet. Every project is backed up, and so is the node's own
+> control-plane database, but the backups are new and not proven in service.
 
 ## A node is dedicated
 
@@ -148,7 +147,20 @@ The node's firewall tables and checks assume nothing else runs on the host:
 - **Memory.** Each project reserves 768 MiB (512 MiB cluster, 256 MiB PostgREST) against an
   admission ceiling of 75 % of the host's memory (or of the daemon's cgroup limit, if lower);
   the platform containers come on top (gateway limit 1 GiB, control-plane database
-  256 MiB). A 4 GiB host admits 4 projects.
+  256 MiB), and so do the backup jobs, which admission does not count: at most four job
+  containers run at once (two lanes of two), each limited to 512 MiB, most for seconds. A
+  4 GiB host admits 4 projects; for N projects plan N × 768 MiB ÷ 0.75, plus 1.3 GiB for the
+  platform and 2 GiB for the jobs.
+- **Disk.** Each project has, on the projects filesystem, its disk quota (default 8 GiB),
+  which also holds its WAL spool (the segments not yet pushed: normally one or two, more while
+  pushes fail); and, on the repository filesystem, a repository quota of `repo_quota_factor`
+  (default 2) times its disk quota. Size the repository filesystem for the sum of the
+  projects' repository quotas, plus the control plane's (32 GiB), plus twice the largest
+  project's (a fetch): N projects at the defaults need N × 16 GiB + 32 GiB + 32 GiB. Less is
+  allowed (`node check`, row `repo-capacity`, then says `overcommitted`): a repository holds
+  what the project's data and its changes need, not its quota (docs/measurements.md has the
+  sizes for 1 GiB of data), but a full repository filesystem fails every project's pushes at
+  once.
 - **Connections.** Admission also counts each project's share of the node's connection proxy:
   72 connections at the default `max_connections` (120), more above it (`max_connections`
   − 48), against a node ceiling of 2,144 (28 × 72 and 128 for the proxy's own terms). So a node admits at most 28 projects at the default
@@ -175,7 +187,8 @@ What is known, and what is not. Figures that were measured are in
   or a pooler, 8 GiB with both, and 4 GiB more with the three services: use these as a floor
   for a node with those features. The working set of a node with 28 projects and every
   service on is **not measured** (the shared-tier rows of the measurements page are open),
-  and neither is the gateway's memory at its connection limits.
+  and neither is the gateway's memory at its connection limits, nor the backup jobs' (at
+  most four at once, each limited to 512 MiB).
 - **CPU:** **not measured**; no minimum is stated. Each cluster container is limited to one
   CPU.
 - **Root disk:** **not measured**. What it holds: the binaries and, on a release install,
@@ -186,8 +199,11 @@ What is known, and what is not. Figures that were measured are in
   bound: the host's journald settings do. A minimum log disk is **not measured**.
 - **Data:** a project's disk quota (default 8 GiB) on the projects filesystem; the
   repository filesystem holds the backup repositories (the control plane's on every node,
-  default quota 32 GiB, `cp_repo_quota_mb`), each project with backups `repo_quota_factor` ×
-  its disk quota.
+  default quota 32 GiB, `cp_repo_quota_mb`) and each project's, of `repo_quota_factor` × its
+  disk quota. Measured for about 1 GiB of table data: a full set of 300 MiB, a differential
+  after every tenth row was rewritten of 328 MiB, the WAL of the load 373 MiB; a project that
+  rewrites most of its pages daily keeps 2.5 GiB or more at the defaults
+  ([measurements](measurements.md)).
 
 ## Install
 
@@ -668,8 +684,9 @@ The one move this release documents both ways is the control-plane database's
 and only between builds of the same store schema. When an upgrade goes wrong, go forward:
 put the new release's binaries back (keep the release a node runs, above). A node that cannot
 be brought back is recovered from its escrow and the control plane's backup
-([recovery](operations.md#recovery)); on a production node that restores the node's own
-state, not the projects' data, which has no backups.
+([recovery](operations.md#recovery)): that restores the node's own state, and the projects
+from their off-site copies where an off-site store was declared; without one, the projects' data
+is lost with the node.
 
 ## Several nodes
 
@@ -685,8 +702,9 @@ must be pointed at the node that holds its project.
 
 ## Removing a node
 
-Removal is final: it deletes every project's data, and on a production node there are no
-project backups to restore from. Copy out first whatever you keep (each project's database,
+Removal is final: it deletes every project's data and the backups on the node (the repository
+filesystem). Copies in a declared off-site store stay: nothing is deleted off-site, so remove
+the bucket's objects yourself when they must not be kept. Copy out first whatever you keep (each project's database,
 through `docker exec` on its cluster). Then, as root:
 
 1. Take the platform out of Docker's start, first: remove Docker's drop-in,

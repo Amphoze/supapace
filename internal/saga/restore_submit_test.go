@@ -114,11 +114,12 @@ func TestRestoreSubmit_NoBackupRefused(t *testing.T) {
 	sql(t, "delete from backup_set where subject = $1", x.ref)
 	_, err := x.submit("latest", 0, "")
 	wantConflict(t, err, "no completed backup yet; the first full backup follows the project's stanza; see 'supapace project backups "+x.ref+"'")
-	// A layout-1 project has none either.
+	// A layout-1 project has no backups at all: the refusal names what turns
+	// them on, not a first backup that will never come by itself.
 	ref := x.e.active()
 	b, _ := json.Marshal(map[string]any{"to": "latest", "timeline": 0, "from": ""})
 	_, err = x.r.Submit(context.Background(), "restore", ref, b)
-	wantConflict(t, err, "no completed backup")
+	wantConflict(t, err, "the project has no backups (layout 1): nothing of it can be restored; 'supapace project restart "+ref+"' turns them on")
 }
 
 func TestRestoreSubmit_SetOlderThanTheSeedIsOffsiteOnly(t *testing.T) {

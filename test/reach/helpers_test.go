@@ -79,12 +79,8 @@ var (
 	cliBin    = binDir + "/supapace"
 	probeBin  = binDir + "/sp-probe"
 
-	fixA, fixB *Project // the fixture pair: of layout 1 from TestMain, rebuilt by fixturePair
-	fixLayout  int      // their layout
-	// backupTests are the top-level tests that called needBackups: their
-	// fixtures and projects are created at layout 2, every other test's at 1.
-	backupTests sync.Map
-	scratchRef  string // the live scratch project, "" when none
+	fixA, fixB *Project // the fixture pair, of the suite's layout: built by TestMain, again by fixtureAB after a failed build
+	scratchRef string   // the live scratch project, "" when none
 
 	holdMu sync.Mutex
 	holds  int // drift-hold users; the file exists while > 0
@@ -418,14 +414,14 @@ func loadProject(t testing.TB, ref string, issuer *rsa.PrivateKey, kid string) P
 		UID: pj.UID, SubnetIndex: pj.SubnetIndex, Issuer: issuer, IssuerKID: kid}
 }
 
-// testLayout is the layout t's projects are created at: 2 for a backup test
-// (one that called needBackups), else 1.
-func testLayout(t testing.TB) int {
-	top, _, _ := strings.Cut(t.Name(), "/")
-	if _, ok := backupTests.Load(top); ok {
-		return 2
+// suiteLayout is the layout the suite's projects are created at: 2, the
+// node's default, or 1 with SUPAPACE_LAYOUT=1 (layoutEnv; TestMain refuses
+// any other value).
+func suiteLayout() int {
+	if os.Getenv(layoutEnv) == "1" {
+		return 1
 	}
-	return 1
+	return 2
 }
 
 // keepLayout names the project's own layout on a restart that names none, so
@@ -452,13 +448,14 @@ func keepLayout(args []string) []string {
 	return append(slices.Clone(args), "--layout", strconv.Itoa(l))
 }
 
-// withLayout adds --layout with t's layout to the arguments of a create that
-// names none.
-func withLayout(t testing.TB, args []string) []string {
-	if slices.Contains(args, "--layout") {
+// withLayout adds --layout 1 to the arguments of a create that names no
+// layout when the suite's layout is 1; at 2, the default, a create names
+// none, as an operator's does.
+func withLayout(args []string) []string {
+	if slices.Contains(args, "--layout") || suiteLayout() == 2 {
 		return args
 	}
-	return append(slices.Clone(args), "--layout", strconv.Itoa(testLayout(t)))
+	return append(slices.Clone(args), "--layout", strconv.Itoa(suiteLayout()))
 }
 
 // fixtureScratch creates the one scratch project (args are extra `project
@@ -477,7 +474,7 @@ func fixtureScratch(t testing.TB, args ...string) Project {
 		args = append(slices.Clone(args), "--no-wait")
 	}
 	priv, kid, jwks := newIssuer(t)
-	out, code := cli(t, append([]string{"project", "create", "--name", scratchName, "--issuer-jwks", jwks}, withLayout(t, args)...)...)
+	out, code := cli(t, append([]string{"project", "create", "--name", scratchName, "--issuer-jwks", jwks}, withLayout(args)...)...)
 	var m mutationJSON
 	if json.Unmarshal([]byte(out), &m) != nil || m.Ref == "" {
 		t.Fatalf("scratch project create (exit %d) printed no ref", code)
