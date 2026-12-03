@@ -53,7 +53,8 @@ var restoreSteps = []step{
 	{id: "T10b", do: timed(func(x *job, ctx context.Context) error {
 		return x.awaitFinal(ctx, "backup", restoredLink, "tablespace", "symlink")
 	})},
-	{id: "T10s", do: timed((*job).replicate)},
+	{id: RestoreBeforeGate, do: timed((*job).replicate)},
+	{id: "T10g", do: timed((*job).fleetGate)},
 	{id: "T11", do: (*job).restoreFinish},
 }
 
@@ -505,17 +506,21 @@ func heldTimelines(hist []string) []int {
 }
 
 // T5a, off-site only: fetch/ emptied, then the fetch job; the runner builds
-// its plan from the record.
+// its plan from the record. An import (its parameters name a location, loc:
+// the source node) fetches by the source's signed record from the source's
+// location, with the import's transfer credential: this node's own off-site
+// declaration, its replication and its record of the set are not asked.
 func (x *job) restoreFetch(ctx context.Context) error {
 	p, err := x.rp()
 	if err != nil || p.From != "offsite" {
 		return err
 	}
+	loc := param(x.op.Params, "loc")
 	jobs, err := x.jobRunner()
 	if err != nil {
 		return err
 	}
-	if jobs.Offsite() != "declared" {
+	if loc == "" && jobs.Offsite() != "declared" {
 		return final("offsite_not_declared", fmt.Errorf("the off-site store is not declared: the restore needs its projects' read credential; "+
 			"declare it with 'supapaced offsite set', then 'supapace op retry %d'", x.op.ID))
 	}
@@ -525,6 +530,20 @@ func (x *job) restoreFetch(ctx context.Context) error {
 	}
 	if ok && j.Code == "fetch_too_large" {
 		return final("fetch_too_large", errors.New(j.Message))
+	}
+	if loc != "" {
+		// No sealed import of that node, or no record of it: no further job differs.
+		if ok && (j.Code == "no_import" || j.Code == "no_record") {
+			return final(j.Code, errors.New(j.Message))
+		}
+		s, err := x.current(ctx)
+		if err != nil {
+			return err
+		}
+		if err := x.r.ag.RemoveFetch(ctx, s); err != nil {
+			return err
+		}
+		return x.submitParams(ctx, "fetch", map[string]any{"set": p.Set, "to": p.To, "timeline": p.Timeline, "extra": p.FetchExtra, "loc": loc})
 	}
 	// The seed that follows empties the repository: only after a copy of this
 	// pass ended complete (the store may not have been declared at T4r).
@@ -580,12 +599,12 @@ func (x *job) restoreSeed(ctx context.Context) error {
 	}
 	switch {
 	case ok && j.State == "done":
-		fj, ok, err := x.r.st.LatestJob(ctx, x.op.ID, "T5a", jobFloor(x.op.Params))
+		fj, ok, err := x.r.st.LatestJob(ctx, x.op.ID, x.at("T5a"), jobFloor(x.op.Params))
 		if err != nil {
 			return err
 		}
 		if !ok || fj.State != "done" {
-			return &rewind{to: "T5a", cause: errors.New("no done fetch of this pass")}
+			return &rewind{to: x.at("T5a"), cause: errors.New("no done fetch of this pass")}
 		}
 		var fr struct {
 			Histories []string `json:"histories"` // absent when empty
@@ -608,7 +627,7 @@ func (x *job) restoreSeed(ctx context.Context) error {
 		return x.patch(ctx, map[string]any{"seeded": true, "histories": fr.Histories})
 	case ok && j.Code == "host_state":
 		cause, counted := jobCause(j)
-		return &rewind{to: "T5a", cause: cause, counted: counted}
+		return &rewind{to: x.at("T5a"), cause: cause, counted: counted}
 	}
 	// Recorded before the repository is emptied: a seed that fails part-way
 	// leaves it seeded, so every older set is restored from off-site (the
@@ -650,7 +669,7 @@ func (x *job) restoreFiles(ctx context.Context) error {
 	if p.From == "offsite" && !p.Seeded {
 		// Off-site without a seed of this pass (a stop between a rewind's two
 		// writes): fetch and seed first.
-		return &rewind{to: "T5a", cause: errors.New("the off-site source has not been seeded in this pass")}
+		return &rewind{to: x.at("T5a"), cause: errors.New("the off-site source has not been seeded in this pass")}
 	}
 	follow, err := x.followed(ctx, p)
 	if err != nil {
@@ -679,7 +698,7 @@ func (x *job) restoreFiles(ctx context.Context) error {
 		if p.Decided != nil && p.Decided.Job == j.ID {
 			return &rewind{to: p.Decided.Target, cause: cause, counted: counted}
 		}
-		to, kv := "T5", map[string]any{}
+		to, kv := x.at("T5"), map[string]any{}
 		if j.Code == "history_mismatch" {
 			onFollowed, err := x.setOn(ctx, p.Set, follow)
 			if err != nil {
@@ -689,7 +708,7 @@ func (x *job) restoreFiles(ctx context.Context) error {
 			case onFollowed && !p.StandbyTried:
 				kv["standby_tried"] = true
 			case p.From == "local":
-				to, kv["from"], kv["standby_tried"] = "T5a", "offsite", false
+				to, kv["from"], kv["standby_tried"] = x.at("T5a"), "offsite", false
 				x.switched(p, kv, "the repository's history does not lead to the target (history_mismatch)")
 			}
 		}
@@ -745,7 +764,7 @@ func (x *job) toT3(ctx context.Context, kv map[string]any, cause error, counted 
 	if err := x.patch(wctx, kv); err != nil {
 		return err
 	}
-	return &rewind{to: "T3", cause: cause, counted: counted}
+	return &rewind{to: x.at("T3"), cause: cause, counted: counted}
 }
 
 // T7: the timeline this recovery will create chosen (BeginRecoveryAttempt)
@@ -1094,6 +1113,31 @@ func (x *job) restoreStart(ctx context.Context) error {
 // project active — one transaction. A restore an earlier T11 finished is
 // finished.
 func (x *job) restoreFinish(ctx context.Context) error {
+	if err := x.serveRestored(ctx); err != nil {
+		return err
+	}
+	res, err := x.restoreResult(ctx)
+	if err != nil {
+		return err
+	}
+	if err := x.record(ctx); err != nil {
+		return err
+	}
+	if err := x.r.st.FinishRestore(ctx, x.op.ID, res); errors.Is(err, store.ErrConflict) {
+		if op, gerr := x.r.st.GetOperation(ctx, x.op.ID); gerr != nil || op.State != "done" {
+			return err
+		}
+	} else if err != nil {
+		return err
+	}
+	return errFinished
+}
+
+// serveRestored brings a restored cluster into service (T11's part before
+// the restore's own end; a promoted import's last step): the pooler's login
+// and tenant, PostgREST, the active route with its probe, fetch/ removed, the
+// read-only record cleared.
+func (x *job) serveRestored(ctx context.Context) error {
 	s, err := x.current(ctx)
 	if err != nil {
 		return err
@@ -1117,24 +1161,7 @@ func (x *job) restoreFinish(ctx context.Context) error {
 	}
 	// The re-key removed any read-only setting the restored data held: the
 	// record follows, and the reconciler's next pass decides afresh from the quota.
-	if err := x.r.st.SetReadOnlySince(ctx, x.op.Ref, nil); err != nil {
-		return err
-	}
-	res, err := x.restoreResult(ctx)
-	if err != nil {
-		return err
-	}
-	if err := x.record(ctx); err != nil {
-		return err
-	}
-	if err := x.r.st.FinishRestore(ctx, x.op.ID, res); errors.Is(err, store.ErrConflict) {
-		if op, gerr := x.r.st.GetOperation(ctx, x.op.ID); gerr != nil || op.State != "done" {
-			return err
-		}
-	} else if err != nil {
-		return err
-	}
-	return errFinished
+	return x.r.st.SetReadOnlySince(ctx, x.op.Ref, nil)
 }
 
 // restoreResult is the restore's result document.
@@ -1245,3 +1272,7 @@ func (x *job) awaitFinal(ctx context.Context, kind, why string, codes ...string)
 	_, err = x.awaitJob(ctx, kind)
 	return err
 }
+
+// RestoreBeforeGate is the step a restore has completed last while it waits
+// at its fleet gate (T10g), as its operation shows it.
+const RestoreBeforeGate = "T10s"

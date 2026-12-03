@@ -3,43 +3,34 @@ package repl
 import (
 	"bytes"
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
 	"crypto/md5"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
-	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/hex"
-	"encoding/pem"
 	"fmt"
 	"io"
-	"math/big"
 	"net"
 	"net/http"
 	"net/netip"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
 	"github.com/Amphoze/supapace/internal/dockerx"
 	"github.com/Amphoze/supapace/internal/jobio"
 	"github.com/Amphoze/supapace/internal/s3x"
+	"github.com/Amphoze/supapace/internal/teststore"
 )
 
-// The pinned object-store stand-in, started by digest with a certificate made
-// here; its tests run only with SUPAPACE_STANDIN_TEST=1.
-const (
-	standinImage = "chrislusf/seaweedfs@sha256:4b42c212543a0acd4c0e675215ecdcaf62a186ef98def76c7e12701871222d15"
-	standinName  = "s3.sp.test"
-)
+// The pinned object-store stand-in (or the second implementation,
+// SUPAPACE_STANDIN_S3=second), started by digest with a certificate made for
+// standinName; its tests run only with SUPAPACE_STANDIN_TEST=1.
+const standinName = "s3.sp.test"
 
 type standinT struct {
 	name, ca string
@@ -68,7 +59,7 @@ func needStandin(t *testing.T) *standinT {
 		t.Skip("stand-in tests run only with SUPAPACE_STANDIN_TEST=1")
 	}
 	if standin.err != nil {
-		t.Fatalf("stand-in: %v", standin.err)
+		t.Fatalf("stand-in (%s): %v", teststore.Impl(), standin.err)
 	}
 	return standin
 }
@@ -78,55 +69,23 @@ func rnd(n int) string { b := make([]byte, n); rand.Read(b); return hex.EncodeTo
 func startStandin() *standinT {
 	s := &standinT{keys: map[string]Keys{}}
 	fail := func(err error) *standinT { s.err = err; return s }
-	dir, err := os.MkdirTemp("", "sp-test-repl-")
+	st, err := teststore.Start("sp-test-repl-standin", standinName, []teststore.Identity{
+		{Name: "admin", Admin: true},
+		{Name: "write", Read: []string{"sp-projects"}, List: []string{"sp-projects"}, Write: []string{"sp-projects"}},
+		{Name: "read", Read: []string{"sp-projects"}, List: []string{"sp-projects"}},
+		{Name: "cp-write", Read: []string{"sp-cp"}, List: []string{"sp-cp"}, Write: []string{"sp-cp"}},
+	})
+	if st != nil {
+		s.name = st.Container
+	}
 	if err != nil {
 		return fail(err)
 	}
-	defer os.RemoveAll(dir)
-	if s.ca, err = writeTLS(dir); err != nil {
-		return fail(err)
+	for r, k := range st.Keys {
+		s.keys[r] = Keys{k[0], k[1]}
 	}
-	actions := map[string]string{"admin": `"Admin","Read","List","Tagging","Write"`, "write": `"Read:sp-projects","List:sp-projects","Write:sp-projects"`,
-		"read": `"Read:sp-projects","List:sp-projects"`, "cp-write": `"Read:sp-cp","List:sp-cp","Write:sp-cp"`}
-	var ids []string
-	for _, r := range []string{"admin", "write", "read", "cp-write"} {
-		s.keys[r] = Keys{rnd(10), rnd(20)}
-		ids = append(ids, fmt.Sprintf(`{"name":%q,"credentials":[{"accessKey":%q,"secretKey":%q}],"actions":[%s]}`, r, s.keys[r].Access, s.keys[r].Secret, actions[r]))
-	}
-	if err := os.WriteFile(filepath.Join(dir, "s3.json"), []byte(`{"identities":[`+strings.Join(ids, ",")+`]}`), 0o644); err != nil {
-		return fail(err)
-	}
-	ctx := context.Background()
-	name := "sp-test-repl-standin-" + rnd(4)
-	// A detached watchdog removes the container once this process is gone, however it ends.
-	w := exec.Command("sh", "-c", `while kill -0 "$1" 2>/dev/null; do sleep 1; done
-		docker unpause "$2" >/dev/null 2>&1; docker rm -f -v "$2" >/dev/null 2>&1; sleep 5; docker rm -f -v "$2" >/dev/null 2>&1`,
-		"sh", strconv.Itoa(os.Getpid()), name)
-	w.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	if err := w.Start(); err != nil {
-		return fail(err)
-	}
-	w.Process.Release()
-	if _, err := dockerx.Run(ctx, "create", "--label", "supapace.test=1", "--name", name, "-p", "127.0.0.1:0:9443", "--memory", "1g",
-		"--tmpfs", "/data:size=512m", "--entrypoint", "weed", standinImage, "mini", "-dir=/data", "-ip=127.0.0.1",
-		"-ip.bind=0.0.0.0", "-s3.port.https=9443", "-s3.cert.file=/tls/cert.pem", "-s3.key.file=/tls/key.pem",
-		"-s3.config=/tls/s3.json"); err != nil {
-		return fail(err)
-	}
-	s.name = name
-	if _, err := dockerx.Run(ctx, "cp", dir+"/.", name+":/tls"); err != nil {
-		return fail(err)
-	}
-	if _, err := dockerx.Run(ctx, "start", name); err != nil {
-		return fail(err)
-	}
-	out, err := dockerx.Run(ctx, "port", name, "9443/tcp")
-	if err != nil {
-		return fail(err)
-	}
-	if s.addr, err = netip.ParseAddrPort(strings.TrimSpace(strings.Split(out, "\n")[0])); err != nil {
-		return fail(fmt.Errorf("docker port: %q", out))
-	}
+	s.ca, s.addr = st.CA, st.Addr
+	ctx, name := context.Background(), st.Container
 	deadline := time.Now().Add(120 * time.Second)
 	for {
 		if code, _, err := s.admin("GET", "", "", nil, nil); err == nil && code == 200 {
@@ -211,34 +170,6 @@ func (s *standinT) bucket(t *testing.T, e Env, bucket, role string, timeout time
 		t.Fatal(err)
 	}
 	return NewBucket(cl, e.Prefix)
-}
-
-func writeTLS(dir string) (string, error) {
-	caKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	ca := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "throw-away test CA"},
-		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(24 * time.Hour), IsCA: true, BasicConstraintsValid: true,
-		KeyUsage: x509.KeyUsageCertSign}
-	caDER, err := x509.CreateCertificate(rand.Reader, ca, ca, &caKey.PublicKey, caKey)
-	if err != nil {
-		return "", err
-	}
-	caCert, _ := x509.ParseCertificate(caDER)
-	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	leaf := &x509.Certificate{SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: standinName}, DNSNames: []string{standinName},
-		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(24 * time.Hour),
-		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
-	der, err := x509.CreateCertificate(rand.Reader, leaf, caCert, &key.PublicKey, caKey)
-	if err != nil {
-		return "", err
-	}
-	kb, _ := x509.MarshalECPrivateKey(key)
-	for n, b := range map[string][]byte{"cert.pem": pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
-		"key.pem": pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: kb})} {
-		if err := os.WriteFile(filepath.Join(dir, n), b, 0o644); err != nil {
-			return "", err
-		}
-	}
-	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})), nil
 }
 
 // record is what the daemon keeps after a copy: the index rows and the last
@@ -472,7 +403,10 @@ func (l *listStore) ListVersions(ctx context.Context, p, km, vm string) ([]s3x.O
 
 // The probe's rows against the stand-in, with the real signer: what the
 // stand-in has and what it lacks (its write right includes delete; it
-// accepts any region).
+// accepts any region). The second implementation's write credential cannot
+// delete; it also accepts any region, and its lifecycle has no rule that
+// aborts incomplete uploads (it does not keep that element; it discards
+// stale uploads itself).
 func TestStandin_ProbeRows(t *testing.T) {
 	s := needStandin(t)
 	e := s.env("repl/" + rnd(4))
@@ -488,6 +422,9 @@ func TestStandin_ProbeRows(t *testing.T) {
 		"read-only-cannot-write": true, "projects-credential-cannot-reach-control-plane-bucket": true, "conditional-create": true,
 		"conditional-create-multipart": true, "checksum-enforced": true, "region-checked": false, "lifecycle-noncurrent-rule-present": true,
 		"lifecycle-abort-incomplete-rule-present": true}
+	if teststore.Impl() == "second" {
+		want["write-cannot-delete"], want["lifecycle-abort-incomplete-rule-present"] = true, false
+	}
 	for _, row := range r.ProbeRows {
 		t.Logf("%-55s %-5v %s", row.Name, row.OK, row.Detail)
 		if w, ok := want[row.Name]; !ok || w != row.OK {

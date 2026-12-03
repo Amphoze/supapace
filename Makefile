@@ -76,8 +76,12 @@ WORKER_SRC = $(call lock_field,worker_source,1)
 WORKER_SRC_SHA256 = $(call lock_field,worker_source,2)
 WORKER_SRC_URL := https://github.com/pgbackrest/pgbackrest/archive/refs/tags/release/2.58.0.tar.gz
 # The object-store stand-in beside a test node, unless SP_OFFSITE=0: pulled by
-# make images into this machine's Docker, never into a node.
-S3_IMAGE = $(call lock_ref,s3_standin)
+# make images into this machine's Docker, never into a node. FLEET_S3=second runs
+# the second implementation (images.lock s3_second) in its place.
+FLEET_S3 ?= standin
+S3_STANDIN_IMAGE = $(call lock_ref,s3_standin)
+S3_SECOND_IMAGE = $(call lock_ref,s3_second)
+S3_IMAGE = $(if $(filter second,$(FLEET_S3)),$(S3_SECOND_IMAGE),$(S3_STANDIN_IMAGE))
 SP_OFFSITE ?= 1
 include test/harness/s3/lab.env
 # The node's lab slot: by default the node name's checksum mod 250, plus 1. Its two
@@ -171,7 +175,7 @@ load_browsers = { test -f "$(BROWSERS_TAR)" || { echo "$(BROWSERS_TAR) is missin
 	$(call load_tar,$(BROWSERS_TAR))
 
 .PHONY: setup build images unit gate-test node-up node-bare node-down reach reach-reboot reach-host measure measure-svc public-check \
-	standin-test harness-test lab studio browsers reach-dash node-proof browser-test check-exp dist
+	standin-test harness-test lab studio browsers reach-dash node-proof browser-test check-exp dist fleet-probe fleet-probe-down fleet-up fleet-down reach-fleet
 
 setup:
 	git config core.hooksPath .githooks
@@ -202,7 +206,7 @@ images: build
 	docker build -t $(WORKER_IMAGE) --build-arg WORKER_BASE=$(WORKER_BASE) --build-arg WORKER_SRC=$(WORKER_SRC) \
 		--build-arg WORKER_SRC_SHA256=$(WORKER_SRC_SHA256) -f deploy/worker/Dockerfile "$(IMAGE_CACHE)/src"
 	$(if $(PULL_ONLY),,scripts/cache-images.sh --save $(WORKER_IMAGE) supapace-worker:local "$(IMAGE_CACHE)/supapace-worker.tar")
-	$(if $(PULL_ONLY),,docker image inspect $(S3_IMAGE) >/dev/null 2>&1 || docker pull -q $(S3_IMAGE))
+	$(if $(PULL_ONLY),,for i in $(S3_STANDIN_IMAGE) $(S3_SECOND_IMAGE); do docker image inspect $$i >/dev/null 2>&1 || docker pull -q $$i || exit 1; done)
 	@# DASH=1: the wire proxy's image, and the Studio archive make studio writes; POOLER=1:
 	@# the wire proxy's image too.
 	$(if $(DASH),@test -f "$(IMAGE_CACHE)/dash/supapace-studio.tar" || \
@@ -233,13 +237,17 @@ browsers:
 	docker build -t $(BROWSERS_IMAGE) -f test/harness/browsers/Dockerfile test/harness/browsers
 	scripts/cache-images.sh --save $(BROWSERS_IMAGE) supapace-browsers:local "$(BROWSERS_TAR)"
 
-# The object-store client's and the replication program's tests against the
-# stand-in image (pulled by make images); each such test is named TestStandin_*.
+# The object-store client's, the replication program's and the fleet ledger's tests
+# against both implementations (pulled by make images), the stand-in's run first;
+# each such test is named TestStandin_*.
 standin-test:
-	SUPAPACE_STANDIN_TEST=1 $(GO) test -count=1 -run '^TestStandin_' ./internal/s3x/ ./internal/repl/
+	for impl in standin second; do \
+		SUPAPACE_STANDIN_TEST=1 SUPAPACE_STANDIN_S3=$$impl $(GO) test -count=1 -run '^TestStandin_' \
+			./internal/s3x/ ./internal/repl/ ./internal/fleet/ || exit 1; done
 
+# The worker's package alone runs past go test's default ten minutes under the race detector.
 unit: gate-test
-	$(GO) vet ./... && $(GO) test -race ./...
+	$(GO) vet ./... && $(GO) vet -tags fleet ./... && $(GO) test -race -timeout 30m ./...
 
 # End-to-end cases of the public-content gate and its hooks, in throw-away repositories.
 gate-test:
@@ -297,8 +305,79 @@ node-up node-bare:
 			docker exec $(NODE) $(NODE_BIN)/supapace node check 2>/dev/null | grep -q '"checks"' && exit 0; sleep 1; done; \
 		echo "node: the daemon did not answer node check within 240 s:" >&2; \
 		docker exec $(NODE) tail -n 20 /var/log/supapaced.log >&2; exit 1; fi
-	$(if $(filter 0,$(SP_OFFSITE)),,NODE=$(NODE) NODE_IMAGE=$(NODE_IMAGE) S3_IMAGE=$(S3_IMAGE) $(S3_LAB) test/harness/s3/setup.sh)
+	$(if $(filter 0,$(SP_OFFSITE)),,NODE=$(NODE) NODE_IMAGE=$(NODE_IMAGE) S3_IMAGE=$(S3_IMAGE) S3_NAME=$(S3_NAME) FLEET_S3=$(FLEET_S3) $(S3_LAB) test/harness/s3/setup.sh)
 	$(if $(POOLER),@$(out_lab))
+
+# The runner's figures for a fleet on one machine (CI job fleet-probe): cores, memory and
+# disk; MemAvailable before and after each of two full nodes of NODE_MEM GiB starts (each
+# with its stand-in; node-up's gate wants NODE_MEM + 2 GiB available at each start) and a
+# third store, the ledger's (FLEET_S3: standin or second, no network); then each container's
+# memory use and peak. It prints figures and decides nothing; fleet-probe-down (also run at
+# its end) removes what it started.
+# FLEET_NODES names the two nodes, FLEET_LEDGER the ledger store's container (its network
+# is $(FLEET_LEDGER)-net, on FLEET_LEDGER_SUBNET): set all three to run a second fleet beside
+# another on one machine, on every make command line of that fleet.
+# FLEET_COORD (reach-fleet, from the environment): an empty directory of mode 0700 the suite
+# uses as the coordinator's and keeps, for work on the lab after the run.
+FLEET_NODES ?= sp-fleet-a sp-fleet-b
+FLEET_A = $(word 1,$(FLEET_NODES))
+FLEET_B = $(word 2,$(FLEET_NODES))
+FLEET_LEDGER ?= sp-fleet-ledger
+FLEET_LEDGER_SUBNET ?= 10.215.0.0/25
+fleet-probe:
+	@mem() { awk '/^MemAvailable:/ {print int($$2 / 1024) " MiB"}' /proc/meminfo; }; \
+	trap '$(MAKE) -s fleet-probe-down' EXIT; \
+	echo "fleet-probe: $$(nproc) cores; nodes of $(NODE_MEM) GiB; the ledger's store: $(FLEET_S3)"; \
+	free -m; df -h / /var/lib/docker 2>/dev/null || df -h /; \
+	echo "fleet-probe: available before the first node: $$(mem)"; \
+	for n in $(FLEET_NODES); do \
+		$(MAKE) -s node-up NODE=$$n FLEET_S3=standin || exit 1; echo "fleet-probe: available after $$n and its stand-in: $$(mem)"; done; \
+	k=$$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n'); \
+	docker run -d --name $(FLEET_LEDGER) --label supapace.test=1 --network none --memory 3g --tmpfs /data:size=2g \
+		$(if $(filter second,$(FLEET_S3)),-e MINIO_ROOT_USER=fleetprobe -e MINIO_ROOT_PASSWORD=$$k --entrypoint minio $(S3_SECOND_IMAGE) server /data,--entrypoint weed $(S3_STANDIN_IMAGE) mini -dir=/data -ip=127.0.0.1) \
+		>/dev/null || exit 1; \
+	sleep 30; \
+	echo "fleet-probe: available with two nodes and three stores: $$(mem)"; free -m; \
+	for c in $(FLEET_NODES) $(addsuffix -s3,$(FLEET_NODES)) $(FLEET_LEDGER); do \
+		id=$$(docker inspect -f '{{.Id}}' $$c) || exit 1; \
+		case $$c in *-s3|$(FLEET_LEDGER)) peak=$$(cat /sys/fs/cgroup/system.slice/docker-$$id.scope/memory.peak 2>/dev/null);; \
+		*) peak=$$(docker exec $$c cat /sys/fs/cgroup/memory.peak 2>/dev/null);; esac; \
+		echo "fleet-probe: $$c: in use $$(docker stats --no-stream --format '{{.MemUsage}}' $$c), peak $${peak:-unreadable} bytes"; done
+
+fleet-probe-down:
+	-@for n in $(FLEET_NODES); do $(MAKE) -s node-down NODE=$$n >/dev/null 2>&1; done; docker rm -f -v $(FLEET_LEDGER) >/dev/null 2>&1; true
+
+# Two full nodes of one fleet and its ledger store (test/fleet, make reach-fleet): the two
+# of FLEET_NODES, each with its stand-in (s3a.sp.test, s3b.sp.test), each joined to the
+# other's first lab network at .7 and resolving the other's stand-in there (a peer's location
+# is reachable, as for an import's fetch); then the ledger's store, FLEET_S3's implementation
+# (test/harness/s3/ledger.sh), whose files the suite reads from FLEET_DIR. fleet-down removes
+# it all.
+FLEET_DIR ?= $(CURDIR)/$(BIN)/fleet-lab
+fleet-up:
+	$(MAKE) node-up NODE=$(FLEET_A) S3_NAME=s3a.sp.test FLEET_S3=standin
+	$(MAKE) node-up NODE=$(FLEET_B) S3_NAME=s3b.sp.test FLEET_S3=standin
+	@set -e; for x in "$(FLEET_A) $(FLEET_B) s3b.sp.test" "$(FLEET_B) $(FLEET_A) s3a.sp.test"; do set -- $$x; \
+		net1=$$($(MAKE) -s lab NODE=$$2 | sed -n 's/^S3_NET1=//p'); a1=$$($(MAKE) -s lab NODE=$$2 | sed -n 's/^S3_ADDR1=//p'); \
+		docker network connect --ip "$${net1%.*/*}.7" "$$2-net" "$$1"; \
+		docker exec "$$1" sh -c "echo '$$a1 $$3' >>/etc/hosts"; done
+	LEDGER_DIR=$(FLEET_DIR) NODE_IMAGE=$(NODE_IMAGE) LEDGER_IMAGE=$(S3_IMAGE) CLIENT_IMAGE=$(S3_SECOND_IMAGE) \
+		FLEET_S3=$(FLEET_S3) LEDGER_NODES="$(FLEET_NODES)" LEDGER_C=$(FLEET_LEDGER) LEDGER_SUBNET=$(FLEET_LEDGER_SUBNET) BIN=$(BIN) \
+		test/harness/s3/ledger.sh
+
+fleet-down:
+	-@for n in $(FLEET_NODES); do docker network disconnect -f $(FLEET_LEDGER)-net $$n >/dev/null 2>&1; done; \
+		docker network disconnect -f $(FLEET_B)-net $(FLEET_A) >/dev/null 2>&1; docker network disconnect -f $(FLEET_A)-net $(FLEET_B) >/dev/null 2>&1; \
+		docker rm -f -v $(FLEET_LEDGER) >/dev/null 2>&1; docker network rm $(FLEET_LEDGER)-net >/dev/null 2>&1; rm -rf "$(FLEET_DIR)"; true
+	-$(MAKE) node-down NODE=$(FLEET_A)
+	-$(MAKE) node-down NODE=$(FLEET_B)
+
+# The fleet suite (test/fleet, tag fleet) from this machine, through the real coordinator
+# ($(BIN)/supapace) and each node's channel (docker exec … supapace fleet-rpc).
+reach-fleet: build
+	for n in $(FLEET_NODES); do docker exec $$n /usr/local/bin/node-init.sh install-bins; done
+	FLEET_DIR=$(FLEET_DIR) FLEET_S3=$(FLEET_S3) FLEET_NODES="$(FLEET_NODES)" FLEET_LEDGER=$(FLEET_LEDGER) SUPAPACE_BIN=$(CURDIR)/$(BIN) \
+		$(GO) test -count=1 -tags fleet -timeout 60m -v ./test/fleet/ $(REACH_ARGS)
 
 # Volumes go too: a kept Docker volume would leave stale proj-* networks behind. The
 # stand-in's lab first: the node leaves both networks, then the stand-in and the networks go.
@@ -395,7 +474,7 @@ public-check:
 # Checks of the harness itself against the running node $(NODE) (test/harness/harness-test.sh).
 harness-test: build
 	docker exec $(NODE) /usr/local/bin/node-init.sh install-bins
-	NODE=$(NODE) NODE_IMAGE=$(NODE_IMAGE) IMAGE_CACHE="$(IMAGE_CACHE)" BIN=$(BIN) LOCK=$(LOCK) test/harness/harness-test.sh
+	NODE=$(NODE) NODE_IMAGE=$(NODE_IMAGE) IMAGE_CACHE="$(IMAGE_CACHE)" BIN=$(BIN) LOCK=$(LOCK) FLEET_S3=$(FLEET_S3) test/harness/harness-test.sh
 
 # The lab slot and the addresses derived from it, one KEY=value per line (for the harness).
 lab:

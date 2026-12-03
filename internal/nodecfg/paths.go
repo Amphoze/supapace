@@ -80,6 +80,16 @@ func (p Paths) EscrowAcked() string    { return p.at(etcDir, "escrow.acked") }
 func (p Paths) OffsiteCheck() string   { return p.at(etcDir, "offsite.check") }
 func (p Paths) AlertSealed() string    { return p.at(etcDir, "alert.sealed") }
 
+// The node's fleet membership: the fleet, its name, the root's public key and
+// the ledger's location (fleet.json, 0444); its signing key and the ledger-read
+// credential, sealed under the KEK (fleet.sealed). Absent: the node is in no fleet.
+func (p Paths) FleetJSON() string   { return p.at(etcDir, "fleet.json") }
+func (p Paths) FleetSealed() string { return p.at(etcDir, "fleet.sealed") }
+
+// FleetImportDir holds an import's sealed secrets, <ref>.sealed: the import
+// key, the source's location and the transfer credential, under the KEK.
+func (p Paths) FleetImportDir() string { return p.at(etcDir, "fleet-import") }
+
 // The pooler's sealed secrets and its zone's certificate pair (a node with a
 // pooler label), the limit table's ruleset file, the gateway's wake socket
 // directory and the backup schedule's cache.

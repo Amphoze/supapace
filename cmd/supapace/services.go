@@ -116,7 +116,7 @@ func svcCall(verb string, fs *flag.FlagSet) func(pos []string, project string) (
 			c.wait = ""
 		}
 		if verb == "service enable" && svc == "storage" {
-			c.before = storageNotice
+			c.before, c.inFleet = storageNotice, sayStorage
 		}
 		return c, nil
 	}

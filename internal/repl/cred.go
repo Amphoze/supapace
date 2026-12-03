@@ -104,7 +104,13 @@ const addrsMax = 256
 var secretWords = []string{"PASS", "SECRET", "KEY", "TOKEN"}
 
 // ReadEnv reads the job's environment (environ as os.Environ gives it).
-func ReadEnv(environ []string) (Env, error) {
+func ReadEnv(environ []string) (Env, error) { return readEnv(environ, "SUPAPACE_S3_") }
+
+// ReadOwnEnv is ReadEnv of the SUPAPACE_S3_OWN_* names: a ledger job's own
+// location, the control of a write that must be refused elsewhere.
+func ReadOwnEnv(environ []string) (Env, error) { return readEnv(environ, "SUPAPACE_S3_OWN_") }
+
+func readEnv(environ []string, pre string) (Env, error) {
 	get := map[string]string{}
 	for _, kv := range environ {
 		k, v, _ := strings.Cut(kv, "=")
@@ -115,26 +121,26 @@ func ReadEnv(environ []string) (Env, error) {
 		}
 		get[k] = v
 	}
-	e := Env{Endpoint: get["SUPAPACE_S3_ENDPOINT"], Region: get["SUPAPACE_S3_REGION"], Bucket: get["SUPAPACE_S3_BUCKET"],
-		Prefix: get["SUPAPACE_S3_PREFIX"], OtherBucket: get["SUPAPACE_S3_OTHER_BUCKET"]}
-	switch get["SUPAPACE_S3_PATH_STYLE"] {
+	e := Env{Endpoint: get[pre+"ENDPOINT"], Region: get[pre+"REGION"], Bucket: get[pre+"BUCKET"],
+		Prefix: get[pre+"PREFIX"], OtherBucket: get[pre+"OTHER_BUCKET"]}
+	switch get[pre+"PATH_STYLE"] {
 	case "1":
 		e.PathStyle = true
 	case "0":
 	default:
-		return Env{}, errors.New("repl: SUPAPACE_S3_PATH_STYLE is neither 1 nor 0")
+		return Env{}, fmt.Errorf("repl: %sPATH_STYLE is neither 1 nor 0", pre)
 	}
 	if !validPrefix(e.Prefix) {
-		return Env{}, errors.New("repl: SUPAPACE_S3_PREFIX breaks the key rule")
+		return Env{}, fmt.Errorf("repl: %sPREFIX breaks the key rule", pre)
 	}
-	list := get["SUPAPACE_S3_ADDRS"]
+	list := get[pre+"ADDRS"]
 	if list == "" {
 		return Env{}, ErrNoAddrs
 	}
 	for _, s := range strings.Split(list, ",") {
 		a, err := netip.ParseAddrPort(s)
 		if err != nil || !a.Addr().Is4() || a.Port() == 0 || len(e.Addrs) == addrsMax {
-			return Env{}, fmt.Errorf("repl: SUPAPACE_S3_ADDRS: %.64q is not an IPv4 address and port, or more than %d", s, addrsMax)
+			return Env{}, fmt.Errorf("repl: %sADDRS: %.64q is not an IPv4 address and port, or more than %d", pre, s, addrsMax)
 		}
 		e.Addrs = append(e.Addrs, a)
 	}
@@ -159,7 +165,7 @@ const (
 
 // Bound is the time bound of mode (copy, rebuild, probe).
 func Bound(mode string) time.Duration {
-	if mode == "probe" {
+	if mode == "probe" || mode == "ledger" {
 		return ProbeBound
 	}
 	return CopyBound
@@ -174,7 +180,7 @@ func Codes(kind string) []string {
 	switch kind {
 	case "replicate":
 		return []string{"input", "credential", "index", "repository", "store", "result"}
-	case "probe":
+	case "probe", "ledger":
 		return []string{"input", "credential", "store", "result"}
 	case "fetch":
 		return []string{"input", "credential", "path", "missing", "mismatch", "quota", "too_large", "store", "result"}

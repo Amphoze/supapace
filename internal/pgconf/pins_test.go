@@ -642,3 +642,29 @@ func TestPins_MessageLanguageIsC(t *testing.T) {
 		t.Errorf("pinned names: layout 1 %q, layout 2 %q", PinnedNames(1), PinnedNames(2))
 	}
 }
+
+// A hold shuts the server down at a position instead of promoting; it takes
+// a position only.
+func TestRecoveryPins_Hold(t *testing.T) {
+	got, err := RecoveryPins(RecoveryTarget{LSN: "0/3000000", Timeline: "current", Hold: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := wantRecovery("current", "recovery_target_lsn=0/3000000")
+	want[slices.Index(want, "recovery_target_action=promote")] = "recovery_target_action=shutdown"
+	if kv := flags(t, got); !slices.Equal(kv, want) {
+		t.Fatalf("got  %q\nwant %q", kv, want)
+	}
+	for _, c := range []RecoveryTarget{
+		{Time: tenAM, Timeline: "current", Hold: true},
+		{Immediate: true, Timeline: "current", Hold: true},
+		{Timeline: "latest", Hold: true},
+		{Timeline: "3", Hold: true},
+	} {
+		if got, err := RecoveryPins(c); !errors.Is(err, ErrGUCValue) || got != nil {
+			t.Errorf("%+v: %q, %v", c, got, err)
+		}
+	}
+	// Control: the same position without a hold promotes.
+	recoveryCase(t, rt(time.Time{}, "0/3000000", "current"), "current", "recovery_target_lsn=0/3000000")
+}

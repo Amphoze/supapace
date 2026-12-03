@@ -120,7 +120,8 @@ be read within 5 s, and for a project not placed yet, `purged` or `aborted`.
 
 `project list` prints `{"projects":[…]}` with the same objects without `disk_used_bytes`,
 tombstones (`purged`, `aborted`) included unless `--state` filters (repeatable; an unknown
-state is refused).
+state is refused). On a node of a fleet `--state` also takes `parked`, `moved`, `importing` and
+`fenced`.
 `state` is the lifecycle state, not health: use `project check`. `ca_cert` is the path of the
 node CA's certificate when that CA signed the gateway's certificate (a development node),
 otherwise `null`.
@@ -463,6 +464,454 @@ enable failed is not on — `supapace op retry` continues that enable with the s
 given, a new `service enable` starts from the defaults — and one whose disable failed still is,
 with its settings.
 
+### `fleet store probe`
+
+Checks whether a bucket can hold the ledger of a fleet of nodes: a record of signed objects
+that is created, never overwritten or deleted. It runs on the operator's machine and talks to the
+object store only, not to a daemon; it changes nothing on a node. Give it the two credentials
+the ledger would use: one that writes (`--write-keys`) and one that only reads (`--read-keys`),
+each a file of two lines, the access key then the secret key.
+
+```
+$ supapace fleet store probe --endpoint https://s3.example.test --bucket ledger \
+    --write-keys ledger-write.keys --read-keys ledger-read.keys
+{"ok":true,"rows":[{"name":"versioning","ok":true,"detail":"status \"Enabled\""},…]}
+```
+
+| Row | Passes when |
+|---|---|
+| `versioning` | versioning is enabled on the bucket |
+| `create-race` | 20 times (`--rounds`), 16 conditional creates (`If-None-Match: *`) of one key at once, each on a connection of its own: exactly one accepted, the others refused with 412 or 409, and a read back returns its body as the key's only version |
+| `read-after-create` | 20 times, a key created is fetched and its version listed at once, on another connection, with the read credential |
+| `oldest-version` | after a second, unconditional put of a key, the first stays its oldest version, and two are listed |
+| `ledger-read` | the read credential gets and lists versions and is refused a write |
+| `no-version-delete` | neither credential can delete a version or place a delete marker (both answered 403, the version kept) |
+| `no-expiry` | no enabled lifecycle rule expires objects or noncurrent versions (with one, a second version put at a key would remove the first in time). A rule that only aborts incomplete uploads passes; a setting the write credential may not read is a warning |
+| `default-lock` | never fails. A default retention lock on the bucket is a warning, printed on stderr: under it nobody, the bucket's administrator included, can remove a version put at a key before the lock ends. Use the bucket without one. A bucket with object lock enabled and no default retention is a warning too (a writer that may set retention can lock what it puts). A write credential that may not read the bucket's lock setting, on a store that shows no lock headers to it, is a warning too: check the bucket yourself |
+
+Exit 0 when every row passes, 1 otherwise, with one line on stderr per failed row saying what to
+change, for example `fleet: this object store cannot hold a fleet ledger: row "create-race": 3 of
+16 concurrent creates of one key were accepted in round 7 (exactly one must be). Use one bucket at
+one site, without multi-site replication.` A store whose credentials may delete fails
+`no-version-delete`: remove those rights, or deny `s3:DeleteObject` and `s3:DeleteObjectVersion`
+by a bucket policy where the store's credentials cannot express it. The probe's objects, a few
+dozen of a few bytes, stay under `.probe/` in the bucket (neither credential may delete them).
+Requests are path style; `--addr IP:PORT` (repeatable) dials those addresses instead of resolving
+the endpoint's name, `--ca FILE` trusts a private CA, `--region` defaults to `us-east-1`.
+
+### Enrolling nodes in a fleet
+
+Several nodes can be enrolled in one fleet. The fleet's record is a signed ledger in a bucket
+that no node can write: only the operator's machine (the coordinator) holds the credential that
+writes it. [The architecture](architecture.md#several-nodes-the-fleet) says what a fleet is and
+what each node trusts; [fleet operations](#fleet-operations) has the runbooks. A node in a fleet
+serves, backs up and restores its projects as before; creating a project and finishing a
+restore also wait for the ledger.
+
+1. On the operator's machine, with a ledger-write and a ledger-read credential for the bucket:
+   `supapace fleet root init --dir DIR --fleet NAME --endpoint … --bucket … --write-keys FILE
+   --read-keys FILE`. The store probe must pass. `DIR` (0700) then holds the root's key
+   (`root.key`), the two credentials and the fleet's file; the command prints the root's public
+   key. Keep `root.key` offline; put it back in `DIR` to enrol a node.
+2. On each node, as root, with its off-site store declared, the daemon running and a
+   credential of its own that only reads the ledger in a file: `supapaced fleet init --fleet
+   NAME --name NODE --root-pub KEY --ledger-endpoint … --ledger-bucket … --ledger-read-keys FILE
+   --public-addr IP`. Through the node's ledger job it shows that the credential reads the
+   ledger and that a create, a put, a delete marker and the delete of a version below `.probe/`
+   (the store probe of step 1 leaves some) with it are refused there; a credential that can
+   write the ledger or delete from it (or one that cannot be shown not to) is refused, and the
+   node is left outside the fleet. It prints the node's enrolment request (`supapaced fleet identity` prints it again).
+   Remove the keys file afterwards.
+3. `supapace fleet root enrol --dir DIR --request FILE --out ENROLMENT` signs it.
+4. `supapace fleet node add --dir DIR --enrolment ENROLMENT --exec "COMMAND"`, where COMMAND
+   (run without a shell) reaches `supapace fleet-rpc` on the node, for example an SSH key whose
+   forced command it is (the test suite uses `docker exec -i NODE …`); fleet-rpc carries only the
+   identity and probe requests. The admin socket is root's, so the key is one of root's
+   `authorized_keys`, and its line must begin `restrict,command="…/supapace fleet-rpc"`, so that
+   the key runs that command and nothing else (`restrict` also turns forwarding off, which a
+   forced command alone leaves on). The node behind COMMAND must answer the request the enrolment was signed from: a
+   request changed on its way to the root, or a node whose off-site store was declared again
+   since, is refused, and so is an added node whose location is no longer its enrolment's.
+   It publishes the enrolment after the store probe, the node's own probe (it reads the ledger;
+   neither its ledger credential nor its write credentials can write the ledger) and, in both directions with every
+   node the ledger enrols, a probe that neither node's write credentials can write the other's
+   location. The enrolled nodes are read from the ledger; one whose channel `DIR` does not hold
+   (`nodes/NODE.json`) refuses the add, and one declared lost is left out and named. A node probes another's location only as the root's enrolment of that node names
+   it. A failed row names what failed.
+5. `supapace fleet node list --dir DIR` shows each node, its enrolment's state, whether it is
+   declared lost, and its backup location. An enrolment key with more than one version is
+   reported; its oldest version stays the enrolment.
+6. A node that already serves projects signs claim 1 for each `active` project at its next
+   start, and keeps the claims for the coordinator. Run `supapace fleet ledger sync --dir DIR`:
+   it lists the refs and publishes them once you type `yes`. The node takes a project into the
+   fleet only once it reads its own claim back as valid; until then the project is served as
+   before and is not listed by `fleet project list`. A ref whose key already holds another
+   node's claim, or an object that is not valid, stays outside the ledger: the node keeps
+   serving it and logs `fleet: the ref is another node's in the ledger; the project stays
+   outside it` at each start.
+
+Keep copies of `/etc/supapace/fleet.json` and `/etc/supapace/fleet.sealed` with the node's
+escrow set: they are not part of it. A node whose membership file or sealed key does not load
+serves none of its claimed projects, and a node given a new key is a new node.
+
+## Fleet operations
+
+Every `supapace fleet …` command runs on the operator's machine against the coordinator's
+directory (`--dir DIR`). stdout holds one JSON document; progress, notes and refusals go to
+stderr. Exit 0 is done, 1 refused or failed, 2 usage. On the nodes, follow what a command
+started with `supapace op list REF` and `supapace op show ID`.
+
+### Creating, listing and deleting projects
+
+```
+supapace fleet project create --dir DIR --node NODE --name NAME --issuer-jwks FILE [other flags of project create]
+supapace fleet project list   --dir DIR
+supapace fleet ledger sync    --dir DIR [--yes]
+supapace fleet ledger check   --dir DIR
+```
+
+- **`fleet project create`** creates the project on NODE (every flag of `project create` but
+  `--no-wait`), publishes its claim 1 (`owners/<ref>/1.claim`) as soon as the node holds it,
+  and waits for the create to end. It prints `{"node","key","epoch":1,"project":{…}}`. On the
+  node the create signs the claim at step `10f`, before the route, and waits until it reads
+  the claim back as valid and its own; an unreadable ledger is a wait, never a failure. If
+  another node's claim 1 of the same ref is valid, the create ends `aborted` with `ref_taken`
+  and publishes nothing: create again. Interrupted (exit 130), or after `node NODE unreachable
+  for 2m0s`, the create goes on waiting on the node: publish its claim with `fleet ledger sync`.
+- **`fleet project list`** prints every project of the ledger: `owner` and `epoch` (the last
+  valid claim), `deleted`, `released_to`, `state` (`valid`, or `invalid`, `unknown`, `absent`
+  with a `reason` when no owner can be named), and `movable` (`yes`, `no (storage)`, or
+  `unknown` when the owner did not answer). Owners are listed also while their node is down.
+  Per node, its free capacity (`admission`) as it answers, or `error`.
+- **Delete** stays a root command on the node: `supapace project delete REF`. The tombstone is
+  signed in the transaction that marks the project `deleted`, and the command prints
+  `supapace: deleted on this node; run supapace fleet ledger sync to record it for the fleet`.
+  The project carries the alert `fleet-tomb-unpublished` until the tombstone is published.
+  An aborted create whose claim was stored signs a tombstone too.
+- **`fleet ledger sync`** publishes, for every node, the create claims and tombstones it holds
+  unpublished. Create claims are listed first and published only after you type `yes`
+  (`--yes` for scripts); tombstones are published without asking. A move's claims and
+  releases are printed `not published: KEY (…)`: only `fleet move` publishes them. Exit 1 when a
+  node did not answer, a token was refused, or create claims were left unpublished.
+- **`fleet ledger check`** lists every version in the bucket that is not valid or lies beyond
+  its key's first, with its version id. `"object": true` marks the version the key reads as:
+  never remove that one (a tombstone removed un-deletes its project). It removes nothing: give
+  the list to the bucket's administrator. Exit 1 when anything is listed or a version was not
+  read (`state: unknown`: run it again).
+
+### Moving a project
+
+**When.** To run a project on another node of the fleet. The project is offline from the
+source's stop until the target serves it, for about the time of a restore. Its API address,
+keys and secrets are kept; you change its DNS record.
+
+**Before `plan`**, write `DIR/nodes/SOURCE.transfer.keys`: two lines, the access key then the
+secret key, mode `0600`, of a credential that can only read SOURCE's projects location. The
+target fetches the project's backups with it; it stays sealed on the target until the import
+ends. Without the file, `plan` refuses with `DIR/nodes/SOURCE.transfer.keys: write the
+read-only credential of SOURCE's projects location there`.
+
+The source is never named: it is the node whose claim on REF is the highest valid one. Every
+move command takes `--dir DIR --ref REF --to TARGET`.
+
+1. **Plan.** It changes nothing.
+
+   ```
+   supapace fleet move plan --dir DIR --ref REF --to TARGET [--drop-members] [--redeploy-functions]
+   ```
+
+   It checks that the source owns REF and no tombstone exists; that the release at the
+   source's epoch N and the claim at N+1 are absent; that both nodes are enrolled and not
+   declared lost, with the same base domain, image and architecture; that the target's store
+   schema is not older than the source's, it offers what the project uses (Realtime, functions,
+   pooler, MCP) and has a free slice; that the project is `active` with no owed duty, a backup
+   set completely off-site and a record of at most 262,144 rows; that the transfer credential
+   file exists. It prints `{"ref","from","to","epoch","estimate":{"set","record_rows",
+   "repo_used_mb","disk_used_mb","time":null},"notes":[…]}`: the backup set that will travel, the
+   record's rows, and the sizes of the project's backup repository and data in MiB. It gives no
+   time estimate (`time` is `null`). The notes say that the project is offline while it moves,
+   that earlier points in time stay in the source's location, and that you own the DNS records.
+   Every refusal is printed at once, one line each.
+
+2. **Start.**
+
+   ```
+   supapace fleet move start --dir DIR --ref REF --to TARGET [--drop-members] [--redeploy-functions]
+   ```
+
+   It runs the plan's checks, asks the target for an offer, and has both nodes read the move's
+   keys. Any key either node cannot read, or that is not as expected, and the move does not
+   start: the project is still served and the target discards its offer. Then, in order: the
+   source's `move-out` (**the project is offline from here**), the bundle and the record from
+   the source to the target through `DIR/spool/` (files `0600`, removed after each transfer),
+   the target's `import`, a check that the target is held where the source stopped, a last
+   ledger read by both nodes, the source's release (committed on the source, then published),
+   the target's `import-promote` and its claim, published while it waits for it. It ends with
+   `{"ref","from","to","epoch","state":"active","wildcard","dns":[…],"unread":[…]}` and on
+   stderr `change the records above, then run supapace fleet move confirm`.
+
+3. **Publish the DNS records** in `dns`: one per address of the target's enrolment, name
+   `<ref>.<base domain>`, type `A` or `AAAA`, TTL 60. `wildcard` names the node the wildcard
+   record points at; a project on that node needs no record of its own. `supapace fleet dns
+   list --dir DIR [--wildcard NODE]` prints the records of every project at any time.
+
+4. **Confirm**, once the records are changed and the target's own full backup is replicated:
+
+   ```
+   supapace fleet move confirm --dir DIR --ref REF --to TARGET
+   ```
+
+   It needs the target's claim valid in the ledger, the project `active` there, no release of
+   the target's for REF in the ledger, and a backup set of the target's off-site. Then the
+   source's `move-cleanup` removes the project's cluster and files. It prints
+   `{"ref","node":TARGET,"cleaned":SOURCE}`. The coordinator reads the claim and the release
+   itself; "active" and "off-site" are the target's own answers. A target that lies here
+   gains an outage, never a loss or two servers. Until `confirm`, the project's memory,
+   connections and slice stay reserved on the source, so a give-back never fails for capacity;
+   the cleanup frees them. The source keeps the row and the keys until its retention date and
+   answers `503` for the host until then.
+
+**How to tell it worked.** `supapace fleet project list --dir DIR` shows the target as owner at
+epoch N+1. On the target, `supapace project show REF` says `active`. On the source it says
+`moved`.
+
+**When it stops halfway.** Each command can be run again. Interrupt a command with Ctrl-C; one
+move command per ref runs at a time from a directory (`DIR/locks/<ref>.lock`), so a second,
+`abort` included, is refused with `another fleet move of REF is running from DIR` until the
+first ends. Then choose:
+
+- **`resume`** goes on from wherever the move stopped: a channel that failed, a coordinator
+  that died, a node restarted. It never parks the source or asks for an offer again. When the
+  target's import is not the current attempt's, it carries the bundle and record again and
+  runs a new import.
+
+  ```
+  supapace fleet move resume --dir DIR --ref REF --to TARGET
+  ```
+
+- **`abort`**, only before the source's release is committed. The source resumes the project
+  first, without waiting for the target; once it is back, the target is told to wipe its
+  import. If the target does not answer, its import wipes itself 24 hours after its offer. It
+  prints `{"ref","node":SOURCE,"state":"active","target_wiped":true|false}`. If the ledger does
+  not answer whether a release exists, abort stops: try again, or use the override below on
+  the source. After the release it refuses with `REF's release is committed: the move goes
+  forward (fleet move resume) or back (fleet move give-back)`.
+
+  ```
+  supapace fleet move abort --dir DIR --ref REF --to TARGET
+  ```
+
+  If the target refuses the wipe because it has signed its claim of the project, abort still
+  ends with the source serving the project and `"target_wiped": false`, and prints on stderr
+  `supapace: fleet move abort: TARGET: POST /v1/fleet/import/REF/wipe: the node answered 409:
+  {"code":"claim_signed",…}: the node has signed its claim of the project and keeps its import:
+  the move ends there (fleet move resume) or the project is given back (fleet move give-back)`.
+  With the source serving again, `fleet move resume` answers `no move of REF is under way on
+  SOURCE: fleet move start`, and `fleet move give-back` prints the source `active` and asks the
+  target nothing: neither removes the target's import, which the target does not serve.
+
+- **`give-back`**, after the release and before the target serves the project. The target
+  records that it will not serve the project and releases it back; the source claims epoch
+  N+2 and starts from its kept files at the move's point. It prints
+  `{"ref","node":SOURCE,"epoch":N+2,"state":"active"}`. Run again at any point, it finishes
+  what is left. Nothing was acknowledged on the target, so nothing is lost.
+
+  ```
+  supapace fleet move give-back --dir DIR --ref REF --to TARGET
+  ```
+
+After the source's release, the source does not serve the project again by itself: a
+`move/resume` answers `released`. The project comes back to the source only by a give-back
+before the target serves it, or by a new move after. A give-back is refused once a cleanup of
+this move began (the cleanup may have removed the files it starts from). A promotion that ends
+with `conflict` because a wipe was queued first is reported as `… the move is aborted on TARGET,
+whose import is being wiped: running this again does not help (after a committed release: fleet
+move give-back)`.
+
+**On the source**, a move is these operations:
+
+| Operation | Steps | Ends with the project |
+|---|---|---|
+| `move-out` | `M1` checks; `M2` parked, route draining; `M3` clean stop, control data and stop position read; `M4` push until the spool is empty; `M5` replicate; `M6` final segment in the off-site record with its version id (else back to `M4`); `M7` record written, bundle sealed | `parked` |
+| release (no operation: one transaction) | the release signed and stored | `moved` |
+| `move-resume` | `R1` (a give-back only) claim of epoch N+2 signed; `R2` the gate; `R3` the gate again, then the cluster started and served (an abort, or a give-back) | `active` |
+| `move-cleanup` | `K1` the target's valid claim read; `K2` cluster and files removed, never the keys; `K3` retention date set, purge queued | `moved`, kept until the retention date |
+| `purge` (at the retention date) | keys destroyed, route entry removed, slice freed | `purged` |
+
+A parked project answers `503` at every door. A moved project's route entry stays `draining`
+until the purge, so an old client gets `503`, never another project's data.
+
+**On the target:**
+
+| Operation | Steps | Ends with |
+|---|---|---|
+| `import` | `I1` bundle and ledger checked; `I2` placed; `I3` fetch from the source's location; `I4` seed; `I5` restore of the set; `I6` replay to the record before the signed position, then stop | `done`, result `{"ready":true,…}`; nothing started, nothing claimed |
+| `import-promote` | `P1` the release checked; `P2f`, `P2h` only after a failed promotion; `P2` promotion; `P2k` re-key; `P2s` start; `P2v` services; `P3` claim signed and read back valid; `P4p`–`P4s` push, replicate, check, full backup, replicate; `P5` gate, row `active`, route | the project served |
+| `import-wipe` | `W1` everything of the project removed; `W2` its keys destroyed | `aborted` (or `moved` after a give-back) |
+
+The target shows the project `importing` from the moment its rows are written. A ledger that
+does not answer makes the promotion wait; there is no override for it. A failed `import` or
+`import-promote` is retried in place by `fleet move resume`. An import that no release names is
+wiped 24 hours after its offer, with its key and the transfer credential; while the ledger does
+not answer nothing is wiped.
+
+### When the ledger is unreachable, slow, or names another owner
+
+A node reads the ledger for each project it holds a claim for:
+
+- at the daemon's start, before the project is started (every route is draining at start);
+- at the first round after the start, then every hour, for every active project;
+- every minute, for a project started by the override below, until the ledger answers.
+
+A read that takes more than 30 seconds counts as not answered.
+
+| The ledger says | At start | At the hourly check |
+|---|---|---|
+| the node may serve the project | started; its fleet alerts cleared | served; its fleet alerts cleared |
+| a valid release, tombstone, claim of the next epoch, or this node's declaration | not started; `fenced`, page alert `fenced` | `fenced`, page alert `fenced` |
+| nothing (unreachable or slow) | **served** when the row belongs to the store's current control-plane epoch, warn alert `fleet-ledger-unreadable`; held back, and retried every round, when the row is from before a control-plane recovery and has not passed the gate since | nothing changes |
+| the node's own claim is missing or not valid | served (same epoch rule), warn alert `fleet-own-claim` | warn alert `fleet-own-claim` |
+| an object that is not valid at one of the keys | decides nothing; warn alert `fleet-reported` with the count; the log names the keys | the same |
+| the stored claim is not of this node's key, or the node is in no fleet | not started; page alert `fleet-foreign-claim` | page alert `fleet-foreign-claim` |
+| (no read) the membership file or sealed key does not load | not started; page alert `fleet-node-key` | nothing checked; page alert `fleet-node-key` |
+
+**A fenced project** has its route set draining at once (its host answers `503`, code
+`project_restarting`). Its `fence` operation then removes its pooler tenant, stops its function
+runtime and its PostgREST, and stops the cluster; a step that keeps failing is retried, and the
+cluster is stopped regardless. Nothing is deleted: data, backups, keys and settings stay. An
+operation of the project queued before the fence ends `failed` with `fenced` and runs no step.
+A fenced project stays `fenced`: check `fleet project list` for the node that owns it now.
+
+What to do about each alert:
+
+- `fleet-ledger-unreadable`: check the node's egress to the ledger's endpoint and its
+  ledger-read credential. The project is served meanwhile; the alert clears at the next read.
+- `fleet-own-claim`: run `supapace fleet ledger sync` (an unpublished claim), then
+  `supapace fleet ledger check`.
+- `fleet-reported`: run `supapace fleet ledger check`; the bucket's administrator removes the
+  versions it names.
+- `fleet-foreign-claim`: this node's store holds a project another key claimed. Find the owner
+  with `fleet project list`. Do not copy control-plane stores between nodes.
+- `fleet-node-key`: put `/etc/supapace/fleet.json` or `/etc/supapace/fleet.sealed` back from
+  the node's backup. Claimed projects stay down until both load.
+- `fenced`: the project is served, or was deleted, elsewhere. Nothing to do on this node.
+- `fleet-resume-unchecked`: the override below was used; it clears once the ledger answers.
+- `fleet-tomb-unpublished`: run `supapace fleet ledger sync`.
+
+Severities: `fenced`, `fleet-foreign-claim`, `fleet-node-key` and `fleet-resume-unchecked` page;
+`fleet-ledger-unreadable`, `fleet-own-claim`, `fleet-reported` and `fleet-tomb-unpublished` warn.
+
+### The override: `supapaced fleet resume REF --ledger-unreadable`
+
+**When.** A project waits on this node for a ledger read, the ledger's store is unreachable,
+and the project must serve now: a project parked by a move that was given up before its
+release, or a restore waiting at its end. On the node, as root:
+
+```
+supapaced fleet resume REF --ledger-unreadable
+```
+
+It asks you to type `not declared lost`. That is the one fact the node cannot check: that it
+was not declared lost and that no other node has claimed the project meanwhile. If either is
+so, two nodes serve the project and what this one acknowledges from then on is lost. It then
+prints the operation that goes on, the ledger keys it could not check, and `an alert is
+raised; the project's ledger keys are read again at every check until the ledger answers`. The
+page alert `fleet-resume-unchecked` is raised; the first read that says another node owns the
+project fences it.
+
+**When it is the wrong tool.** It refuses, with nothing changed:
+
+- `ledger_answers`: the ledger answers this node. Use `supapace fleet move abort`, or wait for
+  the restore.
+- `released`: the project's release is stored. The move goes forward (`fleet move resume`) or
+  back (`fleet move give-back`); nothing else serves it here again.
+- `conflict`: the node holds its own loss declaration; the project is `fenced`; it has no claim;
+  or it is neither parked nor a restore waiting at its end.
+
+It is a root command on the node only: no coordinator can ask for it.
+
+### What a restore's end waits for
+
+On a fleet node a restore of a claimed project ends through the gate, at step `T10g`, after its
+full backup and its replication. Pass: the restore finishes. Wait: the restore waits and tries
+again; a wait on an unread key is passed by the override above, a wait on the node's own claim
+never. Fence: the project becomes `fenced` and the restore fails `fenced`. Foreign: the restore
+fails `foreign_claim`.
+
+### A lost node
+
+This release has no command that declares a node lost, and no command that hands a lost
+node's projects to another node. The backups in the lost node's off-site location remain. A
+node rebuilt with `supapaced recover` is not restored as a fleet member: its fleet identity
+(`fleet.json`, `fleet.sealed`) is not part of the escrow set. Keep copies of both with the
+escrow set.
+
+A node that reads a valid declaration of itself keeps it, serves none of its claimed projects
+from then on, and stops every project's cluster, PostgREST and function runtime at every round
+of its check. It starts nothing either, whatever a project's state or owner epoch: its start
+and its repair pass leave every project down, a request does not wake one, and a restart or a
+restore asked of it is refused with `node_lost` (a create, a restart or a restore already
+queued ends failed with the same code before a step, and so does a restore under way when it
+reaches its end). A delete is still taken.
+
+### Refusals in fleet flows
+
+Coordinator refusals print `supapace: VERB: …`; a node's refusal is quoted as `the node
+answered 409: {"code":…}` followed by what to run next. An operation's code is its
+`last_error` in `supapace op show ID`.
+
+| Code or message | Where | Meaning | Run next |
+|---|---|---|---|
+| `KEY could not be read (REASON): try again`, `NODE could not read KEY` | coordinator | the ledger, or that node's read of it, did not answer; nothing changed | the same command once it answers |
+| `KEY holds an object that is invalid: run fleet ledger check` | coordinator | a squatted key blocks the move | `fleet ledger check`; the bucket's administrator removes it |
+| `another fleet move of REF is running from DIR` | coordinator | one move command per ref at a time | wait for it, or Ctrl-C it, then run yours |
+| `the coordinator's directory: …` | coordinator | DIR, `DIR/locks/` or `DIR/spool/` is not writable; no node was asked | make DIR writable |
+| `REF's owner epoch is N: the ownership-change ceiling is reached` | coordinator | the owner epoch is 34 or more | none: the project stays on its node |
+| `… DIR/nodes/SOURCE.transfer.keys …` | coordinator | the transfer credential file is missing | write it |
+| "Objects are on the node's disk and in no backup. This project uses Storage: …" | coordinator | the project uses Storage | none: not movable in this release |
+| "Function bundles are on the node's disk and in no backup. …" | coordinator | the project has deployed functions | pass `--redeploy-functions`; deploy them again on the target |
+| "Each node serves the dashboard of its own projects. The two nodes trust other dashboard issuers: …" | coordinator | the issuers differ | pass `--drop-members` |
+| `TARGET's store schema N is older than SOURCE's M` | coordinator | the target runs an older release | upgrade the target first |
+| `… has no backup set completely off-site …` | coordinator | no set is fully replicated | wait for the next replicated full backup |
+| `TARGET's import of REF is not held where SOURCE stopped: …` | coordinator | the replay did not stop at the signed position; nothing was released | `fleet move abort`, then start again |
+| `REF's release is committed: …` | coordinator | abort after the release | `fleet move resume` or `fleet move give-back` |
+| `… a give-back follows a committed release (before it: fleet move abort)` | coordinator | give-back before the release | `fleet move abort` |
+| `TARGET's claim at epoch N+1 is not valid yet: confirm after the move` | coordinator | confirm too early | `fleet move resume`, then confirm |
+| `TARGET released REF to SOURCE …: the move is not confirmed` | coordinator | a give-back is under way | `fleet move give-back` |
+| `no move of REF is under way on SOURCE: fleet move start` | coordinator | nothing to resume | `fleet move start` |
+| `ref_taken` | create, take-back | another node holds that claim | create again (new ref); `fleet ledger check` for a take-back |
+| `fenced` | create, restore, promotion, an operation queued before a fence | a valid object gives the project to another node | none on this node |
+| `foreign_claim` | create, restore, promotion, move-out | the stored claim is not this node's key's | find the owner (`fleet project list`) |
+| `not_in_fleet` | any node route | the node is in no fleet | `supapaced fleet init`, then enrol it |
+| `node_lost` | restart, restore, create | this node stores its own valid loss declaration: it starts no project | none |
+| `epoch_ceiling` | source, target | the owner epoch is 34 or more (a target refuses an offer for epoch 35 or more; no node signs past epoch 35) | none |
+| `not_active`, `open_operation`, `read_only`, `readonly_cleanup`, `rekey_pending` | source preflight | the project is busy or owes a duty | let it finish, then plan again |
+| `storage` | source preflight | the project uses Storage | none |
+| `no_backups`, `no_set`, `offsite_<state>` | source preflight | no backup set completely off-site, or the off-site store is not in order | fix the store; wait for a replicated full backup |
+| `set_unpinned` | source preflight, `move-out` | rows of the off-site record carry no version id or hash | take a new full backup, let it replicate, plan again |
+| `record_too_large`, `bundle_too_large` | source | over 262,144 rows, or a bundle over 8 MiB | none in this release |
+| `not_shut_down`, `stop_position` | `move-out` | the cluster did not stop cleanly at a segment's first record | `fleet move abort`, then start again |
+| `not_parked` | source | resume or release of a project that is not parked | nothing to do |
+| `released` | source | the release is stored | `fleet move resume` or `fleet move give-back` |
+| `no_claim` | `move-cleanup` | the target's valid claim is not in the ledger | finish the move, then confirm |
+| `given_back` | `move-cleanup`, target wipe | the project was released back to the source | `fleet move give-back` |
+| `ledger_answers` | override | the ledger answers | `fleet move abort` |
+| `ledger_unreadable` | target | a read the request rests on was not answered (the coordinator tries ten times, six seconds apart) | the same command once the target reads the ledger |
+| `import_wiping` | target | an earlier import is still being wiped (also tried ten times) | the same command once that wipe ended |
+| `released_here` | target | a wipe or new offer while the source's release names this node | `fleet move resume` or `fleet move give-back` |
+| `claim_signed` | target wipe, offer | the target signed its claim for the import and keeps it | the coordinator prints `fleet move resume` or `fleet move give-back`; after an abort see [moving a project](#moving-a-project) |
+| `not_released` | target give-back | the source has not released the project | `fleet move abort` |
+| `no_import` | target | no offer of this node for the project | `fleet move start` |
+| `source_not_enrolled`, `location_mismatch` | target offer | the offer's source or location is not its enrolment's | check the source's enrolment and `DIR/nodes/` |
+| `release_not_valid`, `claim_not_valid`, `not_owner` | target | the ledger does not support the request | `fleet ledger check`, then `fleet move abort` |
+| `bundle_refused`, `record_missing`, `no_record` | `import` | the bundle or record is damaged, missing or not this attempt's | `fleet move abort`, then start again |
+| `node_full` | `import` | no admission room, uid or slice on the target | free room or choose another node; `fleet move abort` |
+| `stanza_mismatch` | `import` | the source's stanza is not the project's first | none: not movable in this release |
+| `replay_short` | `import` | the replay did not stop where the copy is held | `fleet move resume`; if it fails again, `fleet move abort` |
+| `no_release`, `release_mismatch` | `import-promote` | no valid release, or one naming another node or attempt | `fleet move resume`; for another attempt's release naming this node, `fleet move give-back` |
+| `claim_lost` | `import-promote` | another object is the valid claim of the next epoch | `fleet ledger check` |
+| `conflict` | any | the state or an open operation does not allow it; the message says which | `fleet move plan` |
+
 ## Project states
 
 | State | Allows |
@@ -474,6 +923,10 @@ with its settings.
 | `deleting` | `show`, `keys`; `op retry` of its failed delete |
 | `deleted` | `show`, `keys`, `purge` (also runs by itself at `purge_after`) |
 | `purged`, `aborted` | `show` (tombstone; keys destroyed, ref never reused) |
+| `parked` | `show`; a fleet node's source of a move, not served: `fleet move abort` or the move goes on |
+| `moved` | `show`; released to another node, not served; purged by itself at its retention date after `fleet move confirm` |
+| `importing` | `show`; a move's target, not served until its promotion |
+| `fenced` | `show`; a valid ledger object gave the project to another node; not served |
 
 `restart` and `delete` also need no open operation on the project, and a project still pending
 adoption after a daemon start refuses them with `conflict` "not yet adopted" (for up to one
@@ -1694,3 +2147,58 @@ that `alert show` reports — a destination, a dead-man address and a delivered 
   once it is provisioned: Realtime makes its registry's tables only at its start. Every
   project's row is then written again over the following rounds, eight a round; meanwhile
   those projects' Realtime sockets are refused.
+
+### In a fleet
+
+- This release has no command that declares a node lost and no command that hands a lost
+  node's projects to another node; the backups in its off-site location remain.
+- A node rebuilt with `supapaced recover` is not restored as a fleet member: its fleet identity
+  (`fleet.json`, `fleet.sealed`) is not part of the escrow set. Keep copies of both with the
+  escrow set.
+- A project lives on one node and is not redundant: a node's loss is an outage for its projects.
+- A project that uses Storage cannot be moved.
+- Deployed functions do not move: the project has none on the target until you deploy them again.
+- One backup set travels with a move, the newest one completely off-site; points in time before
+  it stay in the source's location and cannot be restored from the target.
+- A move goes from an older release to a newer one, never back.
+- A project can change owner 33 times: a move is refused at owner epoch 34 and above.
+- `fleet move plan` prints the project's set, record rows and sizes, not a time.
+- A sealed bundle is at most 8 MiB and a record at most 262,144 rows and 96 MiB.
+- The transfer credential is static and stays sealed on the target for the life of an import.
+- A node reads at most 4 versions of a ledger key, while the coordinator judges 16: four versions
+  that are not valid, put ahead of a loss declaration, hide it from that node alone; `fleet ledger
+  check` names them and the bucket's administrator removes them.
+- A moved project's host answers `503` with the code `project_restarting` until its purge; the
+  code is untrue and harmless.
+- Scheduled jobs of the project may have run on the target before a give-back and run again on
+  the source.
+- A moved project's memory, connections and slice stay reserved on the source until `fleet move
+  confirm`.
+- A give-back is refused once a cleanup of the move began.
+- One move command per ref runs at a time from a coordinator's directory, so `fleet move abort`
+  is refused while a `start` or `resume` of that ref is running; interrupt it first.
+- The per-ref lock does not reach across directories: run one coordinator directory per fleet.
+- Every move command needs the coordinator's directory writable, and checks it before it asks
+  any node anything.
+- After the source's release, the move goes forward (`fleet move resume`) or back (`fleet move
+  give-back`); a target's promotion waits for the ledger, and no override exists for it.
+- A target that answers falsely to `fleet move confirm` gains an outage, never a loss or two
+  servers.
+- A slow or unreachable ledger never stops a project of the current control-plane epoch: it is
+  served, with the alert `fleet-ledger-unreadable`.
+- After a control-plane recovery, a project row that has not passed the gate since stays down
+  while the ledger is unreadable.
+- With the ledger unreadable, a machine put back from a snapshot older than its own release
+  serves the project until the ledger answers, with no bound.
+- A create on a fleet node waits without bound for the ledger; abort it with `supapace project
+  abort REF` if it must not.
+- A fenced copy of a project cannot be deleted in this release: it stays stopped and holds its
+  disk until a later release adds a local purge.
+- An operation that was running when a fence was decided can set the route active once more
+  before the fence operation drains it.
+- A daemon stopped during a give-back's start, whose operation is not retried, leaves the
+  project's cluster for the operator.
+- Dashboard sign-in stays per node and works as on a single node, whichever sign-in flow the
+  node uses; a revocation on one node does not reach another.
+- `fleet dns list` takes the wildcard's node to be the first enrolled by the store's listing
+  time, which moves when an enrolment key gets a second version: name `--wildcard` when in doubt.

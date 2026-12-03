@@ -162,6 +162,9 @@ func TestValidate_Rejects(t *testing.T) {
 		"dev_schedule_day short":             func(c *Config) { c.DevScheduleDay = "30s" },
 		"dev_schedule_day long":              func(c *Config) { c.DevScheduleDay = "25h" },
 		"dev_schedule_day bad":               func(c *Config) { c.DevScheduleDay = "a day" },
+		"fleet_recheck short":                func(c *Config) { c.FleetRecheck = "500ms" },
+		"fleet_recheck long":                 func(c *Config) { c.FleetRecheck = "25h" },
+		"fleet_recheck bad":                  func(c *Config) { c.FleetRecheck = "hourly" },
 		"repo_quota_factor neg":              func(c *Config) { c.RepoQuotaFactor = -1 },
 		"repo_quota_factor 9":                func(c *Config) { c.RepoQuotaFactor = 9 },
 		"image tag only":                     func(c *Config) { c.Images.Postgres = "supabase/postgres:17.6.1.166" },
@@ -395,5 +398,17 @@ func TestValidDomain_LengthBoundary(t *testing.T) {
 	}
 	if long := "b" + ok; ValidDomain(long) {
 		t.Errorf("%d-byte domain accepted", len(long))
+	}
+}
+
+// fleet_recheck: its bounds are accepted (the refusals are in TestValidate_Rejects).
+func TestValidate_FleetRecheckBounds(t *testing.T) {
+	for _, v := range []string{"", "1s", "90s", "24h"} {
+		c := Default("sp.test")
+		c.MemAllocMB, c.PidsAlloc = 1, 1
+		c.FleetRecheck = v
+		if err := c.Validate(); err != nil {
+			t.Errorf("fleet_recheck %q refused: %v", v, err)
+		}
 	}
 }

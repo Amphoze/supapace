@@ -11,6 +11,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/Amphoze/supapace/internal/fleet"
 	"github.com/Amphoze/supapace/internal/jobio"
 	"github.com/Amphoze/supapace/internal/repl"
 	"github.com/Amphoze/supapace/internal/s3x"
@@ -31,14 +32,14 @@ var (
 	newS3      = s3x.New
 )
 
-// replicateCmd is `supapaced replicate copy|rebuild|probe|fetch`, the program
-// of a replication, probe or fetch job: it reads its credential file once,
+// replicateCmd is `supapaced replicate copy|rebuild|probe|fetch|ledger`, the
+// program of a replication, probe, fetch or ledger job: it reads its credential file once,
 // then its input, runs the mode and prints the one result line. Exit 0 with a result,
 // 1 with a failure document, 2 for a usage error — an empty address set among
 // them, refused before any client is made.
 func replicateCmd(args []string) int {
-	if len(args) != 1 || args[0] != "copy" && args[0] != "rebuild" && args[0] != "probe" && args[0] != "fetch" {
-		fmt.Fprintln(stderr, "usage: supapaced replicate copy|rebuild|probe|fetch")
+	if len(args) != 1 || args[0] != "copy" && args[0] != "rebuild" && args[0] != "probe" && args[0] != "fetch" && args[0] != "ledger" {
+		fmt.Fprintln(stderr, "usage: supapaced replicate copy|rebuild|probe|fetch|ledger")
 		return 2
 	}
 	mode := args[0]
@@ -50,7 +51,7 @@ func replicateCmd(args []string) int {
 	if err != nil {
 		return replFail("input", err)
 	}
-	pairs := 1 // copy and rebuild: the write pair; fetch: the read-only pair
+	pairs := 1 // copy and rebuild: the write pair; fetch: the read-only pair; ledger: the one it is given
 	if mode == "probe" {
 		pairs = 2
 	}
@@ -104,6 +105,8 @@ func replicateCmd(args []string) int {
 		res, err = repl.Rebuild(ctx, in, st)
 	case "probe":
 		res, err = replProbe(ctx, in, env, keys, ca, write)
+	case "ledger":
+		res, err = replLedger(ctx, in, write, env)
 	case "fetch":
 		var plan io.Reader
 		if !in.ListCurrent {
@@ -130,7 +133,7 @@ func replicateCmd(args []string) int {
 		return replFail("index", err)
 	}
 	if err != nil {
-		return replFail(map[string]string{"copy": "repository", "rebuild": "store", "probe": "store"}[mode], err)
+		return replFail(map[string]string{"copy": "repository", "rebuild": "store", "probe": "store", "ledger": "store"}[mode], err)
 	}
 	line, err := jobio.MarshalResult(res)
 	if err != nil {
@@ -160,6 +163,41 @@ func replProbe(ctx context.Context, in jobio.Input, env repl.Env, keys []repl.Ke
 	s := repl.NewSigner(write.HTTPClient(), u.Host, env.Bucket, env.Region, env.PathStyle, keys[0], env.Prefix)
 	t.Raw = s
 	return repl.Probe(ctx, in, t, s)
+}
+
+// replLedger runs a ledger job: a read of exact keys at the location it is
+// given; the write probe there with its own location as the control
+// (SUPAPACE_S3_OWN_*, own-ca.pem); or the write and delete probe of a
+// credential that only reads, at the location it reads (no own location).
+func replLedger(ctx context.Context, in jobio.Input, target *s3x.Client, env repl.Env) (jobio.LedgerResult, error) {
+	switch in.Repl.Mode {
+	case "read":
+		return jobio.LedgerResult{OK: true, Mode: "read", Keys: fleet.ReadKeys(ctx, target, in.LedgerKeys)}, nil
+	case "readonly":
+		u, err := url.Parse(env.Endpoint)
+		if err != nil {
+			return jobio.LedgerResult{}, fmt.Errorf("%w: %v", repl.ErrInput, err)
+		}
+		raw := repl.NewSigner(target.HTTPClient(), u.Host, env.Bucket, env.Region, env.PathStyle, replKeys[0], env.Prefix)
+		row := fleet.ReadOnly(ctx, target, raw, env.Prefix)
+		row.Detail = cleanText(scrub(row.Detail))
+		return jobio.LedgerResult{OK: true, Mode: "readonly", Rows: []jobio.ProbeRow{row}}, nil
+	}
+	own, err := repl.ReadOwnEnv(replEnv())
+	if err != nil {
+		return jobio.LedgerResult{}, fmt.Errorf("%w: %v", repl.ErrInput, err)
+	}
+	ca, err := repl.ReadCA(replJobDir + "/own-ca.pem")
+	if err != nil {
+		return jobio.LedgerResult{}, fmt.Errorf("%w: the own CA bundle: %v", repl.ErrInput, err)
+	}
+	oc, err := newS3(own.Config(own.Bucket, replKeys[0], ca))
+	if err != nil {
+		return jobio.LedgerResult{}, fmt.Errorf("%w: %v", repl.ErrInput, err)
+	}
+	row := fleet.Refused(ctx, target, env.Prefix, oc, own.Prefix)
+	row.Detail = cleanText(scrub(row.Detail))
+	return jobio.LedgerResult{OK: true, Mode: "refused", Rows: []jobio.ProbeRow{row}}, nil
 }
 
 // fetchCode is the code of a fetch's failure, "" for none: the one table
@@ -201,8 +239,14 @@ func replInput(mode string) (jobio.Input, error) {
 		return jobio.Input{}, err
 	}
 	kind := "replicate"
-	if mode == "probe" || mode == "fetch" {
+	if mode == "probe" || mode == "fetch" || mode == "ledger" {
 		kind = mode
+	}
+	if mode == "ledger" {
+		if in.Kind != kind { // its modes, read and refused, are checked by ParseInput
+			return jobio.Input{}, errors.New("the input is not of kind ledger")
+		}
+		return in, nil
 	}
 	if mode != "fetch" && (in.Kind != kind || in.Repl == nil || in.Repl.Mode != mode) {
 		return jobio.Input{}, fmt.Errorf("the input is not of kind %s, mode %s", kind, mode)

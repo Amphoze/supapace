@@ -510,6 +510,7 @@ started. Every key the daemon reads:
 | `retention` | duration | `168h` | The backup recovery window ([the schedule](operations.md#backups-the-schedule)). |
 | `retention_full` | integer | unset | Full sets kept, 1 to 99, in place of the count from `retention`. |
 | `dev_schedule_day` | duration | unset | Development nodes only: the schedule's day, `1m` to `24h`. Ignored elsewhere. |
+| `fleet_recheck` | duration | unset | Development nodes only: the period of the per-project ledger check, `1s` to `24h`; one hour elsewhere. |
 | `repo_quota_factor` | integer | `2` | A project's repository quota as a multiple of its disk quota, 1 to 8. |
 | `uplinks` | list of strings | interfaces with a default route at the first init | The uplinks the `uplinks` and `docker-networks` rows check. Edit when the host's uplink changes. |
 | `images` | object | `images.lock` at the first init | `postgres`, `postgrest`, `control_plane` (pinned by digest), `gateway` and `worker` (always `supapace-gateway:local` and `supapace-worker:local`). Kept by a later init; moved to the running build's lock only by `supapaced images upgrade` ([upgrading](#upgrading)). Every other pinned image comes from the running build's `images.lock`. |

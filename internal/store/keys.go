@@ -32,17 +32,38 @@ func (s *Store) GetDEK(ctx context.Context, ref string) (nonce, wrapped []byte, 
 // DestroyKeys nulls the DEK and deletes the project's secrets and keys, in one
 // transaction. Repeating it changes nothing.
 func (s *Store) DestroyKeys(ctx context.Context, ref string) error {
-	return s.tx(ctx, func(tx pgx.Tx) error {
-		for _, q := range []string{
-			"update project_dek set wrapped = null, nonce = null, destroyed_at = now() where ref = $1 and wrapped is not null",
-			"delete from secret where ref = $1",
-			"delete from project_key where ref = $1",
-		} {
-			if _, err := tx.Exec(ctx, q, ref); err != nil {
-				return err
-			}
+	return s.tx(ctx, func(tx pgx.Tx) error { return destroyKeys(ctx, tx, ref) })
+}
+
+func destroyKeys(ctx context.Context, tx pgx.Tx, ref string) error {
+	for _, q := range []string{
+		"update project_dek set wrapped = null, nonce = null, destroyed_at = now() where ref = $1 and wrapped is not null",
+		"delete from secret where ref = $1",
+		"delete from project_key where ref = $1",
+	} {
+		if _, err := tx.Exec(ctx, q, ref); err != nil {
+			return err
 		}
-		return nil
+	}
+	return nil
+}
+
+// DestroyPurgedKeys is DestroyKeys of a project a purge takes — a deleted or
+// purged one, or one moved to another node whose retention date is set —
+// decided and done in one transaction under the project's row lock. Any
+// other project is ErrConflict and keeps its keys: an import may have taken a
+// moved row since the purge was queued.
+func (s *Store) DestroyPurgedKeys(ctx context.Context, ref string) error {
+	return s.tx(ctx, func(tx pgx.Tx) error {
+		var state string
+		var cleaned bool
+		if err := tx.QueryRow(ctx, "select state, keep_until is not null from project where ref = $1 for update", ref).Scan(&state, &cleaned); err != nil {
+			return err
+		}
+		if state != "deleted" && state != "purged" && !(state == "moved" && cleaned) {
+			return fmt.Errorf("%w: the project is %s: a purge takes a deleted project, or a moved one whose files were removed", ErrConflict, state)
+		}
+		return destroyKeys(ctx, tx, ref)
 	})
 }
 

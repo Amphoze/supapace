@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"regexp"
 	"slices"
@@ -183,7 +184,11 @@ func (r *Runner) jobSpec(ctx context.Context, j store.Job, s subject) (agent.Job
 		if build == nil {
 			return agent.JobSpec{}, jobErr("internal", "this node does not run "+j.Kind+" jobs yet")
 		}
-		if err := r.networked(&spec, j.Kind, s.name); err != nil {
+		loc := ""
+		if p, _, err := parseFetchParams(j.Params); j.Kind == "fetch" && err == nil {
+			loc = p.Loc // parameters out of shape: the builder refuses them
+		}
+		if err := r.networked(ctx, &spec, j, s.name, loc); err != nil {
 			return agent.JobSpec{}, err
 		}
 		if err := build(ctx, r, j, &in, &spec); err != nil {
@@ -200,8 +205,13 @@ func (r *Runner) jobSpec(ctx context.Context, j store.Job, s subject) (agent.Job
 
 // networked gives a replicate or fetch job its credential, the endpoint and
 // the loaded address set. The subject's bucket only: the control plane's
-// for "cp", the projects' for a project.
-func (r *Runner) networked(spec *agent.JobSpec, kind, subj string) error {
+// for "cp", the projects' for a project; for a fetch from another node's
+// location, that location (foreignNetworked).
+func (r *Runner) networked(ctx context.Context, spec *agent.JobSpec, j store.Job, subj, loc string) error {
+	if loc != "" {
+		return r.foreignNetworked(ctx, spec, j.ID, subj, loc)
+	}
+	kind := j.Kind
 	d, st, addrs := r.offsite()
 	if st != offsite.StateDeclared {
 		return jobErr("internal", "the off-site store is not declared")
@@ -229,6 +239,59 @@ func (r *Runner) networked(spec *agent.JobSpec, kind, subj string) error {
 		"SUPAPACE_S3_ADDRS": strings.Join(list, ",")}
 	if d.CAPEM != "" {
 		spec.Files = map[string][]byte{"ca.pem": []byte(d.CAPEM)}
+	}
+	return nil
+}
+
+// foreignNetworked gives a fetch from location loc the import's sealed
+// endpoint, bucket, prefix, CA and read-only transfer credential — never this
+// node's own credential — and the addresses the daemon's resolver hands out
+// for that endpoint (SetForeign). The addresses are held until the job's end
+// is recorded. Refused with no sealed import of the project, or one whose
+// source is not loc (no_import).
+func (r *Runner) foreignNetworked(ctx context.Context, spec *agent.JobSpec, job int64, subj, loc string) error {
+	imp, err := offsite.LoadImport(r.p, r.kek, subj)
+	if errors.Is(err, fs.ErrNotExist) {
+		return jobErr("no_import", "no import of this project is sealed on this node")
+	}
+	if err != nil {
+		return err
+	}
+	clear(imp.Key) // the fetch has no use for the import key
+	if imp.Source != loc {
+		return jobErr("no_import", "the sealed import is from another node than "+loc)
+	}
+	r.mu.Lock()
+	resolve := r.foreign
+	r.mu.Unlock()
+	if resolve == nil {
+		return jobErr("internal", "this node resolves no foreign location yet")
+	}
+	l := imp.Location
+	addrs, release, err := resolve(ctx, l.Endpoint)
+	if err == nil && len(addrs) == 0 {
+		release()
+		err = errors.New("no address this node may reach")
+	}
+	if err != nil {
+		return jobErr("internal", "the location of "+loc+": "+err.Error())
+	}
+	r.holdRelease(job, release)
+	spec.Cred = []byte(imp.Transfer.AccessKey + "\n" + imp.Transfer.SecretKey)
+	spec.Addrs = slices.Clone(addrs)
+	list := make([]string, len(addrs))
+	for i, a := range addrs {
+		list[i] = a.String()
+	}
+	style := "0"
+	if l.PathStyle {
+		style = "1"
+	}
+	spec.Env = map[string]string{"SUPAPACE_S3_ENDPOINT": l.Endpoint, "SUPAPACE_S3_REGION": l.Region,
+		"SUPAPACE_S3_BUCKET": l.Bucket, "SUPAPACE_S3_PREFIX": l.Prefix, "SUPAPACE_S3_PATH_STYLE": style,
+		"SUPAPACE_S3_ADDRS": strings.Join(list, ",")}
+	if l.CAPEM != "" {
+		spec.Files = map[string][]byte{"ca.pem": []byte(l.CAPEM)}
 	}
 	return nil
 }
@@ -288,10 +351,13 @@ var (
 // parseRecoverParams reads a recover job's parameters, written by the
 // restore: {"target":{"time":"<RFC 3339>","lsn":"<hex>/<hex>","immediate":
 // true,"timeline":"latest"|"current"|"<decimal>"}}, time, lsn and immediate
-// omitted when unset (RecoveryPins refuses them together).
+// omitted when unset (RecoveryPins refuses them together); and by an import
+// "hold":true beside the target: the server shuts down once replay reaches
+// the target instead of promoting (RecoveryPins takes a hold with a position only).
 func parseRecoverParams(b []byte) (pgconf.RecoveryTarget, error) {
 	var outer struct {
 		Target json.RawMessage `json:"target"`
+		Hold   bool            `json:"hold"`
 	}
 	var t struct {
 		Time      *time.Time `json:"time"`
@@ -299,7 +365,7 @@ func parseRecoverParams(b []byte) (pgconf.RecoveryTarget, error) {
 		Immediate bool       `json:"immediate"`
 		Timeline  string     `json:"timeline"`
 	}
-	err := strictObject(b, &outer, "target")
+	err := strictObject(b, &outer, "target", "hold")
 	// A missing or null target is no object: the nested call refuses it.
 	if err == nil {
 		err = strictObject(outer.Target, &t, "time", "lsn", "immediate", "timeline")
@@ -310,7 +376,7 @@ func parseRecoverParams(b []byte) (pgconf.RecoveryTarget, error) {
 	if err != nil {
 		return pgconf.RecoveryTarget{}, fmt.Errorf("recover job parameters: %w", err)
 	}
-	rt := pgconf.RecoveryTarget{Timeline: t.Timeline, Immediate: t.Immediate}
+	rt := pgconf.RecoveryTarget{Timeline: t.Timeline, Immediate: t.Immediate, Hold: outer.Hold}
 	if t.Time != nil {
 		rt.Time = *t.Time
 	}

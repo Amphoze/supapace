@@ -72,6 +72,9 @@ type Project struct {
 	UserRoles                     []string
 	CreatedAt                     time.Time
 	DeletedAt, PurgeAfter         *time.Time
+	OwnerEpoch                    int64      // the epoch of its claim in the fleet's ledger; 0: not claimed
+	MovedTo                       string     // moved: the node it was released to
+	KeepUntil                     *time.Time // moved: its row and keys are kept until then
 }
 
 type NewProject struct {

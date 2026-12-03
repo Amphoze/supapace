@@ -153,13 +153,24 @@ func (x *job) finalReplication(ctx context.Context, _ store.Job, _ bool) (string
 
 // recordOutcome writes one member of the operation's result document.
 func (x *job) recordOutcome(ctx context.Context, key, outcome string) error {
+	if err := x.setResult(ctx, key, outcome); err != nil {
+		return err
+	}
+	if outcome != "ok" && outcome != "skipped" {
+		x.r.log.Warn("final job of a delete not done", "op", x.op.ID, "ref", x.op.Ref, "step", x.step, "outcome", outcome)
+	}
+	return nil
+}
+
+// setResult writes one string member of the operation's result document.
+func (x *job) setResult(ctx context.Context, key, value string) error {
 	m := map[string]json.RawMessage{}
 	if len(x.op.Result) > 0 {
 		if err := json.Unmarshal(x.op.Result, &m); err != nil {
 			return err
 		}
 	}
-	m[key], _ = json.Marshal(outcome)
+	m[key], _ = json.Marshal(value)
 	b, err := json.Marshal(m)
 	if err != nil {
 		return err
@@ -168,19 +179,31 @@ func (x *job) recordOutcome(ctx context.Context, key, outcome string) error {
 		return err
 	}
 	x.op.Result = b
-	if outcome != "ok" && outcome != "skipped" {
-		x.r.log.Warn("final job of a delete not done", "op", x.op.ID, "ref", x.op.Ref, "step", x.step, "outcome", outcome)
-	}
 	return nil
 }
 
+// fleetDeleted is the delete's result note on a project with a fleet claim.
+const fleetDeleted = "deleted on this node; run supapace fleet ledger sync to record it for the fleet"
+
 // D5: deleted, with the purge queued at now + retention (idempotent: a
-// resumed step gets the same purge operation back).
+// resumed step gets the same purge operation back). A project with a fleet
+// claim gets its tombstone in the same transaction, to be published by the
+// coordinator, and the result says so.
 func (x *job) markDeleted(ctx context.Context) error {
 	retention, err := time.ParseDuration(x.r.cfg.Retention)
 	if err != nil {
 		return err
 	}
-	_, err = x.r.st.MarkDeleted(ctx, x.op.Ref, retention)
-	return err
+	p, err := x.r.st.GetProject(ctx, x.op.Ref)
+	if err != nil {
+		return err
+	}
+	tomb, err := x.fleetTomb(ctx, p)
+	if err != nil {
+		return err
+	}
+	if _, err := x.r.st.MarkDeletedTomb(ctx, x.op.Ref, retention, tomb); err != nil || tomb == nil {
+		return err
+	}
+	return x.setResult(ctx, "fleet", fleetDeleted)
 }

@@ -1104,8 +1104,8 @@ func failOn(method string) func(c call) error {
 }
 
 // createIDs are the steps of a create at layout 0 or 1; createIDs2 at layout 2.
-var createIDs = []string{"2", "3", "4a", "4", "6", "7", "7a", "8", "9", "11", "12"}
-var createIDs2 = []string{"2", "3", "4a", "4", "5a", "5b", "5c", "5d", "6", "7", "7a", "8", "9", "11", "12a", "12b", "12"}
+var createIDs = []string{"2", "3", "4a", "4", "6", "7", "7a", "8", "9", "10f", "11", "12"}
+var createIDs2 = []string{"2", "3", "4a", "4", "5a", "5b", "5c", "5d", "6", "7", "7a", "8", "9", "10f", "11", "12a", "12b", "12"}
 
 // ───────── tables ─────────
 
@@ -1126,7 +1126,14 @@ func TestStepIDs_Fixed(t *testing.T) {
 	wantSeq(t, ids(tables["service"]), []string{"V1", "V2", "V3", "V4", "V5", "W1", "W2", "W3", "W4"})
 	wantSeq(t, ids(tables["settings"]), []string{"G1", "G2", "G3", "G4"})
 	wantSeq(t, ids(tables["rekey-login"]), []string{"L1", "L2", "L3", "L4", "L5"})
-	if len(tables) != 8 {
+	wantSeq(t, ids(tables["fence"]), []string{"X1", "X2", "X3"})
+	wantSeq(t, ids(tables["import"]), []string{"I1", "I2", "I3", "I4", "I5", "I6"})
+	wantSeq(t, ids(tables["import-promote"]), []string{"P1", "P2f", "P2h", "P2", "P2k", "P2s", "P2v", "P3", "P4p", "P4r", "P4c", "P4b", "P4s", "P5"})
+	wantSeq(t, ids(tables["import-wipe"]), []string{"W1", "W2"})
+	wantSeq(t, ids(tables["move-out"]), []string{"M1", "M2", "M3", "M4", "M5", "M6", "M7"})
+	wantSeq(t, ids(tables["move-resume"]), []string{"R1", "R2", "R3"})
+	wantSeq(t, ids(tables["move-cleanup"]), []string{"K1", "K2", "K3"})
+	if len(tables) != 15 {
 		t.Fatalf("tables %v", tables)
 	}
 }
@@ -1188,7 +1195,7 @@ func TestCreate_ActiveOnlyAfterProbe(t *testing.T) {
 	stop := e.start(e.runner())
 	op := e.waitState(id, "failed")
 	stop()
-	if op.Step != "9" || e.project(ref).State != "provisioning" {
+	if op.Step != "10f" || e.project(ref).State != "provisioning" {
 		t.Fatalf("op %+v, project %s", op, e.project(ref).State)
 	}
 	if len(stateAtProbe) == 0 || slices.ContainsFunc(stateAtProbe, func(s string) bool { return s != "provisioning" }) {
@@ -1777,7 +1784,7 @@ func TestAbort_RunsWholeListInOrder(t *testing.T) {
 	for _, tc := range []struct{ name, method, step string }{
 		{"inside 3", "EnsureNetwork", "2"},
 		{"inside 4a", "EnsureCluster", "3"},
-		{"after 9", "ProbeREST", "9"},
+		{"after 10f", "ProbeREST", "10f"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newEnv(t)
@@ -4141,4 +4148,12 @@ func (f *fakeAgent) tenant(ref string) (agent.Spec, bool) {
 	defer f.mu.Unlock()
 	s, ok := f.tenants[ref]
 	return s, ok
+}
+
+// ControlData: not modelled; a move's tests give their own.
+func (f *fakeAgent) ControlData(context.Context, string) (agent.ControlData, error) {
+	return agent.ControlData{}, errors.ErrUnsupported
+}
+func (f *fakeAgent) CheckpointPrev(context.Context, string, int, string) (string, error) {
+	return "", errors.ErrUnsupported
 }

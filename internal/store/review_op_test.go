@@ -107,8 +107,9 @@ func TestMigration4_ChangesOnlyWhatItNames(t *testing.T) {
 	before := strings.Split(migrationSchemaText(t, s), "\n")
 	must(t, s.Migrate(context.Background()))
 	after := strings.Split(migrationSchemaText(t, s), "\n")
-	// The label check is replaced by migration 6, applied after it.
-	replaced := regexp.MustCompile(`^constraint ((operation operation|backup_job backup_job)_kind_check|backup_set backup_set_label_check) `)
+	// The label check is replaced by migration 6, the project's state check by
+	// migration 11, both applied after it.
+	replaced := regexp.MustCompile(`^constraint ((operation operation|backup_job backup_job)_kind_check|backup_set backup_set_label_check|project project_state_check) `)
 	had, has := map[string]bool{}, map[string]bool{}
 	for _, l := range before {
 		had[l] = true
@@ -147,6 +148,9 @@ func TestMigration4_ChangesOnlyWhatItNames(t *testing.T) {
 		case f[1] == "mcp_project" || f[1] == "mcp_token": // migration 8, applied after it
 		case f[1] == "dashboard_issuer" && slices.Contains([]string{"flow", "token_url", "client_secret", "token_ca", "shared_with_projects",
 			"dashboard_issuer_code", "dashboard_issuer_flow_check", "dashboard_issuer_implicit"}, f[2]): // migration 9, applied after it
+		case f[1] == "fleet_token" || f[1] == "foreign_object" || f[0] == "column" && f[1] == "project" &&
+			slices.Contains([]string{"owner_epoch", "moved_to", "keep_until", "admitted_epoch"}, f[2]),
+			f[0] == "constraint" && f[1] == "project" && (f[2] == "project_owner_epoch_check" || f[2] == "project_admitted_epoch_check"): // migrations 10 and 11, applied after it
 		case f[0] == "column" && columns[f[1]+" "+f[2]]:
 			delete(columns, f[1]+" "+f[2])
 		case f[0] == "constraint" && (replaced.MatchString(l) || f[2] == "backup_timeline_launch_check"):

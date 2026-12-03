@@ -1242,6 +1242,7 @@ func TestBackupState_OnlyTheListedFunctionsInsertObjectOrTimelineRows(t *testing
 		"MergeListing offsite_object",
 		"MergeUnrecorded offsite_object",
 		"RecordUploads offsite_object",
+		"importTx backup_timeline",
 	}
 	// Every statement that writes rows into a table: its target as written
 	// (schema-qualified or quoted), and whether a column list follows.

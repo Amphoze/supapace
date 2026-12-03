@@ -90,6 +90,7 @@ var (
 		"replicate":     {0, 64, "64m", true, false, []mountKind{mRepo(true), mIndex}},
 		"fetch":         {256, 64, "64m", true, false, []mountKind{mFetch(false)}},
 		"probe":         {256, 64, "64m", true, false, nil},
+		"ledger":        {256, 64, "64m", true, false, nil},
 		"expire":        {512, 256, "128m", false, true, []mountKind{mRepo(false)}},
 		"verify":        {512, 256, "128m", false, true, []mountKind{mRepo(true)}},
 		"drop-spool":    {128, 64, "16m", false, false, []mountKind{mSpool}},
@@ -139,6 +140,14 @@ func (a *Agent) checkJob(j JobSpec) (job, error) {
 		}
 		x.ref = "probe-" + j.Subject
 		x.name, x.base = "job-"+x.ref, x.ref
+	case j.Kind == "ledger":
+		// A read of the fleet's ledger, or a write probe at a named location:
+		// no subject's job, one at a time (its caller's rule).
+		if j.Subject != "ledger" {
+			return job{}, fmt.Errorf("agent: a ledger job's subject is ledger, not %q", j.Subject)
+		}
+		x.ref = "ledger"
+		x.name, x.base = "job-ledger", "ledger"
 	case j.Subject == nodecfg.ControlPlaneSubject:
 		if j.UID != nodecfg.ControlPlaneUID || j.GID != nodecfg.ControlPlaneUID {
 			return job{}, fmt.Errorf("agent: a control-plane job runs at %d:%d", nodecfg.ControlPlaneUID, nodecfg.ControlPlaneUID)
@@ -154,7 +163,7 @@ func (a *Agent) checkJob(j JobSpec) (job, error) {
 		x.pd = a.p.ProjectDir(j.Subject)
 		x.sock = filepath.Join(x.pd, "sock")
 	}
-	if j.Kind != "probe" {
+	if j.Kind != "probe" && j.Kind != "ledger" {
 		if j.ID <= 0 {
 			return job{}, errors.New("agent: a job needs its id")
 		}
@@ -177,7 +186,7 @@ func (a *Agent) checkJob(j JobSpec) (job, error) {
 	if k.network {
 		x.user = fmt.Sprintf("%d:%d", nodecfg.ReplicatorUID, nodecfg.ReplicatorUID)
 		mode := j.Kind
-		if j.Kind != "probe" {
+		if j.Kind != "probe" && j.Kind != "ledger" {
 			x.group = strconv.Itoa(j.GID)
 		}
 		if j.Kind == "replicate" {
@@ -559,7 +568,7 @@ func (a *Agent) removeJobFiles(base string) error {
 
 // jobBase is the file base of a listed job container, from its labels.
 func jobBase(c dockerx.Container) (string, bool) {
-	if strings.HasPrefix(c.Labels[labelRef], "probe-") {
+	if strings.HasPrefix(c.Labels[labelRef], "probe-") || c.Labels[labelRef] == "ledger" {
 		return c.Labels[labelRef], fileNameRE.MatchString(c.Labels[labelRef])
 	}
 	id, err := strconv.ParseInt(c.Labels[labelJob], 10, 64)
@@ -589,12 +598,12 @@ func (a *Agent) removeJobs(ctx context.Context, ref string) error {
 	return errors.Join(errs...)
 }
 
-// KillJobs removes the job containers of subject (a ref, "cp", or a probe's
-// "probe-<bucket role>") with their files; "" removes every job container,
+// KillJobs removes the job containers of subject (a ref, "cp", a probe's
+// "probe-<bucket role>", or "ledger") with their files; "" removes every job container,
 // every recovery cluster (supapace.phase=R) and everything under JobsDir().
 // Absent is done, so it can be repeated; a container that stays is an error.
 func (a *Agent) KillJobs(ctx context.Context, subject string) error {
-	if subject != "" && subject != nodecfg.ControlPlaneSubject && subject != "probe-projects" && subject != "probe-cp" {
+	if subject != "" && subject != nodecfg.ControlPlaneSubject && subject != "probe-projects" && subject != "probe-cp" && subject != "ledger" {
 		if err := checkRef(subject); err != nil {
 			return err
 		}

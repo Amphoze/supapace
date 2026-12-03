@@ -14,6 +14,7 @@ import (
 	"math"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -57,7 +58,8 @@ type Input struct {
 	MaxAnswers     int        `json:"max_answers,omitempty"`     // serve
 	MaxBytes       int64      `json:"max_bytes,omitempty"`       // fetch
 	ListCurrent    bool       `json:"list_current,omitempty"`    // fetch, control plane only
-	Repl           *ReplInput `json:"repl,omitempty"`            // replicate, probe
+	Repl           *ReplInput `json:"repl,omitempty"`            // replicate, probe, ledger
+	LedgerKeys     []string   `json:"ledger_keys,omitempty"`     // ledger, mode read: the exact keys read
 }
 
 // ReplInput is the replicator's part of the input. Budgets: 0 = none left,
@@ -77,15 +79,41 @@ type ReplInput struct {
 
 var inputKinds = map[string]bool{"push": true, "stanza-create": true, "backup": true, "check": true, "restore": true,
 	"serve": true, "seed": true, "replicate": true, "fetch": true, "probe": true,
-	"expire": true, "verify": true, "drop-spool": true}
+	"expire": true, "verify": true, "drop-spool": true, "ledger": true}
+
+// A ledger job reads at most LedgerMaxKeys keys, each at most
+// LedgerMaxVersions object versions of at most LedgerMaxBody bytes; a key
+// with more versions is unknown. The result stays under its bound.
+const (
+	LedgerMaxKeys     = 8
+	LedgerMaxVersions = 4
+	LedgerMaxBody     = 16 << 10
+)
 
 func (in Input) check() error {
 	if !inputKinds[in.Kind] {
 		return fmt.Errorf("jobio: unknown job kind %q", in.Kind)
 	}
-	// Only the control plane admits every timeline; a probe reads none.
-	if in.Timelines == nil && in.Subject != "cp" && in.Kind != "probe" {
+	// Only the control plane admits every timeline; a probe and a ledger job read none.
+	if in.Timelines == nil && in.Subject != "cp" && in.Kind != "probe" && in.Kind != "ledger" {
 		return errors.New("jobio: the input needs a timeline list")
+	}
+	if in.Kind != "ledger" {
+		if in.LedgerKeys != nil {
+			return errors.New("jobio: ledger keys in a job of another kind")
+		}
+		return nil
+	}
+	if in.Repl == nil || !ledgerMode(in.Repl.Mode) {
+		return errors.New("jobio: a ledger job's mode is read, refused or readonly")
+	}
+	if (in.Repl.Mode == "read") != (len(in.LedgerKeys) > 0) || len(in.LedgerKeys) > LedgerMaxKeys {
+		return fmt.Errorf("jobio: a ledger read names 1 to %d keys, a write probe none", LedgerMaxKeys)
+	}
+	for _, k := range in.LedgerKeys {
+		if k == "" || len(k) > 256 || strings.ContainsAny(k, "\x00\n") {
+			return errors.New("jobio: a ledger key is empty, too long or holds a control byte")
+		}
 	}
 	return nil
 }
@@ -517,7 +545,8 @@ func MarshalResult(v any) ([]byte, error) {
 // kind. It returns either the kind's result as a value (PushResult,
 // CheckJobResult for check and stanza-create, BackupResult, RestoreResult,
 // ServeResult, SeedResult, ReplResult for replicate and probe, FetchResult,
-// ExpireResult, VerifyResult, DropResult for drop-spool, OffsiteExpireResult)
+// ExpireResult, VerifyResult, DropResult for drop-spool, OffsiteExpireResult,
+// LedgerResult)
 // or the failure. Decoding is strict, and the counts a job promises are
 // bounds. Callers store the parsed value re-encoded with MarshalResult, never
 // the line as received. There is no kind recover (RecoverResult is the
@@ -611,6 +640,12 @@ func ParseResult(kind string, line []byte) (v any, fail *Failure, err error) {
 	case "drop-spool":
 		var r DropResult
 		err, v = decode(&r), r
+	case "ledger":
+		var r LedgerResult
+		if err = decode(&r); err == nil {
+			err = r.bounded()
+		}
+		v = r
 	case "offsite-expire":
 		var r OffsiteExpireResult
 		if err = decode(&r); err == nil && (len(r.Marked) > offsiteExpireMaxKeys || len(r.Unrecorded) > unrecordedMax) {
@@ -624,6 +659,54 @@ func ParseResult(kind string, line []byte) (v any, fail *Failure, err error) {
 		return nil, nil, fmt.Errorf("jobio: %s result: %w", kind, err)
 	}
 	return v, nil, nil
+}
+
+// LedgerVersion is one object version of a ledger key, its bytes as stored.
+type LedgerVersion struct {
+	VersionID string `json:"version_id"`
+	Size      int64  `json:"size"` // as listed; a body over LedgerMaxBody is not read
+	Body      []byte `json:"body"`
+}
+
+// LedgerKey is what a ledger read found at one exact key: its object
+// versions, oldest first (delete markers are not versions), or why it is
+// unknown (the store did not answer, or more versions than are read).
+type LedgerKey struct {
+	Key      string          `json:"key"`
+	Unknown  string          `json:"unknown"`
+	Versions []LedgerVersion `json:"versions"`
+}
+
+// ledgerMode: a ledger job reads exact keys (read), probes that a write
+// credential is refused at a location with its own location as the control
+// (refused), or probes that a credential which only reads is refused every
+// write at the ledger (readonly).
+func ledgerMode(m string) bool { return m == "read" || m == "refused" || m == "readonly" }
+
+// LedgerResult is a ledger job's: the keys of a read, or the rows of a
+// write probe.
+type LedgerResult struct {
+	OK   bool        `json:"ok"`
+	Mode string      `json:"mode"`
+	Keys []LedgerKey `json:"keys"`
+	Rows []ProbeRow  `json:"rows"`
+}
+
+func (r LedgerResult) bounded() error {
+	if !ledgerMode(r.Mode) || len(r.Keys) > LedgerMaxKeys || len(r.Rows) > 4 {
+		return errors.New("mode, keys or rows out of bound")
+	}
+	for _, k := range r.Keys {
+		if len(k.Versions) > LedgerMaxVersions || len(k.Unknown) > 256 || k.Unknown != "" && len(k.Versions) > 0 {
+			return fmt.Errorf("key %.64q: versions or reason out of bound", k.Key)
+		}
+		for _, v := range k.Versions {
+			if v.VersionID == "" || len(v.VersionID) > 1024 || len(v.Body) > LedgerMaxBody || v.Size < 0 {
+				return fmt.Errorf("key %.64q: a version out of bound", k.Key)
+			}
+		}
+	}
+	return nil
 }
 
 // IndexRow is one line of the replicator's index file:

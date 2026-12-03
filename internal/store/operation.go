@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -241,13 +242,16 @@ func (s *Store) SubmitRestore(ctx context.Context, ref string, params json.RawMe
 // nobody holds — of those, the one
 // least recently written (every attempt and every FailAttempt refreshes
 // updated_at), so the project least recently run goes first and a backed-off
-// operation never pre-empts another project's ready one.
+// operation never pre-empts another project's ready one. A fence is the
+// exception to both rules: it does not wait behind its project's earlier
+// open operations (one parked on a job would hold it for hours while the
+// project is served), and it is taken before every other operation.
 func (s *Store) NextOperation(ctx context.Context) (op Operation, ok bool, err error) {
 	err = s.tx(ctx, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, "select "+opCols+" from operation o where state in "+readyStates+` and not_before <= now()
-			and not exists (select 1 from operation p where p.ref = o.ref and p.id < o.id and p.state in `+openStates+` and not `+settling("p")+`)
+			and (o.kind = 'fence' or not exists (select 1 from operation p where p.ref = o.ref and p.id < o.id and p.state in `+openStates+` and not `+settling("p")+`))
 			and not (`+settling("o")+` and exists (select 1 from operation p where p.ref = o.ref and p.id <> o.id and p.state in `+openStates+`))
-			order by updated_at, id`)
+			order by (o.kind = 'fence') desc, updated_at, id`)
 		if err != nil {
 			return err
 		}
@@ -343,9 +347,13 @@ func (s *Store) FinishOperation(ctx context.Context, id int64, state, lastError 
 		where id = $1 and (state = $4 or $2 = 'aborted' and kind = 'restart' and state = 'running')`, id, state, lastError, from)
 }
 
+// moveKinds are the operations of a project's move, on the node it leaves and
+// on the node it moves to.
+var moveKinds = []string{"move-out", "move-resume", "move-cleanup", "import", "import-promote", "import-wipe"}
+
 // RetryOperation puts a failed operation back to pending with attempts 0,
-// unless its ref has another open operation, and a restore or a service change
-// only while it is the ref's newest operation. It also raises params.job_floor
+// unless its ref has another open operation, and a restore, a service change
+// or an operation of a move only while it is the ref's newest operation. It also raises params.job_floor
 // to the highest job id, so the retried steps never take an earlier pass's job.
 func (s *Store) RetryOperation(ctx context.Context, id int64) error {
 	return s.tx(ctx, func(tx pgx.Tx) error {
@@ -373,6 +381,10 @@ func (s *Store) RetryOperation(ctx context.Context, id int64) error {
 		// A service change's later steps store its target: after a newer
 		// operation (a restore that enabled the service again) they would store
 		// it over what that operation left, without its earlier steps.
+		// A move's steps were decided for the state the project was in: after a
+		// newer operation an old resume would start a project that was released
+		// since, an old cleanup remove the files of a later move with no read
+		// of the ledger, an old take-back sign a claim.
 		var newer int64
 		if err := tx.QueryRow(ctx, "select coalesce((select max(id) from operation where ref = $2 and id > $1), 0)",
 			id, ref).Scan(&newer); err != nil {
@@ -384,6 +396,8 @@ func (s *Store) RetryOperation(ctx context.Context, id int64) error {
 			return fmt.Errorf("%w: operation %d was accepted after this restore; a restore is retried only while it is the project's newest operation", ErrConflict, newer)
 		case kind == "service":
 			return fmt.Errorf("%w: operation %d was accepted after this service change; a service change is retried only while it is the project's newest operation (submit it again)", ErrConflict, newer)
+		case slices.Contains(moveKinds, kind):
+			return fmt.Errorf("%w: operation %d was accepted after this %s; an operation of a move is retried only while it is the project's newest operation", ErrConflict, newer, kind)
 		}
 		_, err := tx.Exec(ctx, "update operation set state = 'pending', attempts = 0, params = "+raiseFloor+", not_before = now(), updated_at = now() where id = $1", id)
 		return err

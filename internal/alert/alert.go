@@ -358,6 +358,14 @@ var severities = map[string]string{
 	"rebuild-page-cap": "page",
 	// the schedule's: a subject's newest set is overdue although it was written to
 	"backup-deadman": "page",
+	// a fleet node's: a project this node may not serve (fenced by a valid
+	// ledger object, claimed by another key, or held back because the node's
+	// own identity does not load) and a resume an operator started without
+	// the ledger page; a project served while the ledger did not answer or
+	// did not show its claim, keys that are present and decide nothing, and
+	// a deletion whose tombstone is not published yet are warnings
+	"fenced": "page", "fleet-foreign-claim": "page", "fleet-node-key": "page", "fleet-resume-unchecked": "page",
+	"fleet-ledger-unreadable": "warn", "fleet-own-claim": "warn", "fleet-reported": "warn", "fleet-tomb-unpublished": "warn",
 	// the fixed form of a row no document can carry
 	"unlisted-code": "page",
 }

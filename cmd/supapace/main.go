@@ -91,7 +91,8 @@ Projects:
   project list [--state STATE]...
       --state STATE        only projects in STATE (repeatable): provisioning,
                            active, restarting, restoring, deleting, deleted,
-                           purged or aborted
+                           purged, aborted, and on a node of a fleet
+                           parked, moved, importing or fenced
   project show REF         the project's record, url and disk_used_bytes
                            (what its disk quota charges); its state is the
                            lifecycle state, not health (see project check)
@@ -388,6 +389,125 @@ Node:
                            gateway, pooler, proxy or platform-db. Bounded and
                            listed as project logs is
 
+Fleet (from the operator's machine to an object store and, from fleet node
+add on, to each node through its channel; no daemon here):
+  fleet store probe --endpoint https://NAME[:PORT] --bucket B
+                    --write-keys FILE --read-keys FILE
+                    [--region R] [--ca FILE] [--addr IP:PORT]...
+                    [--rounds N]
+                           checks that the bucket can hold a fleet's
+                           ledger, with the ledger-write and the
+                           ledger-read credentials (each FILE: the access
+                           key, then the secret key, one per line): its
+                           versioning, N (default 20) rounds of 16 concurrent
+                           conditional creates of one key, a read at once
+                           after a create, the oldest version kept, the
+                           read credential's rights, that neither can
+                           delete and that no lifecycle rule expires
+                           versions. Prints the rows; exits 1, saying what
+                           to change, when one fails. It writes small
+                           objects under .probe/ that stay
+  fleet root init --dir DIR --fleet NAME --endpoint https://NAME[:PORT]
+                  --bucket B --write-keys FILE --read-keys FILE
+                  [--region R] [--ca FILE] [--addr IP:PORT]... [--rounds N]
+                           makes a fleet whose ledger is the bucket: the
+                           store probe must pass; then DIR (0700) holds
+                           the root's key (root.key: keep it offline, put
+                           it back to enrol), the two ledger credentials
+                           and fleet.json. Prints the root's public key,
+                           which every node's fleet init is given
+  fleet root enrol --dir DIR --request FILE --out FILE
+                           signs a node's request (supapaced fleet init
+                           prints it) as its enrolment, written to FILE;
+                           refused for a node declared lost
+  fleet node add --dir DIR --enrolment FILE --exec "COMMAND" [--rounds N]
+                           publishes the enrolment once the node behind
+                           COMMAND (its channel, run without a shell: an
+                           ssh command forced to supapace fleet-rpc, or
+                           docker exec ... supapace fleet-rpc) is the
+                           enrolment's, the store probe passes, the node
+                           reads the ledger and cannot write it, and no
+                           node's write credentials can write another's
+                           location, in both directions
+  fleet node list --dir DIR
+                           every enrolment of the ledger, each read and
+                           judged: the node, its state, whether it is
+                           declared lost, its location and addresses
+  fleet project create --dir DIR --node NODE --name NAME --issuer-jwks FILE
+                       [the other flags of project create, but --no-wait]
+                           creates the project on NODE and, while the
+                           create runs, publishes its claim as soon as
+                           the node holds it; waits for the operation to
+                           end. The node serves the project only once it
+                           reads its own claim back as valid. Interrupted,
+                           the create waits on the node until fleet ledger
+                           sync publishes the claim
+  fleet project list --dir DIR
+                           every project of the ledger: its owner and
+                           epoch, whether it is deleted or released,
+                           whether it can be moved (no (storage): it uses
+                           Storage), and what each node has free. A read
+                           the ledger did not answer is unknown
+  fleet ledger sync --dir DIR [--yes]
+                           publishes what each node holds unpublished:
+                           the tombstones of deleted projects, and, once
+                           you type yes (--yes: without asking), the first
+                           claims of a joining node's projects and of an
+                           interrupted create. A move's tokens are left to
+                           fleet move. Exits 1 when anything was left
+                           behind
+  fleet ledger check --dir DIR
+                           lists every version in the ledger's bucket
+                           that is not valid or lies beyond its key's
+                           first, for the bucket's administrator to
+                           remove; the version marked "object": true is
+                           the one a key reads as: never remove it. It
+                           removes nothing; exits 1 when anything is
+                           listed or was not read
+  fleet move plan --dir DIR --ref REF --to NODE [--drop-members]
+                  [--redeploy-functions]
+                           checks whether the project can move from the
+                           node that owns it to NODE, and prints what the
+                           move carries; changes nothing. A move needs
+                           DIR/nodes/SOURCE.transfer.keys (the access key,
+                           then the secret key, one per line): a
+                           credential that only reads the source's
+                           location, with which NODE fetches the project
+      --drop-members       move a project between nodes that trust other
+                           dashboard issuers, without its members
+      --redeploy-functions move a project whose functions you deploy
+                           again on NODE afterwards
+  fleet move start --dir DIR --ref REF --to NODE [--drop-members]
+                   [--redeploy-functions]
+                           plan's checks, then the move: the project is
+                           offline from the source's stop until NODE
+                           serves it, for about the time of a restore.
+                           Prints the DNS records to change
+  fleet move resume --dir DIR --ref REF --to NODE
+                           goes on with a move from wherever it stopped
+  fleet move abort --dir DIR --ref REF --to NODE
+                           before the source has released the project:
+                           the source serves it again and NODE discards
+                           its import
+  fleet move give-back --dir DIR --ref REF --to NODE
+                           after the release, before NODE serves the
+                           project: NODE releases it back and the source
+                           serves it again from its kept files
+  fleet move confirm --dir DIR --ref REF --to NODE
+                           after you changed the DNS records and NODE
+                           has a backup of its own off-site: the source
+                           removes the project's files
+  fleet dns list --dir DIR [--wildcard NODE]
+                           the records to keep in your DNS zone: one per
+                           address of the owner of every project that is
+                           not on the wildcard's node (the first enrolled,
+                           or NODE). Exits 1 when an owner was not read
+  fleet-rpc                the node's side of a channel: one request on
+                           stdin, only a route the coordinator's commands
+                           use (never a project's keys, connection
+                           strings, members, delete or restore), sent to
+                           the daemon; the answer on stdout
+
   --no-wait          print the mutation's answer at once instead of waiting
                      for its operation to end
   help, -h, --help   print this text
@@ -469,6 +589,7 @@ type call struct {
 	roles        []string // project create: the user roles asked for
 	look         string   // where to look (quoted commands) after a request whose answer was lost; "": the operations
 	before       string   // printed to stderr before the request
+	inFleet      string   // printed to stderr before the request when the node says it is in a fleet
 	// notes prints what the operator must know about the answer to stderr
 	// and returns the exit status; nil: the status alone decides.
 	notes func(stderr io.Writer, status int, body []byte) int
@@ -845,6 +966,12 @@ func after(step string) string {
 }
 
 func run(args []string, c client, stdout, stderr io.Writer) int {
+	if len(args) > 0 && args[0] == "fleet" {
+		return runFleet(args, stdout, stderr)
+	}
+	if len(args) > 0 && args[0] == "fleet-rpc" {
+		return fleetRPC(args[1:], c, stdin, stdout, stderr)
+	}
 	cl, err := parse(args)
 	// The command named, when it is one: its usage stands for the whole text.
 	var cmd string
@@ -880,6 +1007,11 @@ func run(args []string, c client, stdout, stderr io.Writer) int {
 	// operator must learn what may already have happened.
 	if cl.before != "" {
 		say(stderr, "%s", cl.before)
+	}
+	if cl.inFleet != "" {
+		if status, _, err := do(context.Background(), hc, "GET", "/v1/fleet/self", nil); err == nil && status == http.StatusOK {
+			say(stderr, "%s", cl.inFleet)
+		}
 	}
 	ctx := context.Background()
 	if cl.method != "GET" && !cl.check {
@@ -1020,16 +1152,23 @@ func (cl call) created(w io.Writer, body []byte) {
 	}
 }
 
-// noted says the note of an operation's result, if it has one (a restore
-// whose recovery ended at the end of the archive).
+// noted says the notes of an operation's result, if it has any (a restore
+// whose recovery ended at the end of the archive; a delete on a node of a
+// fleet, whose tombstone the coordinator still has to publish).
 func noted(w io.Writer, body []byte) {
 	var op struct {
 		Result struct {
-			Note string `json:"note"`
+			Note  string `json:"note"`
+			Fleet string `json:"fleet"`
 		} `json:"result"`
 	}
-	if json.Unmarshal(body, &op) == nil && op.Result.Note != "" {
-		fmt.Fprintf(w, "supapace: %s\n", op.Result.Note)
+	if json.Unmarshal(body, &op) != nil {
+		return
+	}
+	for _, n := range []string{op.Result.Note, op.Result.Fleet} {
+		if n != "" {
+			fmt.Fprintf(w, "supapace: %s\n", n)
+		}
 	}
 }
 

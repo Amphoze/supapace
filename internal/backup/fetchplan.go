@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math"
 	"path"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -28,7 +29,9 @@ func init() {
 }
 
 // fetchParams are a fetch job's parameters, written by the restore:
-// {"set":"<label>","to":"latest"|"<RFC 3339>"|"lsn:<hex>/<hex>","timeline":N,"extra":N}.
+// {"set":"<label>","to":"latest"|"<RFC 3339>"|"lsn:<hex>/<hex>","timeline":N,"extra":N},
+// and by an import "loc":"<node>" beside them: the plan is then that node's
+// signed record of the project, fetched from its location.
 // The plan takes every admitted timeline whatever timeline is targeted, so
 // timeline is read for its shape only.
 type fetchParams struct {
@@ -36,7 +39,11 @@ type fetchParams struct {
 	To       string `json:"to"`
 	Timeline int    `json:"timeline"`
 	Extra    int    `json:"extra"`
+	Loc      string `json:"loc"`
 }
+
+// locRE is a fleet node's name, as foreign_object.loc takes it.
+var locRE = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
 
 // target is a fetch's end: the whole archive, through a segment position, or
 // up to a time.
@@ -49,9 +56,19 @@ type target struct {
 func parseFetchParams(b []byte) (fetchParams, target, error) {
 	var p fetchParams
 	var t target
-	err := strictObject(b, &p, "set", "to", "timeline", "extra")
+	var w struct {
+		fetchParams
+		Loc json.RawMessage `json:"loc"` // present: a node's name, never null
+	}
+	err := strictObject(b, &w, "set", "to", "timeline", "extra", "loc")
+	p = w.fetchParams
 	if err == nil && (p.Timeline < 0 || p.Extra < 0) {
 		err = errors.New("timeline or extra out of shape") // the set: looked up in the record
+	}
+	if err == nil && w.Loc != nil {
+		if json.Unmarshal(w.Loc, &p.Loc) != nil || !locRE.MatchString(p.Loc) {
+			err = errors.New("loc out of shape")
+		}
 	}
 	if err == nil {
 		t, err = parseTarget(p.To)
@@ -113,8 +130,12 @@ type plan struct {
 }
 
 func (p *plan) add(key, version string, sum []byte, size int64) {
-	p.rows = append(p.rows, jobio.PlanRow{Key: key, VersionID: version, SHA256: hex.EncodeToString(sum), Size: size})
-	p.bytes = min(p.bytes, math.MaxInt64-size) + size // sizes are not negative: it saturates
+	p.addRow(jobio.PlanRow{Key: key, VersionID: version, SHA256: hex.EncodeToString(sum), Size: size})
+}
+
+func (p *plan) addRow(r jobio.PlanRow) {
+	p.rows = append(p.rows, r)
+	p.bytes = min(p.bytes, math.MaxInt64-r.Size) + r.Size // sizes are not negative: it saturates
 }
 
 // fetchPlan builds the plan of a restore from the off-site record, by the
@@ -133,7 +154,13 @@ func (p *plan) add(key, version string, sum []byte, size int64) {
 // and hash (none for a rebuilt row). Refused while the record lags the epoch
 // (record_not_rebuilt) and above the project's repository quota
 // (fetch_too_large, with a notice).
+//
+// With a location the plan is that location's record of the project
+// (foreignPlan): the set and target were chosen by the node that signed it.
 func (r *Runner) fetchPlan(ctx context.Context, s subject, gucs map[string]string, p fetchParams, t target) (plan, error) {
+	if p.Loc != "" {
+		return r.foreignPlan(ctx, s, p)
+	}
 	var pl plan
 	bs, err := r.st.GetBackupState(ctx, s.name)
 	if err != nil {
@@ -218,12 +245,54 @@ func (r *Runner) fetchPlan(ctx context.Context, s subject, gucs map[string]strin
 		pl.histories = append(pl.histories, h)
 	}
 	slices.Sort(pl.histories)
+	return pl, r.planFits(ctx, s, p, pl)
+}
+
+// foreignPlan is the plan of an import: every row of the record stored for
+// the project from location p.Loc, in key order, each by its recorded
+// version id and hash. A row that is not a file of the project's stanza, or
+// that lacks its hash or version id, is refused (the record names nothing else); no row at all is no_record.
+func (r *Runner) foreignPlan(ctx context.Context, s subject, p fetchParams) (plan, error) {
+	var pl plan
+	hist := map[string]bool{}
+	_, err := r.st.ForeignRows(ctx, s.name, p.Loc, func(row jobio.PlanRow) error {
+		k, _, _, ok := walname.RepoPath(s.stanza, row.Key)
+		if !ok || row.Size < 0 {
+			return jobErr("internal", fmt.Sprintf("the record from %s names %.80q, no file of the project's stanza", p.Loc, row.Key))
+		}
+		// A row pins its content and its exact version: without both, the
+		// source could change what is fetched after it signed.
+		if row.SHA256 == "" || row.VersionID == "" {
+			return jobErr("internal", fmt.Sprintf("the record from %s names %.80q without its hash or version id", p.Loc, row.Key))
+		}
+		if k == walname.History {
+			hist[path.Base(row.Key)] = true
+		}
+		pl.addRow(row)
+		return nil
+	})
+	if errors.Is(err, store.ErrNotFound) {
+		return pl, jobErr("no_record", "no record of the project from "+p.Loc+" is stored")
+	}
+	if err != nil {
+		return pl, err
+	}
+	for h := range hist {
+		pl.histories = append(pl.histories, h)
+	}
+	slices.Sort(pl.histories)
+	return pl, r.planFits(ctx, s, p, pl)
+}
+
+// planFits refuses a plan above the project's repository quota
+// (fetch_too_large, with a notice).
+func (r *Runner) planFits(ctx context.Context, s subject, p fetchParams, pl plan) error {
 	if quota := int64(s.repoMB) << 20; pl.bytes > quota {
 		msg := fmt.Sprintf("the plan of set %s holds %d bytes, above the repository quota of %d MiB", p.Set, pl.bytes, s.repoMB)
 		r.noticeFailed(s.name, "fetch-too-large", r.st.Notice(ctx, s.name, "fetch-too-large", msg))
-		return pl, jobErr("fetch_too_large", msg)
+		return jobErr("fetch_too_large", msg)
 	}
-	return pl, nil
+	return nil
 }
 
 // planned is what a fetch job's record takes from its plan, kept from the

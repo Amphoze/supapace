@@ -171,7 +171,7 @@ func newJobEnv(t *testing.T) *jobEnv {
 	if err := os.WriteFile(e.exe, []byte("exe"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	for _, base := range []string{"1", "2", "3", "7", "9", "probe-projects", "probe-cp"} {
+	for _, base := range []string{"1", "2", "3", "7", "9", "probe-projects", "probe-cp", "ledger"} {
 		e.owners[filepath.Join(p.JobsDir(), base+".cred")] = [2]int{nodecfg.ReplicatorUID, nodecfg.ReplicatorUID}
 	}
 	t.Cleanup(swap(&lstat, func(path string) (fs.FileInfo, error) {
@@ -275,8 +275,11 @@ func (e *jobEnv) spec(t *testing.T, kind, subject string, id int64) JobSpec {
 		in.Set, in.Mode = "20261119-120000F", "none"
 	case "serve":
 		in.MaxAnswers = 8
-	case "replicate", "fetch", "probe":
+	case "replicate", "fetch", "probe", "ledger":
 		j.Cred = []byte("AKIDEXAMPLEKEY01\nsecret-key-material-0123456789")
+		if kind == "ledger" {
+			in.Timelines, in.Subject, in.LedgerKeys = nil, subject, []string{"nodes/a.enrol"}
+		}
 		if kind == "probe" {
 			j.Cred = append(j.Cred, "\nAKIDEXAMPLEREAD1\nread-secret-material-0123456789"...)
 			in.Timelines, in.Subject = nil, subject
@@ -291,6 +294,8 @@ func (e *jobEnv) spec(t *testing.T, kind, subject string, id int64) JobSpec {
 				InfoSHA256: map[string]string{}}
 		case "probe":
 			in.Repl = &jobio.ReplInput{Mode: "probe", InfoSHA256: map[string]string{}}
+		case "ledger":
+			in.Repl = &jobio.ReplInput{Mode: "read"}
 		case "fetch":
 			in.MaxBytes = 1 << 30
 		}

@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Amphoze/supapace/internal/adminapi"
 	"github.com/Amphoze/supapace/internal/agent"
 	"github.com/Amphoze/supapace/internal/backup"
 	"github.com/Amphoze/supapace/internal/bklimit"
@@ -34,6 +35,9 @@ type ops struct{ d *daemon }
 // those two are the ways forward.
 func (o ops) Submit(ctx context.Context, kind, ref string, params json.RawMessage) (int64, error) {
 	o.d.takeUpDeclaration(ctx) // the worker judges by the store's declaration: by the one on disk now
+	if kind != "delete" && o.d.nodeLost(ctx) {
+		return 0, adminapi.ErrNodeLost
+	}
 	if o.d.isPending(ref) && kind != "restore" {
 		p, err := o.d.st.GetProject(ctx, ref)
 		if kind != "delete" || err != nil || p.State != "restoring" {

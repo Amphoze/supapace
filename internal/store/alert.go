@@ -50,7 +50,12 @@ func (s *Store) RaiseAlert(ctx context.Context, subject, code, severity string, 
 	if figures == nil {
 		figures = map[string]int64{}
 	}
-	return s.tx(ctx, func(tx pgx.Tx) error {
+	return s.tx(ctx, func(tx pgx.Tx) error { return raiseAlertTx(ctx, tx, subject, code, severity, figures) })
+}
+
+// raiseAlertTx is RaiseAlert's write in tx, its arguments checked.
+func raiseAlertTx(ctx context.Context, tx pgx.Tx, subject, code, severity string, figures map[string]int64) error {
+	{
 		// Serialise the raises of one subject, so that its bound holds.
 		if _, err := tx.Exec(ctx, "select pg_advisory_xact_lock($1, hashtext($2))", lockClassAlert, subject); err != nil {
 			return err
@@ -70,7 +75,7 @@ func (s *Store) RaiseAlert(ctx context.Context, subject, code, severity string, 
 				sent_at = case when not a.open or (a.severity = 'warn' and excluded.severity = 'page') then null else a.sent_at end`,
 			subject, code, severity, figures)
 		return err
-	})
+	}
 }
 
 // ClearAlert closes (subject, code); a later raise opens it again.

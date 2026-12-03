@@ -97,12 +97,16 @@ type runner interface {
 	ResumeAll(context.Context) error
 	Run(context.Context)
 	SpecFor(context.Context, string) (agent.Spec, error)
+	DrainSpec(context.Context, string) (agent.Spec, error)
 	RewriteRoute(context.Context, string) (bool, error)
 	LiveServices(context.Context) ([]agent.Spec, error)
 	Submit(ctx context.Context, kind, ref string, params json.RawMessage) (int64, error)
 	Abort(ctx context.Context, ref string) (int64, error)
 	SetJobs(saga.Jobs)
 	SetRecoverer(saga.Recoverer)
+	SetFleet(saga.Fleet)
+	SetSealer(saga.Sealer)
+	SetRecords(saga.Records)
 }
 
 // jobRunner is what serve needs from *backup.Runner, which is also the
@@ -121,6 +125,8 @@ type backend struct {
 	rn  runner
 	bk  jobRunner
 	res *resolver
+	// fleet runs the ledger jobs (fleetjob.go); nil only in tests that run none.
+	fleet *ledgerJobs
 	// escrow builds the "rest" part of the escrow set from the node's
 	// current state (nodeEscrow); nil only in tests that build none.
 	escrow func(context.Context) ([]byte, error)
@@ -178,6 +184,12 @@ type daemon struct {
 	be *backend // set by boot
 	st refStore
 	rn runner
+
+	// The fleet engine, nil until the daemon's wiring sets it: the node's
+	// membership as the steps use it, the bundle's seal, a project's record.
+	fleet   saga.Fleet
+	sealer  saga.Sealer
+	records saga.Records
 
 	mu          sync.Mutex
 	pending     map[string]bool           // active projects not yet adopted since boot or the last containment failure
@@ -289,7 +301,11 @@ type fullAgent interface {
 // endpoint resolver.
 func wire(d *daemon, st *store.Store, ag fullAgent, kek secrets.KEK, cfg nodecfg.Config, p nodecfg.Paths) *backend {
 	rn := saga.New(st, ag, kek, cfg, p)
-	be := &backend{st: st, rn: rn, bk: backup.New(st, ag, projects{d, rn}, kek, cfg, p), res: newResolver(cfg, p, kek), close: st.Close,
+	res := newResolver(cfg, p, kek)
+	bk, ledger := backup.New(st, ag, projects{d, rn}, kek, cfg, p), &ledgerJobs{ag: ag, res: res}
+	// A fetch from another node's location reaches it through the resolver's set.
+	bk.SetForeign(ledger.addrs)
+	be := &backend{st: st, rn: rn, bk: bk, res: res, fleet: ledger, close: st.Close,
 		// The set as `escrow show` and `escrow ack` build it, read from the
 		// daemon's own store; only its "rest" part is kept.
 		escrow: func(ctx context.Context) ([]byte, error) {
@@ -301,10 +317,36 @@ func wire(d *daemon, st *store.Store, ag fullAgent, kek secrets.KEK, cfg nodecfg
 		api:  func(o adminapi.Ops) http.Handler { return adminapi.New(st, kek, o, cfg.Domain, p) },
 		dash: dashpush.New(st, cfg, p)}
 	wireAlerts(be, d, st, ag, kek, cfg, p)
+	// The node's membership, read from its files at each use: on a node in
+	// no fleet both stand idle.
+	fe := newFleetNode(d)
+	d.fleet, d.sealer = fe, newFleetSealer(fe)
+	d.records = store.NewRecords(st, kek)
 	if cfg.StudioDomain != "" {
 		be.code = newCodeExchange(st, kek, cfg.StudioDomain)
 	}
 	return be
+}
+
+// The store's records are what the worker moves a project with.
+var _ saga.Records = (*store.Records)(nil)
+
+// fleetClaimExisting brings the projects this node served before it was in a
+// fleet into the ledger, a step each call: it signs their first claims for
+// the coordinator to publish, and takes in those it reads back as published.
+// On a node in no fleet it does nothing.
+func (d *daemon) fleetClaimExisting(ctx context.Context) {
+	fe, ok := d.fleet.(*fleetEngine)
+	if !ok || !fe.Member() {
+		return
+	}
+	n, err := fe.claimExisting(ctx)
+	if err != nil {
+		slog.Warn("fleet: the claims of the projects this node served before it joined; tried again at the next round", "err", clean(err))
+	}
+	if n > 0 {
+		slog.Info("fleet: signed the first claims of projects this node served before it joined; `supapace fleet ledger sync` publishes them", "claims", n)
+	}
 }
 
 // projects is the job runner's view of the projects (backup.Projects).
@@ -392,6 +434,10 @@ func (d *daemon) serve(ctx context.Context) int {
 			slog.Error("serve: the control plane's stanza; tried again by the backup round", "err", clean(err))
 		}
 	}
+	// Before the worker resumes an operation: its steps ask the fleet's gate.
+	d.rn.SetFleet(d.fleet)
+	d.rn.SetSealer(d.sealer)
+	d.rn.SetRecords(d.records)
 	// A writer of the agent outside an operation writes a route only through
 	// the runner's lock-and-state rule.
 	d.ag.SetRouteRewriter(d.rn.RewriteRoute)
@@ -437,6 +483,8 @@ func (d *daemon) serve(ctx context.Context) int {
 	run(func() { d.driftLoop(wctx) })
 	run(func() { d.rn.Run(wctx) })
 	run(func() { d.ensureLoop(wctx) })
+	run(func() { d.fleetCheckLoop(wctx) })
+	run(func() { d.importTTLLoop(wctx) })
 	d.runAlerts(wctx, run)
 	if d.be.bk != nil {
 		if r := d.be.res; r != nil {

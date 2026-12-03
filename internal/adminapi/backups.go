@@ -40,7 +40,7 @@ const (
 	maxRestores      = 16
 	maxTimeline      = 1<<31 - 1
 	maxUploadMB      = maxDiskQuotaMB
-	maxUploadObjects = 1 << 24
+	maxUploadObjects = store.MaxUploadObjects
 	maxTarget        = 64 // a restore target's bytes
 )
 

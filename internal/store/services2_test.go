@@ -16,7 +16,7 @@ import (
 func setMemAlloc(t *testing.T, s *Store, extra int) {
 	t.Helper()
 	_, err := s.pool.Exec(context.Background(), `update node set mem_alloc_mb =
-		(select coalesce(sum(mem_mb), 0) from project where uid is not null and state in `+countedStates+`) + $1`, extra)
+		(select coalesce(sum(mem_mb), 0) from project p where uid is not null and `+counted+`) + $1`, extra)
 	must(t, err)
 }
 
