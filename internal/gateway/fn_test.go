@@ -164,6 +164,104 @@ func TestFn_VerifyJWTOnNeedsTheKey_OffPassesHeaders(t *testing.T) {
 	call("functions off", hostA, "/functions/v1/open", anonA, nil, 404, "not_found")
 }
 
+// A bearer alone on the functions route is the apikey. Upstream's functions
+// gateway (supabase/docker/volumes/functions/main/index.ts, VERIFY_JWT)
+// reads only Authorization and verifies it against the project's keys; the
+// column says what it does with the same request. Where it differs, this
+// gateway keeps its key rule.
+func TestFn_BearerAloneIsTheKey(t *testing.T) {
+	a, b, stranger := keys()
+	anon, svc, user := a.anon.token(t, "anon"), a.svc.token(t, "service_role"), a.iss.token(t, "authenticated")
+	e, u := fnEnv(t, fnFile(1, 64))
+	for _, c := range []struct {
+		name, upstream string
+		apikey, auth   string
+		path           string
+		status         int
+		code           string
+	}{
+		{"anon key as bearer alone", "accepted", "", "Bearer " + anon, "/functions/v1/locked", 200, ""},
+		{"service key as bearer alone", "accepted", "", "Bearer " + svc, "/functions/v1/locked", 200, ""},
+		{"lower-case scheme", "accepted", "", "bearer " + anon, "/functions/v1/locked", 200, ""},
+		{"another project's key alone", "refused", "", "Bearer " + b.anon.token(t, "anon"), "/functions/v1/locked", 401, "invalid_apikey"},
+		{"a rotated-out key alone (unknown kid)", "refused", "", "Bearer " + stranger.token(t, "anon"), "/functions/v1/locked", 401, "invalid_apikey"},
+		{"anon key signing service_role, alone", "refused", "", "Bearer " + a.anon.token(t, "service_role"), "/functions/v1/locked", 401, "invalid_apikey"},
+		{"not a token, alone", "refused", "", "Bearer x", "/functions/v1/locked", 401, "invalid_apikey"},
+		{"user token alone", "accepted (differs: the project's key is required)", "", "Bearer " + user, "/functions/v1/locked", 401, "no_apikey"},
+		{"not a bearer, alone", "refused", "", "Basic " + anon, "/functions/v1/locked", 401, "no_apikey"},
+		{"nothing", "refused", "", "", "/functions/v1/locked", 401, "no_apikey"},
+		{"user token with the key", "accepted", anon, "Bearer " + user, "/functions/v1/locked", 200, ""},
+		{"apikey alone", "refused (differs: the apikey is the key)", anon, "", "/functions/v1/locked", 200, ""},
+		{"a wrong bearer beside the key", "refused", anon, "Bearer " + b.iss.token(t, "authenticated"), "/functions/v1/locked", 401, "invalid_token"},
+		{"unknown function, bearer alone", "not found", "", "Bearer " + anon, "/functions/v1/nope", 404, "not_found"},
+		{"control: REST, bearer alone", "(another route)", "", "Bearer " + anon, "/rest/v1/", 401, "no_apikey"},
+	} {
+		before := len(u.requests())
+		r := req("POST", hostA, c.path, strings.NewReader("in"))
+		if c.apikey != "" {
+			r = withKey(r, c.apikey)
+		}
+		if c.auth != "" {
+			r.Header.Set("Authorization", c.auth)
+		}
+		w := e.do(r)
+		if w.Code != c.status || c.code != "" && !strings.Contains(w.Body.String(), `"`+c.code+`"`) {
+			t.Errorf("%s (upstream: %s): %d %s, want %d %s", c.name, c.upstream, w.Code, w.Body, c.status, c.code)
+		}
+		reqs := u.requests()
+		if reached := len(reqs) > before; reached != (c.status == 200) {
+			t.Errorf("%s: reached the runtime %v", c.name, reached)
+		}
+		if c.status == 200 && len(reqs) > before {
+			want := c.auth
+			if want == "" {
+				want = "Bearer " + c.apikey
+			}
+			if got := reqs[len(reqs)-1].Header.Get("Authorization"); !strings.EqualFold(got, want) {
+				t.Errorf("%s: forwarded Authorization %q, want %q", c.name, got, want)
+			}
+		}
+	}
+}
+
+// A bearer is the key only when it is alone. Beside an apikey, in the header
+// or in the query, the apikey is the key and the bearer the token, as on
+// every other route; two Authorization headers are never one bearer; and a
+// function with verify_jwt off is asked for no key at all.
+func TestFn_BearerBesideAnApikeyIsNotTheKey(t *testing.T) {
+	a, b, _ := keys()
+	anon, user := a.anon.token(t, "anon"), a.iss.token(t, "authenticated")
+	e, u := fnEnv(t, fnFile(1, 64))
+	for _, c := range []struct {
+		name, path string
+		auth       []string
+		status     int
+		code, sent string
+	}{
+		{"a user token beside the key in the query", "/functions/v1/locked?apikey=" + anon, []string{"Bearer " + user}, 200, "", "Bearer " + user},
+		{"the key as bearer beside another project's key in the query", "/functions/v1/locked?apikey=" + b.anon.token(t, "anon"),
+			[]string{"Bearer " + anon}, 401, "invalid_apikey", ""},
+		{"the key as bearer beside an apikey that is no token", "/functions/v1/locked?apikey=x", []string{"Bearer " + anon}, 401, "invalid_apikey", ""},
+		{"the key as bearer beside an empty apikey", "/functions/v1/locked?apikey=", []string{"Bearer " + anon}, 401, "invalid_apikey", ""},
+		{"the key twice, in two Authorization headers", "/functions/v1/locked", []string{"Bearer " + anon, "Bearer " + anon}, 401, "no_apikey", ""},
+		{"verify_jwt off, a user token alone", "/functions/v1/open", []string{"Bearer " + user}, 200, "", "Bearer " + user},
+	} {
+		before := len(u.requests())
+		r := req("POST", hostA, c.path, strings.NewReader("in"))
+		r.Header["Authorization"] = c.auth
+		w := e.do(r)
+		if w.Code != c.status || c.code != "" && !strings.Contains(w.Body.String(), `"`+c.code+`"`) {
+			t.Errorf("%s: %d %s, want %d %s", c.name, w.Code, w.Body, c.status, c.code)
+		}
+		reqs := u.requests()
+		if reached := len(reqs) > before; reached != (c.status == 200) {
+			t.Errorf("%s: reached the runtime %v", c.name, reached)
+		} else if reached && reqs[len(reqs)-1].Header.Get("Authorization") != c.sent {
+			t.Errorf("%s: forwarded Authorization %q, want %q", c.name, reqs[len(reqs)-1].Header.Get("Authorization"), c.sent)
+		}
+	}
+}
+
 // The runtime gets exactly the gateway's header secret for the project and
 // generation, whatever a client sent under that name; no other upstream
 // gets a client's copy either; without the key nothing is forwarded.

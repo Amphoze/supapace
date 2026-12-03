@@ -319,6 +319,7 @@ with its settings.
 | `provisioning` | `show`; `keys` once issued; `abort` |
 | `active` | `show`, `keys`, `check`, `restart`, `delete` |
 | `restarting` | `show`, `keys`, `check`; failed restart: `op retry`, `restart`, `delete` |
+| `restoring` | `show`, `keys`; failed restore: `op retry`, `restore`, `delete` ([recovery](#recovery)) |
 | `deleting` | `show`, `keys`; `op retry` of its failed delete |
 | `deleted` | `show`, `keys`, `purge` (also runs by itself at `purge_after`) |
 | `purged`, `aborted` | `show` (tombstone; keys destroyed, ref never reused) |
@@ -771,6 +772,99 @@ shown again; adopting the pending projects`), and the repair round starts every 
 again. In a test with a broken rules file: flag set within 10 s of the fault; after the file
 was restored, the flag cleared within 4 s and the project served again 3 s later. A daemon
 restart re-evaluates everything at start.
+
+### Recovery
+
+Four situations, each with what to run, what to expect and when to stop.
+
+**A project left `restoring` by a failed restore.** The failed restore's message ends with the
+ways on, chosen by how far it got (`TestRestore_FailureNote*`):
+
+- data directory unchanged: `supapace op retry N` continues the restore; `supapace project
+  restore REF --to latest` brings the project back as it was; `supapace project delete REF`
+  removes it;
+- data directory already replaced by this restore: `op retry N` continues; the state before it
+  is `project restore REF --to latest --timeline T` when the message names that line; or
+  `project delete REF`;
+- nothing of the project on this node yet (a replaced node): `op retry N` continues, or
+  `project delete REF`;
+- failed at its first step: the route may still be serving the old data; `op retry N` or
+  `project delete REF`.
+
+The project is not served while it is `restoring`, and `project check` answers `conflict`
+for it. A new restore takes over the failed one and a delete is accepted; a restart is not
+(`TestSubmit_WalkOfFailedOperations`). Both are accepted even before the project is adopted
+after a daemon start. Remove the cause before `op retry`: it continues from its step.
+**Stop, and do not retry,** when the error code is `conflict`, `bad_request`, `assertion` or
+`epoch_divergence` (these end the operation at once and come back the same), or when the
+answer is `repository quota full` for a `restoring` project (a restoring project takes no
+restart to raise its quota: delete it, or restore another point).
+
+**A node lost: projects back from the off-site copy.** On a new host, installed as in
+[node-install](node-install.md) but without `supapaced init`, as root:
+
+1. `supapaced recover --escrow KEK_PART --escrow REST_PART` (add `--worker-image-archive F`
+   when the worker image is not on the host). Exit 0: done; 1: refused or stopped, with one line
+   on standard error; 2: usage. It refuses before writing anything when anything on the host is
+   not the escrow document's (another key, endpoint, bucket or control-plane image; an
+   `sp-cp-db` container; a data directory that holds something), and it holds the daemon's
+   lock for the whole run.
+2. A stop at a **shortfall** names the newest segment fetched and the segment replay reached:
+   what lies between them is lost. Run again with `--accept-shortfall` only once you accept
+   that loss. A **denial** ("the store denies this recovery") is not passed by that flag:
+   stop and look at the object store. Do not run anything else instead. A stopped or
+   interrupted run is run again as it was: it removes what the stopped run left. Until it
+   finishes, the daemon refuses to start and says `run supapaced recover again`.
+3. The report gives the recovered point (set, reached segment, new epoch). Memberships,
+   session revocations and service keys are as of that point: review `supapace member list`
+   per project and rotate where needed. Creates in progress were undone. Its last line is
+   the next step: `supapaced init` (with `--flow-limits off` when recover had it), start the
+   daemon, `supapaced offsite set` with all four credentials.
+4. Before `offsite set`, creates answer `off-site store partly declared`; operations open at
+   the loss end `failed` (a create `aborted`) with `recovered: …`. After it, restore each
+   project: `supapace project restore REF --to latest --from offsite` (or `--to TIME`).
+
+`TestReach27_WipedNode` drills these steps on CI. The drill passes through recover, the
+shortfall, init, `offsite set` and the restore of one project to a time and of another to
+its end.
+
+**The daemon does not start.** The unit restarts it every second, so it keeps restarting
+rather than staying down. Read why with `journalctl -u supapaced -n 50`: the first
+`level=ERROR msg="serve: …"` line names the step.
+
+- `serve: refusing to start … another supapaced serve is running` — a second daemon (or a
+  `recover`) holds the lock; it touched nothing (`TestBoot_SecondDaemonTouchesNothing`).
+- `serve: control-plane database` followed by `a control-plane restore is marked on this
+  node` — run `supapaced recover` again (`TestBoot_AMarkedRestoreSaysRunRecoverAgain`).
+- `serve: control-plane database` without that line, on a node whose database moved — see
+  [the database's move](#the-control-plane-databases-move-and-going-back-to-an-older-build):
+  check the projects filesystem's mount. **Never** clear the stamp to get past it: that is
+  how an empty database would replace the node's.
+- `serve: image files`, `serve: control-plane store`, `serve: resuming operations`,
+  `serve: admin socket` — the step and its error, as logged; fix the cause it names.
+
+Failing tables do not stop the start: the daemon starts flagged `containment_failed`, with
+every tenant stopped (see above). If Docker does not start, the tables' unit has failed
+(`systemctl status supapace-nft`, `supapaced nft check`): see the node-install guide's
+modules and limit-file notes.
+
+**A project check shows drift.** `supapace project check REF` (for `active` and `restarting`
+projects):
+
+- A failing host-side row (`cluster-container`, `rest-container`, `route`) is repaired by
+  the next repair round, within 60 s: check again after a minute before acting.
+- A project that is asleep or waking: for under a second, and at most 60 s,
+  `rest-container` can fail while the project goes to sleep (the route already `asleep`, the
+  container not yet removed) or wakes. Check again.
+- Still failing after a round: a running container that is not adoptable or is off its
+  network is handled only at the next daemon start or containment clear
+  (`systemctl restart supapaced`; the projects are not restarted). A route left `draining` by
+  a failed operation of an `active` project is not restored by the round: `op list REF`
+  shows the failed operation; `op retry` it.
+- The cluster rows (`presence`, `superuser`, … `service-passwords`) are advisory: nothing
+  on the node acts on them after the create.
+  They describe what was changed inside the project's database. Do not retry the check
+  expecting them to clear.
 
 ### The drift hold (a test hook)
 

@@ -11475,3 +11475,33 @@ Open
   closes, or Realtime is disabled and enabled again for the project.
 - Closing the owner's reach into Realtime's steps needs the realtime objects' ownership and
   grants changed, and a node run.
+
+### 2026-12-03 — Functions: a key as the bearer alone; recovery runbook; kernel-module docs
+
+- Gateway, functions route only (`authFn`, internal/gateway/fn.go): a request with no apikey
+  (no header, no query parameter) and exactly one `Authorization: Bearer <token>` takes that
+  token as its apikey. An anon or service_role key of the project passes and is forwarded as
+  the bearer. Any other token is refused as the same apikey would be (`invalid_apikey`:
+  another project's key, an unknown kid such as a rotated-out key, a key whose role is not its
+  class, not a token). A user (issuer) token alone is `no_apikey`: it still needs the project's
+  key beside it, as `apikey`. Unchanged: verify_jwt off (no check), apikey with or without a
+  bearer, a non-Bearer Authorization (`no_apikey` without apikey), every other route.
+  Upstream (supabase docker/volumes/functions/main/index.ts, VERIFY_JWT) reads only
+  Authorization (or sb-api-key). It accepts a user token alone and refuses apikey alone; this
+  gateway keeps its key rule in both cases.
+- Suite: TestFn_BearerAloneIsTheKey (table; each row names what upstream does; the REST
+  route control stays `no_apikey`); TestReach81 `invoke`: S's anon key as the bearer alone
+  answers 200, B's as the bearer alone on S 401.
+- docs/operations.md: a `restoring` row in the project states, and a Runbooks section
+  `Recovery`: a project left restoring by a failed restore, a lost node back from the
+  off-site copy (recover, init, offsite set, restore), the daemon that does not start (its
+  `serve:` lines), and a project check with drift. Each step comes from a code path or a
+  test named there. docs/functions.md: the bearer-alone rule. docs/node-install.md: the
+  `lsmod` check, the one-line /etc/modules-load.d/supapace.conf, and what node check
+  (`kernel-modules`), the tables' load and make node-up say about a missing module. The node
+  check's row already named the module; no code change there.
+- Left out of the runbook (no test or code path shows it): recovery without the escrow set or
+  with a lost key; a restore whose off-site data is gone; a project served after a
+  wiped-node restore; a daemon that fails at
+  `resuming operations` or `admin socket` (logged, no remedy in code); repairing cluster drift
+  rows.

@@ -59,6 +59,16 @@ The node's firewall tables and checks assume nothing else runs on the host:
   operator runs that command once (`ls -d /sys/module/nft_connlimit
   /sys/module/nft_reject_inet` shows the modules are there) before starting a full-mode test
   node; a bare node (`make node-bare`) loads no table and needs none.
+  To see which are loaded: `lsmod | grep -E '^(nf_conntrack_bridge|nft_connlimit|nft_reject_inet) '`
+  (a module built into the kernel is not in `lsmod`; it is in
+  `/lib/modules/$(uname -r)/modules.builtin`, and counts as present). To have them loaded at
+  every boot, as root (the install writes the same file):
+  `printf 'nf_conntrack_bridge\nnft_connlimit\nnft_reject_inet\n' >/etc/modules-load.d/supapace.conf`.
+  On an installed node `supapace node check` names a missing one in its row `kernel-modules`
+  (`kernel module "<name>" of /etc/modules-load.d/supapace.conf is not loaded`); the row is
+  informational. The tables' load (`supapaced nft load`, the daemon's start) refuses with
+  `kernel module not loaded: <names> (modprobe -a <names>; …)`, and the row `nft` then reports
+  the limit table absent. `make node-up` stops with one line naming the missing module.
   A node installed before these modules were required: add the missing names to
   `/etc/modules-load.d/supapace.conf`, load them, and restart the daemon before the node's
   next reboot — the daemon's start writes the limit table's rules file and loads it; without

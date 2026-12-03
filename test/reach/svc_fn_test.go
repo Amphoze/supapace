@@ -171,6 +171,10 @@ func TestReach81_FunctionsOnDemand(t *testing.T) {
 		if code, _ := fnCall(t, S, "/functions/v1/locked?t=hdrs", map[string]string{"apikey": B.AnonKey}); code != 401 {
 			t.Errorf("verify_jwt on, B's key on S: %d", code)
 		}
+		ok(t, "verify_jwt on, the key as the bearer alone", S, "/functions/v1/locked?t=hdrs", map[string]string{"Authorization": bearer(S.AnonKey)}, 200)
+		if code, _ := fnCall(t, S, "/functions/v1/locked?t=hdrs", map[string]string{"Authorization": bearer(B.AnonKey)}); code != 401 {
+			t.Errorf("verify_jwt on, B's key as the bearer alone on S: %d", code)
+		}
 		body := ok(t, "verify_jwt off, no key", S, "/functions/v1/open?t=hdrs", map[string]string{"X-Supapace-Fn": "forged"}, 200)
 		if strings.Contains(body, "x-supapace-fn") {
 			t.Errorf("the header secret reached the function: %s", body)

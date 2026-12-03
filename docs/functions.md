@@ -42,7 +42,9 @@ letters, digits, `_` or `-`, at most 64 characters.
 
 `verify_jwt` (the default): a request needs the project's key, as every other
 API call (the `apikey` header or parameter; a user's token in `Authorization`).
-Without a valid key nothing reaches, or starts, the runtime. A browser's CORS
+As upstream, the anon or service key alone in `Authorization: Bearer` is also the
+key, with no `apikey`; a user's token alone is not (`no_apikey`). Without a valid key
+nothing reaches, or starts, the runtime. A browser's CORS
 preflight of such a function is answered by the gateway itself (any origin; the
 client libraries' headers), and so is one of a name the project does not have.
 With `--no-verify-jwt` the function is called without a key and gets the request's

@@ -165,11 +165,24 @@ func hasFn(p *project) bool { return p.functions != nil }
 
 // authFn is no check for a function the route says verify_jwt off, and the
 // key rule for every other request of the class (an unknown function
-// included: whether it exists is told only past the key).
+// included: whether it exists is told only past the key). Upstream's
+// functions gateway reads the key from Authorization alone, so a request
+// with no apikey (header or query) and one "Authorization: Bearer" takes
+// that bearer as its apikey: an anon or service_role key of the project
+// passes, any other is refused as the same apikey would be, and a user
+// token alone is no_apikey (it still needs the project's key beside it).
 func authFn(r *http.Request, queryKeys []string, p *project, now time.Time) (bearer, code, msg string) {
 	if slug, _, ok := fnPath(r.URL.EscapedPath()); ok && p.functions != nil {
 		if v, known := p.functions.verify[slug]; known && !v {
 			return "", "", ""
+		}
+	}
+	if az := headerValues(r.Header, "Authorization"); len(az) == 1 && len(queryKeys) == 0 && len(headerValues(r.Header, "apikey")) == 0 {
+		if tok, ok := cutBearer(az[0]); ok {
+			if k, err := p.verify(tok, now); err == nil && k.Class == "issuer" {
+				return "", "no_apikey", ""
+			}
+			queryKeys = []string{tok}
 		}
 	}
 	return authenticate(r.Header, queryKeys, p, now)
