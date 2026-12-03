@@ -26,7 +26,7 @@ func init() { commands["escrow"] = escrowCmd }
 
 // supapacedVersion is the release the escrow document names, so that a
 // custodian knows which build reads it. Set at link time for a release.
-var supapacedVersion = "v0.2.0"
+var supapacedVersion = "v0.3.0"
 
 // workerArchive is the file name the worker image is archived under, beside
 // the escrow set.

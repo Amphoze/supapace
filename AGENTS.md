@@ -11743,3 +11743,7 @@ docs/operations.md, test/reach (tests 29, 30, 35).
 - `TestReach27_WipedNode` no longer pauses the restore's own push at its start (that push can end before the pause lands, and a restore cannot be asked for twice). It pauses a push of the project made busy by WAL switches, asks for the restore once with `--no-wait`, and waits for `waiting_job` at `T3`: no job of a subject is picked while another of its jobs runs (`pickJob`).
 - Pausing a job's container does not stop its deadline: the agent removes a job when its deadline passes (`awaitJob`). The drill therefore pauses the second create's backup last, just before the restore is parked, and fails with a plain message if that pause has lasted to within 30 s of the backup deadline.
 - `parkRestore` (test/reach/backup_test.go) is shared with the dashboard membership test, which also checks the project is `restoring` while parked.
+
+### 2026-12-04 — Release v0.3.0
+
+- The escrow document names `v0.3.0` (`supapacedVersion`, cmd/supapaced/escrowcmd.go); it is a constant unless the build sets it at link time, so a release commit moves it.
