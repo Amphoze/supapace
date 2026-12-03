@@ -31,6 +31,9 @@ func (p Paths) Failpoint() string { return p.at(runDir, "failpoint") }
 func (p Paths) BootJSON() string  { return p.at(runDir, "boot.json") }
 func (p Paths) DriftHold() string { return p.at(runDir, "drift-hold") }
 
+// DeadmanState is the daemon's record of its dead-man requests since the boot.
+func (p Paths) DeadmanState() string { return p.at(runDir, "deadman.json") }
+
 func (p Paths) CPDir() string       { return p.at(varDir, "cp") }
 func (p Paths) PlatformDir() string { return p.at(varDir, "platform") }
 

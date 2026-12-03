@@ -1400,7 +1400,7 @@ func TestOps_WiresRunnerAndAgent(t *testing.T) {
 	if id, err := o.Abort(ctx, refN(1)); id != 8 || err != nil || w.c.index("Abort:"+refN(1)) < 0 {
 		t.Fatalf("Abort: %d %v", id, err)
 	}
-	if rows := o.NodeCheck(ctx); len(rows) != 8 || rows[0].Name != "nft" || w.c.index("NodeCheck") < 0 {
+	if rows := o.NodeCheck(ctx); len(rows) != 9 || rows[0].Name != "nft" || w.c.index("NodeCheck") < 0 {
 		t.Fatalf("NodeCheck: %v", rows)
 	}
 	o.VerifyProject(ctx, refN(1))
@@ -1805,3 +1805,40 @@ func TestBoot_ServiceRoundInEveryRound(t *testing.T) {
 
 // CheckServices, as the stubs answer: no rows.
 func (a *fakeAgent) CheckServices(_ context.Context, s agent.Spec) []nodecfg.CheckResult { return nil }
+
+// A round that reaches its end on a contained node is a healthy one, for the
+// dead-man request; a round on a node that is not contained clears it.
+func TestEnsureActive_MarksAHealthyRound(t *testing.T) {
+	w := newWorld(t)
+	if !w.d.lastHealthyRound().IsZero() {
+		t.Fatal("healthy before any round")
+	}
+	w.d.ensureActive(context.Background())
+	if w.d.lastHealthyRound().IsZero() {
+		t.Fatal("a round of a contained node is not marked healthy")
+	}
+	w.ag.failed.Store(true)
+	w.d.ensureActive(context.Background())
+	if !w.d.lastHealthyRound().IsZero() {
+		t.Fatal("a round of a node that is not contained left the mark")
+	}
+}
+
+// A round whose container list fails is not healthy; a healthy round's mark
+// keeps its monotonic reading, so a step of the wall clock cannot hold the
+// dead-man request back (or let a stuck round's mark pass for a new one).
+func TestEnsureActive_HealthyMarkNeedsTheListAndIsMonotonic(t *testing.T) {
+	w := newWorld(t)
+	w.d.ensureActive(context.Background())
+	at := w.d.lastHealthyRound()
+	if at.IsZero() || at == at.Round(0) {
+		t.Fatalf("healthy mark %v: zero, or without its monotonic reading", at)
+	}
+	w.d.containers = func(context.Context, string) ([]dockerx.Container, error) {
+		return nil, errors.New("docker does not answer")
+	}
+	w.d.ensureActive(context.Background())
+	if !w.d.lastHealthyRound().IsZero() {
+		t.Fatal("a round whose container list failed left the mark")
+	}
+}

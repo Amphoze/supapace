@@ -120,8 +120,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
+      # The release tags: TestLock_KeepsEveryImageOfAnUpgradableRelease compares the lock
+      # with every release's from UpgradeFrom on, and fails here without them.
       - uses: actions/checkout@v4
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-go@v5
         with:

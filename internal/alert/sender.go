@@ -54,6 +54,14 @@ type Sender struct {
 	mu               sync.Mutex
 	lastOK, lastFail time.Time
 	quiet            string // the last state logged by a round, so a lasting one is logged once
+
+	// The dead-man request (SetDeadman); off while dmHealthy is nil.
+	dmStanza  string
+	dmHealthy func() time.Time
+	dmRecord  func(DeadmanState)
+	dmTry     time.Time // the start of the last period that was due
+	dmState   DeadmanState
+	noStore   bool // the last round could not read the pending alerts: none would be delivered
 }
 
 // NewSender returns a sender of node's alerts; load reads the declaration at
@@ -70,12 +78,15 @@ func (s *Sender) Status() (lastOK, lastFail time.Time) {
 	return s.lastOK, s.lastFail
 }
 
-// Run delivers pending rows at once and then every 15 s until ctx ends.
+// Run delivers pending rows at once and then every 15 s until ctx ends; on
+// a sender with SetDeadman, each round then makes the dead-man request when
+// its period is due.
 func (s *Sender) Run(ctx context.Context) {
 	t := time.NewTicker(roundEvery)
 	defer t.Stop()
 	for {
 		s.round(ctx)
+		s.deadmanTick(ctx, time.Now())
 		select {
 		case <-ctx.Done():
 			return
@@ -101,6 +112,9 @@ func (s *Sender) round(ctx context.Context) {
 		return
 	}
 	rows, err := s.st.PendingAlerts(ctx, repeatEvery, perRound)
+	s.mu.Lock()
+	s.noStore = err != nil
+	s.mu.Unlock()
 	if err != nil {
 		s.note("store", "alert: reading pending alerts", "err", err.Error())
 		return

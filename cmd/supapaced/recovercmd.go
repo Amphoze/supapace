@@ -321,8 +321,12 @@ func (r *recovery) refusals(ctx context.Context, archive string) error {
 	if v := store.SchemaVersion(); cp.SchemaVersion > v {
 		return fmt.Errorf("the escrow document's schema version %d is above this build's (%d): use a newer supapaced", cp.SchemaVersion, v)
 	}
-	if cp.Image != r.cfg.Images.ControlPlane {
-		return errors.New("the control-plane image of the escrow document is not this build's: use the supapaced version the document names")
+	// The build's control-plane image, or an older one of its lock's history of
+	// the same major: the build's image starts on that data directory. An
+	// escrow set is shown only for such an image (nodeEscrow), so the build it
+	// names always recovers it.
+	if cp.Image != r.cfg.Images.ControlPlane && !recoverableCP(cp.Image) {
+		return errors.New("the control-plane image of the escrow document is not one this build recovers: use the supapaced version the document names")
 	}
 	// A key or a passphrase already here must be the document's: another one
 	// is another node's, and installing over it would orphan what it sealed.

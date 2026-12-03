@@ -2,13 +2,19 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"flag"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/Amphoze/supapace/internal/dashcfg"
 	"github.com/Amphoze/supapace/internal/dockerx"
 	"github.com/Amphoze/supapace/internal/nodecfg"
+	"github.com/Amphoze/supapace/internal/nodefs"
 	"github.com/Amphoze/supapace/internal/release"
 )
 
@@ -35,8 +41,11 @@ var releaseImages = []struct {
 // the daemon runs it by. The images pinned in images.lock are pulled by their
 // digests (scripts/cache-images.sh --pull-only), never carried in a release.
 func imagesCmd(args []string) int {
+	if len(args) > 0 && args[0] == "upgrade" {
+		return imagesUpgrade(args[1:])
+	}
 	if len(args) != 2 || args[0] != "verify" && args[0] != "load" {
-		fmt.Fprintln(stderr, "usage: supapaced images verify|load DIR")
+		fmt.Fprintln(stderr, "usage: supapaced images verify|load DIR | supapaced images upgrade [--dry-run]")
 		return 2
 	}
 	dir := args[1]
@@ -118,4 +127,87 @@ func loadImages(ctx context.Context, dir string, names []string) error {
 		fmt.Fprintf(stdout, "loaded %s as %s (%s)\n", im.file, im.name, id)
 	}
 	return nil
+}
+
+// planImages is the node file's images moved to this build's lock; tests
+// substitute a lock change.
+var planImages = nodecfg.UpgradeImages
+
+// imagesUpgrade is `supapaced images upgrade [--dry-run]`: it moves the node
+// file's postgres, postgrest and control_plane images to this build's lock,
+// refusing a downgrade, a major version change of postgres or the control
+// plane, and an image not yet in the node's Docker. It writes the node file
+// only and restarts nothing: the daemon takes the images at its next start,
+// as every node-file change. A node already at the lock is left as it is.
+func imagesUpgrade(args []string) int {
+	fl := flag.NewFlagSet("images upgrade", flag.ContinueOnError)
+	fl.SetOutput(stderr)
+	dry := fl.Bool("dry-run", false, "print what would change; write nothing")
+	if err := fl.Parse(args); err != nil {
+		return 2
+	}
+	if fl.NArg() != 0 {
+		fmt.Fprintln(stderr, "usage: supapaced images upgrade [--dry-run]")
+		return 2
+	}
+	fail := func(err error) int {
+		fmt.Fprintf(stderr, "supapaced images upgrade: %s\n", strings.Join(strings.Fields(err.Error()), " "))
+		return 1
+	}
+	if rootOnly && os.Geteuid() != 0 {
+		return fail(errors.New("must run as root"))
+	}
+	unlock, err := lockNodeConfig()
+	if err != nil {
+		return fail(err)
+	}
+	defer unlock()
+	c, err := nodecfg.Load(paths.NodeJSON())
+	if err != nil {
+		return fail(err)
+	}
+	next, changes, err := planImages(c.Images)
+	if err != nil {
+		return fail(err)
+	}
+	if len(changes) == 0 {
+		fmt.Fprintln(stdout, "supapaced images upgrade: the node file already names this build's images")
+		return 0
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	cp := false
+	for _, ch := range changes {
+		if _, err := imageID(ctx, ch.To); errors.Is(err, errNoImage) {
+			return fail(fmt.Errorf("%s: %s is not in the node's Docker: pull it first (scripts/cache-images.sh --pull-only of this release); nothing was written", ch.Key, ch.To))
+		} else if err != nil {
+			return fail(err)
+		}
+		cp = cp || ch.Key == "control_plane"
+		fmt.Fprintf(stdout, "%s: %s → %s (%s)\n", ch.Key, ch.FromVersion, ch.ToVersion, ch.To)
+	}
+	if *dry {
+		fmt.Fprintln(stdout, "supapaced images upgrade: dry run; nothing written")
+		return 0
+	}
+	c.Images = next
+	if err := c.Validate(); err != nil {
+		return fail(err)
+	}
+	b, err := json.MarshalIndent(c, "", "  ")
+	if err != nil {
+		return fail(err)
+	}
+	path := paths.NodeJSON()
+	if err := nodefs.WriteFile(paths, filepath.Dir(path), filepath.Base(path), append(b, '\n'), 0o600, os.Geteuid(), os.Getegid()); err != nil {
+		return fail(err)
+	}
+	fmt.Fprintf(stdout, "supapaced images upgrade: wrote %s\n", path)
+	fmt.Fprintln(stdout, "next: systemctl restart supapaced (it re-creates the platform containers and restarts each running cluster "+
+		"and REST service once, on the new images); then supapace node check: its row images names what still runs an older image")
+	if cp {
+		fmt.Fprintln(stdout, "the escrow set's rest part changed with the control-plane image: once the daemon runs again, "+
+			"supapaced escrow show --part rest, store it, then supapaced escrow ack")
+	}
+	return 0
 }

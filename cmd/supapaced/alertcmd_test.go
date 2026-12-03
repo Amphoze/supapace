@@ -268,6 +268,7 @@ func TestAlertShow_NoPathOrQuery(t *testing.T) {
 	code, out, _ := n.runClean("alert", "show")
 	want := "destination: " + n.srv.URL + " (path and query not shown)\nCA: the declared bundle\n" +
 		"dead-man: " + n.srv.URL + " (path and query not shown)\n" +
+		"dead-man requests: none recorded since the boot (the daemon requests the address every 5m0s while its node round is healthy)\n" +
 		"alert gate for real data: not met: no test alert delivered to the declared destination\n"
 	if code != 0 || out != want || strings.Contains(out, "/hook") {
 		t.Fatalf("show: %d %q", code, out)
@@ -412,6 +413,24 @@ func TestAlertCommands_MessagesCarryNoDoubledPrefix(t *testing.T) {
 		code, _, errs = n.runClean("alert", cmd)
 		if code != 1 || strings.Contains(errs, "alert: ") || !strings.Contains(errs, "0600") {
 			t.Errorf("%s: exit %d, %q", cmd, code, errs)
+		}
+	}
+}
+
+// alert show reports the daemon's record of its dead-man requests.
+func TestAlertShow_DeadmanRequests(t *testing.T) {
+	n := newAlertNode(t)
+	n.set("", true)
+	if err := alert.SaveDeadmanState(n.p, alert.DeadmanState{LastOK: "2026-01-01T10:00:00Z", LastFail: "2026-01-01T10:05:00Z",
+		Error: "alert: https://hooks.example.test: the connection was refused", Held: "no healthy node round since the last period: no request made"}); err != nil {
+		t.Fatal(err)
+	}
+	code, out, _ := n.runClean("alert", "show")
+	for _, s := range []string{"dead-man requests: last succeeded 2026-01-01T10:00:00Z\n",
+		"dead-man requests: last failed 2026-01-01T10:05:00Z: alert: https://hooks.example.test: the connection was refused\n",
+		"dead-man requests: none at the last period: no healthy node round since the last period: no request made\n"} {
+		if code != 0 || !strings.Contains(out, s) {
+			t.Errorf("exit %d, output lacks %q: %q", code, s, out)
 		}
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -107,7 +108,7 @@ func (o ops) VerifyProject(ctx context.Context, ref string) (code, message strin
 func (o ops) NodeCheck(ctx context.Context) []nodecfg.CheckResult {
 	ctx, cancel := context.WithTimeout(ctx, o.d.verifyMax)
 	defer cancel()
-	return append(append(o.d.ag.NodeCheck(ctx), o.d.backupRows(ctx)...), o.d.alertRows(ctx)...)
+	return slices.Concat(o.d.ag.NodeCheck(ctx), o.d.backupRows(ctx), o.d.alertRows(ctx), o.d.imageRows(ctx))
 }
 
 func (o ops) ContainmentOK() bool { return !o.d.ag.ContainmentFailed() }

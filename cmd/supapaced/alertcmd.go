@@ -148,6 +148,9 @@ func alertShow(args []string) int {
 			dm = alert.Redact(d.DeadmanURL) + " (path and query not shown)"
 		}
 		fmt.Fprintf(stdout, "destination: %s (path and query not shown)\nCA: %s\ndead-man: %s\n", alert.Redact(d.URL), ca, dm)
+		if d.DeadmanURL != "" {
+			showDeadman()
+		}
 	}
 	if r := d.NotReady(); r != "" {
 		fmt.Fprintf(stdout, "alert gate for real data: not met: %s\n", r)
@@ -223,4 +226,29 @@ func alertSendCode(cmd, code string, rest []string) int {
 	}
 	fmt.Fprintf(stdout, "supapaced alert %s: %s delivered to %s\n", cmd, code, alert.Redact(d.URL))
 	return 0
+}
+
+// showDeadman prints the daemon's record of its dead-man requests since the
+// boot.
+func showDeadman() {
+	st, err := alert.LoadDeadmanState(paths)
+	switch {
+	case err != nil:
+		fmt.Fprintln(stdout, "dead-man requests: the record cannot be read")
+		return
+	case st == alert.DeadmanState{}:
+		fmt.Fprintf(stdout, "dead-man requests: none recorded since the boot (the daemon requests the address every %v while its node round is healthy)\n", alert.DeadmanEvery())
+		return
+	}
+	if st.LastOK != "" {
+		fmt.Fprintf(stdout, "dead-man requests: last succeeded %s\n", st.LastOK)
+	} else {
+		fmt.Fprintln(stdout, "dead-man requests: none succeeded since the boot")
+	}
+	if st.LastFail != "" {
+		fmt.Fprintf(stdout, "dead-man requests: last failed %s: %s\n", st.LastFail, strings.Join(strings.Fields(st.Error), " "))
+	}
+	if st.Held != "" {
+		fmt.Fprintf(stdout, "dead-man requests: none at the last period: %s\n", st.Held)
+	}
 }

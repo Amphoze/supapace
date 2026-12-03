@@ -129,7 +129,12 @@ func initCmd(args []string) int {
 		fmt.Fprintln(stderr, "supapaced init: must run as root")
 		return 1
 	}
-	if err := initNode(o); err != nil {
+	unlock, err := lockNodeConfig()
+	if err == nil {
+		defer unlock()
+		err = initNode(o)
+	}
+	if err != nil {
 		fmt.Fprintf(stderr, "supapaced init: %v\n", err)
 		return 1
 	}

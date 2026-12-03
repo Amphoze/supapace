@@ -794,7 +794,7 @@ func TestRecover_ImageIdMustMatch(t *testing.T) {
 	r.writeEscrow(func(cp *offsite.EscrowControlPlane, _ *offsite.EscrowWorkerImage) {
 		cp.Image = "postgres@sha256:" + strings.Repeat("0", 64)
 	})
-	r.refused("another control-plane image", "the control-plane image of the escrow document is not this build's")
+	r.refused("another control-plane image", "the control-plane image of the escrow document is not one this build recovers")
 	r.writeEscrow(nil)
 	// The recorded image present: an archive given is not loaded.
 	r.mustRecover("--worker-image-archive", "/media/w.tar")
@@ -2111,5 +2111,45 @@ func TestRecoverReport_DashboardLine(t *testing.T) {
 	}
 	if n != 1 || strings.Contains(strings.ToLower(out), "pending") {
 		t.Fatalf("%d lines on memberships, or a pending state named:\n%s", n, out)
+	}
+}
+
+// The escrow set and the upgrade, in both orders. Acknowledged before
+// `images upgrade`, the set holds the node's older control-plane image while
+// naming the new build: that build recovers it, the image being a history row
+// of its lock of the same major. Acknowledged after, it holds the lock's own.
+// An image the build does not recover (another major, or named nowhere) is
+// refused by recover, and escrow show refuses to print a set for it.
+func TestRecover_EscrowSetOfEitherOrderAroundAnImageUpgrade(t *testing.T) {
+	older := "postgres@sha256:" + strings.Repeat("c", 64)
+	old := recoverableCP
+	t.Cleanup(func() { recoverableCP = old })
+	recoverableCP = func(img string) bool { return img == older || old(img) }
+
+	r := newRecNode(t) // acknowledged before the upgrade
+	r.writeEscrow(func(cp *offsite.EscrowControlPlane, _ *offsite.EscrowWorkerImage) { cp.Image = older })
+	r.mustRecover()
+
+	r = newRecNode(t) // acknowledged after it: the lock's own image
+	r.writeEscrow(nil)
+	r.mustRecover()
+
+	r = newRecNode(t) // control: an image the build does not recover
+	r.writeEscrow(func(cp *offsite.EscrowControlPlane, _ *offsite.EscrowWorkerImage) {
+		cp.Image = "postgres@sha256:" + strings.Repeat("0", 64)
+	})
+	r.refused("an image the build does not recover", "not one this build recovers")
+
+	c := nodecfg.Defaults()
+	c.Images.ControlPlane = "postgres@sha256:" + strings.Repeat("0", 64)
+	if _, _, _, err := nodeEscrow(context.Background(), nodecfg.Paths{Root: t.TempDir()}, c, secrets.KEK{}, nil, time.Now()); err == nil ||
+		!strings.Contains(err.Error(), "supapaced images upgrade") || !strings.Contains(err.Error(), "the build that wrote the node file") {
+		// Both exits: images upgrade refuses on a build gone back to, or across a major.
+		t.Fatalf("escrow of an image the build does not recover: %v", err)
+	}
+	c.Images.ControlPlane = older // control: the check passes, the next one (no store declared) answers
+	if _, _, _, err := nodeEscrow(context.Background(), nodecfg.Paths{Root: t.TempDir()}, c, secrets.KEK{}, nil, time.Now()); err == nil ||
+		strings.Contains(err.Error(), "images upgrade") {
+		t.Fatalf("escrow of a history image: %v", err)
 	}
 }

@@ -304,6 +304,15 @@ func (d *daemon) ensureLoop(ctx context.Context) {
 // starts run on. An honoured drift hold (see hold) pauses the project
 // repairs, not the platform ensures or the pending adoptions.
 func (d *daemon) ensureActive(ctx context.Context) {
+	healthy := false
+	defer func() {
+		if healthy {
+			at := time.Now() // keeps the monotonic reading: a step of the wall clock moves no comparison
+			d.healthy.Store(&at)
+		} else {
+			d.healthy.Store(nil)
+		}
+	}()
 	d.conv.Converge(ctx) // starts nothing: also while the node is not contained
 	if d.ag.ContainmentFailed() {
 		return // the gate would refuse every start; the drift timer signals when it clears
@@ -372,6 +381,18 @@ func (d *daemon) ensureActive(ctx context.Context) {
 	// containment check and the projects. A round that returned early skips
 	// it; its records wait for the next.
 	d.conv.ConvergeLast(ctx)
+	healthy = lerr == nil && ctx.Err() == nil && !d.ag.ContainmentFailed()
+}
+
+// lastHealthyRound is the end of the last round when that round was healthy
+// — the node contained throughout, its containers listed, the pending set
+// read, the round run to its end — and zero when the last round
+// was not: the dead-man request is made only after a healthy one.
+func (d *daemon) lastHealthyRound() time.Time {
+	if at := d.healthy.Load(); at != nil {
+		return *at
+	}
+	return time.Time{}
 }
 
 // runningNames lists the containers carrying label (a key, or key=value):

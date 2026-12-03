@@ -163,6 +163,35 @@ $ supapace project check qg6zivyo8iazv6bzkb5r         # PostgREST container kill
 
 See [project check rows](#project-check-rows) for codes and names.
 
+### `project restore REF --to TARGET [--timeline N] [--from local|offsite] [--accept-gap SEGMENT] [--no-wait]`
+
+Replaces the project's data with its state at TARGET, from its backups (`project backups REF`
+shows the window a restore may target). The forms accepted, as the API checks them:
+
+- `--to` (required, at most 64 bytes):
+  - `latest` — the end of the archive;
+  - a time in RFC 3339 **with its offset**: `2026-11-18T10:43:32Z` or
+    `2026-11-18T12:43:32+02:00` (fractional seconds are accepted); a time without an offset
+    is refused;
+  - a WAL position `X/Y` of 1 to 8 hexadecimal digits each (`0/16B3748`), with or without the
+    prefix `lsn:` (stored as `lsn:0/16B3748`).
+- `--timeline N` — the timeline to follow, 1 to 2147483647, and one the project has
+  recorded; without it, the newest recorded timeline.
+- `--from local|offsite` — read the backup set from the node's repository or from the
+  off-site store. Without it, the node's repository; a point only an expired set covers, or
+  a backup older than the project's seeding from the off-site store, is read off-site only
+  (refused with `--from local`, or when no off-site store is declared).
+- `--accept-gap SEGMENT` — only with `--to latest`: a segment name of 24 hexadecimal digits
+  (upper case), the first segment of a spool-drop gap as the refusal of a plain restore
+  names it (see `spool-dropped` under [the schedule](#backups-the-schedule)).
+
+Refusals, before anything stops: `bad_request` for a malformed flag; `out_of_window` (409)
+for a target outside the window, with the window's bounds in the answer; `conflict` for a
+project that is not `active`, `restarting` or `restoring`, a project without backups, no
+completed backup yet, or a timeline that is not recorded. An accepted restore runs as an
+operation (exit 0 at `done`); what happens to the project meanwhile and the ways on after a
+failure are in [recovery](#recovery).
+
 ### `project restart REF [--set KEY=VALUE]... [--no-wait]`
 
 Applies a new configuration and restarts the project's containers (about 8 s; clients get
@@ -453,6 +482,10 @@ exit 1): fix it before the next daemon start, which would otherwise flag the nod
   Overcommitting is allowed (a repository holds what its project's data and changes need, not
   its quota), but a filesystem that fills fails every project's pushes at once: give it room,
   or lower `repo_quota_factor`.
+- `images` — informational, never failing: running containers on another image than the
+  node file names for them (a project's own image counts as its right one), and whether the
+  node file names other images than the daemon started with; see
+  [upgrading](node-install.md#upgrading).
 - `control-plane-db`, `gateway` — the platform containers run with this daemon's
   configuration (and the gateway at its addresses). They **fail without blocking**: `ok` is
   false and the exit code 1, but the node stays contained; the repair round re-creates them
@@ -667,6 +700,140 @@ Alerts and notices of the schedule:
 
 The node check's `backup-schedule` row names the subjects whose backup, check or verify is
 overdue (`<ref> backup+check`), or says that none is. It never fails.
+
+## The off-site store
+
+Backups are taken into the node's own repository; a declared off-site store receives a copy
+of every set and every WAL segment. Without one, a lost node loses its projects. The store is
+an S3-compatible object store reached over HTTPS, declared with one command, as root, offline
+(nothing is sent to the store; running it again replaces the declaration):
+
+```sh
+supapaced offsite set --endpoint https://<store-host> --region REGION \
+    --projects-bucket BUCKET_P [--projects-prefix P] --projects-write-keys F --projects-read-keys F \
+    --cp-bucket BUCKET_C [--cp-prefix P] --cp-write-keys F --cp-read-keys F \
+    [--virtual-host] [--ca-file ca.pem]
+supapaced offsite show       # the declaration without any secret, and its state
+```
+
+- `--endpoint`: `https://host[:port]`, nothing more (no path, query or user information);
+  only `https`.
+- `--region`: required; requests are signed (signature version 4) for it.
+- Buckets: names of 3 to 63 characters of `a-z`, `0-9`, `-` and `.`. Two buckets, one for the
+  projects' copies and one for the control plane's: the check below fails when one bucket
+  serves both. A prefix, when given, is put before every key (at most 256 bytes, no empty,
+  `.` or `..` segment).
+- Addressing: path style (`https://host/bucket/key`) by default; `--virtual-host` addresses
+  `bucket.host`.
+- Credentials: four files, one per bucket and use, each holding exactly two lines — the
+  access key, then the secret key, without spaces. Each bucket takes a write credential and a
+  separate read-only one. Credentials are never taken on the command line; the declaration is
+  stored sealed under the node key (`/etc/supapace/offsite.sealed`).
+- `--ca-file`: a PEM bundle used in place of the system's roots for the endpoint.
+
+`offsite set` exits 0 having written the declaration, 1 on a refusal (one line on standard
+error), 2 on usage. It removes the record of the previous check. `offsite show` prints the
+state — `undeclared`, `partial` (after a recovery, until `offsite set` gives the four
+credentials again) or `declared` — with the endpoint, region, addressing, buckets and
+prefixes and whether each credential is present. The running daemon takes a new declaration
+without a restart.
+
+**What the store must offer** is what `supapaced offsite check` proves, bucket by bucket. It
+needs a declared store; it works with the daemon running or stopped. It resolves the
+endpoint, admits those addresses in the node's firewall, and runs one probe job per bucket
+(projects first, then the control plane's) in the worker image, holding that bucket's two
+credentials only; a probe writes under `<prefix>/.probe` and nowhere else. It prints the
+record on standard output and stores it as `/etc/supapace/offsite.check`:
+
+```json
+{"at":"2026-01-01T10:00:00Z","endpoint":"https://<store-host>",
+ "rows":[{"bucket":"projects","name":"versioning","ok":true,"detail":"status Enabled"},…]}
+```
+
+Rows, for each bucket (`projects`, then `cp`):
+
+- `versioning` — bucket versioning is `Enabled`;
+- `default-lock-compliance` — an object the write credential writes carries a default Object
+  Lock retention in `COMPLIANCE` mode, retained into the future;
+- `read-only-cannot-write` — the read credential reads that object and cannot write;
+- `write-cannot-delete` — the write credential can neither delete a version nor place a
+  delete marker;
+- `write-can-abort-multipart` — the write credential can abort a multipart upload it opened;
+- `projects-credential-cannot-reach-control-plane-bucket` (and the other way round for `cp`)
+  — the credential can neither list nor write the other bucket;
+- `conditional-create`, `conditional-create-multipart` — a create of an existing key is
+  refused (`If-None-Match`), for a plain upload and for a multipart one;
+- `checksum-enforced` — a body with a wrong `Content-MD5`, and one with a wrong signed
+  SHA-256, are each refused with `400`;
+- `region-checked` — a request signed for another region is refused;
+- `lifecycle-noncurrent-rule-present`, `lifecycle-abort-incomplete-rule-present` — the
+  bucket has an enabled lifecycle rule that expires noncurrent versions, and one that aborts
+  incomplete multipart uploads (a rule that expires current objects by age is not wanted: see
+  "Off-site, nothing expires yet" above).
+
+A probe that left no result is one row `probe` with `ok` null. Exit status: 0 when every row
+is ok; 1 when any is not (`not passed: N of M rows are not ok` on standard error; the record
+is written all the same), or when the check could not run (no record); 2 on usage. A check
+interrupted by a signal writes no record. The node check's `offsite` row shows the state and
+the last check's summary; a record made for another endpoint than the one declared does not
+count. Replication does not wait for a passed check: a declared store is used at once.
+
+### The escrow set
+
+`supapaced recover` (a node lost, [recovery](#recovery)) needs the escrow set: two parts,
+`kek` and `rest`, given as files (`--escrow KEK_FILE --escrow REST_FILE`), or the whole set as
+one file. Both hold secrets: keep them offline, apart from the node, as you keep the node key.
+
+```sh
+supapaced escrow show [--part kek|rest]   # prints the whole set, or one part
+supapaced escrow ack                      # prints the rest part, then records it as held
+```
+
+Both run as root, with the daemon running or stopped, and need the control-plane database
+answering. They refuse until an off-site store is declared and the daemon has made the
+control plane's first backup (`the control plane has no backup stanza yet`).
+
+- **Which build recovers it:** the set names the build that showed it, and that build
+  recovers it. `recover` takes a set whose control-plane image is its lock's own, or an older
+  image its lock keeps as a history row of the same major version (the build's image, of the
+  same major and never older, starts on that data directory). A set acknowledged before an
+  upgrade and recovered with the older build it names starts that build's older minor version
+  on a backup the newer one wrote; PostgreSQL keeps one on-disk format within a major
+  version, but acknowledge again after every upgrade (below) so that this does not happen. `escrow show` and `escrow ack` refuse while the node file's
+  control-plane image is neither (`run supapaced images upgrade first`), so a set
+  acknowledged after a new binary is installed but before `images upgrade` is still one its
+  build recovers.
+- **Acknowledge again after every upgrade.** A recovery restores the control plane's newest
+  backup, and a backup taken after an upgrade that raised the control-plane store's schema
+  is in that schema: an older build refuses it (`store: schema version N, this build knows
+  M`), so a set acknowledged before such an upgrade, which names the older build, no longer
+  recovers the node. The `rest` part changes with the build's schema, so the node check's
+  `escrow` row asks for the acknowledgement.
+- **The `kek` part** never changes on a node (its key is never replaced): store the output of
+  `escrow show --part kek` once. The 64 hex digits `supapaced init` shows are the node key
+  itself, for putting `/etc/supapace/kek` back; `recover` takes the part, not those digits.
+- **The `rest` part** changes whenever what `offsite set` declares for the endpoint or the
+  control-plane bucket, the control plane's backup incarnation, the control-plane or worker
+  image, or the store's schema version changes — so after an upgrade that brings a new worker
+  image or a new schema too. Store it, then run `escrow ack`: it shows the
+  part again (it refuses when standard output is the null device) and records its hash. A
+  part that is already the acknowledged one is neither shown nor recorded again.
+
+The node check's `escrow` row says `acknowledged for control-plane incarnation N`, or what is
+missing (`run 'supapaced escrow show', store the set, then 'supapaced escrow ack'`);
+`real-data-ready` lists `escrow set not acknowledged` until it is.
+
+### The control-plane store
+
+The control plane (the node's own database: projects, operations, keys, members) is backed up
+by the daemon like a project, into its own repository and, when a store is declared, into the
+control-plane bucket. Its one restore is `supapaced recover`, on a host that holds nothing
+(see [recovery](#recovery)). There is no command that restores the control plane alone on a
+running node, and a file copy of its data directory is not a backup of it (the one copy this
+page describes is the move [back to an older
+build](#the-control-plane-databases-move-and-going-back-to-an-older-build), on the same
+node); `supapaced recover` refuses a host that still has an `sp-cp-db` container or a
+control-plane data directory holding anything.
 
 ## Runbooks
 
@@ -1212,6 +1379,16 @@ size, and each statement has the dashboard's size, time and result bounds.
   with `purpose` `mcp:<id>` or `mcp-ro:<id>`, beside the member, role and login; dashboard
   statements have no `purpose`.
 
+## Monitoring
+
+What exists: `supapace node check` (exit 0 or 1, one JSON document of rows, [node check
+rows](#node-check-rows)) and `supapace project check REF`, for a probe to run on a schedule of
+your own; the daemon's journal (`journalctl -u supapaced`, [logs](#logs)); and the alert
+documents the daemon posts to a declared destination ([alerts](#alerts)); and the dead-man
+request, which the daemon makes every five minutes only while its node round is healthy, so
+that a stopped daemon, a failing round or a lost node shows as requests that stop coming:
+have the receiving service page on their absence. There is no metrics endpoint.
+
 ## Alerts
 
 Alerts and notices (the pages and warnings named on this page) are rows in the control
@@ -1258,10 +1435,19 @@ Nothing else is ever in a document: no text a project, a repository or a log sup
 
 **The dead-man address** is a template holding `{stanza}`; a request to it is a `GET` of the
 template with `{stanza}` replaced by `[a-z0-9][a-z0-9-]{0,62}`, under the destination's rules
-(answer `2xx` within 10 s). The daemon of this release sends no dead-man request: the
-dead-man signal is the `backup-deadman` page above. The address is declared so that `alert
-show` reports the gate for real data as met — a destination, a dead-man address and a
-delivered test.
+(answer `2xx` within 10 s). The daemon requests it every five minutes, with the stanza
+`node_id` (or `node` when `node_id` is not of that form), only when its node round — the
+repair round, every 60 s — has ended healthy since the previous request: the node contained,
+its containers listed, the round run to its end — and the alert sender's last round could read
+the pending alerts (a control-plane database that does not answer delivers no alert, so it
+stops the requests too). A round that fails, or that stops coming, stops the requests; that absence is the signal, so the receiver must alert when a request
+does not arrive (a check-in service with a period of more than five minutes; allow for a
+round or two). A failed request is not retried before the next period and raises nothing on
+the node. `supapaced alert show` gives the last request that succeeded, the last that failed
+with its reason (scheme and host only), and why the last period made none; the record is
+kept in `/run/supapace` and starts empty at every boot. The `backup-deadman` page above is a
+separate, per-project signal. Declaring the address is also part of the gate for real data
+that `alert show` reports — a destination, a dead-man address and a delivered test.
 
 ## Logs
 
@@ -1297,6 +1483,15 @@ delivered test.
 
 ## Known limits
 
+- Storage is not built in this release: `supapace service enable REF storage` ends `failed`
+  (`not_built`; `conflict` on a node that cannot run the services or lacks their images, which
+  is checked first), and the gateway serves no `/storage/v1/` path (a request with the
+  project's key is answered `404 not_found`).
+- No metrics endpoint ([monitoring](#monitoring)).
+- The control plane is restored only with `supapaced recover`, on a host that holds nothing
+  ([the control-plane store](#the-control-plane-store)).
+- No major version upgrade of PostgreSQL, for projects or the control plane: `supapaced
+  images upgrade` refuses it.
 - No restore of a deleted project, one node (see
   [several nodes](node-install.md#several-nodes)).
 - Every project is backed up: no create without backups, and no way to remove a project's

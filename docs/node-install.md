@@ -331,9 +331,11 @@ that runs out (a slow disk) fails the install before it writes any file of the h
 
 ### The services' images
 
-Realtime, Storage and Edge Functions (`supapace service enable REF realtime|storage|functions`,
-on a node with a studio domain) run pinned upstream images that a node does not fetch unless
-asked: a node without the services pulls nothing for them. The daemon does not pull them:
+Realtime and Edge Functions (`supapace service enable REF realtime|functions`, on a node
+with a studio domain) run pinned upstream images that a node does not fetch unless asked: a
+node without the services pulls nothing for them. Storage has an entry in the lock, pulled
+with the others, but is not built in this release (its enable ends `not_built`). The daemon
+does not pull them:
 `service enable` on a node without them fails. They are the `realtime`, `storage` and
 `edge_runtime` entries of `internal/nodecfg/images.lock`, pulled by their digests (Docker
 checks every pulled layer against the digest):
@@ -440,6 +442,18 @@ Without the key, no project secret on the node can be read.
   marker makes the host-global rows `core_pattern`, `br_netfilter`, `file-max`,
   `protected-hardlinks`, `kernel-modules` and `process-visibility` informational; every
   other row stays as it is.
+- **Pooler hosts (a node with `--pooler-label L`):** a project's pooled connections go to
+  `<ref>.<L>.<domain>` on TCP ports 5432 (session mode) and 6543 (transaction mode), which
+  the pooler publishes on every IPv4 address of the node; open both. Those names are two
+  labels below the base domain, so the operator certificate's `*.<domain>` does not cover
+  them: the pooler has its own pair, `--pooler-tls-cert`/`--pooler-tls-key`, whose
+  certificate must name `*.<L>.<domain>` and nothing else (no other name, no IP address),
+  required with `--pooler-label` except on a development node, whose CA issues it. Point
+  `*.<L>.<domain>` at the node's public IPv4 address (a `*.<domain>` record covers it only
+  where your DNS service extends a wildcard over several labels and no record exists at
+  `<L>.<domain>`). Clients connect with `sslmode=verify-full` against that name: `supapace
+  project connection REF --role owner` prints the connection string. To renew, run init again
+  with the new pair.
 - **Resolvers of the function runtimes:** a project's function runtime resolves names through
   the node file's `functions_dns` (one to three public IPv4 addresses), never through the
   host's resolvers, and with no search domain. Without the member the runtimes use two
@@ -468,7 +482,10 @@ wrong type or one that fails validation makes the daemon exit before any contain
 and systemd restarts it every second (`journalctl -u supapaced` names the key). Back the file up before you edit
 it, then `systemctl restart supapaced`; a key is in force from the daemon's next start. A later
 `supapaced init` keeps every value but those its flags set (`no_flow_limits`, `public_addrs`,
-`studio_domain` and `pooler_label` once).
+`studio_domain` and `pooler_label` once). Two commands write the file, `supapaced init` and
+`supapaced images upgrade`, each by rename and each holding a lock on `/etc/supapace` for its
+whole run: one started while the other runs refuses and writes nothing. The daemon never
+writes it.
 
 "Fixed" below means: written by the first init, never to be edited on a node that has
 started. Every key the daemon reads:
@@ -495,7 +512,7 @@ started. Every key the daemon reads:
 | `dev_schedule_day` | duration | unset | Development nodes only: the schedule's day, `1m` to `24h`. Ignored elsewhere. |
 | `repo_quota_factor` | integer | `2` | A project's repository quota as a multiple of its disk quota, 1 to 8. |
 | `uplinks` | list of strings | interfaces with a default route at the first init | The uplinks the `uplinks` and `docker-networks` rows check. Edit when the host's uplink changes. |
-| `images` | object | `images.lock` at the first init | `postgres`, `postgrest`, `control_plane` (pinned by digest), `gateway` and `worker` (always `supapace-gateway:local` and `supapace-worker:local`). Kept by a later init. |
+| `images` | object | `images.lock` at the first init | `postgres`, `postgrest`, `control_plane` (pinned by digest), `gateway` and `worker` (always `supapace-gateway:local` and `supapace-worker:local`). Kept by a later init; moved to the running build's lock only by `supapaced images upgrade` ([upgrading](#upgrading)). Every other pinned image comes from the running build's `images.lock`. |
 | `backup_subnet` | IPv4 network | `10.212.9.0/24` | The backup network. Fixed. |
 | `cp_disk_quota_mb` | integer | 32768 (2048 on a development node) | The control-plane database's disk quota, MiB. |
 | `cp_repo_quota_mb` | integer | 32768 (2048 on a development node) | The control plane's repository quota, MiB. |
@@ -507,7 +524,7 @@ started. Every key the daemon reads:
 | `egress_subnet` | IPv4 network | `10.212.10.0/24` | The outbound network of clusters given the outbound option: private, at least a `/27`. Set it before any project uses the option. |
 | `proxy_max_conns` | integer | `2144` | The node's connection ceiling (admission); 200 to 2190 on a node with a pooler label. |
 | `rest_idle_stop_s` | integer | `0` | Seconds without a request after which a project's PostgREST is stopped, woken by the next request; 0 to 86400, `0`: never. |
-| `offsite_window_s` | integer | unset | Development nodes only; init refuses it on any other node. |
+| `offsite_window_s` | integer | unset | Read by no step of this release; init refuses it on a node that is not a development node. |
 | `rekey_settle_s` | integer | unset | Development nodes only; init refuses it on any other node. |
 | `fn_idle_stop_s` | integer | unset | Development nodes only: a function runtime's idle period. Ignored elsewhere. |
 | `edge_subnet` | IPv4 network | `10.212.16.0/21` | The functions network: private, large enough for a runtime per project. Set it before any project enables functions. |
@@ -580,6 +597,46 @@ taken all the same: revoke it or remove the member). A session lasts `--session-
 host it was made for; `supapace dashboard revoke ISSUER SUB` ends every session of a person
 on the node. What a removal or a lowered role rotates is in `supapace member remove --help`.
 
+## Smoke test after install
+
+As root on the node, after the install and `supapace node check` (exit 0). `D` is the base
+domain; on a development node add `--cacert /etc/supapace/ca/ca.pem` to each `curl`. Use a
+scratch project: the restore below replaces its data.
+
+```sh
+supapace project create --name smoke --issuer-jwks issuer.jwks   # exit 0, state "done"
+REF=…; supapace project keys $REF >keys.json; ANON=$(jq -r .anon_key keys.json)
+```
+
+- REST: `curl -s -o /dev/null -w '%{http_code}\n' -H "apikey: $ANON" https://$REF.$D/rest/v1/`
+  → `200`; without the header → `401` (`no_apikey`).
+- Backup made: `supapace project backups $REF | jq '.sets | length'` → at least `1` (the
+  create takes the first full set); with an off-site store, `supapaced offsite check` exits 0
+  and the set's `replicated` turns `true`.
+- Restore refused: `supapace project restore $REF --to 2000-01-01T00:00:00Z` → exit 1,
+  `out_of_window` with the window's bounds.
+- Restore accepted: `supapace project restore $REF --to latest` → exit 0, state `done`; the
+  REST request above answers `200` again.
+- Realtime (`supapace service enable $REF realtime` first; a node with a studio domain):
+  `curl -s -o /dev/null -w '%{http_code}\n' --max-time 5 --http1.1 -H 'Connection: Upgrade'
+  -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key:
+  dGhlIHNhbXBsZSBub25jZQ==' "https://$REF.$D/realtime/v1/websocket?apikey=$ANON&vsn=1.0.0"`
+  → `101` (curl then stops at its time limit); with Realtime off → `404`.
+- Functions (`supapace service enable $REF functions`, then a bundle deployed as in
+  [Edge Functions](functions.md)): `curl -s -X POST -H "apikey: $ANON"
+  https://$REF.$D/functions/v1/hello` → the function's own answer; a name not deployed →
+  `404` (`not_found`).
+- Pooler (a node with a pooler label): `supapace project connection $REF --role owner
+  >conn.json`, then `PGPASSWORD=$(jq -r .password conn.json) psql "$(jq -r .uri conn.json)"
+  -c 'select 1'` → one row. `verify-full` needs a root certificate: set `PGSSLROOTCERT` to the
+  document's `ca_cert` when that is not null, else (a certificate of your own, from a public
+  CA) to `system` (libpq 16 or later) or to the host's CA bundle; without one psql refuses
+  to connect.
+- Storage: not built in this release; nothing to test.
+
+Then `supapace project delete $REF` and `supapace project purge $REF`, and remove `keys.json`
+and `conn.json`: they hold the project's keys and its database password.
+
 ## The reboot check
 
 After the install, and after any kernel, Docker or nftables change, reboot once and check:
@@ -624,6 +681,8 @@ Build the new binaries, put them in place and restart the daemon:
 
 ```sh
 install -m 0755 bin/supapaced bin/supapace /usr/local/bin/
+make images PULL_ONLY=1            # the new lock's images, by digest (DASH=1, POOLER=1, SVC=1 as the node has them)
+supapaced images upgrade           # the node file's images to the new lock; see below
 systemctl restart supapaced
 ```
 
@@ -645,6 +704,8 @@ systemctl stop supapaced           # the containers keep running
 $R/bin/supapaced images load $R    # checks the whole tree, then loads and names the images
 SP_DASH=1 SP_POOLER=1 SP_SVC=1 $R/scripts/cache-images.sh --pull-only   # see below
 install -m 0755 $R/bin/supapaced $R/bin/supapace $R/bin/supapace-arch /usr/local/bin/
+supapaced images upgrade --dry-run # what moves; then without --dry-run
+supapaced images upgrade
 systemctl start supapaced
 ```
 
@@ -652,6 +713,34 @@ systemctl start supapaced
   (the list of the install above); it loads the archives only once the whole tree has matched.
   The images keep their names (`supapace-gateway:local` and the others): the name moves to the
   new image, and the old one stays in Docker's store, unnamed, until it is removed.
+- `supapaced images upgrade [--dry-run]` moves the node file's `postgres`, `postgrest` and
+  `control_plane` images to the installed build's `images.lock`; every other pinned image
+  is taken from the build's lock anyway. It writes the node file only and restarts
+  nothing: the daemon takes the images at its next start, re-creating the control-plane
+  database and restarting each running project's cluster and REST service once (a stopped
+  or sleeping one starts on the new image). It refuses, writing nothing: a new image that is
+  not in Docker yet (pull first); a node file image the build's lock does not name, whose
+  version is therefore not known — it is either older than the oldest release this build
+  upgrades from (upgrade through a release between them first), or a newer build's (going
+  back is not supported: run that build again), or no release's image (put back the node
+  file of the last release that ran here); a version below the node's; and a major version
+  change of `postgres` or `control_plane` — a data directory is written in its major
+  version's format, and a server of another major does not start on it. Run again, it says
+  `the node file already names this build's images`. Afterwards `supapace node check`'s row
+  `images` names every running container still on an older image (`supapace project
+  restart REF` moves one that stays); when the control-plane image moved, store the escrow
+  set's new rest part and run `supapaced escrow ack`
+  ([the escrow set](operations.md#the-escrow-set)).
+- **The oldest release an upgrade is supported from** is `UpgradeFrom` in
+  `internal/nodecfg/images.go` (`v0.1.0` in this release). A node of that release or a later
+  one upgrades in one step; a node of an older one upgrades through a release in between
+  first. The build's lock names every image of `postgres`, `postgrest` and `control_plane`
+  that the lock of any release from `UpgradeFrom` on named, as the key's row or a history
+  row `<key>@<version>`, so the upgrade can name the node's image and tell its version. The
+  unit tests check it against the release tags (in CI, which fetches them); a release that
+  drops such a row, or changes the major version of `postgres` or `control_plane`, must raise
+  `UpgradeFrom` past every release that named the old one. A history row of `postgrest` or
+  `control_plane` is never of a higher version than its key's row.
 - The pinned images: run the image-cache script of the new release with `SP_DASH=1` on a
   node with a studio domain, `SP_POOLER=1` on a node with a pooler label and `SP_SVC=1` on a
   node that runs the services (leave out what the node has not). It pulls by the digests of

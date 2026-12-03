@@ -38,6 +38,10 @@ var imageIDRE = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 // that failed.
 var errNoImage = errors.New("no such image")
 
+// recoverableCP is nodecfg.RecoverableControlPlane; tests substitute a lock
+// with history rows.
+var recoverableCP = nodecfg.RecoverableControlPlane
+
 // imageID returns the id of a local image, errNoImage when there is none;
 // tests substitute their own.
 var imageID = func(ctx context.Context, ref string) (string, error) {
@@ -137,6 +141,13 @@ type escrowState interface {
 // from. `escrow show`, `escrow ack` and the node check's escrow row all
 // build the document here, so that their hashes cannot disagree.
 func nodeEscrow(ctx context.Context, p nodecfg.Paths, cfg nodecfg.Config, k secrets.KEK, st escrowState, at time.Time) (all, kek, rest []byte, err error) {
+	// The set names this build: it must be one that recovers the control
+	// plane's image (recover refuses any other).
+	if !recoverableCP(cfg.Images.ControlPlane) {
+		return nil, nil, nil, errors.New("the node file's control-plane image is not one this build recovers. A build newer than the one " +
+			"that wrote the node file: run supapaced images upgrade first. An older build (gone back to), or an image of another major " +
+			"version: this build cannot recover the node; keep the set acknowledged with the build that wrote the node file, which recovers it")
+	}
 	d, state, err := offsite.Load(p, k)
 	if err != nil {
 		return nil, nil, nil, err

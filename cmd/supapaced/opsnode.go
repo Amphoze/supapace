@@ -8,12 +8,14 @@ package main
 // not grow; a value that lacks one does without it.
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,6 +24,7 @@ import (
 	"github.com/Amphoze/supapace/internal/agent"
 	"github.com/Amphoze/supapace/internal/alert"
 	"github.com/Amphoze/supapace/internal/dashcfg"
+	"github.com/Amphoze/supapace/internal/dockerx"
 	"github.com/Amphoze/supapace/internal/nodecfg"
 	"github.com/Amphoze/supapace/internal/poolcfg"
 	"github.com/Amphoze/supapace/internal/reconcile"
@@ -231,6 +234,11 @@ func halfFileMax(root string) (int64, error) {
 func wireAlerts(be *backend, d *daemon, st *store.Store, ag fullAgent, kek secrets.KEK, cfg nodecfg.Config, p nodecfg.Paths) {
 	be.alertDecl = func() (alert.Declaration, bool, error) { return alert.Load(p, kek) }
 	be.alerts = alert.NewSender(st, cfg.NodeID, be.alertDecl)
+	be.alerts.SetDeadman(alert.DeadmanStanza(cfg.NodeID), d.lastHealthyRound, func(s alert.DeadmanState) {
+		if err := alert.SaveDeadmanState(p, s); err != nil {
+			slog.Warn("alert: the record of the dead-man requests is not written", "err", clean(err))
+		}
+	})
 	if ra, ok := ag.(reconcile.Agent); ok {
 		be.loop = reconcile.New(st, ra, reconcileProjects{projects{d, be.rn}}, cfg, p)
 	}
@@ -315,5 +323,64 @@ func (d *daemon) alertRows(ctx context.Context) []nodecfg.CheckResult {
 		r.Detail += ": " + strings.Join(l, ", ")
 	}
 	r.Detail += "; " + dest
+	return []nodecfg.CheckResult{r}
+}
+
+// imageRows is the node check's row images: the running containers whose
+// image is not the one the node file names for them — a cluster's own image
+// when its project has one, else the node's postgres; PostgREST's; the
+// control-plane image for the control-plane and platform databases — and
+// whether the node file names other images than the daemon started with. It
+// gates nothing: after `supapaced images upgrade` it says what a restart of
+// the daemon, or of a project, still has to move.
+func (d *daemon) imageRows(ctx context.Context) []nodecfg.CheckResult {
+	r := nodecfg.CheckResult{Name: "images", OK: true}
+	file, err := nodecfg.Load(d.p.NodeJSON())
+	if err != nil {
+		r.Detail = "not known: the node file does not load: " + clean(err)
+		return []nodecfg.CheckResult{r}
+	}
+	var notes []string
+	if file.Images != d.cfg.Images {
+		notes = append(notes, "the node file names other images than the daemon started with: systemctl restart supapaced")
+	}
+	own := map[string]string{}
+	ps, err := d.st.ListProjects(ctx)
+	if err == nil {
+		for _, p := range ps {
+			own[p.Ref] = p.Config.Image
+		}
+		var cs []dockerx.Container
+		if cs, err = d.containers(ctx, "supapace.role"); err == nil {
+			var older []string
+			for _, c := range cs {
+				want := ""
+				switch role := c.Labels["supapace.role"]; {
+				case !c.Running:
+				case role == "cluster":
+					want = cmp.Or(own[c.Labels["supapace.ref"]], file.Images.Postgres)
+				case role == "postgrest":
+					want = file.Images.PostgREST
+				case c.Name == cpContainer, role == "platform-db":
+					want = file.Images.ControlPlane
+				}
+				if want != "" && c.Image != want {
+					older = append(older, c.Name)
+				}
+			}
+			slices.Sort(older)
+			if len(older) > 0 {
+				notes = append(notes, "on an older image than the node file's: "+strings.Join(older, ", ")+
+					" (a restart of the daemon moves the platform's and the running projects'; one that stays: supapace project restart REF)")
+			}
+		}
+	}
+	if err != nil {
+		notes = append(notes, "the containers' images are not known: "+clean(err))
+	}
+	r.Detail = strings.Join(notes, "; ")
+	if r.Detail == "" {
+		r.Detail = "every running container runs the node file's image"
+	}
 	return []nodecfg.CheckResult{r}
 }

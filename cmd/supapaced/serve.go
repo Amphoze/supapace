@@ -176,13 +176,14 @@ type daemon struct {
 	rn runner
 
 	mu          sync.Mutex
-	pending     map[string]bool // active projects not yet adopted since boot or the last containment failure
-	drained     map[string]bool // adopted projects whose route a failed repair drained
-	refillDue   bool            // the set must be filled again; until then every project counts as pending
-	gen         uint64          // refills and due marks, so an adoption never undoes a later refill
-	wake        chan struct{}   // one slot: the drift timer cleared the flag
-	strikes     int             // consecutive unverifiable firewall checks (drift goroutine only)
-	noBackupNet atomic.Bool     // the backup network could not be ensured yet
+	pending     map[string]bool           // active projects not yet adopted since boot or the last containment failure
+	drained     map[string]bool           // adopted projects whose route a failed repair drained
+	refillDue   bool                      // the set must be filled again; until then every project counts as pending
+	gen         uint64                    // refills and due marks, so an adoption never undoes a later refill
+	wake        chan struct{}             // one slot: the drift timer cleared the flag
+	strikes     int                       // consecutive unverifiable firewall checks (drift goroutine only)
+	noBackupNet atomic.Bool               // the backup network could not be ensured yet
+	healthy     atomic.Pointer[time.Time] // the end of the last round, with its monotonic reading, when it was healthy; nil when it was not
 	// Since when this daemon has seen each subject never pushed, never
 	// replicated, and with its archive command failing (under mu).
 	neverPush, neverRepl, archFail map[string]time.Time

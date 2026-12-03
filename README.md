@@ -34,7 +34,7 @@ tokens. A root daemon, `supapaced`, owns the node; operators drive it with the `
 Later phases, not in this release: several nodes, and published database ports (schema changes go
 through `docker exec` on the node, see below). Opt-in features of this release, each off until
 the operator turns it on ([node-install](docs/node-install.md)): a connection pooler, a
-dashboard, and per project Storage, Realtime and Edge Functions. There is no built-in auth
+dashboard, and per project Realtime and Edge Functions (Storage is not built yet). There is no built-in auth
 server: user tokens come from an external issuer. Security model in one page: the
 isolation boundary is the project's container; what is not claimed is listed in
 [docs/architecture.md](docs/architecture.md#what-is-not-claimed).
