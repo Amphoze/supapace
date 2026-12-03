@@ -144,6 +144,7 @@ func TestMigration4_ChangesOnlyWhatItNames(t *testing.T) {
 		case f[1] == "restore_point" || f[1] == "alert" || f[1] == "issuance":
 		case f[1] == "function" || f[0] == "column" && f[1] == "project" && slices.Contains(migration5Columns, f[2]): // migration 5, applied after it
 		case l == "column backup_state repl_due_since timestamp with time zone YES 36": // migration 6, applied after it
+		case f[1] == "mcp_project" || f[1] == "mcp_token": // migration 8, applied after it
 		case f[0] == "column" && columns[f[1]+" "+f[2]]:
 			delete(columns, f[1]+" "+f[2])
 		case f[0] == "constraint" && (replaced.MatchString(l) || f[2] == "backup_timeline_launch_check"):

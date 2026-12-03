@@ -410,7 +410,6 @@ ddf4f13109a2c303	server	text
 de620b99d5305108	client	text
 de72add64cdc9c1e	both	text
 dfc63f795609b219	client	text
-e1ab0f18392e64bc	server	text
 e294739f235bc3d8	server	text
 e2a31dbb5c50fd59	server	text
 e503a06d0df35534	both	text
@@ -465,4 +464,3 @@ fd6f0ca4e05dc605	both	text
 fde834e6b1cc1f27	both	text
 fe9ef93f8af7b680	both	text
 ffb41f307ccd1de3	server	text
-@upstream:apps/studio/.env:NEXT_PUBLIC_SUPABASE_URL	server	text

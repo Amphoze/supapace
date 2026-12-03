@@ -47,6 +47,8 @@ type Revocation struct {
 type TableProject struct {
 	Ref, Name string
 	Members   []Member
+	MCP       bool       // the project's MCP switch
+	Tokens    []MCPToken // its unexpired MCP tokens, by id
 }
 
 // ReadOnlyCleanup is the record of a clean-up owed after a read_only
@@ -175,6 +177,10 @@ func changeMemberTx(ctx context.Context, tx pgx.Tx, ref, issuer, subject, fromRo
 	if role != fromRole {
 		return conflictf("the member's role is %s, not %s", role, fromRole)
 	}
+	// A member's MCP tokens hold the role they were issued in: any change ends them.
+	if _, err := tx.Exec(ctx, "delete from mcp_token where ref = $1 and issuer = $2 and subject = $3", ref, issuer, subject); err != nil {
+		return err
+	}
 	var err error
 	if toRole == "" {
 		_, err = tx.Exec(ctx, "delete from member where ref = $1 and issuer = $2 and subject = $3", ref, issuer, subject)
@@ -279,6 +285,12 @@ func (s *Store) Revoke(ctx context.Context, issuer, subject string, notBefore ti
 		_, err := tx.Exec(ctx, `insert into principal_revocation (issuer, subject, not_before) values ($1, $2, $3)
 			on conflict (issuer, subject) do update set not_before = greatest(principal_revocation.not_before, excluded.not_before)`,
 			issuer, subject, notBefore)
+		if err != nil {
+			return err
+		}
+		// A token outlives the revocation's row (which goes with the longest
+		// session): the principal's tokens made before it go now, every project's.
+		_, err = tx.Exec(ctx, "delete from mcp_token where issuer = $1 and subject = $2 and created_at < $3", issuer, subject, notBefore)
 		return err
 	})
 }
@@ -418,9 +430,49 @@ func (s *Store) DashboardTable(ctx context.Context) (DashboardTable, error) {
 				p.Members = append(p.Members, Member{Ref: ref, Issuer: *iss, Subject: *sub, Role: *role, AddedAt: *added})
 			}
 		}
-		return rows.Err()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		rows.Close()
+		return mcpTable(ctx, tx, t.Projects)
 	})
 	return t, wrap(err)
+}
+
+// mcpTable fills in the MCP switch and unexpired tokens of ps, sorted by ref.
+func mcpTable(ctx context.Context, tx pgx.Tx, ps []TableProject) error {
+	at := make(map[string]*TableProject, len(ps))
+	for i := range ps {
+		at[ps[i].Ref] = &ps[i]
+	}
+	rows, err := tx.Query(ctx, "select ref from mcp_project order by ref")
+	if err != nil {
+		return err
+	}
+	refs, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return err
+	}
+	for _, r := range refs {
+		if p := at[r]; p != nil {
+			p.MCP = true
+		}
+	}
+	rows, err = tx.Query(ctx, `select id, ref, issuer, subject, role, hash, created_at, expires_at, read_only
+		from mcp_token where expires_at > now() order by ref, id`)
+	if err != nil {
+		return err
+	}
+	ts, err := pgx.CollectRows(rows, pgx.RowToStructByPos[MCPToken])
+	if err != nil {
+		return err
+	}
+	for _, t := range ts {
+		if p := at[t.Ref]; p != nil && p.MCP {
+			p.Tokens = append(p.Tokens, t)
+		}
+	}
+	return nil
 }
 
 // ReadOnlyCleanups returns the records of projects in state active whose next

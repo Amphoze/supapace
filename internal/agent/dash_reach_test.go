@@ -304,6 +304,9 @@ func (dashNoProjects) ServiceToken(context.Context, string, string, string, stri
 func (dashNoProjects) Functions(context.Context, string) ([]dashsock.Function, []string, error) {
 	return nil, nil, dashsock.ErrNotHere
 }
+func (dashNoProjects) MCPToken(context.Context, string, string) (dashsock.MCPToken, error) {
+	return dashsock.MCPToken{}, dashsock.ErrNotHere
+}
 
 // dashSocketCall is a node script that posts /v1/resolve on the mounted socket
 // with an assertion that does not verify and prints the status and body, or

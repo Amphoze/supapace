@@ -272,8 +272,9 @@ func accessLine(r *http.Request, dr *dashRequest, status int, ms int64) {
 		Path   string `json:"path"`
 		Status int    `json:"status"`
 		MS     int64  `json:"ms"`
+		Token  string `json:"token_id,omitempty"` // the MCP endpoint: the token's id, never the token
 	}{time.Now().UTC().Format("2006-01-02T15:04:05.000Z"), dr.Ref, dr.Session.Iss, dr.Session.Sub, dr.Role,
-		logField(r.Method, maxLogMethod), logField(path, maxLogPath), status, ms})
+		logField(r.Method, maxLogMethod), logField(path, maxLogPath), status, ms, dr.Token})
 	log.Print(string(b))
 }
 

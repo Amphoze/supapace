@@ -38,6 +38,7 @@ type Facts struct {
 	Generation  int64
 	SubnetIndex int
 	Services    Services // the services the project has on
+	MCP         bool     // the MCP endpoint is on, at the node and at the project
 }
 
 // Projects reads a project's facts and secrets.
@@ -53,6 +54,16 @@ type Projects interface {
 	// Functions is ref's deployed functions, each at its newest version, and
 	// the names of its functions' environment (never a value).
 	Functions(ctx context.Context, ref string) ([]Function, []string, error)
+	// MCPToken is ref's MCP token id, expired or not; ErrNotHere for none.
+	MCPToken(ctx context.Context, ref, id string) (MCPToken, error)
+}
+
+// MCPToken is what the socket checks of an MCP endpoint's token on every call:
+// its member, the role it was issued in, whether it is read-only, its expiry.
+type MCPToken struct {
+	Iss, Sub, Role string
+	ReadOnly       bool
+	ExpiresAt      time.Time
 }
 
 // ErrNotHere is what Projects.Facts returns for a project that is unknown, not
@@ -100,6 +111,7 @@ type Server struct {
 
 	mu      sync.Mutex
 	buckets map[string]*bucket // per ref, every request
+	mcp     map[string]*bucket // per ref, the MCP endpoint's calls: apart from the dashboard's
 	tokens  map[string]*bucket // per ref and member, the tokens issued
 	tests   map[string]*bucket // per ref and member, the tester's tokens issued
 }
@@ -114,7 +126,7 @@ type bucket struct {
 // a zero address is answered unavailable.
 func NewServer(pub ed25519.PublicKey, node, baseDomain string, a dashcfg.Addrs, m Members, p Projects) *Server {
 	return &Server{pub: pub, node: node, base: baseDomain, addrs: a, members: m, projects: p,
-		now: time.Now, peerUID: socketPeerUID, maxConns: maxConns, buckets: map[string]*bucket{}, tokens: map[string]*bucket{}, tests: map[string]*bucket{}}
+		now: time.Now, peerUID: socketPeerUID, maxConns: maxConns, buckets: map[string]*bucket{}, mcp: map[string]*bucket{}, tokens: map[string]*bucket{}, tests: map[string]*bucket{}}
 }
 
 // Listen creates SocketDir (root, group StudioUID, 0750), removes a stale socket
@@ -271,7 +283,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		refuse(w, http.StatusUnauthorized, "bad_assertion")
 		return
 	}
-	if !s.allow(a.Ref) {
+	// The MCP endpoint's purpose decides first: resolve and keys alone, in a
+	// bucket of their own.
+	tokID, tokRO, mcp := dashtok.MCPPurpose(a.Purpose)
+	if mcp && r.RequestURI != "/v1/resolve" && r.RequestURI != "/v1/keys" {
+		refuse(w, http.StatusNotFound, "no_mcp")
+		return
+	}
+	if mcp && !s.take(s.mcp, a.Ref, perRequest, burstCredit) || !mcp && !s.allow(a.Ref) {
 		refuse(w, http.StatusTooManyRequests, "rate_limited")
 		return
 	}
@@ -291,6 +310,23 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	default:
 		refuse(w, http.StatusNotFound, "not_here")
 		return
+	}
+	// An MCP call: both switches on, and its token still there, unexpired, of
+	// this member in this role and kind, read now (whatever the gateway's file says).
+	if mcp {
+		if !f.MCP {
+			refuse(w, http.StatusNotFound, "no_mcp")
+			return
+		}
+		t, err := s.projects.MCPToken(ctx, a.Ref, tokID)
+		if err != nil && !errors.Is(err, ErrNotHere) {
+			s.unavailable(w, a, "mcp_token")
+			return
+		}
+		if err != nil || t.Iss != a.Iss || t.Sub != a.Sub || t.Role != a.Role || t.ReadOnly != tokRO || !t.ExpiresAt.After(s.now()) {
+			refuse(w, http.StatusNotFound, "no_mcp")
+			return
+		}
 	}
 	role, err := s.members.MemberRole(ctx, a.Ref, a.Iss, a.Sub)
 	if err != nil && ctx.Err() != nil {
@@ -338,7 +374,7 @@ func (s *Server) resolve(ctx context.Context, w http.ResponseWriter, a dashtok.A
 		APIURL: "https://" + a.Ref + "." + s.base,
 		DataAPI: DataAPI{Schemas: strings.Split(pgconf.PostgRESTSchemas, ", "),
 			ExtraSearchPath: strings.Split(pgconf.PostgRESTExtraSearchPath, ", ")},
-		Generation: f.Generation, Services: f.Services, At: s.now().UTC().Format(time.RFC3339),
+		Generation: f.Generation, Services: f.Services, MCP: f.MCP, At: s.now().UTC().Format(time.RFC3339),
 	}
 	var ok bool
 	if RoleClass(a.Role) == "rw" {

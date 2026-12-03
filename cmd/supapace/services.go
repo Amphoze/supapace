@@ -88,8 +88,14 @@ func svcCall(verb string, fs *flag.FlagSet) func(pos []string, project string) (
 			return call{method: "GET", path: project + "/services", ref: pos[0], notes: svcShowNotes}, nil
 		}
 		svc := pos[1]
+		if svc == "mcp" && verb != "service show" {
+			if noWait || quota != nil || fileSize != nil || serviceRole != nil || sockets != nil || mem != nil {
+				return call{}, usagef("%s: mcp takes no flags", verb)
+			}
+			return mcpSwitchCall(verb, project, pos[0]), nil
+		}
 		if !slices.Contains([]string{"storage", "realtime", "functions"}, svc) {
-			return call{}, usagef("%s: service %q: want storage, realtime or functions", verb, svc)
+			return call{}, usagef("%s: service %q: want storage, realtime, functions or mcp", verb, svc)
 		}
 		body := struct {
 			Enabled         bool  `json:"enabled"`

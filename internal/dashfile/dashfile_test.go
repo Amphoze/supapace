@@ -371,7 +371,10 @@ func TestCaps_WorstCaseFromTheConstantsFitsMaxBytes(t *testing.T) {
 	// then the strings at their caps.
 	member := marshalLen(t, Member{Role: dashcfg.RoleReadOnly}) + 1 - 2*2 + 2*worstString(255)
 	revocation := marshalLen(t, Revocation{NotBefore: maxInt64}) + 1 - 2*2 + 2*worstString(255)
-	project := len(`"`+ref1+`":`) + marshalLen(t, Project{Members: []Member{}}) + 1 - 2 + worstString(MaxNameBytes)
+	project := len(`"`+ref1+`":`) + marshalLen(t, Project{Members: []Member{}, MCP: &MCP{}}) + 1 - 2 + worstString(MaxNameBytes)
+	// A token's id and hash are hex and its role one of three: no string of it is escaped.
+	token := marshalLen(t, MCPToken{ID: strings.Repeat("f", 16), Member: MaxMembers - 1, Role: dashcfg.RoleReadOnly,
+		SHA256: strings.Repeat("f", 64), Iat: maxInt64, Exp: maxInt64}) + 1
 	key := marshalLen(t, IssuerKey{}) + 1 - 4*2 + worstString(MaxKidBytes) + worstString(3) + worstString(MaxNBytes) + worstString(MaxEBytes)
 	head := marshalLen(t, File{Generation: maxInt64, Issuer: &Issuer{SessionSeconds: maxInt64, Keys: []IssuerKey{}},
 		Revoked: []Revocation{}, Projects: map[string]Project{}}) -
@@ -382,15 +385,16 @@ func TestCaps_WorstCaseFromTheConstantsFitsMaxBytes(t *testing.T) {
 	if member != 3099 || revocation != 3113 {
 		t.Fatalf("member row %d, revocation row %d; want 3099 and 3113", member, revocation)
 	}
-	total := head + MaxKeys*key + MaxMemberRows*member + MaxRevocations*revocation + MaxProjects*project
+	total := head + MaxKeys*key + MaxMemberRows*member + MaxRevocations*revocation + MaxProjects*project + MaxMCPTokenRows*token
 	t.Logf("worst case %d bytes (%.1f MB) of %d", total, float64(total)/1e6, MaxBytes)
 	if total > MaxBytes {
 		t.Fatalf("the caps allow a file of %d bytes, above MaxBytes %d", total, MaxBytes)
 	}
 	// Every cap is part of the sum: 16,384 member rows and 4,096 revocations
-	// (63.5 MB), 4,096 projects of 432 bytes (1.8 MB), the head and sixteen keys
-	// (0.2 MB). A cap changed without the bound being checked again fails here.
-	if want := 16384*3099 + 4096*3113 + 4096*432 + 192_319; total != want {
+	// (63.5 MB), 4,096 projects of 454 bytes with their MCP member (1.9 MB),
+	// 4,096 MCP tokens of 204 bytes (0.7 MB), the head and sixteen keys (0.2 MB).
+	// A cap changed without the bound being checked again fails here.
+	if want := 16384*3099 + 4096*3113 + 4096*454 + 4096*204 + 192_319; total != want {
 		t.Fatalf("worst case %d bytes, want %d", total, want)
 	}
 }

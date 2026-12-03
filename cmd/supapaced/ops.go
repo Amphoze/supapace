@@ -54,6 +54,9 @@ func (o ops) Submit(ctx context.Context, kind, ref string, params json.RawMessag
 // StudioDomain is the node's studio domain; "" on a node without one.
 func (o ops) StudioDomain() string { return o.d.cfg.StudioDomain }
 
+// DashboardMCP is the deployment's switch of the project MCP endpoint.
+func (o ops) DashboardMCP() bool { return o.d.cfg.DashboardMCP }
+
 // PushDashboard writes the dashboard file within pushMax; generation 0 means
 // no file is in force.
 func (o ops) PushDashboard(ctx context.Context) (int64, error) { return o.d.push(ctx) }

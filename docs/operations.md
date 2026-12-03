@@ -1002,6 +1002,99 @@ The guide for developers is `docs/functions.md`. For the operator:
   - a function's console output: `supapace project logs REF --container functions` (the runtime logs no line per
     invocation).
 
+## The project MCP endpoint
+
+A project's dashboard host can serve one MCP endpoint, `POST https://<ref>.<studio_domain>/api/mcp`,
+for an assistant that speaks MCP over HTTP. It is off unless both switches are on; with either off
+the path answers 404 as it always has, and the twelve assistant routes under `/api/ai/` stay refused
+whatever the switches.
+
+- **The node's switch**: `"dashboard_mcp": true` in `node.json` (it needs `studio_domain`), then a
+  daemon restart. Off again drops every project's endpoint from the gateway at once; the tokens stay
+  stored, and turning it back on brings them back. Revoke them first when that is not wanted.
+  A control-plane restore brings back the tokens revoked since its backup: revoke them again.
+- **The project's switch**: `supapace service enable REF mcp` (no settings), `supapace service disable
+  REF mcp`. The disable deletes the project's tokens.
+
+### Tokens
+
+```
+supapace mcp token issue REF --subject SUB [--issuer ISS] [--days N] [--read-only]
+supapace mcp token list REF
+supapace mcp token revoke REF ID
+```
+
+- The operator issues a token on a member's behalf; the member does not sign in for it. Its role is
+  the member's role at issue. `--read-only` fixes it read-only: its statements run as the project's
+  read-only login whatever the member's role or the client asks. Prefer it for agents.
+- The answer's `token` (`spmcp_` and 43 characters) is shown once. The node keeps its SHA-256 only,
+  in its store and in the gateway's dashboard file; it is never logged and never in a URL.
+- It lasts `--days` (1 to 90, default 30). It ends at its expiry, at `mcp token revoke`, when the
+  member's role changes or the member is removed, with `dashboard revoke` of the member, and with
+  either switch off. A token outlives the member's sign-in: leaving the identity provider ends
+  sessions, not tokens; remove the member or revoke. A change of the dashboard issuer ends sessions
+  the same way and leaves the tokens of the members it was set for.
+- A token that has ended is refused from its next request on: the control plane is asked on every
+  request, before the gateway has read the change. A request under way finishes.
+- At most 4 tokens per member and 32 per project (409 beyond; revoke one). `mcp token list` shows
+  each token's id, member, role, read-only flag and expiry, never the token.
+
+### The client
+
+```json
+{
+  "mcpServers": {
+    "supapace": {
+      "type": "http",
+      "url": "https://<ref>.<studio_domain>/api/mcp",
+      "headers": { "Authorization": "Bearer spmcp_..." }
+    }
+  }
+}
+```
+
+The token goes in the `Authorization` header only. The project is the host's: a token of another
+project is refused (401), and a tool call that names a project is refused: the tools take none.
+A 401 carries `WWW-Authenticate: Bearer`, on which some clients look for OAuth metadata under
+`/.well-known/`; the node serves none, and the client falls back to the header it was given.
+
+### What the tools do
+
+| Tool | |
+|---|---|
+| `list_tables`, `list_extensions`, `list_migrations`, `execute_sql`, `generate_typescript_types`, `get_advisors` | statements through the dashboard's one path to the database, as the member's login (the read-only login for a read-only token or member) |
+| `apply_migration` | the same; not listed for a read-only token, a read-only member or `?read_only=true` |
+| `get_project_url`, `get_publishable_keys` | the project's API URL and its anon key; never the service key |
+| `get_logs` | refused: the endpoint serves no logs |
+
+Nothing else: no documentation search, no feedback, no account, branch, function, storage or secret
+tools, and no call off the node. `?features=database,development,debugging` narrows the tools to those
+groups; any other group is refused (400). `?read_only=true` is the client's own choice and protects
+nobody from a leaked token or a steered agent; `--read-only` at issue does. Read-only means the
+read-only login's rights, not a guarantee beyond them.
+
+`execute_sql` marks its result as untrusted data; the other tools return names, comments and
+definitions the database chose, unwrapped. Rows and comments written by the application's users reach
+the agent either way: treat every result as untrusted input to the agent. What the agent then does
+with its other tools is the client's to bound; here a read-only token bounds it to reading.
+
+### Limits
+
+One request per project in flight (another meanwhile is refused 429), so a statement place of the
+project is always the dashboard's; 5 requests a second per token and 20 per project (twice that as a
+burst). A request is one JSON-RPC message (a batch is refused, 400) of at most the dashboard's body
+size, and each statement has the dashboard's size, time and result bounds.
+
+### What is logged
+
+- The daemon: `MCP endpoint of a project switched by the operator`, `MCP token issued by the
+  operator` (project, member, token id, role, read-only, expiry) and `MCP token revoked by the
+  operator` (project, token id).
+- The gateway's access line of each request names the token's id (`token_id`) and the member.
+- The dashboard's statement record (`supapace project audit REF`): each statement of the endpoint
+  with `purpose` `mcp:<id>` or `mcp-ro:<id>`, beside the member, role and login; dashboard
+  statements have no `purpose`.
+
 ## Logs
 
 - The daemon: one text line per event on stderr, which systemd puts in the journal

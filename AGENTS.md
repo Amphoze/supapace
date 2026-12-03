@@ -11596,3 +11596,37 @@ Open
 - `TestDash26_FunctionsPages_Browser`: the copied cURL's control removed only the snippet's `apikey`
   line and expected 401. The project's key opens a function from the `Authorization` line alone,
   so the answer was 200. The control now removes both key lines and expects the refusal.
+
+## 2026-12-03 — the project MCP endpoint (opt-in)
+
+- `POST https://<ref>.<studio_domain>/api/mcp`, MCP only; the twelve `/api/ai/` routes stay refused.
+  Off unless node.json `dashboard_mcp` (needs `studio_domain`) AND `supapace service enable REF mcp`;
+  either off = 404 at the gateway and at Studio, as before.
+- Store migration 8: `mcp_project(ref)`, `mcp_token(id, ref, issuer, subject, role, hash, created_at,
+  expires_at, read_only)`, FK to member on delete cascade. `changeMemberTx` deletes a member's tokens on
+  any change; `Revoke` deletes the principal's tokens created before its not_before; the project switch
+  off deletes the project's tokens. Caps: 4 per member, 32 per project (dashfile), 4096 per file.
+- CLI/admin API: `mcp token issue REF --subject S [--issuer I] [--days 1-90] [--read-only]` (token shown
+  once, SHA-256 stored), `mcp token list|revoke`; `PUT /v1/projects/{ref}/mcp`, `.../mcp/tokens`,
+  `.../mcp/tokens/{id}/revoke`. Issue, revoke and switch are logged (never the token).
+- dashfile: optional project member `mcp{tokens[{id, member (index into members), role, sha256,
+  read_only, iat, exp}]}`, rendered by dashpush only with both switches on and the member's role equal.
+- Gateway (`dashmcp.go`): rule 3 admits raw `/api/mcp` only when the project's `mcp` member exists; the
+  MCP rules replace 5–10: one `Authorization: Bearer spmcp_…`, hash looked up in the host's project only,
+  unexpired, not before the principal's revocation, role equal (else 401 + WWW-Authenticate), POST,
+  same-origin, no upgrade, body cap, per-project in-flight 1, rates `MCPTokenRPS`/`MCPProjectRPS`.
+  Assertion purpose `mcp:<id>` / `mcp-ro:<id>` (`dashtok.MCPPurpose`); access line `token_id`.
+- dashsock: an MCP purpose is decided in ServeHTTP first: only `/v1/resolve` and `/v1/keys`, own per-ref
+  bucket, both switches on (`Facts.MCP`) and the token row read on every call (`Projects.MCPToken`:
+  exists, unexpired, iss/sub/role and read-only equal). `resolve` answers `mcp`.
+- Studio patch 0073: guard decides the MCP purpose first on the raw path (POST `/api/mcp` only), resolve
+  for it never uses or keeps a cached answer, refused while `mcp` is false; the route always passes
+  features `database,development,debugging`, refuses a non-object body, read-only = query OR role OR
+  `mcp-ro`; the platform has no feedback and no `queryLogs` (`get_logs` refused); audit records carry
+  `purpose`. Admin audit reader accepts `purpose`. The socket's `no_mcp` refusal (token expired/revoked
+  but still in the gateway's file) is passed on as 404, not 503.
+- Reach test waits (`mcpStatusWithin`) for the gateway's reload of the token file before each step.
+- Docs: operations.md "The project MCP endpoint".
+- studio/record.expect.json: `mcp_chunk_importers` is now `[]`: no server module imports the MCP library statically (the platform module imports only its type; the route loads it on demand).
+- studio/env.tsv: the rows LOGFLARE_PRIVATE_ACCESS_TOKEN, LOGFLARE_URL (unset) and the ENABLED_FEATURES_* dynamic row of the MCP platform module are gone: that module no longer reads logs or feature overrides.
+- studio/origins.txt and public.tsv: the feedback operations are no longer bundled, so upstream .env NEXT_PUBLIC_SUPABASE_URL is in no server chunk and one more server origin is gone.

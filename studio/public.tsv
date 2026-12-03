@@ -35,4 +35,3 @@ process.env.TSS_INLINE_CSS_ENABLED	"false"
 process.env.TSS_ROUTER_BASEPATH	""
 process.env.TSS_SERVER_FN_BASE	"/_serverFn/"
 #
-@upstream:apps/studio/.env:NEXT_PUBLIC_SUPABASE_URL	server/mcp-server+[...].mjs

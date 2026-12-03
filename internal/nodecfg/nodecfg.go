@@ -66,6 +66,9 @@ type Config struct {
 	StorageQuotaMB  int      `json:"storage_quota_mb,omitempty"` // every project's objects together; 0: defaultStorageQuotaMB
 	FunctionsDNS    []string `json:"functions_dns,omitempty"`    // the function runtimes' resolvers; empty: DefaultFunctionsDNS
 	OutboundDNS     []string `json:"outbound_dns,omitempty"`     // the resolvers of clusters with the outbound option; empty: such a cluster resolves no names
+	// DashboardMCP: the deployment's switch of the project MCP endpoint (needs
+	// studio_domain); each project has its own switch too. Absent: off.
+	DashboardMCP bool `json:"dashboard_mcp,omitempty"`
 }
 
 type Images struct {
@@ -315,6 +318,9 @@ func (c Config) Validate() error {
 		case strings.HasSuffix(c.Domain, "."+s):
 			bad("studio_domain: the base domain %q lies under %q", c.Domain, s)
 		}
+	}
+	if c.DashboardMCP && c.StudioDomain == "" {
+		bad("dashboard_mcp: needs studio_domain")
 	}
 	block := prefix("project_block", c.ProjectBlock)
 	if block.IsValid() && (c.SlicePrefix < block.Bits() || c.SlicePrefix > 30) {

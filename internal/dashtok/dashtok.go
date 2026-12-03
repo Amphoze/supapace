@@ -280,8 +280,29 @@ func canonical(v any) ([]byte, error) {
 func (a Assertion) valid() bool {
 	return text(a.Node, 1, maxPrinting) && principal(a.Iss, a.Sub, a.Name) && isRef(a.Ref) &&
 		(a.Role == "owner" || a.Role == "developer" || a.Role == "read_only") &&
-		(a.Purpose == "" || a.Purpose == "reveal" || a.Purpose == "token" || a.Purpose == "test")
+		(a.Purpose == "" || a.Purpose == "reveal" || a.Purpose == "token" || a.Purpose == "test" || mcpPurpose(a.Purpose))
 }
+
+// The MCP endpoint's purposes name the token the gateway admitted: "mcp:<id>",
+// or "mcp-ro:<id>" for a token that cannot write; id is 16 lower-case
+// hexadecimal digits.
+const MCPPurposePrefix, MCPReadOnlyPurposePrefix = "mcp:", "mcp-ro:"
+
+// MCPPurpose reads an MCP endpoint's purpose: the token's id and whether the
+// token is read-only; ok is false for any other purpose.
+func MCPPurpose(p string) (id string, readOnly, ok bool) {
+	if id, ok = strings.CutPrefix(p, MCPReadOnlyPurposePrefix); ok {
+		readOnly = true
+	} else if id, ok = strings.CutPrefix(p, MCPPurposePrefix); !ok {
+		return "", false, false
+	}
+	if len(id) != 16 || strings.Trim(id, "0123456789abcdef") != "" {
+		return "", false, false
+	}
+	return id, readOnly, true
+}
+
+func mcpPurpose(p string) bool { _, _, ok := MCPPurpose(p); return ok }
 
 func (s Session) valid() bool {
 	return principal(s.Iss, s.Sub, s.Name) && (s.Ref == "_" || isRef(s.Ref))

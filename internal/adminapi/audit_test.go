@@ -229,3 +229,16 @@ func TestAudit_OtherRefAndHardLink(t *testing.T) {
 		t.Fatalf("%+v", a)
 	}
 }
+
+// A statement of the MCP endpoint is read with its purpose, the token's id.
+func TestParseAudit_MCPPurpose(t *testing.T) {
+	line := `{"t":"2026-12-03T10:00:00.000Z","ref":"abcdefghij0123456789","iss":"https://i.test","sub":"u","role":"developer",` +
+		`"login":"supabase_read_only_user","kind":"query","sql_sha256":"ab","purpose":"mcp-ro:00000000000000a0"}`
+	r, ok := parseAudit([]byte(line))
+	if !ok || r.Purpose != "mcp-ro:00000000000000a0" || r.Kind != "query" {
+		t.Fatalf("%v %+v", ok, r)
+	}
+	if _, ok := parseAudit([]byte(strings.Replace(line, `"purpose"`, `"purpose2"`, 1))); ok {
+		t.Fatal("an unknown member accepted")
+	}
+}

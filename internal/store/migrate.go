@@ -21,7 +21,7 @@ var migrationFiles embed.FS
 // version i+1 to i+2. A new version is a new file and one more element; a
 // file a released build has run is never edited (its content is pinned by a
 // test).
-var migrations = [...]string{"migration_2.sql", "migration_3.sql", "migration_4.sql", "migration_5.sql", "migration_6.sql", "migration_7.sql"}
+var migrations = [...]string{"migration_2.sql", "migration_3.sql", "migration_4.sql", "migration_5.sql", "migration_6.sql", "migration_7.sql", "migration_8.sql"}
 
 // schemaVersion is the version this build migrates to.
 const schemaVersion = 1 + len(migrations)

@@ -314,7 +314,7 @@ Dashboard (a node with a studio domain):
                            revocation changes. It exits 0 only when
                            the gateway reads the file the store renders
 
-` + svcUsage + fnUsage + `Operations:
+` + svcUsage + mcpUsage + fnUsage + `Operations:
   op list [REF]
   op show ID
   op retry ID [--no-wait]          put a failed operation back in the queue
@@ -475,6 +475,7 @@ var arity = map[string][2]int{
 	"project settings": {1, 1}, "project stop": {1, 1}, "project start": {1, 1}, "project connection": {1, 1},
 	"project reset-password": {1, 1}, "project pooler-unban": {1, 1},
 	"functions deploy": {2, 2}, "functions list": {1, 1}, "functions delete": {2, 2},
+	"mcp token issue": {1, 1}, "mcp token list": {1, 1}, "mcp token revoke": {2, 2},
 	"functions env set": {2, 257}, "functions env unset": {2, 257}, "functions env list": {1, 1},
 }
 
@@ -487,7 +488,7 @@ func verbOf(args []string) (verb string, rest []string) {
 		return "", nil
 	}
 	verb, rest = args[0]+" "+args[1], args[2:]
-	if (verb == "dashboard issuer" || verb == "functions env") && len(rest) > 0 && !strings.HasPrefix(rest[0], "-") && !isHelp(rest[0]) {
+	if (verb == "dashboard issuer" || verb == "functions env" || verb == "mcp token") && len(rest) > 0 && !strings.HasPrefix(rest[0], "-") && !isHelp(rest[0]) {
 		verb, rest = verb+" "+rest[0], rest[1:]
 	}
 	return verb, rest
@@ -497,7 +498,7 @@ func parse(args []string) (c call, err error) {
 	if len(args) > 0 && isHelp(args[0]) {
 		return call{}, errHelp
 	}
-	if len(args) > 1 && isHelp(args[1]) && slices.Contains([]string{"project", "op", "node", "member", "dashboard", "service", "functions"}, args[0]) {
+	if len(args) > 1 && isHelp(args[1]) && slices.Contains([]string{"project", "op", "node", "member", "dashboard", "service", "functions", "mcp"}, args[0]) {
 		return call{}, errHelp
 	}
 	if len(args) < 2 {
@@ -595,6 +596,9 @@ func parse(args []string) (c call, err error) {
 	}
 	if build == nil {
 		build = fnCall(verb, fs)
+	}
+	if build == nil {
+		build = mcpCall(verb, fs)
 	}
 	// Flags may come before, between and after positional arguments; "--"
 	// ends them.

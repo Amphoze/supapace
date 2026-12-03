@@ -6,6 +6,7 @@ package dashpush
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -119,9 +120,35 @@ func (p *Pusher) render(ctx context.Context) (dashfile.File, error) {
 		for _, m := range tp.Members {
 			ms = append(ms, dashfile.Member{Iss: m.Issuer, Sub: m.Subject, Role: m.Role})
 		}
-		f.Projects[tp.Ref] = dashfile.Project{Name: tp.Name, Members: ms}
+		dp := dashfile.Project{Name: tp.Name, Members: ms}
+		if p.cfg.DashboardMCP && tp.MCP { // both switches, or the file carries no MCP endpoint
+			dp.MCP = mcpEntry(tp)
+		}
+		f.Projects[tp.Ref] = dp
 	}
 	return f, nil
+}
+
+// mcpEntry is a project's MCP member: each token of a member still in the
+// table, in that member's role, pointing at the member's row.
+func mcpEntry(tp store.TableProject) *dashfile.MCP {
+	idx := make(map[[2]string]int, len(tp.Members))
+	for i, m := range tp.Members {
+		idx[[2]string{m.Issuer, m.Subject}] = i
+	}
+	e := &dashfile.MCP{Tokens: []dashfile.MCPToken{}}
+	for _, t := range tp.Tokens {
+		i, ok := idx[[2]string{t.Issuer, t.Subject}]
+		if !ok || tp.Members[i].Role != t.Role {
+			continue
+		}
+		// Whole seconds, rounded up as a revocation's are: a token made after its
+		// principal's revocation, in the same second, is not before it in the file.
+		iat := ceilSeconds(t.CreatedAt)
+		e.Tokens = append(e.Tokens, dashfile.MCPToken{ID: t.ID, Member: i, Role: t.Role, SHA256: hex.EncodeToString(t.Hash), ReadOnly: t.ReadOnly,
+			Iat: iat, Exp: max(t.ExpiresAt.Unix(), iat+1)})
+	}
+	return e
 }
 
 // ceilSeconds rounds t up to whole seconds: a session issued in the second of

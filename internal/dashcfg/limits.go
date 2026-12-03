@@ -21,7 +21,10 @@ type LimitSet struct {
 	InstanceCalls, ProjectCalls, ProjectWaiting, ParserSlots                       int // Studio
 	// The functions' tests running at once, per person (node-wide) and on the node: each holds a
 	// connection from Studio's one address to the gateway for up to a minute.
-	TestsPerPerson, TestsOnNode          int
+	TestsPerPerson, TestsOnNode int
+	// The MCP endpoint's request rates, per token and per project (its tokens together),
+	// a second; the burst is twice the rate. A project has one MCP request in flight.
+	MCPTokenRPS, MCPProjectRPS           int
 	ResolveMemorySecs, ResolveDiskDays   int
 	SnippetBytes                         int64
 	SnippetEntries                       int
@@ -68,6 +71,7 @@ var Limits = LimitSet{
 	GatewayDashNode: 256, GatewayDashProject: 32, StudioConns: 256, HeaderBytes: 32 * kib, SignInBodyBytes: 16 * kib,
 	InstanceCalls: 4, ProjectCalls: 2, ProjectWaiting: 32, ParserSlots: 1,
 	TestsPerPerson: 4, TestsOnNode: 48,
+	MCPTokenRPS: 5, MCPProjectRPS: 20,
 	ResolveMemorySecs: 60, ResolveDiskDays: 7,
 	SnippetBytes: 64 * mib, SnippetEntries: 2000, AuditFileBytes: 8 * mib, StudioVolumeMB: 4096,
 	StudioMemMB: 896, PgMetaMemMB: 768, PgcapMemMB: 640,

@@ -47,6 +47,8 @@ type Dashboard struct {
 	signIns   map[string]*[nSignInCauses]int64 // the sign-in seam's answers per ref and cause, the same way
 	projects  int                              // GatewayDashProject
 	loggedOut map[principal]int64              // when each principal last logged out here, unix seconds (door sockets)
+
+	mcp mcpLimits // the MCP endpoint's own limits
 }
 
 // dashRequest is what the sign-in and forwarding handlers get of a request
@@ -65,6 +67,8 @@ type dashRequest struct {
 	// comes from this host's session page; a session cookie was set and did
 	// not come back.
 	Unpresented bool
+	release     func() // the MCP endpoint: the project's place in flight
+	Token       string // the MCP endpoint: the admitted token's id (never the token)
 }
 
 // The sign-in handler (rule 1, the sign-in host, rule 5's exception) and the
@@ -386,6 +390,9 @@ func (g *Gateway) serveDash(w http.ResponseWriter, r *http.Request, name, label 
 	}
 	if !d.rules(w, r, dt, dr, raw) {
 		return
+	}
+	if dr.mcpPurpose() {
+		defer dr.release()
 	}
 	if doorEntry(r, raw) {
 		g.serveDoor(w, r, dr)

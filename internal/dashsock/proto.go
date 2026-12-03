@@ -23,7 +23,8 @@ type ResolveAnswer struct {
 	DataAPI    DataAPI  `json:"data_api"`
 	Generation int64    `json:"generation"`
 	Services   Services `json:"services"`
-	At         string   `json:"at"` // RFC 3339, UTC
+	MCP        bool     `json:"mcp"` // the MCP endpoint is on, at the node and at the project
+	At         string   `json:"at"`  // RFC 3339, UTC
 }
 
 // Services tells which of the project's services are on, and whether

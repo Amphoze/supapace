@@ -60,6 +60,27 @@ type Revocation struct {
 type Project struct {
 	Name    string   `json:"name"`
 	Members []Member `json:"members"`
+	// MCP is present only while the project's MCP endpoint is on, at the
+	// node and at the project; absent, the endpoint is not served.
+	MCP *MCP `json:"mcp,omitempty"`
+}
+
+// MCP is a project's MCP endpoint: its unexpired tokens.
+type MCP struct {
+	Tokens []MCPToken `json:"tokens"`
+}
+
+// MCPToken is one token of a member: Member is the member's index in the
+// project's Members, SHA256 the hex SHA-256 of the token's text (never the
+// text), Role the member's role when it was issued, Iat and Exp unix seconds.
+type MCPToken struct {
+	ID       string `json:"id"`
+	Member   int    `json:"member"`
+	Role     string `json:"role"`
+	SHA256   string `json:"sha256"`
+	ReadOnly bool   `json:"read_only"` // the token cannot write, whatever its role
+	Iat      int64  `json:"iat"`
+	Exp      int64  `json:"exp"`
 }
 
 type Member struct {
@@ -73,7 +94,8 @@ type Member struct {
 // it written as six, the largest file they allow is under MaxBytes, the bound
 // of Parse's input, of Marshal's output and of the gateway's read.
 const MaxProjects, MaxMembers, MaxRevocations, MaxKeys = 4096, 256, 4096, 16
-const MaxMemberRows = 16384 // the whole file
+const MaxMemberRows = 16384                                              // the whole file
+const MaxMCPTokens, MaxMCPTokensPerMember, MaxMCPTokenRows = 32, 4, 4096 // per project, per member of it, the whole file
 const MaxBytes = 64 << 20
 const MaxClientIDBytes, MaxURLBytes, MaxKidBytes, MaxNBytes, MaxEBytes, MaxNameBytes, MaxNodeBytes = 255, 2048, 255, 1400, 16, 64, 255
 
@@ -81,6 +103,7 @@ const MaxClientIDBytes, MaxURLBytes, MaxKidBytes, MaxNBytes, MaxEBytes, MaxNameB
 const maxSessionSeconds = 8 * 3600
 
 var refRE = regexp.MustCompile(`^[a-z0-9]{20}$`)
+var tokIDRE, sha256RE = regexp.MustCompile(`^[0-9a-f]{16}$`), regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 // Parse reads the file strictly and validates it.
 func Parse(b []byte) (File, error) {
@@ -121,6 +144,9 @@ func (f File) marshal(max int) ([]byte, error) {
 	for ref, p := range f.Projects {
 		if p.Members == nil {
 			p.Members = []Member{}
+		}
+		if p.MCP != nil && p.MCP.Tokens == nil {
+			p.MCP = &MCP{Tokens: []MCPToken{}}
 		}
 		ps[ref] = p
 	}
@@ -214,8 +240,29 @@ func (f File) validate() error {
 	if len(f.Projects) > MaxProjects {
 		bad("%d projects, more than %d", len(f.Projects), MaxProjects)
 	}
-	rows := 0
+	rows, tokens := 0, 0
 	for ref, p := range f.Projects {
+		if p.MCP != nil {
+			tokens += len(p.MCP.Tokens)
+			if len(p.MCP.Tokens) > MaxMCPTokens {
+				bad("project %s: %d MCP tokens, more than %d", ref, len(p.MCP.Tokens), MaxMCPTokens)
+			}
+			ids, sums, per := map[string]bool{}, map[string]bool{}, map[int]int{}
+			for _, t := range p.MCP.Tokens {
+				switch {
+				case !tokIDRE.MatchString(t.ID) || ids[t.ID]:
+					bad("project %s: MCP token id %q bad or repeated", ref, t.ID)
+				case !sha256RE.MatchString(t.SHA256) || sums[t.SHA256]:
+					bad("project %s: MCP token %s: sha256 bad or repeated", ref, t.ID)
+				case t.Member < 0 || t.Member >= len(p.Members) || !validRole(t.Role) || t.Iat < 0 || t.Exp <= t.Iat:
+					bad("project %s: MCP token %s: bad member, role or times", ref, t.ID)
+				}
+				ids[t.ID], sums[t.SHA256] = true, true
+				if per[t.Member]++; per[t.Member] == MaxMCPTokensPerMember+1 {
+					bad("project %s: more than %d MCP tokens of one member", ref, MaxMCPTokensPerMember)
+				}
+			}
+		}
 		rows += len(p.Members)
 		if len(p.Name) > MaxNameBytes {
 			bad("project %s: name of more than %d bytes", ref, MaxNameBytes)
@@ -243,25 +290,33 @@ func (f File) validate() error {
 	if rows > MaxMemberRows {
 		bad("%d member rows, more than %d", rows, MaxMemberRows)
 	}
+	if tokens > MaxMCPTokenRows {
+		bad("%d MCP tokens, more than %d", tokens, MaxMCPTokenRows)
+	}
 	return errors.Join(errs...)
 }
 
 // The file's shape, for the strict first pass.
 type shape struct {
-	kind     byte // 's' string, 'n' number, 'o' object, 'a' array, 'm' map by ref
+	kind     byte // 's' string, 'n' number, 'b' boolean, 'o' object, 'a' array, 'm' map by ref
 	fields   []string
 	sub      []*shape // per field (o) or the element (a, m: sub[0])
 	max      int      // a, m
 	nullable bool     // o
+	optional int      // o: how many of the last fields may be absent
 }
 
 var (
 	str, num  = &shape{kind: 's'}, &shape{kind: 'n'}
+	boolean   = &shape{kind: 'b'}
 	keyShape  = &shape{kind: 'o', fields: []string{"kid", "kty", "n", "e"}, sub: []*shape{str, str, str, str}}
 	issShape  = &shape{kind: 'o', nullable: true, fields: []string{"iss", "client_id", "authorize_url", "end_session_url", "session_seconds", "keys"}, sub: []*shape{str, str, str, str, num, {kind: 'a', max: MaxKeys, sub: []*shape{keyShape}}}}
 	revShape  = &shape{kind: 'o', fields: []string{"iss", "sub", "not_before"}, sub: []*shape{str, str, num}}
 	memShape  = &shape{kind: 'o', fields: []string{"iss", "sub", "role"}, sub: []*shape{str, str, str}}
-	projShape = &shape{kind: 'o', fields: []string{"name", "members"}, sub: []*shape{str, {kind: 'a', max: MaxMembers, sub: []*shape{memShape}}}}
+	tokShape  = &shape{kind: 'o', fields: []string{"id", "member", "role", "sha256", "read_only", "iat", "exp"}, sub: []*shape{str, num, str, str, boolean, num, num}}
+	mcpShape  = &shape{kind: 'o', fields: []string{"tokens"}, sub: []*shape{{kind: 'a', max: MaxMCPTokens, sub: []*shape{tokShape}}}}
+	projShape = &shape{kind: 'o', fields: []string{"name", "members", "mcp"}, optional: 1,
+		sub: []*shape{str, {kind: 'a', max: MaxMembers, sub: []*shape{memShape}}, mcpShape}}
 	fileShape = &shape{kind: 'o', fields: []string{"generation", "node", "studio_domain", "studio", "issuer", "revoked", "projects"},
 		sub: []*shape{num, str, str, str, issShape, {kind: 'a', max: MaxRevocations, sub: []*shape{revShape}}, {kind: 'm', max: MaxProjects, sub: []*shape{projShape}}}}
 )
@@ -283,6 +338,11 @@ func walk(dec *json.Decoder, s *shape) error {
 	case 'n':
 		if _, ok := tok.(json.Number); !ok {
 			return fmt.Errorf("%v where a number belongs", tok)
+		}
+		return nil
+	case 'b':
+		if _, ok := tok.(bool); !ok {
+			return fmt.Errorf("%v where a boolean belongs", tok)
 		}
 		return nil
 	case 'a':
@@ -340,8 +400,12 @@ func walk(dec *json.Decoder, s *shape) error {
 			return err
 		}
 	}
-	if s.kind == 'o' && len(seen) != len(s.fields) {
-		return fmt.Errorf("missing a member of %v", s.fields)
+	if s.kind == 'o' {
+		for _, f := range s.fields[:len(s.fields)-s.optional] {
+			if !seen[f] {
+				return fmt.Errorf("missing a member of %v", s.fields)
+			}
+		}
 	}
 	_, err = dec.Token()
 	return err

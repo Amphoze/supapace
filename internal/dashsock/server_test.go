@@ -69,6 +69,7 @@ type fakeStore struct {
 	signRole  map[[3]string]string // the role the signing reads, where it differs from members
 	fns       []Function
 	envNames  []string
+	mcpTokens map[[2]string]MCPToken // (ref, id)
 }
 
 func (f *fakeStore) Functions(ctx context.Context, ref string) ([]Function, []string, error) {
@@ -76,6 +77,19 @@ func (f *fakeStore) Functions(ctx context.Context, ref string) ([]Function, []st
 		return nil, nil, err
 	}
 	return f.fns, f.envNames, nil
+}
+
+func (f *fakeStore) MCPToken(ctx context.Context, ref, id string) (MCPToken, error) {
+	if err := f.enter(ctx, "MCPToken", ref); err != nil {
+		return MCPToken{}, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	t, ok := f.mcpTokens[[2]string{ref, id}]
+	if !ok {
+		return MCPToken{}, ErrNotHere
+	}
+	return t, nil
 }
 
 func (f *fakeStore) enter(ctx context.Context, m, ref string) error {

@@ -333,6 +333,9 @@ func (noProjects) ServiceToken(context.Context, string, string, string, string, 
 func (noProjects) Functions(context.Context, string) ([]dashsock.Function, []string, error) {
 	return nil, nil, errors.New("none")
 }
+func (noProjects) MCPToken(context.Context, string, string) (dashsock.MCPToken, error) {
+	return dashsock.MCPToken{}, errors.New("none")
+}
 
 // dashWorld is a world whose agent, store, runner and backend have the
 // dashboard's capabilities, on a node with a studio domain.

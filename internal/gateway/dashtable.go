@@ -26,9 +26,10 @@ type principal struct{ iss, sub string }
 // dashTable is an immutable snapshot of the dashboard file, indexed.
 type dashTable struct {
 	file      dashfile.File
-	keys      []jwtx.Key                      // the issuer's keys as dashboard keys
-	notBefore map[principal]int64             // revocations
-	roles     map[string]map[principal]string // ref → principal → role
+	keys      []jwtx.Key                       // the issuer's keys as dashboard keys
+	notBefore map[principal]int64              // revocations
+	roles     map[string]map[principal]string  // ref → principal → role
+	mcp       map[string]map[[32]byte]mcpToken // ref → token hash → token; only projects whose MCP endpoint is on
 }
 
 // DashTable holds the dashboard table read from the dashboard file, as Table
@@ -120,7 +121,7 @@ func buildDash(f dashfile.File, domain string) (*dashTable, error) {
 		return nil, fmt.Errorf("dashboard file: studio_domain %q is not %q", f.StudioDomain, domain)
 	}
 	dt := &dashTable{file: f, notBefore: make(map[principal]int64, len(f.Revoked)),
-		roles: make(map[string]map[principal]string, len(f.Projects))}
+		roles: make(map[string]map[principal]string, len(f.Projects)), mcp: map[string]map[[32]byte]mcpToken{}}
 	if f.Issuer != nil {
 		for _, k := range f.Issuer.Keys {
 			if k.Kty != "RSA" {
@@ -143,6 +144,9 @@ func buildDash(f dashfile.File, domain string) (*dashTable, error) {
 			m[principal{mb.Iss, mb.Sub}] = mb.Role
 		}
 		dt.roles[ref] = m
+		if t := mcpRows(p); t != nil {
+			dt.mcp[ref] = t
+		}
 	}
 	return dt, nil
 }

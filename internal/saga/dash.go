@@ -47,10 +47,28 @@ func (d dashProjects) Facts(ctx context.Context, ref string) (dashsock.Facts, er
 	if err != nil {
 		return dashsock.Facts{}, err
 	}
+	mcp := false
+	if d.r.cfg.DashboardMCP {
+		if mcp, err = d.r.st.MCPOn(ctx, ref); err != nil {
+			return dashsock.Facts{}, err
+		}
+	}
 	return dashsock.Facts{Name: p.Name, State: p.State, Generation: p.Generation, SubnetIndex: *p.SubnetIndex,
 		Services: dashsock.Services{Storage: set.Services.Storage != nil, Realtime: set.Services.Realtime != nil,
 			Functions:           set.Services.Functions != nil,
-			RealtimeServiceRole: set.Services.Realtime != nil && set.Services.Realtime.ServiceRole}}, nil
+			RealtimeServiceRole: set.Services.Realtime != nil && set.Services.Realtime.ServiceRole}, MCP: mcp}, nil
+}
+
+// MCPToken: the project's token by id, from the store; ErrNotHere for none.
+func (d dashProjects) MCPToken(ctx context.Context, ref, id string) (dashsock.MCPToken, error) {
+	t, err := d.r.st.MCPTokenRow(ctx, ref, id)
+	if errors.Is(err, store.ErrNotFound) {
+		return dashsock.MCPToken{}, dashsock.ErrNotHere
+	}
+	if err != nil {
+		return dashsock.MCPToken{}, err
+	}
+	return dashsock.MCPToken{Iss: t.Issuer, Sub: t.Subject, Role: t.Role, ReadOnly: t.ReadOnly, ExpiresAt: t.ExpiresAt}, nil
 }
 
 // Passwords: the postgres role's, and the read-only login's ("" while the

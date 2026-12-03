@@ -28,13 +28,13 @@ func TestAnswers_Shape(t *testing.T) {
 		`"dsn_rw":"postgresql://postgres:x","dsn_ro":"postgresql://supabase_read_only_user:y",`+
 		`"api_url":"https://abcdefghij0123456789.sp.test",`+
 		`"data_api":{"schemas":["public","graphql_public"],"extra_search_path":["public","extensions"],"max_rows":null},`+
-		`"generation":4,"services":{"storage":false,"realtime":false,"functions":true,"realtime_service_role":false},"at":"2026-11-19T10:00:00Z"}`)
+		`"generation":4,"services":{"storage":false,"realtime":false,"functions":true,"realtime_service_role":false},"mcp":false,"at":"2026-11-19T10:00:00Z"}`)
 	// A read_only member of a project without its read-only secret: both DSNs absent, not empty.
 	r.DSNRW, r.DSNRO, r.DataAPI.MaxRows, r.PgMeta = "", "", &rows, 0
 	check(r, `{"ref":"abcdefghij0123456789","name":"Shop","state":"active","db_version":"17.6.1","pg_meta":0,`+
 		`"api_url":"https://abcdefghij0123456789.sp.test",`+
 		`"data_api":{"schemas":["public","graphql_public"],"extra_search_path":["public","extensions"],"max_rows":1000},`+
-		`"generation":4,"services":{"storage":false,"realtime":false,"functions":true,"realtime_service_role":false},"at":"2026-11-19T10:00:00Z"}`)
+		`"generation":4,"services":{"storage":false,"realtime":false,"functions":true,"realtime_service_role":false},"mcp":false,"at":"2026-11-19T10:00:00Z"}`)
 
 	k := KeysAnswer{
 		AnonKey:        "a.b.c",

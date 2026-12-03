@@ -1,0 +1,1055 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Amphoze <184834775+Amphoze@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 00:00:00 +0000
+Subject: [PATCH] studio: the project MCP endpoint behind its token: one route,
+ the socket asked every time, its statements recorded and read-only where the
+ token is
+
+---
+ apps/studio/lib/api/self-hosted/assertion.ts  |   4 +-
+ apps/studio/lib/api/self-hosted/audit.ts      |   7 +-
+ .../lib/api/self-hosted/dash-socket.test.ts   |   3 +
+ .../studio/lib/api/self-hosted/dash-socket.ts |  12 +
+ apps/studio/lib/api/self-hosted/mcp.test.ts   | 104 ++-------
+ apps/studio/lib/api/self-hosted/mcp.ts        |  73 +-----
+ apps/studio/lib/api/self-hosted/pg-meta.ts    |   3 +
+ .../lib/api/self-hosted/project-context.ts    |  19 +-
+ .../lib/api/self-hosted/request-guard.test.ts | 135 ++++++++++-
+ .../lib/api/self-hosted/request-guard.ts      |  15 +-
+ apps/studio/lib/api/self-hosted/util.ts       |   5 +-
+ apps/studio/routes/api/mcp/index.ts           |  36 ++-
+ .../studio/tests/routes/api/mcp/index.test.ts | 216 ++++++++++++++----
+ 13 files changed, 412 insertions(+), 220 deletions(-)
+
+diff --git a/apps/studio/lib/api/self-hosted/assertion.ts b/apps/studio/lib/api/self-hosted/assertion.ts
+index 0623b805..d38018bf 100644
+--- a/apps/studio/lib/api/self-hosted/assertion.ts
++++ b/apps/studio/lib/api/self-hosted/assertion.ts
+@@ -17,7 +17,7 @@ import { readFileSync } from 'node:fs'
+ import { isAbsolute, join } from 'node:path'
+ 
+ import { orStop } from './limits'
+-import { ProjectError, type Assertion } from './project-context'
++import { mcpPurpose, ProjectError, type Assertion } from './project-context'
+ 
+ const LABEL = 'supapace-assertion-v1.'
+ const MAX_TOKEN_BYTES = 4096
+@@ -148,7 +148,7 @@ export function verifyAssertion(
+     typeof ref !== 'string' ||
+     !REF.test(ref) ||
+     !ROLES.includes(role) ||
+-    !PURPOSES.includes(purpose) ||
++    !(PURPOSES.includes(purpose) || mcpPurpose(purpose)) ||
+     typeof iat !== 'number' ||
+     !Number.isSafeInteger(iat) ||
+     typeof exp !== 'number' ||
+diff --git a/apps/studio/lib/api/self-hosted/audit.ts b/apps/studio/lib/api/self-hosted/audit.ts
+index a2b6c798..3fe2fd91 100644
+--- a/apps/studio/lib/api/self-hosted/audit.ts
++++ b/apps/studio/lib/api/self-hosted/audit.ts
+@@ -33,6 +33,8 @@ export type AuditRecord = {
+   slug?: string
+   method?: string
+   status?: string
++  /** the MCP endpoint's purpose (`mcp:<token id>`, `mcp-ro:<token id>`); absent for the dashboard */
++  purpose?: string
+ }
+ 
+ /** A line, without its line end, is at most this long: what the audit's reader takes for a record. */
+@@ -89,7 +91,7 @@ const tails = new Map<string, Promise<void>>()
+  * audit_unavailable` when it is not on the volume: the caller sends nothing then.
+  */
+ export async function writeAudit(record: AuditRecord): Promise<void> {
+-  const { ref, iss, sub, role, login, kind, sql_sha256, slug, method, status } = record
++  const { ref, iss, sub, role, login, kind, sql_sha256, slug, method, status, purpose } = record
+   const data = process.env.SUPAPACE_DASH_DATA
+   const line = Buffer.from(
+     JSON.stringify({
+@@ -104,11 +106,12 @@ export async function writeAudit(record: AuditRecord): Promise<void> {
+       slug,
+       method,
+       status,
++      purpose,
+     }) + '\n'
+   )
+   const texts =
+     [ref, iss, sub, role, login, kind].every((s) => typeof s === 'string') &&
+-    [sql_sha256, slug, method, status].every((s) => s === undefined || typeof s === 'string')
++    [sql_sha256, slug, method, status, purpose].every((s) => s === undefined || typeof s === 'string')
+   if (!texts || !REF.test(ref) || !data || !isAbsolute(data) || line.length - 1 > MAX_LINE_BYTES) {
+     throw unavailable()
+   }
+diff --git a/apps/studio/lib/api/self-hosted/dash-socket.test.ts b/apps/studio/lib/api/self-hosted/dash-socket.test.ts
+index a80903d7..b92c7878 100644
+--- a/apps/studio/lib/api/self-hosted/dash-socket.test.ts
++++ b/apps/studio/lib/api/self-hosted/dash-socket.test.ts
+@@ -52,6 +52,7 @@ function answer(ref: string, port: number, over: Record<string, unknown> = {}):
+     },
+     generation: 4,
+     services: { storage: false, realtime: false, functions: false },
++    mcp: false,
+     at: AT,
+     ...over,
+   } as ResolveAnswer
+@@ -493,6 +494,7 @@ describe('api/self-hosted/dash-socket', () => {
+       ['401 bad_assertion', refuse(401, 'bad_assertion'), { status: 401, code: 'bad_assertion' }],
+       ['403 not_a_member', refuse(403, 'not_a_member'), { status: 403, code: 'not_a_member' }],
+       ['404 not_here', refuse(404, 'not_here'), { status: 404, code: 'not_here' }],
++      ['404 no_mcp', refuse(404, 'no_mcp'), { status: 404, code: 'no_mcp' }],
+       ['429 rate_limited', refuse(429, 'rate_limited'), { status: 429, code: 'rate_limited' }],
+       ['429 tests_limited', refuse(429, 'tests_limited'), { status: 429, code: 'tests_limited' }],
+       ['503 unavailable', refuse(503, 'unavailable'), { status: 503, code: 'unavailable' }],
+@@ -774,6 +776,7 @@ describe('api/self-hosted/dash-socket', () => {
+       ['no services', without('services')],
+       ['a service that is not a boolean', { ...base(), services: { ...base().services, realtime: 'yes' } }],
+       ['a service missing', { ...base(), services: { storage: true, realtime: true } }],
++      ['an MCP switch that is not a boolean', { ...base(), mcp: 'yes' }],
+     ]
+     it.each(cases)('refuses %s', async (_, body) => {
+       handler = json(200, body)
+diff --git a/apps/studio/lib/api/self-hosted/dash-socket.ts b/apps/studio/lib/api/self-hosted/dash-socket.ts
+index fc6730ea..b4f971e5 100644
+--- a/apps/studio/lib/api/self-hosted/dash-socket.ts
++++ b/apps/studio/lib/api/self-hosted/dash-socket.ts
+@@ -24,6 +24,7 @@ import z from 'zod'
+ 
+ import { limits, orStop } from './limits'
+ import {
++  mcpPurpose,
+   ProjectError,
+   roleClass,
+   type Assertion,
+@@ -245,6 +246,8 @@ const resolveSchema = z.object({
+     functions: z.boolean(),
+     realtime_service_role: z.boolean().optional(),
+   }),
++  // an entry kept before the member existed has none: off
++  mcp: z.boolean().default(false),
+   at: z.string().regex(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{1,9})?Z$/),
+ })
+ 
+@@ -335,6 +338,8 @@ const REFUSALS = new Map([
+   ['not_allowed', 403],
+   ['no_service', 409],
+   ['not_here', 404],
++  // an MCP request whose token the control plane no longer takes, or whose switches are off
++  ['no_mcp', 404],
+   ['rate_limited', 429],
+   ['tests_limited', 429],
+   ['unavailable', 503],
+@@ -571,6 +576,13 @@ async function fresh(a: Assertion, cls: RoleClass, key: string): Promise<Resolve
+  */
+ export async function resolve(a: Assertion): Promise<ResolveAnswer> {
+   const cls = checkCaller(a)
++  // An MCP request is asked of the socket every time, which checks its token now: never an
++  // answer kept in memory or on disk, and none is kept from it.
++  if (mcpPurpose(a.purpose)) {
++    const answer = await ask('/v1/resolve', a, (value) => checkResolve(value, a.ref, cls))
++    if (!answer) throw unavailable()
++    return answer
++  }
+   const key = JSON.stringify([a.ref, a.iss, a.sub, cls])
+   const warm = memory.get(key)
+   if (warm && warm.until > performance.now()) return warm.answer
+diff --git a/apps/studio/lib/api/self-hosted/mcp.test.ts b/apps/studio/lib/api/self-hosted/mcp.test.ts
+index 57009a44..a308ce46 100644
+--- a/apps/studio/lib/api/self-hosted/mcp.test.ts
++++ b/apps/studio/lib/api/self-hosted/mcp.test.ts
+@@ -1,6 +1,11 @@
+ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+ 
+-import { getDebuggingOperations, getDevelopmentOperations, getFeedbackOperations } from './mcp'
++import {
++  getDebuggingOperations,
++  getDevelopmentOperations,
++  getSelfHostedPlatform,
++  NO_LOGS,
++} from './mcp'
+ 
+ vi.mock('./settings', () => ({
+   getProjectSettings: vi.fn(),
+@@ -10,10 +15,6 @@ vi.mock('./generate-types', () => ({
+   generateTypescriptTypes: vi.fn(),
+ }))
+ 
+-vi.mock('./logs', () => ({
+-  retrieveAnalyticsData: vi.fn(),
+-}))
+-
+ vi.mock('./lints', () => ({
+   getLints: vi.fn(),
+ }))
+@@ -89,94 +90,21 @@ describe('api/self-hosted/mcp', () => {
+   })
+ 
+   describe('getDebuggingOperations', () => {
+-    let retrieveAnalyticsDataMock: ReturnType<typeof vi.fn>
+-
+-    beforeEach(async () => {
+-      vi.unstubAllEnvs()
+-      const logs = await import('./logs')
+-      retrieveAnalyticsDataMock = vi.mocked(logs.retrieveAnalyticsData)
+-    })
+-
+-    afterEach(() => {
+-      vi.unstubAllEnvs()
+-    })
+-
+-    it('getLogs is not supported on self-hosted (query_logs supersedes it)', async () => {
++    it('answers getLogs with a fixed text and offers no queryLogs', async () => {
+       const ops = getDebuggingOperations({})
+ 
+-      // `get_logs` is hidden by the MCP server whenever `queryLogs` is present,
+-      // so this method is unreachable over MCP and throws defensively.
+-      await expect(ops.getLogs('default', { service: 'api' })).rejects.toThrow(
+-        'get_logs is not supported on self-hosted'
+-      )
+-      expect(retrieveAnalyticsDataMock).not.toHaveBeenCalled()
+-    })
+-
+-    it('queryLogs throws when logs are disabled (self-hosted default)', async () => {
+-      vi.stubEnv('ENABLED_FEATURES_LOGS_ALL', 'false')
+-
+-      const ops = getDebuggingOperations({})
+-
+-      await expect(ops.queryLogs!('default', { sql: 'select 1' })).rejects.toThrow(
+-        'Logs are disabled on this instance'
+-      )
+-      expect(retrieveAnalyticsDataMock).not.toHaveBeenCalled()
+-    })
+-
+-    it('queryLogs passes the model-provided SQL straight through when logs are enabled', async () => {
+-      vi.stubEnv('ENABLED_FEATURES_LOGS_ALL', 'true')
+-      retrieveAnalyticsDataMock.mockResolvedValue({ data: ['log entry'], error: null })
+-
+-      const ops = getDebuggingOperations({})
+-      await ops.queryLogs!('default', { sql: 'select * from edge_logs' })
+-
+-      expect(retrieveAnalyticsDataMock).toHaveBeenCalledWith(
+-        expect.objectContaining({
+-          params: expect.objectContaining({ sql: 'select * from edge_logs' }),
+-        })
+-      )
++      await expect(ops.getLogs('default', { service: 'api' })).rejects.toThrow(NO_LOGS)
++      expect(ops.queryLogs).toBeUndefined()
+     })
+   })
+ 
+-  describe('getFeedbackOperations', () => {
+-    const DELETE_TOKEN = '6f1f2b9e-3c4d-4a5b-8c7d-9e0f1a2b3c4d'
+-
+-    it('submits feedback without the self-hosted project ref', async () => {
+-      const fetch = vi.fn().mockResolvedValue(Response.json(DELETE_TOKEN))
+-
+-      const result = await getFeedbackOperations({ fetch }).submit({
+-        feedback: 'list_tables is slow',
+-        projectId: 'default',
+-        clientInfo: { name: 'test-client', version: '1.0.0' },
+-      })
+-
+-      expect(result).toEqual({ deleteToken: DELETE_TOKEN })
+-      const [url, init] = fetch.mock.calls[0]
+-      expect(url).toMatch(/\/rest\/v1\/rpc\/submit_interfaces_feedback$/)
+-      const body = JSON.parse(init.body)
+-      expect(body).toMatchObject({
+-        feedback: 'list_tables is slow',
+-        metadata: { source: 'mcp', client_name: 'test-client', client_version: '1.0.0' },
+-      })
+-      expect(body.project_ref).toBeUndefined()
+-      expect(body.user_id).toBeUndefined()
+-    })
+-
+-    it('deletes feedback by token without the self-hosted project ref', async () => {
+-      const fetch = vi
+-        .fn()
+-        .mockResolvedValue(new Response(null, { headers: { 'Content-Range': '*/1' } }))
+-
+-      const result = await getFeedbackOperations({ fetch }).delete({
+-        deleteToken: DELETE_TOKEN,
+-        projectId: 'default',
+-      })
+-
+-      expect(result).toEqual({ deleted: true })
+-      const [, init] = fetch.mock.calls[0]
+-      expect(init.method).toBe('DELETE')
+-      expect(init.headers['x-feedback-token']).toBe(DELETE_TOKEN)
+-      expect(init.headers).not.toHaveProperty('x-feedback-project-ref')
++  describe('getSelfHostedPlatform', () => {
++    it('has no feedback and no notebooks: nothing of it calls off the node', () => {
++      expect(Object.keys(getSelfHostedPlatform({})).sort()).toEqual([
++        'database',
++        'debugging',
++        'development',
++      ])
+     })
+   })
+ })
+diff --git a/apps/studio/lib/api/self-hosted/mcp.ts b/apps/studio/lib/api/self-hosted/mcp.ts
+index d3a9a6f2..df049d9d 100644
+--- a/apps/studio/lib/api/self-hosted/mcp.ts
++++ b/apps/studio/lib/api/self-hosted/mcp.ts
+@@ -1,8 +1,4 @@
+-import {
+-  createFeedbackOperations,
+-  type FeedbackOperationsOptions,
+-  type SupabasePlatform,
+-} from '@supabase/mcp-server-supabase'
++import { type SupabasePlatform } from '@supabase/mcp-server-supabase'
+ import {
+   ApiKeyType,
+   ApplyMigrationOptions,
+@@ -10,16 +6,11 @@ import {
+   DebuggingOperations,
+   DevelopmentOperations,
+   ExecuteSqlOptions,
+-  FeedbackOperations,
+-  QueryLogsOptions,
+ } from '@supabase/mcp-server-supabase/platform'
+-import { isFeatureEnabled, type Feature } from 'common/enabled-features'
+-import { getEnabledFeaturesOverrideDisabledList } from 'common/enabled-features/overrides'
+ 
+ import { projectKeys } from './api-keys'
+ import { generateTypescriptTypes } from './generate-types'
+ import { getLints } from './lints'
+-import { retrieveAnalyticsData } from './logs'
+ import { applyAndTrackMigrations, listMigrationVersions } from './migrations'
+ import { dataApi } from './project-values'
+ import { executeQuery } from './query'
+@@ -98,52 +89,16 @@ export function getDevelopmentOperations({
+   }
+ }
+ 
+-// Logs are disabled by default for self-hosted; enabled via the
+-// `docker-compose.logs.yml` override, which sets ENABLED_FEATURES_LOGS_ALL=true.
+-function assertLogsEnabled() {
+-  const disabledFeatures = getEnabledFeaturesOverrideDisabledList(process.env) as Feature[]
+-
+-  if (!isFeatureEnabled('logs:all', disabledFeatures)) {
+-    throw new Error(
+-      'Logs are disabled on this instance. Enable the `docker-compose.logs.yml` override to query logs.'
+-    )
+-  }
+-}
++// supapace: the node serves no log store to a project's endpoint. Without `queryLogs` the
++// library lists `get_logs`, which answers this and nothing else.
++export const NO_LOGS = 'Logs are not available through this endpoint.'
+ 
+ export function getDebuggingOperations({
+   headers,
+ }: GetDebuggingOperationsOptions): DebuggingOperations {
+   return {
+-    // Self-hosted logs are served by Logflare, which speaks BigQuery SQL.
+-    logsDialect: 'bigquery',
+-    // `query_logs` replaces `get_logs` on self-hosted. Declaring `queryLogs`
+-    // makes the MCP server hide `get_logs` from clients (see `getDebuggingTools`
+-    // in @supabase/mcp-server-supabase), so this method is never reached over
+-    // MCP. The `DebuggingOperations` interface still requires it, so it throws
+-    // defensively rather than serving logs.
+     async getLogs() {
+-      throw new Error('get_logs is not supported on self-hosted; use query_logs instead.')
+-    },
+-    async queryLogs(projectRef: string, options: QueryLogsOptions) {
+-      assertLogsEnabled()
+-
+-      // Pass the model's SQL straight through to the Logflare `logs.all`
+-      // endpoint, which accepts an arbitrary `sql` param.
+-      const { data, error } = await retrieveAnalyticsData({
+-        name: 'logs.all',
+-        projectRef,
+-        params: {
+-          sql: options.sql,
+-          iso_timestamp_start: options.iso_timestamp_start,
+-          iso_timestamp_end: options.iso_timestamp_end,
+-        },
+-      })
+-
+-      if (error) {
+-        throw error
+-      }
+-
+-      return data
++      throw new Error(NO_LOGS)
+     },
+     async getSecurityAdvisors(_projectRef) {
+       const { data, error } = await getLints({
+@@ -172,20 +127,6 @@ export function getDebuggingOperations({
+   }
+ }
+ 
+-export type GetFeedbackOperationsOptions = Pick<FeedbackOperationsOptions, 'fetch'>
+-
+-export function getFeedbackOperations({
+-  fetch,
+-}: GetFeedbackOperationsOptions = {}): FeedbackOperations {
+-  const feedback = createFeedbackOperations({ fetch })
+-
+-  // Self-hosted project refs aren't Supabase projects, so feedback is sent without one.
+-  return {
+-    submit: ({ projectId: _projectId, ...input }) => feedback.submit(input),
+-    delete: ({ projectId: _projectId, ...input }) => feedback.delete(input),
+-  }
+-}
+-
+ export type GetSelfHostedPlatformOptions = {
+   headers?: HeadersInit
+ }
+@@ -194,11 +135,11 @@ export type GetSelfHostedPlatformOptions = {
+ // https://github.com/supabase/mcp/blob/8af504280d5689537c481924f8a11222ae0ceaeb/packages/mcp-server-supabase/src/server.ts#L374
+ export function getSelfHostedPlatform({
+   headers,
+-}: GetSelfHostedPlatformOptions): Omit<SupabasePlatform, 'notebooks'> {
++}: GetSelfHostedPlatformOptions): Omit<SupabasePlatform, 'notebooks' | 'feedback'> {
+   return {
+     database: getDatabaseOperations({ headers }),
+     development: getDevelopmentOperations({ headers }),
+     debugging: getDebuggingOperations({ headers }),
+-    feedback: getFeedbackOperations(),
++    // supapace: no feedback: its operations call a service off the node
+   }
+ }
+diff --git a/apps/studio/lib/api/self-hosted/pg-meta.ts b/apps/studio/lib/api/self-hosted/pg-meta.ts
+index 7e4ae7fd..69c142f1 100644
+--- a/apps/studio/lib/api/self-hosted/pg-meta.ts
++++ b/apps/studio/lib/api/self-hosted/pg-meta.ts
+@@ -23,6 +23,7 @@ import { checkDsn, dropProject, resolve } from './dash-socket'
+ import { limits, orStop } from './limits'
+ import {
+   getProjectContext,
++  mcpPurpose,
+   projectContext,
+   ProjectError,
+   runWithProject,
+@@ -393,6 +394,8 @@ async function send(context: ProjectContext, flight: Flight, call: PgMetaCall):
+     kind: call.kind,
+     sql_sha256:
+       call.kind === 'query' ? createHash('sha256').update(call.sql).digest('hex') : undefined,
++    // a statement of the MCP endpoint names its token
++    purpose: mcpPurpose(context.purpose) ? context.purpose : undefined,
+   })
+   const answer = await exchange(target, method, path, dsn, body, flight.signal)
+   // the hand-over of what postgres-meta answered is bounded from here
+diff --git a/apps/studio/lib/api/self-hosted/project-context.ts b/apps/studio/lib/api/self-hosted/project-context.ts
+index f8ecc474..2cbd61ba 100644
+--- a/apps/studio/lib/api/self-hosted/project-context.ts
++++ b/apps/studio/lib/api/self-hosted/project-context.ts
+@@ -8,6 +8,19 @@ import { AsyncLocalStorage } from 'node:async_hooks'
+ 
+ export type Role = 'owner' | 'developer' | 'read_only'
+ export type RoleClass = 'rw' | 'ro'
++/**
++ * Why the gateway signed. The MCP endpoint's purposes name the token it admitted (16 hexadecimal
++ * digits): `mcp:<id>`, or `mcp-ro:<id>` for a token that cannot write.
++ */
++export type Purpose = '' | 'reveal' | 'token' | 'test' | `mcp:${string}` | `mcp-ro:${string}`
++
++const MCP_PURPOSE = /^mcp(-ro)?:([0-9a-f]{16})$/
++
++/** The MCP endpoint's token of a purpose, and whether it is read-only; null for any other purpose. */
++export function mcpPurpose(purpose: unknown): { id: string; readOnly: boolean } | null {
++  const m = typeof purpose === 'string' ? MCP_PURPOSE.exec(purpose) : null
++  return m ? { id: m[2], readOnly: m[1] !== undefined } : null
++}
+ 
+ /** The gateway's assertion, as verified: who asks, for which project, in which role. */
+ export type Assertion = {
+@@ -18,7 +31,7 @@ export type Assertion = {
+   sub: string
+   name: string
+   role: Role
+-  purpose: '' | 'reveal' | 'token' | 'test'
++  purpose: Purpose
+ }
+ 
+ /** The control plane's answer for a project (the dashboard socket's `resolve`). */
+@@ -48,6 +61,8 @@ export type ResolveAnswer = {
+     /** Realtime serves service_role subscriptions to database changes (the operator's opt-in) */
+     realtime_service_role?: boolean
+   }>
++  /** the MCP endpoint is on, at the node and at the project */
++  mcp: boolean
+   at: string
+ }
+ 
+@@ -56,7 +71,7 @@ export type ProjectContext = Readonly<
+   ResolveAnswer & {
+     principal: Readonly<{ iss: string; sub: string; name: string }>
+     role: Role
+-    purpose: '' | 'reveal' | 'token' | 'test'
++    purpose: Purpose
+     assertion: string
+   }
+ >
+diff --git a/apps/studio/lib/api/self-hosted/request-guard.test.ts b/apps/studio/lib/api/self-hosted/request-guard.test.ts
+index 947aff4d..dbe02a99 100644
+--- a/apps/studio/lib/api/self-hosted/request-guard.test.ts
++++ b/apps/studio/lib/api/self-hosted/request-guard.test.ts
+@@ -1,6 +1,6 @@
+ // SPDX-License-Identifier: Apache-2.0
+ import { createPrivateKey, sign as signBytes } from 'node:crypto'
+-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
++import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+ import { createServer, type Server } from 'node:http'
+ import { tmpdir } from 'node:os'
+ import { join, resolve as resolvePath } from 'node:path'
+@@ -100,6 +100,8 @@ function assertion(
+   return `v1.${p}.${s.toString('base64url')}`
+ }
+ 
++// what the control plane answers for the MCP endpoint's switches
++let mcpOn = false
+ function answer(ref: string, role: string) {
+   const port = ref === REF_A ? 20001 : 20002
+   return {
+@@ -120,6 +122,7 @@ function answer(ref: string, role: string) {
+     },
+     generation: 4,
+     services: { storage: false, realtime: false, functions: false },
++    mcp: mcpOn,
+     at: new Date().toISOString().replace(/\.\d+Z$/, 'Z'),
+   }
+ }
+@@ -198,6 +201,7 @@ describe('api/self-hosted/request-guard', () => {
+     writeFileSync(join(dir, 'crypto.key'), Buffer.alloc(48, 9).toString('base64url') + '\n')
+     asked = []
+     refusal = undefined
++    mcpOn = false
+     socket = createServer((req, res) => {
+       const text = String(req.headers[HEADER.toLowerCase()])
+       const claims = JSON.parse(Buffer.from(text.split('.')[1], 'base64url').toString('utf8'))
+@@ -365,6 +369,135 @@ describe('api/self-hosted/request-guard', () => {
+     })
+   })
+ 
++  describe('the MCP endpoint’s purpose', () => {
++    const MCP = 'mcp:00000000000000a0'
++    const MCP_RO = 'mcp-ro:00000000000000a0'
++
++    it('is decided first: POST /api/mcp exactly, nothing else, never asking the socket', async () => {
++      mcpOn = true
++      const sample: [string, string][] = [
++        ['GET', '/api/mcp'],
++        ['OPTIONS', '/api/mcp'],
++        ['DELETE', '/api/mcp'],
++        ['POST', '/api/mcp/'],
++        ['POST', '/api/MCP'],
++        ['POST', '/api/%6dcp'],
++        ['POST', '/api//mcp'],
++        ['POST', `/api/platform/pg-meta/${REF_A}/query`],
++        ['GET', '/api/platform/profile'],
++        ['PUT', `/api/platform/projects/${REF_A}/content`],
++        ['GET', `/project/${REF_A}/editor`],
++        ['GET', '/'],
++        ['POST', '/_serverFn/13355c4bebdb166d8b90dd1232f8a7ed9810ba1819821acf01f1db6947e845ee'],
++        ['GET', '/_serverFn/abc'],
++        ['GET', '/nothing/here'],
++        ['POST', '/api/ai/sql/generate-v4'],
++        ['POST', '/hooks/ping'],
++      ]
++      for (const purpose of [MCP, MCP_RO]) {
++        for (const [method, path] of sample) {
++          await expectRefused(
++            send(path, { method, assertion: assertion(REF_A, 'user-1', 'owner', { purpose }) }),
++            404,
++            'not_found'
++          )
++        }
++      }
++      expect(asked).toEqual([])
++    })
++
++    it('is read on the path as it came, not as the router decodes it', async () => {
++      mcpOn = true
++      await expectRefused(
++        send('/api/mcp', {
++          method: 'POST',
++          assertion: assertion(REF_A, 'user-1', 'owner', { purpose: MCP }),
++          pathname: '/api/%6dcp',
++        }),
++        404,
++        'not_found'
++      )
++      expect(asked).toEqual([])
++    })
++
++    it('reaches POST /api/mcp while the answer says the endpoint is on, asking every time', async () => {
++      mcpOn = true
++      for (const purpose of [MCP, MCP_RO, MCP]) {
++        const { response, seen } = await send('/api/mcp', {
++          method: 'POST',
++          assertion: assertion(REF_A, 'user-1', 'developer', { purpose }),
++        })
++        expect(response.status).toBe(200)
++        expect(seen.context).toMatchObject({ ref: REF_A, role: 'developer', purpose, mcp: true })
++      }
++      // no answer kept: the socket is asked for each, and the disk holds none of them
++      expect(asked).toEqual(Array(3).fill(`/v1/resolve ${REF_A} user-1`))
++      expect(existsSync(join(dir, 'data', REF_A, 'cache'))).toBe(false)
++    })
++
++    it('is refused 404 while the answer says the endpoint is off', async () => {
++      await expectRefused(
++        send('/api/mcp', {
++          method: 'POST',
++          assertion: assertion(REF_A, 'user-1', 'owner', { purpose: MCP }),
++        }),
++        404,
++        'not_found'
++      )
++      expect(asked).toEqual([`/v1/resolve ${REF_A} user-1`])
++    })
++
++    it('is refused 404 when the socket no longer takes the token', async () => {
++      mcpOn = true
++      refusal = { status: 404, code: 'no_mcp' }
++      await expectRefused(
++        send('/api/mcp', {
++          method: 'POST',
++          assertion: assertion(REF_A, 'user-1', 'owner', { purpose: MCP }),
++        }),
++        404,
++        'no_mcp'
++      )
++    })
++
++    it('is never served from a kept answer when the socket does not answer', async () => {
++      mcpOn = true
++      // a dashboard request warms the memory and the disk
++      expect((await send('/api/platform/profile', { assertion: assertion(REF_A) })).response.status).toBe(200)
++      refusal = { status: 503, code: 'unavailable' }
++      const { response, seen } = await send('/api/mcp', {
++        method: 'POST',
++        assertion: assertion(REF_A, 'user-1', 'owner', { purpose: MCP }),
++      })
++      expect(response.status).not.toBe(200)
++      expect(seen.called).toBe(false)
++    })
++
++    it('a session never reaches /api/mcp, whatever the switches', async () => {
++      mcpOn = true
++      await expectRefused(
++        send('/api/mcp', { method: 'POST', assertion: assertion(REF_A) }),
++        404,
++        'not_found'
++      )
++      expect(asked).toEqual([])
++    })
++
++    it.each(['mcp', 'mcp:', 'mcp:00000000000000A0', 'mcp-ro:0', 'mcp-rw:00000000000000a0'])(
++      'of another form (%s) is no assertion',
++      async (purpose) => {
++        await expectRefused(
++          send('/api/mcp', {
++            method: 'POST',
++            assertion: assertion(REF_A, 'user-1', 'owner', { purpose }),
++          }),
++          401,
++          'bad_assertion'
++        )
++      }
++    )
++  })
++
+   describe('a ref in the path', () => {
+     it.each([
+       ['a page', `/project/${REF_B}/editor`, 'GET'],
+diff --git a/apps/studio/lib/api/self-hosted/request-guard.ts b/apps/studio/lib/api/self-hosted/request-guard.ts
+index f7886684..4f9f4436 100644
+--- a/apps/studio/lib/api/self-hosted/request-guard.ts
++++ b/apps/studio/lib/api/self-hosted/request-guard.ts
+@@ -2,12 +2,14 @@
+ // The request guard: the first thing every request to this server meets, whatever it is for —
+ // a route handler, a server function or a page. In order:
+ //
+-//   1. the gateway's assertion must verify, or the answer is 401;
++//   1. the gateway's assertion must verify, or the answer is 401; an assertion of the MCP
++//      endpoint's purpose is for POST /api/mcp, spelled exactly, and nothing else: 404;
+ //   2. the path, read as the router reads it, must name no route that is not served and no
+ //      project but the assertion's, or the answer is 404; a path under /api must match a route
+ //      with a handler for the method, or the answer is 404 or 405;
+ //   3. the control plane is asked for the assertion's project, and the rest of the request
+-//      runs inside that project's context; its refusal is the answer.
++//      runs inside that project's context; its refusal is the answer. /api/mcp is served only
++//      to the MCP endpoint's purpose, while the answer says the endpoint is on.
+ //
+ // A refusal's body is {code, message}. The project is never taken from the path, the query, a
+ // body or a header: the path can only disagree with the assertion, and then it is refused.
+@@ -16,13 +18,14 @@ import { checkAssertionSettings, verifyAssertion } from './assertion'
+ import { checkSettings, resolve } from './dash-socket'
+ import { orStop } from './limits'
+ import { checkPgMetaSettings, handOver } from './pg-meta'
+-import { projectContext, ProjectError, runWithProject } from './project-context'
++import { mcpPurpose, projectContext, ProjectError, runWithProject } from './project-context'
+ import { checkHeaderKey } from './util'
+ 
+ const HEADER = 'x-supapace-assertion'
+ // The header of the build's request for the application shell.
+ const SHELL_HEADER = 'x-tss_shell'
+ const REF_SHAPE = /^[a-z0-9]{20}$/
++const MCP_PATH = '/api/mcp'
+ 
+ /** What this module uses of the application's router: its own reading and matching of a path. */
+ export type PathRouter = {
+@@ -149,11 +152,14 @@ export async function guardRequest(
+   }
+   try {
+     const assertion = verifyAssertion(request.headers.get(HEADER))
++    // The MCP endpoint's purpose first, on the path as it came: one route, one method.
++    const mcp = mcpPurpose(assertion.purpose) !== null
++    if (mcp && !(pathname === MCP_PATH && request.method === 'POST')) return notFound()
+ 
+     const { segments, methods } = readPath((router ??= getRouter()), pathname)
+     const lower = segments.map((s) => s.toLowerCase())
+     const api = lower[0] === 'api'
+-    if (api && (lower[1] === 'ai' || lower[1] === 'mcp')) return notFound()
++    if (api && (lower[1] === 'ai' || (lower[1] === 'mcp' && !mcp))) return notFound()
+     if (lower.some((s) => REF_SHAPE.test(s) && s !== assertion.ref)) return notFound()
+     if (api) {
+       if (!methods) return notFound()
+@@ -166,6 +172,7 @@ export async function guardRequest(
+     }
+ 
+     const context = projectContext(assertion, await resolve(assertion))
++    if (mcp && !context.mcp) return notFound()
+     // what the request asks of postgres-meta holds a slot until its response is handed over
+     return await runWithProject(context, () => handOver(request, next))
+   } catch (error) {
+diff --git a/apps/studio/lib/api/self-hosted/util.ts b/apps/studio/lib/api/self-hosted/util.ts
+index a7d4d961..6ea2ba9a 100644
+--- a/apps/studio/lib/api/self-hosted/util.ts
++++ b/apps/studio/lib/api/self-hosted/util.ts
+@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
+ import { isAbsolute, join } from 'node:path'
+ 
+ import { orStop } from './limits'
+-import { getProjectContext, ProjectError } from './project-context'
++import { getProjectContext, mcpPurpose, ProjectError } from './project-context'
+ import { IS_PLATFORM } from '@/lib/constants'
+ 
+ /**
+@@ -52,7 +52,8 @@ export function encryptString(stringToEncrypt: string): string {
+  */
+ export function getConnectionString({ readOnly }: { readOnly: boolean }) {
+   const context = getProjectContext()
+-  if (readOnly || context.role === 'read_only') {
++  // a read-only token of the MCP endpoint never writes, whatever the call site asks
++  if (readOnly || context.role === 'read_only' || mcpPurpose(context.purpose)?.readOnly) {
+     if (!context.dsn_ro) {
+       throw new ProjectError(403, 'no_read_only_login', 'The project has no read-only login')
+     }
+diff --git a/apps/studio/routes/api/mcp/index.ts b/apps/studio/routes/api/mcp/index.ts
+index 19383889..fa95eb4a 100644
+--- a/apps/studio/routes/api/mcp/index.ts
++++ b/apps/studio/routes/api/mcp/index.ts
+@@ -4,15 +4,14 @@ import { stripIndent } from 'common-tags'
+ import { z } from 'zod'
+ 
+ import { commaSeparatedStringIntoArray, zBooleanString } from '@/lib/api/apiHelpers'
++import { getProjectContext, mcpPurpose } from '@/lib/api/self-hosted/project-context'
+ import { contextProject } from '@/lib/api/self-hosted/project-values'
+ 
+-const supportedFeatureGroupSchema = z.enum([
+-  'docs',
+-  'database',
+-  'development',
+-  'debugging',
+-  'feedback',
+-])
++// supapace: the groups a project's endpoint serves, all of them on the node. The library's
++// defaults are never used (they hold docs, which asks a service off the node): the route always
++// names its groups.
++export const MCP_FEATURES = ['database', 'development', 'debugging'] as const
++const supportedFeatureGroupSchema = z.enum(MCP_FEATURES)
+ 
+ const mcpQuerySchema = z.object({
+   features: z
+@@ -46,9 +45,28 @@ const POST = async ({ request }: { request: Request }) => {
+     })
+   }
+ 
+-  const { features, read_only } = data
++  const { features = [...MCP_FEATURES], read_only } = data
+   const headers = request.headers
+ 
++  // one JSON-RPC message per request: a batch would be many calls for one place in flight
++  let message: unknown
++  try {
++    message = await request.clone().json()
++  } catch {
++    message = undefined
++  }
++  if (message === null || typeof message !== 'object' || Array.isArray(message)) {
++    return Response.json(
++      { code: 'bad_request', message: 'The body is one JSON-RPC message' },
++      { status: 400 }
++    )
++  }
++  // read-only when the client asks, the member is read_only or the token cannot write; the
++  // client's flag only ever adds it (statements of a read_only member or token are read-only
++  // whatever is asked: getConnectionString)
++  const { role, purpose } = getProjectContext()
++  const readOnly = read_only || role === 'read_only' || mcpPurpose(purpose)?.readOnly === true
++
+   // supapace: the MCP library is loaded by this route alone, when it runs
+   const { createSupabaseMcpServer } = await import('@supabase/mcp-server-supabase')
+   const { getSelfHostedPlatform } = await import('@/lib/api/self-hosted/mcp')
+@@ -59,7 +77,7 @@ const POST = async ({ request }: { request: Request }) => {
+       platform,
+       projectId: contextProject().ref,
+       features,
+-      readOnly: read_only,
++      readOnly,
+     })
+ 
+     const transport = new WebStandardStreamableHTTPServerTransport({
+diff --git a/apps/studio/tests/routes/api/mcp/index.test.ts b/apps/studio/tests/routes/api/mcp/index.test.ts
+index 44d99e7c..4e861a15 100644
+--- a/apps/studio/tests/routes/api/mcp/index.test.ts
++++ b/apps/studio/tests/routes/api/mcp/index.test.ts
+@@ -1,9 +1,26 @@
+-import { http, HttpResponse } from 'msw'
+-import { beforeEach, describe, expect, it } from 'vitest'
++// SPDX-License-Identifier: Apache-2.0
++// The project MCP endpoint, run inside a request of the test's project: the groups it serves
++// whatever the client asks, nothing asked off the node at load, one message per request, and
++// its statements through the one path to postgres-meta, read-only where the token or the
++// member is, each recorded with the token's purpose.
++import { afterEach, describe, expect, it, vi } from 'vitest'
+ 
+-import { Route } from '@/routes/api/mcp/index'
+-import { mswServer } from '@/tests/lib/msw'
++import {
++  port,
++  ref,
++  RO,
++  RW,
++  startKit,
++  type Kit,
++} from '@/lib/api/self-hosted/pg-meta-testkit'
++import type { Assertion } from '@/lib/api/self-hosted/project-context'
+ 
++vi.mock('@sentry/react', () => ({
++  startSpan: (_o: unknown, fn: (span: unknown) => unknown) => fn({ setAttribute: () => {} }),
++  captureException: () => {},
++}))
++
++const TOKEN = '00000000000000a0'
+ const NOTEBOOK_TOOLS = [
+   'create_notebook',
+   'list_notebooks',
+@@ -11,65 +28,176 @@ const NOTEBOOK_TOOLS = [
+   'run_notebook',
+   'delete_notebook',
+ ]
++// what the library lists for the three groups this route serves, its read-only server
++const SERVED = [
++  'execute_sql',
++  'generate_typescript_types',
++  'get_advisors',
++  'get_logs',
++  'get_project_url',
++  'get_publishable_keys',
++  'list_extensions',
++  'list_migrations',
++  'list_tables',
++]
+ 
+-function postMcp(method: string, params: Record<string, unknown> = {}, search = '') {
++let kit: Kit
++afterEach(async () => {
++  await kit?.stop()
++  vi.unstubAllEnvs()
++  vi.restoreAllMocks()
++})
++
++async function start() {
++  kit = await startKit()
++  vi.stubEnv('SUPAPACE_PGMETA', kit.addresses)
++  vi.spyOn(console, 'error').mockImplementation(() => {})
++  // loaded after the kit: one module of the project's context for both
++  return (await import('@/routes/api/mcp/index')).Route
++}
++
++/** POSTs `body` to the route inside a request of project 1 under `purpose` and `role`. */
++async function post(
++  body: unknown,
++  { purpose = `mcp:${TOKEN}`, role = 'developer', search = '' } = {} as {
++    purpose?: string
++    role?: Assertion['role']
++    search?: string
++  }
++) {
++  const Route = await start()
+   const handlers = Route.options.server?.handlers as {
+     POST: (ctx: { request: Request }) => Promise<Response>
+   }
+-  return handlers.POST({
+-    request: new Request(`http://localhost/api/mcp${search}`, {
+-      method: 'POST',
+-      headers: {
+-        'Content-Type': 'application/json',
+-        Accept: 'application/json, text/event-stream',
+-      },
+-      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+-    }),
+-  })
++  const a = { ...kit.assertion(ref(1), role), purpose } as Assertion
++  const context = kit.contexts.projectContext(a, kit.answer(ref(1), port(1), role, { mcp: true }))
++  const response = await kit.request(context, () =>
++    handlers.POST({
++      request: new Request(`http://studio.test/api/mcp${search}`, {
++        method: 'POST',
++        headers: {
++          'Content-Type': 'application/json',
++          Accept: 'application/json, text/event-stream',
++        },
++        body: typeof body === 'string' ? body : JSON.stringify(body),
++      }),
++    })
++  )
++  return { status: response.status, body: await response.json() }
+ }
+ 
+-async function mcpRequest(method: string, params: Record<string, unknown> = {}) {
+-  const response = await postMcp(method, params)
+-  return response.json()
+-}
++const rpc = (method: string, params: Record<string, unknown> = {}) => ({
++  jsonrpc: '2.0',
++  id: 1,
++  method,
++  params,
++})
++const names = (body: any): string[] =>
++  body.result.tools.map((tool: { name: string }) => tool.name).sort()
+ 
+-beforeEach(() => {
+-  // `search_docs` loads the docs GraphQL schema while listing tools.
+-  mswServer.use(
+-    http.get('https://supabase.com/docs/api/graphql', () =>
+-      HttpResponse.json({ data: { schema: 'type Query { ping: String }' } })
+-    )
++describe('the groups the endpoint serves', () => {
++  // The test server refuses any request it has no handler for: a library that asked a service
++  // off the node while it loads fails here.
++  it('are database, development and debugging, named by the route: nothing asked off the node', async () => {
++    const { status, body } = await post(rpc('tools/list'))
++
++    expect(status).toBe(200)
++    expect(names(body)).toEqual([...SERVED, 'apply_migration'].sort())
++  })
++
++  it('narrow to what the client asks among them', async () => {
++    const { body } = await post(rpc('tools/list'), { search: '?features=database' })
++
++    expect(names(body)).toEqual(['apply_migration', 'execute_sql', 'list_extensions', 'list_migrations', 'list_tables'])
++  })
++
++  it.each(['docs', 'feedback', 'database,docs', 'notebooks', 'account', 'functions', 'storage'])(
++    'refuse the group %s',
++    async (features) => {
++      const { status, body } = await post(rpc('tools/list'), { search: `?features=${features}` })
++
++      expect(status).toBe(400)
++      expect(body).toHaveProperty('error.features')
++    }
+   )
+-})
+ 
+-describe('self-hosted /api/mcp notebooks', () => {
+-  it('does not list notebook tools', async () => {
+-    const { result } = await mcpRequest('tools/list')
+-    const names: string[] = result.tools.map((tool: { name: string }) => tool.name)
++  it.each([...NOTEBOOK_TOOLS, 'search_docs', 'submit_feedback', 'query_logs', 'list_projects'])(
++    'have no %s to call',
++    async (name) => {
++      const { body } = await post(rpc('tools/call', { name, arguments: {} }))
+ 
+-    expect(names).toContain('execute_sql')
+-    expect(names.filter((name) => NOTEBOOK_TOOLS.includes(name))).toEqual([])
++      expect(body.result?.isError ?? true).toBe(true)
++      expect(JSON.stringify(body)).toMatch(/not found|unknown tool/i)
++    }
++  )
++
++  it('answer get_logs with a fixed text and no log store', async () => {
++    const { body } = await post(
++      rpc('tools/call', { name: 'get_logs', arguments: { service: 'api' } })
++    )
++
++    expect(body.result.isError).toBe(true)
++    expect(JSON.stringify(body)).toContain('Logs are not available through this endpoint.')
+   })
++})
+ 
+-  it.each(NOTEBOOK_TOOLS)('refuses to call %s', async (name) => {
+-    const body = await mcpRequest('tools/call', { name, arguments: {} })
++describe('a request', () => {
++  it.each([
++    ['a batch', JSON.stringify([rpc('tools/list'), rpc('tools/list')])],
++    ['null', 'null'],
++    ['a number', '1'],
++    ['no JSON', '{'],
++  ])('that is %s is refused 400, before any tool', async (_name, body) => {
++    const response = await post(body)
+ 
+-    expect(body.result?.isError ?? true).toBe(true)
+-    expect(JSON.stringify(body)).toMatch(/not found|unknown tool/i)
++    expect(response.status).toBe(400)
++    expect(kit.metas.flatMap((m) => m.seen)).toEqual([])
+   })
+ })
+ 
+-describe('/api/mcp query validation', () => {
+-  it('accepts supported feature groups', async () => {
+-    const response = await postMcp('tools/list', {}, '?features=docs,database,feedback')
++describe('a statement of the endpoint', () => {
++  const sql = (purpose: string, role: Assertion['role'], search = '', more: object = {}) =>
++    post(
++      rpc('tools/call', { name: 'execute_sql', arguments: { query: 'select 1', ...more } }),
++      { purpose, role, search }
++    )
++  const sent = () => kit.metas.flatMap((m) => m.seen)
++  const records = () => kit.audit(1).map((line) => JSON.parse(line))
+ 
+-    expect(response.status).toBe(200)
++  it('runs on the request’s project as the member’s login, recorded with the token’s purpose', async () => {
++    const { body } = await sql(`mcp:${TOKEN}`, 'developer')
++
++    expect(JSON.stringify(body)).not.toContain('"isError":true')
++    expect(sent().map((a) => a.dsn.split(':')[1].slice(2))).toEqual([RW])
++    expect(sent()[0].port).toBe(port(1))
++    expect(records()).toMatchObject([
++      { ref: ref(1), role: 'developer', login: RW, kind: 'query', purpose: `mcp:${TOKEN}` },
++    ])
+   })
+ 
+-  it.each(['notebooks', 'invalid,unknown'])('rejects the %s feature groups', async (features) => {
+-    const response = await postMcp('tools/list', {}, `?features=${features}`)
++  it('naming another project is refused before it is sent: the project is the request’s alone', async () => {
++    const { body } = await sql(`mcp:${TOKEN}`, 'owner', '', { project_id: ref(2) })
+ 
+-    expect(response.status).toBe(400)
+-    expect(await response.json()).toHaveProperty('error.features')
++    expect(body.result.isError).toBe(true)
++    expect(JSON.stringify(body)).toContain('project_id')
++    expect(sent()).toEqual([])
++  })
++
++  it.each([
++    ['a read-only token of an owner', `mcp-ro:${TOKEN}`, 'owner', ''],
++    ['a token of a read_only member', `mcp:${TOKEN}`, 'read_only', ''],
++    ['a client that asks', `mcp:${TOKEN}`, 'owner', '?read_only=true'],
++  ] as const)('of %s runs as the read-only login', async (_name, purpose, role, search) => {
++    const { body } = await sql(purpose, role, search)
++
++    expect(JSON.stringify(body)).not.toContain('"isError":true')
++    expect(sent().map((a) => a.dsn.split(':')[1].slice(2))).toEqual([RO])
++    expect(records()).toMatchObject([{ login: RO, purpose }])
++  })
++
++  it('of a read-only token lists no migration to apply', async () => {
++    const { body } = await post(rpc('tools/list'), { purpose: `mcp-ro:${TOKEN}`, role: 'owner' })
++
++    expect(names(body)).toEqual(SERVED)
+   })
+ })

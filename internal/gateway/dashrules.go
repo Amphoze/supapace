@@ -37,7 +37,9 @@ func (d *Dashboard) rules(w http.ResponseWriter, r *http.Request, dt *dashTable,
 	// 3. The opt-in routes are not served; nor is Realtime's address but the
 	// browser door: no other request under /realtime/ (a client's delivery
 	// over HTTP, its token in the query) reaches the Studio server.
-	if apiPath(lp) && len(lp) >= 2 && (lp[1] == "mcp" || lp[1] == "ai") ||
+	// The MCP endpoint is the one exception, and only while it is on.
+	mcp := mcpEntry(dt, dr.Ref, raw)
+	if apiPath(lp) && len(lp) >= 2 && (lp[1] == "mcp" && !mcp || lp[1] == "ai") ||
 		len(lp) >= 1 && lp[0] == "realtime" && !doorEntry(r, raw) {
 		return refuse(3, http.StatusNotFound, "not_found")
 	}
@@ -46,6 +48,11 @@ func (d *Dashboard) rules(w http.ResponseWriter, r *http.Request, dt *dashTable,
 		if strings.EqualFold(strings.TrimSpace(v), "script") {
 			return refuse(4, http.StatusNotFound, "not_found")
 		}
+	}
+	if mcp {
+		release, ok := d.mcpRules(w, r, dt, dr)
+		dr.release = release
+		return ok
 	}
 	// 5. A session of this ref, of the table's issuer, not revoked.
 	s, ok := d.session(r, dt, dr.Ref, time.Now())

@@ -18,6 +18,7 @@ var released = map[string]string{
 	"migration_5.sql": "dfc516d9f5118d86aa50d046ced2d72e68c94f252e5de56b71ea04b971ebf71a",
 	"migration_6.sql": "b97bfe9f9851b1ba5f118d76f87bcfd96849a1fe63bfcc606c9c13e951c09499",
 	"migration_7.sql": "18b8555b57ecbb128750179c643545ac4603eadc3b0eb9e55024ccd3b4cbc5a9",
+	"migration_8.sql": "4fab505df2094b94cac69fb3805831446f80b93bd35f17515c7f649a3047f907",
 }
 
 func TestReleasedSchemaFilesAreNotEdited(t *testing.T) {
