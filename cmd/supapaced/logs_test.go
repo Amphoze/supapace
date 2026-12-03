@@ -3,10 +3,12 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
+	"net/http/httptest"
 	"os/exec"
 	"slices"
 	"strconv"
@@ -17,6 +19,8 @@ import (
 
 	"github.com/Amphoze/supapace/internal/adminapi"
 	"github.com/Amphoze/supapace/internal/dockerx"
+	"github.com/Amphoze/supapace/internal/nodecfg"
+	"github.com/Amphoze/supapace/internal/secrets"
 	"github.com/Amphoze/supapace/internal/store"
 )
 
@@ -67,7 +71,7 @@ func fakeLogHost(t *testing.T) *logHost {
 	h := &logHost{logs: map[string][]entry{}}
 	list, inspect, run, bound, slots := logsList, logsInspect, logsRun, logsMax, logSlots
 	t.Cleanup(func() { logsList, logsInspect, logsRun, logsMax, logSlots = list, inspect, run, bound, slots })
-	logSlots = make(chan struct{}, 2)
+	logSlots = make(chan struct{}, cap(slots)) // the daemon's own number of slots, free
 	logsList = func(_ context.Context, filter string) ([]dockerx.Container, error) {
 		h.record("ps " + filter)
 		k, v, _ := strings.Cut(filter, "=")
@@ -490,5 +494,33 @@ func TestLogs_FailedReadLogsNoDockerText(t *testing.T) {
 	if strings.Count(out, "\n") != 1 || strings.Contains(out, "tenant") || strings.Contains(out, "daemon") ||
 		!strings.Contains(out, "container=gateway") || !strings.Contains(out, "exit_status=3") {
 		t.Fatalf("log %q", out)
+	}
+}
+
+// The daemon's admin view serves both log capabilities: the node route
+// through the admin API answers the container's lines (a daemon without them
+// answers 409), a line's escape sequence and control characters gone; the
+// project capability is the label read, of the container asked alone.
+func TestLogs_TheAdminViewServesBoth(t *testing.T) {
+	h := fakeLogHost(t)
+	h.add("id-gw", "sp-gateway", labels("supapace.role", "gateway"), line(1, "gw \x1b]0;owned\x07\x1b[2Jmarker\r"))
+	h.add("id-a-fn", "fn-x", labels("supapace.ref", refA, "supapace.role", "fn"), line(2, "fn marker"))
+	h.add("id-a-pg", "pg-"+refA, labels("supapace.ref", refA, "supapace.role", "cluster"), line(3, "pg marker"))
+	o := (&daemon{}).adminOps()
+	rec := httptest.NewRecorder()
+	adminapi.New(nil, secrets.KEK{}, o, "", nodecfg.Paths{}).ServeHTTP(rec, httptest.NewRequest("GET", "/v1/node/logs?container=gateway", nil))
+	var got adminapi.Logs
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); rec.Code != 200 || err != nil || len(got.Lines) != 1 ||
+		got.Lines[0].Text != "gw ]0;owned[2Jmarker" || got.Lines[0].Container != "gateway" {
+		t.Fatalf("node route: %d %s", rec.Code, rec.Body)
+	}
+	l, ok := o.(interface {
+		Logs(context.Context, string, string, int) (adminapi.Logs, error)
+	})
+	if !ok {
+		t.Fatal("the admin view has no project logs")
+	}
+	if got, err := l.Logs(context.Background(), refA, "functions", 10); err != nil || !slices.Equal(texts(got), []string{"functions:fn marker"}) {
+		t.Fatalf("project: %q %v", texts(got), err)
 	}
 }

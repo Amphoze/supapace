@@ -60,13 +60,19 @@ func fnBuildBundle(t *testing.T) string { return fnBuildMarked(t, "first") }
 // fnBuildMarked is fnBuildBundle whose ?t=mark answers mark.
 func fnBuildMarked(t *testing.T, mark string) string {
 	t.Helper()
+	return fnBuildSource(t, strings.Replace(fnSource, "__MARK__", mark, 1))
+}
+
+// fnBuildSource bundles src as fnBuildBundle does.
+func fnBuildSource(t *testing.T, src string) string {
+	t.Helper()
 	img, err := nodecfg.EdgeRuntimeImage()
 	if err != nil {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
 	os.Chmod(dir, 0o755)
-	if err := os.WriteFile(filepath.Join(dir, "index.ts"), []byte(strings.Replace(fnSource, "__MARK__", mark, 1)), 0o444); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "index.ts"), []byte(src), 0o444); err != nil {
 		t.Fatal(err)
 	}
 	docker(t, "run", "--rm", "--pull", "never", "--label", "supapace.test=1", "--network", "none", "--read-only", "--tmpfs", "/tmp",

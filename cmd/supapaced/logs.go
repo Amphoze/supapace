@@ -60,6 +60,15 @@ var projectLogRoles = [][2]string{{"cluster", "cluster"}, {"rest", "postgrest"},
 
 var logRefRE = regexp.MustCompile(`^[a-z0-9]{20}$`)
 
+// Logs and NodeLogs are the admin API's two log capabilities.
+func (o ops) Logs(ctx context.Context, ref, container string, tail int) (adminapi.Logs, error) {
+	return projectLogs(ctx, ref, container, tail)
+}
+
+func (o ops) NodeLogs(ctx context.Context, container string, tail int) (adminapi.Logs, error) {
+	return nodeLogs(ctx, container, tail)
+}
+
 func projectLogs(ctx context.Context, ref, container string, tail int) (adminapi.Logs, error) {
 	out := adminapi.Logs{Lines: []adminapi.LogLine{}, Notes: []string{}}
 	if !logRefRE.MatchString(ref) || container != "" && !slices.Contains(adminapi.ProjectLogContainers, container) ||

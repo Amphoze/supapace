@@ -803,7 +803,8 @@ The guide for developers is `docs/functions.md`. For the operator:
   which compares the rendered keys with the stored ones. While it is owed the functions hold the old key: the
   gateway and the REST service refuse it, but a function that checks its callers against its own variable still
   accepts it. A failed gateway or REST step is never reported as owed: the answer is then "not in force".
-- `supapace project logs REF --container functions` reads the runtime's log (found by its labels).
+- `supapace project logs REF --container functions` reads the runtime's log (found by its labels): what the
+  functions print; with no runtime running, a note and no lines (see Logs).
 - `fn_idle_stop_s` in the node file shortens the idle period, on a development node only (the `dev-mode`
   marker beside node.json); on any other node it is ignored.
 
@@ -876,7 +877,8 @@ The guide for developers is `docs/functions.md`. For the operator:
   - deleting one: `supapace functions delete REF NAME`;
   - setting or removing a secret: `supapace functions env set REF NAME=VALUE` and `env unset REF NAME`;
   - a function's code: the node keeps only the deployed bundle, so the source stays in your own repository;
-  - a function's logs and invocations: `supapace project logs REF --container functions`.
+  - a function's console output: `supapace project logs REF --container functions` (the runtime logs no line per
+    invocation).
 
 ## Logs
 
@@ -890,6 +892,21 @@ The guide for developers is `docs/functions.md`. For the operator:
   attempts, duration). Repair lines: `repair: started`, `repair failed; route draining,
   retried at the next round`, `repair failed; retried at the next round` (the ref lock was lost; no
   route written), `adopted`, `advisory cluster check …`, `cluster drift`.
+- Through the daemon: `supapace project logs REF [--container cluster|rest|functions] [--tail N]`
+  and `supapace node logs --container gateway|pooler|proxy|platform-db [--tail N]`. A project's
+  answer holds only the containers labelled with its ref (without `--container`, all three,
+  merged by time); the shared containers are node logs only. The answer holds the newest
+  `--tail` lines (1 to 1000, default 100). A line is at most 16 KiB and an answer at most 1 MiB of
+  text, oldest first; every cut is a note, but one: `--tail` counts what Docker recorded, and Docker
+  records a line over 16 KiB in pieces of 16 KiB that each count as a line, so with such lines the
+  answer can hold fewer lines than asked, and its oldest line can lack its start. One read of a
+  container holds at most 4 MiB of its standard output and 64 KiB of its standard error; over that,
+  fewer lines are read, and a note says how many. A project whose function runtime is not running
+  (functions off, or stopped for idleness) answers no lines and the note `functions: no runtime runs …` when
+  `--container functions` is asked. stdout is the JSON answer; stderr lists `CONTAINER TIME |
+  TEXT` with every control character removed, so a container's text cannot move the cursor,
+  change the title or start a line of its own. Two reads run at once; a read waits at most 15 s
+  for its turn and takes at most 15 s; nothing is followed.
 - Containers: Docker's `local` log driver, 10 MiB × 3 files per container (`daemon.json`).
   `docker logs pg-<ref>` prints raw bytes the tenant controls, terminal escape sequences
   included (pipe it through `cat -v`); a project that raises its own statement logging can put

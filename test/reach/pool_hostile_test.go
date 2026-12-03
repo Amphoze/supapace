@@ -623,15 +623,41 @@ func TestReach55_HostileCluster(t *testing.T) {
 				}
 				t.Logf("A's client: %s", brief(err.Error()))
 			})
+			if v.name == "raising" {
+				forgedLineNotUnderB(t, B.Ref)
+			}
 			// Nowhere else: the hostile cluster's verifier logs in to B as nothing.
 			if err := pooledLogin(t, B.Ref, user, pw, poolcfg.TxnPort); err == nil {
 				t.Fatal("the hostile login is accepted by B")
 			}
 		})
 	}
-	// forged_log_line (a line naming B written through A's error text is in no answer of
-	// project logs for B) waits for the daemon to serve a project's logs.
 	// pooler-memory is not raised: a statement that fails when it is.
 	cpExec(t, `do $$ begin if exists (select 1 from alert where code = 'pooler-memory' and open) then
 		raise exception 'pooler-memory is raised'; end if; end $$`)
+}
+
+// forgedLineNotUnderB: the line naming B that the raising helper wrote
+// through the pooler is in the node's pooler log (the control: it arrived and
+// can be read) and in no answer of B's project logs.
+func forgedLineNotUnderB(t *testing.T, ref string) {
+	t.Helper()
+	var last string
+	if !waitUntil(time.Minute, func() bool {
+		out, code := cli(t, "node", "logs", "--container", "pooler", "--tail", "1000")
+		last = fmt.Sprintf("exit %d", code)
+		return code == 0 && strings.Contains(out, "FORGED reach line")
+	}) {
+		t.Fatalf("control: the forged line is not in the pooler's log: %s", last)
+	}
+	for _, c := range []string{"", "cluster", "rest"} {
+		args := []string{"project", "logs", ref, "--tail", "1000"}
+		if c != "" {
+			args = append(args, "--container", c)
+		}
+		out, code := cli(t, args...)
+		if code != 0 || strings.Contains(out, "FORGED") {
+			t.Errorf("project logs of B (container %q): exit %d, forged line %v", c, code, strings.Contains(out, "FORGED"))
+		}
+	}
 }

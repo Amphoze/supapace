@@ -241,7 +241,7 @@ func (r *Runner) DeployFunction(ctx context.Context, files FnFiles, ref, slug st
 		if err := files.WriteBundle(s, slug, v, b); err != nil {
 			return err
 		}
-		if err := r.st.PutFunction(ctx, ref, out); err != nil {
+		if err := r.st.PutFunction(ctx, ref, &out); err != nil {
 			return err // the directory is no stored version's: the next deploy replaces it
 		}
 		return r.renderFunctions(ctx, files, ref)

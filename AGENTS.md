@@ -11293,3 +11293,42 @@ test/reach (backup_test.go catchJob and its six callers: tests 20, 23, 24, 27).
   cannot show the job starts, their lengths or the pause attempts.
 - Proven on a full-mode node with the stand-in: test 24 five times in a row, tests 20 and 23 once, all
   passing. Test 27's two catch sites changed in call form only (vet).
+
+### 2026-12-03 — Logs served by the daemon; a deploy's created_at
+
+Supersedes, in the entry "Logs by container: a project's and the node's", "until ops offers them
+both routes answer 409 conflict" (the daemon now offers both), and in "Edge Functions: rotation,
+the idle stop on a node, the runtime's logs", the open check of the suite (a forged pooler line
+naming a project in that project's logs), which is now part of TestReach55.
+
+- supapaced's admin view (ops, and dashOps through it) has Logs and NodeLogs, the label read
+  and the closed-list read; `supapace project logs REF [--container cluster|rest|functions]
+  [--tail N]` and `supapace node logs --container gateway|pooler|proxy|platform-db` answer 200.
+  The 409 "logs are not available on this node" stays for a daemon without them, and the CLI's
+  hint for it stays.
+- A project's answer holds only containers whose `supapace.ref` label equals the ref and whose
+  role is cluster, postgrest or fn; the shared containers are node logs only. Docker is asked
+  through its CLI by the daemon (root on the node), only with a ref matching `^[a-z0-9]{20}$`, a
+  container from the closed lists and ids from Docker's own listing, after `--`; one bounded,
+  timestamped read a container, never followed.
+- Bounds as before: tail+1 lines a container, the newest tail kept, 16 KiB a line, 1 MiB an
+  answer, time order; two reads at once, 15 s to wait and 15 s to read.
+- Control characters: the API removes every C0/C1 control and format character from the text
+  (a TAB becomes a space) and the CLI removes them again before stderr. An ESC-started
+  sequence shows as its printable rest (`]0;title[31m`) and does nothing to the terminal.
+- With no runtime running (functions off, or stopped for idleness) `--container functions`
+  answers no lines and the note "functions: no runtime runs …". The runtime's log holds what
+  the functions print; it has no line per invocation.
+- `store.PutFunction(ctx, ref, *Function)` sets CreatedAt from the inserted row, so `functions
+  deploy` answers the stored time instead of the zero time.
+- Suite: TestReach88_LogsThroughTheCLI (SVC=1 with DASH=1, for the wire proxy): a function's
+  console line with a title change, a colour and a bell, read back through the CLI with no
+  control byte in the answer or the listing; a database warning in the cluster's log; B's
+  answer has neither; functions off answers the note; the gateway's node log;
+  `--container gateway` refused for a project. TestReach55's raising variant checks that its
+  forged line naming B is in the pooler's node log and in none of B's project logs.
+- A line longer than 16 KiB: the `local` log driver counts 16 KiB pieces for `--tail`, so such a line
+  gives fewer lines than asked and its oldest piece may come without its start, with no note; a
+  read's standard error is kept up to 64 KiB. Both are in docs/operations.md.
+- Open: a line padded to the terminal's width wraps in the CLI's listing and can look like a line
+  of its own (the JSON answer is not affected).

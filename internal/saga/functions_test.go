@@ -94,7 +94,7 @@ func TestDeploy_NewVersionIsANewPoolKeyAndRestartsNothing(t *testing.T) {
 	files := &fakeFiles{}
 
 	f1, err := r.DeployFunction(ctx, files, ref, "hello", true, testBundle("one"))
-	if err != nil || f1.Version != 1 || !f1.VerifyJWT || f1.Bytes != int64(len(testBundle("one"))) {
+	if err != nil || f1.Version != 1 || !f1.VerifyJWT || f1.Bytes != int64(len(testBundle("one"))) || f1.CreatedAt.IsZero() {
 		t.Fatalf("first deploy: %+v, %v", f1, err)
 	}
 	k1 := poolKey(ref, files.last(), "hello")
@@ -203,7 +203,7 @@ func TestDeploy_FunctionCap(t *testing.T) {
 	ref := e.fnActive()
 	r := e.runner()
 	for i := range svccfg.FnMax {
-		must(t, e.st.PutFunction(ctx, ref, store.Function{Slug: "f" + strings.Repeat("x", i), Version: 1, VerifyJWT: true,
+		must(t, e.st.PutFunction(ctx, ref, &store.Function{Slug: "f" + strings.Repeat("x", i), Version: 1, VerifyJWT: true,
 			SHA256: strings.Repeat("a", 64), Bytes: 1}))
 	}
 	files := &fakeFiles{}
@@ -213,7 +213,7 @@ func TestDeploy_FunctionCap(t *testing.T) {
 	if len(files.written) != 0 {
 		t.Errorf("a deploy past the cap wrote its bundle: %v", files.written)
 	}
-	if err := e.st.PutFunction(ctx, ref, store.Function{Slug: "another", Version: 1, SHA256: strings.Repeat("a", 64), Bytes: 1}); !errors.Is(err, store.ErrConflict) {
+	if err := e.st.PutFunction(ctx, ref, &store.Function{Slug: "another", Version: 1, SHA256: strings.Repeat("a", 64), Bytes: 1}); !errors.Is(err, store.ErrConflict) {
 		t.Errorf("the store took one past the cap: %v", err)
 	}
 	if f, err := r.DeployFunction(ctx, files, ref, "fx", true, testBundle("x")); err != nil || f.Version != 2 {

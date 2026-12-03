@@ -5,12 +5,13 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Amphoze/supapace/internal/svccfg"
 )
 
-func fn(slug string, v int64) Function {
-	return Function{Slug: slug, Version: v, VerifyJWT: true, SHA256: strings.Repeat("ab", 32), Bytes: 10}
+func fn(slug string, v int64) *Function {
+	return &Function{Slug: slug, Version: v, VerifyJWT: true, SHA256: strings.Repeat("ab", 32), Bytes: 10}
 }
 
 // Versions only go up; a new name past FnMax is refused while a known one is
@@ -19,7 +20,11 @@ func TestFunctions_VersionsCapListDelete(t *testing.T) {
 	s := newStore(t, testConfig())
 	ctx := context.Background()
 	r := newActive(t, s, 1)
-	must(t, s.PutFunction(ctx, r, fn("a", 1)))
+	first := fn("a", 1)
+	must(t, s.PutFunction(ctx, r, first))
+	if first.CreatedAt.IsZero() || time.Since(first.CreatedAt) > time.Minute {
+		t.Errorf("created_at %v", first.CreatedAt)
+	}
 	must(t, s.PutFunction(ctx, r, fn("a", 2)))
 	for _, v := range []int64{1, 2} {
 		if err := s.PutFunction(ctx, r, fn("a", v)); !errors.Is(err, ErrConflict) {

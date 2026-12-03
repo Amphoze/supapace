@@ -15,7 +15,7 @@ import (
 )
 
 // Logs by container. A project's answer holds lines of that project's own
-// containers only (cluster, rest), which the daemon selects by their labels;
+// containers only (cluster, rest, functions), which the daemon selects by their labels;
 // the node's names one shared container from a closed list. A shared
 // container's lines are never under a project, whatever they say. Each line
 // carries the container it came from, set by the daemon from where it read

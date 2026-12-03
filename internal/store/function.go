@@ -32,8 +32,8 @@ func (s *Store) NextFunctionVersion(ctx context.Context, ref, slug string) (int6
 // PutFunction records f as a deployed version of ref. It refuses
 // (ErrConflict) a version that is not above every stored one of the slug and
 // a new slug past svccfg.FnMax functions; the project's row is locked, so two
-// deploys are judged one after the other.
-func (s *Store) PutFunction(ctx context.Context, ref string, f Function) error {
+// deploys are judged one after the other. f.CreatedAt is set to the stored time.
+func (s *Store) PutFunction(ctx context.Context, ref string, f *Function) error {
 	return s.tx(ctx, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, "select 1 from project where ref = $1 for update", ref); err != nil {
 			return err
@@ -50,8 +50,9 @@ func (s *Store) PutFunction(ctx context.Context, ref string, f Function) error {
 		case newest == 0 && others >= svccfg.FnMax:
 			return fmt.Errorf("%w: the project has %d functions, at most %d", ErrConflict, others, svccfg.FnMax)
 		}
-		_, err := tx.Exec(ctx, "insert into function (ref, slug, version, verify_jwt, sha256, bytes) values ($1, $2, $3, $4, $5, $6)",
-			ref, f.Slug, f.Version, f.VerifyJWT, f.SHA256, f.Bytes)
+		err := tx.QueryRow(ctx, "insert into function (ref, slug, version, verify_jwt, sha256, bytes) values ($1, $2, $3, $4, $5, $6) returning created_at",
+			ref, f.Slug, f.Version, f.VerifyJWT, f.SHA256, f.Bytes).Scan(&f.CreatedAt)
+		f.CreatedAt = f.CreatedAt.UTC()
 		return err
 	})
 }
