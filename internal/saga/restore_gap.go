@@ -22,8 +22,10 @@ import (
 // set after it, and the line that restores up to the gap. accept is that
 // line's segment: taken only with latest, only when it is the first segment
 // of the gap replay meets, and only from a set that stops before it; the
-// restore then ends at the gap by itself (no target is set). It returns the
-// gap accepted, or "".
+// restore then ends at the gap by itself (no target is set). sets are those
+// a second submit is served from: no other is named, and the line is given
+// only when the newest of them stops before the gap (latest starts from
+// it). It returns the gap accepted, or "".
 func gapCheck(gaps []store.Gap, ats []time.Time, sets []store.BackupSet, set store.BackupSet, follow int, t pgconf.RecoveryTarget,
 	latest bool, accept string) (string, error) {
 	gi := -1
@@ -81,7 +83,8 @@ func gapCheck(gaps []store.Gap, ats []time.Time, sets []store.BackupSet, set sto
 	} else {
 		msg += "; no set after the gap yet (the full owed since the drop is the first)"
 	}
-	if before != nil && !inside {
+	// The opt-in is taken from the newest set alone (latest starts there).
+	if before != nil && !inside && segNum(sets[len(sets)-1].StopSegment) < segNum(g.First) {
 		msg += fmt.Sprintf("; or restore up to the gap with --to latest --accept-gap %s (what was written after it, up to the next set, "+
 			"is not in that restore)", g.First)
 	}

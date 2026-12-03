@@ -3,6 +3,7 @@ package saga
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -170,4 +171,56 @@ func TestRestoreSubmit_RefusedWhileASpoolDropRuns(t *testing.T) {
 	wantConflict(t, err, "a drop of the project's spool is running")
 	sql(t, "update backup_job set state = 'done', finished_at = now() where kind = 'drop-spool'")
 	x.mustSubmit("latest", 0, "")
+}
+
+// What a gap or window refusal names, a second submit from the same source
+// accepts: the window starts at the oldest set of the source, the sets named
+// around a gap are the source's, and the opt-in line is given only when
+// latest starts before the gap.
+func TestRestoreSubmit_WhatAGapOrWindowRefusalNamesIsAccepted(t *testing.T) {
+	x := newRx(t)
+	taken := func(to, from, gap string) {
+		t.Helper()
+		b, _ := json.Marshal(map[string]any{"to": to, "from": from, "accept_gap": gap})
+		id, err := x.r.Submit(context.Background(), "restore", x.ref, b)
+		must(t, err)
+		sql(t, "update operation set state = 'failed' where id = $1", id) // never run: the next submit is taken
+	}
+	stop := func(i int) string { return x.base.Add(time.Duration(i) * time.Hour).Format(time.RFC3339) }
+	const g6 = "000000010000000000000006"
+	sql(t, "update backup_set set start_segment = '000000010000000000000008', stop_segment = '000000010000000000000009' where subject = $1 and label = $2",
+		x.ref, x.sets[2])
+	x.gap(g6, g6) // after B's stop, before C's start
+	// Local, a time between B and C: both stops are named and taken; latest
+	// starts from C, so no opt-in line.
+	_, err := x.submit(x.base.Add(90*time.Minute).Format(time.RFC3339), 0, "")
+	wantConflict(t, err, "certainly reachable: "+stop(1))
+	wantConflict(t, err, "the oldest time after the gap: "+stop(2))
+	if strings.Contains(err.Error(), "--accept-gap") {
+		t.Fatalf("an opt-in offered where latest starts after the gap: %v", err)
+	}
+	taken(stop(1), "", "")
+	taken(stop(2), "", "")
+	// Off-site with B alone there: the window starts at B, C is not named,
+	// and latest starts from B, so the opt-in line is given and taken.
+	x.e.jobs.offsite.Store("declared")
+	sql(t, "update backup_set set replicated = true, listed_at = stop_at where subject = $1 and label = $2", x.ref, x.sets[1])
+	_, err = x.submit(stop(0), 0, "offsite")
+	var w *store.WindowError
+	if !errors.As(err, &w) || !w.From.Equal(x.base.Add(time.Hour)) {
+		t.Fatalf("the oldest set's stop, not off-site: %v, want the window from %s", err, stop(1))
+	}
+	taken(stop(1), "offsite", "")
+	_, err = x.submit("latest", 0, "offsite")
+	wantConflict(t, err, "certainly reachable: "+stop(1))
+	wantConflict(t, err, "no set after the gap yet")
+	wantConflict(t, err, "--to latest --accept-gap "+g6)
+	taken("latest", "offsite", g6)
+	// Local falling to off-site: A, expired here and kept there, starts the window.
+	sql(t, "update backup_set set replicated = true, listed_at = stop_at, expired_local_at = now() where subject = $1 and label = $2", x.ref, x.sets[0])
+	_, err = x.submit(x.base.Add(-time.Minute).Format(time.RFC3339), 0, "")
+	if !errors.As(err, &w) || !w.From.Equal(x.base) {
+		t.Fatalf("before every set: %v, want the window from %s", err, stop(0))
+	}
+	taken(stop(0), "", "")
 }

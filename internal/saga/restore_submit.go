@@ -87,9 +87,6 @@ func (r *Runner) submitRestore(ctx context.Context, ref string, params json.RawM
 	if bs.LastPushOK != nil {
 		window.To = *bs.LastPushOK
 	}
-	if !t.Time.IsZero() && t.Time.After(time.Now()) {
-		return 0, window
-	}
 	sets, err := r.lineage(ctx, all, tls, follow)
 	if err != nil {
 		return 0, err
@@ -121,6 +118,20 @@ func (r *Runner) submitRestore(ctx context.Context, ref string, params json.RawM
 	}
 	preSeed := func(s store.BackupSet) bool { return bs.SeededAt != nil && s.StopAt.Before(*bs.SeededAt) }
 	offsite := slices.DeleteFunc(slices.Clone(sets), func(s store.BackupSet) bool { return !s.Replicated || s.ListedAt == nil })
+	// named: the sets a refusal may name, those a second submit is served
+	// from: the source's, and the off-site ones where local falls to them.
+	named := offsite
+	if from == "local" {
+		named = slices.DeleteFunc(slices.Clone(sets), func(s store.BackupSet) bool {
+			return (s.ExpiredLocalAt != nil || preSeed(s)) && (in.From == "local" || offState != "declared" || !s.Replicated || s.ListedAt == nil)
+		})
+	}
+	if len(named) > 0 {
+		window.From = named[0].StopAt
+	}
+	if !t.Time.IsZero() && t.Time.After(time.Now()) {
+		return 0, window
+	}
 	var set store.BackupSet
 	if from == "local" {
 		local := slices.DeleteFunc(slices.Clone(sets), func(s store.BackupSet) bool { return s.ExpiredLocalAt != nil || preSeed(s) })
@@ -178,7 +189,7 @@ func (r *Runner) submitRestore(ctx context.Context, ref string, params json.RawM
 	if err != nil {
 		return 0, err
 	}
-	accepted, err := gapCheck(gaps, ats, sets, set, follow, t, in.To == "latest", in.AcceptGap)
+	accepted, err := gapCheck(gaps, ats, named, set, follow, t, in.To == "latest", in.AcceptGap)
 	if err != nil {
 		return 0, err
 	}

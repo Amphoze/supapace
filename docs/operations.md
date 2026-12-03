@@ -632,8 +632,10 @@ Alerts and notices of the schedule:
   gap is refused before anything stops; the refusal names the gap (its first and last
   segment and the drop's time), the stop time of the newest set before it (a time the restore
   certainly reaches: a time target equal to a set's stop ends recovery at that set's
-  consistent point, whether or not anything was written after the set), the stop time of the oldest set after it if one exists, and the line
-  that restores up to the gap: `project restore REF --to latest --accept-gap FIRST`. That
+  consistent point, whether or not anything was written after the set), the stop time of the
+  oldest set after it if one exists (both among the sets the restore's source holds), and,
+  while the newest of those sets stops before the gap, the line that restores up to it:
+  `project restore REF --to latest --accept-gap FIRST`. That
   opt-in is taken only with `--to latest`, only naming the gap the replay meets, and only
   from a set that stops before the gap (a set whose own WAL was dropped reaches nothing); it is
   kept as a `restore-shortfall` notice. Such a restore ends at the gap by itself: its result's
