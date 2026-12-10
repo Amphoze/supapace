@@ -36,8 +36,9 @@ const (
 	textNotReauthenticated  = "Sign-in could not be completed: the sign-in service did not confirm a new authentication. Tell the platform's operator."
 	textMethod              = "This address takes the sign-in form and nothing else."
 	textExchangeUnavailable = "Sign-in is not available at the moment. Try again shortly."
+	textUsedStep            = "This sign-in step has already been used and cannot be repeated. Start again to sign in."
 	textBadTicket           = "Log out did not complete: this log-out address is not valid or is no longer valid."
-	textSignedOut           = "Your session on this sign-in page has ended. Projects you logged out of need a new sign-in, and their other open tabs will ask for one."
+	textSignedOut           = "The session of the sign-in page has ended in this browser. Projects you logged out of are signed out in this browser: they need a new sign-in, and their other open tabs will ask for one."
 	textNoProject           = "You are signed in, but you are not a member of any project. Ask the platform's operator to add you."
 	textEnded               = "No dashboard session was shown with this log-out, so none was ended. The session of this sign-in page is ended. A session still open on a dashboard is ended by Log out from a page of that dashboard."
 	textMore                = "Sessions on further projects stay valid until they expire or your access is revoked."
@@ -135,10 +136,15 @@ func (s *signIn) refuse(status int, code string) {
 	fmt.Fprintf(s.w, `{"code":%q}`, code)
 }
 
-func (s *signIn) redirect(location string) {
+func (s *signIn) redirect(location string) { s.redirectWith(http.StatusFound, location) }
+
+// seeOther answers a post with the GET of location (303).
+func (s *signIn) seeOther(location string) { s.redirectWith(http.StatusSeeOther, location) }
+
+func (s *signIn) redirectWith(status int, location string) {
 	s.w.Header().Set("Location", location)
 	s.headers("'none'", "'none'")
-	s.w.WriteHeader(http.StatusFound)
+	s.w.WriteHeader(status)
 }
 
 // refusedText is what a refusal shown to a browser's navigation says: what

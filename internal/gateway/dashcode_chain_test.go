@@ -99,7 +99,5 @@ func TestCode_SignIn_ThroughTheSocketAndTheTokenEndpoint(t *testing.T) {
 	done <- nil
 	os.Remove(path)
 	at = e.login(t, dhostA, "")
-	if w := e.codePost(t, dhostA, e.iss.authorize(at.loc, subOwnerA), at.state, at.cookie); w.Code != 503 || sessionSet(w) {
-		t.Errorf("no socket: %d", w.Code)
-	}
+	e.unavailable(t, "no socket", dhostA, at, e.codePost(t, dhostA, e.iss.authorize(at.loc, subOwnerA), at.state, at.cookie))
 }

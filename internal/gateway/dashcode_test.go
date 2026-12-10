@@ -6,8 +6,11 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"html"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -586,11 +589,17 @@ func TestCode_ExchangeFailures_FixedPages(t *testing.T) {
 		code := e.iss.authorize(at.loc, subOwnerA)
 		w := e.codePost(t, dhostA, code, at.state, at.cookie)
 		sc := cookies(w)
-		if w.Code != c.status || !isPage(w) || sessionSet(w) || len(sc) != 1 || sc[0] != clearLoginLine(at.name) ||
-			linkOf(t, w) != "/-/auth/login?return=%2Fp" {
-			t.Errorf("%s: %d, cookies %q, %s", c.name, w.Code, sc, w.Body)
+		page := w
+		if c.status == 503 { // Post/Redirect/Get: the page is the redirect's
+			page = e.unavailable(t, c.name, dhostA, at, w)
+		} else if w.Code != c.status || !isPage(w) {
+			t.Errorf("%s: %d %s", c.name, w.Code, w.Body)
+		}
+		if sessionSet(w) || len(sc) != 1 || sc[0] != clearLoginLine(at.name) || linkOf(t, page) != "/-/auth/login?return=%2Fp" {
+			t.Errorf("%s: %d, cookies %q, %s", c.name, w.Code, sc, page.Body)
 		}
 		notIn(t, c.name, w, marker, code, e.d.verifier(at.a, at.r))
+		notIn(t, c.name+" page", page, marker, code, e.d.verifier(at.a, at.r))
 		if l := e.signInLines(t); l[refA] != countsOf(map[string]int{c.cause: 1}) {
 			t.Errorf("%s: counted %v", c.name, l)
 		}
@@ -620,7 +629,7 @@ func TestCode_ExchangesPaced(t *testing.T) {
 		switch w := e.codePostFrom(t, addr, dhostA, e.iss.authorize(at.loc, subOwnerA), at.state, at.cookie); w.Code {
 		case 401:
 			served++
-		case 503:
+		case 303: // the unavailable page
 		default:
 			t.Fatalf("attempt %d: %d", i, w.Code)
 		}
@@ -649,7 +658,7 @@ func TestCode_ExchangesPaced_OneSourceLeavesTheOthersTheirs(t *testing.T) {
 	forged, state := loginPrefix+a+"="+strings.Repeat("B", 43), "c1._."+a+".0.Lw"
 	flood := 3 * exchangeRate.Burst
 	for i := 0; i < flood; i++ {
-		if w := e.codePostFrom(t, "203.0.113.9:1000", signInH, "made-up-"+strconv.Itoa(i), state, forged); w.Code != 401 && w.Code != 503 {
+		if w := e.codePostFrom(t, "203.0.113.9:1000", signInH, "made-up-"+strconv.Itoa(i), state, forged); w.Code != 401 && w.Code != 303 {
 			t.Fatalf("forged attempt %d: %d", i, w.Code)
 		}
 	}
@@ -669,7 +678,7 @@ func TestCode_ExchangesPaced_OneSourceLeavesTheOthersTheirs(t *testing.T) {
 	for i := 0; i < 3; i++ { // more than a second of the test could have refilled
 		w = e.codePostFrom(t, "203.0.113.9:1000", dhostA, e.iss.authorize(at.loc, subOwnerA), at.state, at.cookie)
 	}
-	if w.Code != 503 || !strings.Contains(w.Body.String(), textExchangeUnavailable) || e.iss.calls() > before+2 {
+	if w.Code != 303 || !strings.HasPrefix(w.Header().Get("Location"), "/-/auth/unavailable?") || e.iss.calls() > before+2 {
 		t.Errorf("the flooding address: %d after %d more calls", w.Code, e.iss.calls()-before)
 	}
 	// An IPv6 source is its /64: every host of one network shares one bucket.
@@ -718,7 +727,7 @@ func TestCode_ExchangesBounded(t *testing.T) {
 	}
 	at := e.login(t, dhostA, "")
 	start := time.Now()
-	if w := e.codePost(t, dhostA, e.iss.authorize(at.loc, subOwnerA), at.state, at.cookie); w.Code != 503 || e.iss.calls() != maxExchanges ||
+	if w := e.codePost(t, dhostA, e.iss.authorize(at.loc, subOwnerA), at.state, at.cookie); w.Code != 303 || e.iss.calls() != maxExchanges ||
 		time.Since(start) < exchangeWait {
 		t.Errorf("one more than the bound: %d after %d calls and %v", w.Code, e.iss.calls(), time.Since(start))
 	}
@@ -747,7 +756,161 @@ func TestCode_ExchangesBounded(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 	r := post(dhostA, "/-/auth/session?at=1", url.Values{"code": {e.iss.authorize(at.loc, subOwnerA)}, "state": {at.state}}.Encode(), "Cookie", at.cookie)
-	if w := e.do(r.WithContext(ctx)); w.Code != 503 || len(e.d.exchanges) != 0 {
+	if w := e.do(r.WithContext(ctx)); w.Code != 303 || len(e.d.exchanges) != 0 {
 		t.Errorf("a cancelled request: %d, %d still in flight", w.Code, len(e.d.exchanges))
+	}
+}
+
+// A sign-in begun while the token endpoint cannot be reached, whose answer
+// page is then reloaded — once while it still cannot, once after it can
+// again — is a re-sent relay post: its login cookie was cleared by the first
+// answer and its code was already taken. That is not a browser that refuses
+// cookies: the page says the step was used and its link begins a clean
+// attempt, which signs in. Nothing is redeemed twice.
+func TestCode_ReloadedAfterAnOutage_StartsAgain(t *testing.T) {
+	e := newCodeEnv(t)
+	e.iss.err = wakesock.ErrUnavailable // the daemon is down
+	at := e.login(t, dhostA, "?return=%2Fp")
+	code := e.iss.authorize(at.loc, subOwnerA)
+	e.unavailable(t, "while down", dhostA, at, e.codePost(t, dhostA, code, at.state, at.cookie))
+	// reload: the browser follows what it is answered, as a browser does.
+	state := at.state
+	reload := func() *httptest.ResponseRecorder {
+		w := e.codePost(t, dhostA, code, state, "") // its cookie was cleared by the answer reloaded
+		if w.Code == 200 && !sessionSet(w) {        // the retry page: a new attempt, its own cookie
+			next := e.login(t, dhostA, strings.TrimPrefix(nextOf(t, w), "/-/auth/login"))
+			c := e.iss.authorize(next.loc, subOwnerA)
+			w = e.codePost(t, dhostA, c, next.state, next.cookie)
+			code, state = c, next.state
+		}
+		return w
+	}
+	w := reload() // still down
+	if strings.Contains(w.Body.String(), html.EscapeString(textNoCookie)) {
+		t.Fatalf("reloaded while down: %s", w.Body)
+	}
+	e.iss.err = nil // the daemon is back
+	calls := e.iss.calls()
+	w = reload()
+	if strings.Contains(w.Body.String(), html.EscapeString(textNoCookie)) || sessionSet(w) || e.iss.calls() != calls {
+		t.Fatalf("reloaded after the outage: %d, session %v, %d calls: %s", w.Code, sessionSet(w), e.iss.calls(), w.Body)
+	}
+	link := refusal(t, "reloaded", w, 400, textUsedStep)
+	if link != "/-/auth/login?return=%2Fp" {
+		t.Fatalf("link %q", link)
+	}
+	again := e.login(t, dhostA, strings.TrimPrefix(link, "/-/auth/login"))
+	if !strings.Contains(again.state, ".0.") {
+		t.Errorf("start again is a retry: %q", again.state)
+	}
+	w = e.codePost(t, dhostA, e.iss.authorize(again.loc, subOwnerA), again.state, again.cookie)
+	if _, next := e.signedIn(t, "start again", w, again, refA, subOwnerA); next != "/p" {
+		t.Errorf("next %q", next)
+	}
+}
+
+// The check stays: a browser that keeps no login cookie, its code never
+// taken, gets the one retry and then the page that names the cookie.
+func TestCode_NoCookieKept_StillNamed(t *testing.T) {
+	e := newCodeEnv(t)
+	at := e.login(t, dhostA, "?return=%2Fp")
+	w := e.codePost(t, dhostA, e.iss.authorize(at.loc, subOwnerA), at.state, "")
+	retry := e.login(t, dhostA, strings.TrimPrefix(retried(t, "first", w), "/-/auth/login"))
+	w = e.codePost(t, dhostA, e.iss.authorize(retry.loc, subOwnerA), retry.state, "")
+	refusal(t, "no cookie", w, 401, textNoCookie)
+	if e.iss.calls() != 0 {
+		t.Errorf("a code was redeemed without its cookie: %d", e.iss.calls())
+	}
+}
+
+// unavailable checks a session post's answer when its code could not be
+// redeemed — a 303 to the unavailable page of the same host, the login
+// cookie cleared, no session — and returns that page as its GET answers it.
+func (e *codeEnv) unavailable(t *testing.T, name, host string, at attemptT, w *httptest.ResponseRecorder) *httptest.ResponseRecorder {
+	t.Helper()
+	loc := w.Header().Get("Location")
+	if w.Code != 303 || !strings.HasPrefix(loc, "/-/auth/unavailable?return=") || sessionSet(w) ||
+		!slices.Contains(cookies(w), clearLoginLine(at.name)) {
+		t.Fatalf("%s: %d to %q, cookies %q, %s", name, w.Code, loc, cookies(w), w.Body)
+	}
+	return e.unavailablePage(t, name, host, loc)
+}
+
+// unavailablePage GETs the unavailable page at target and checks it: 503,
+// the fixed words and one link, no cookie set.
+func (e *codeEnv) unavailablePage(t *testing.T, name, host, target string) *httptest.ResponseRecorder {
+	t.Helper()
+	w := e.ask(t, get(host, target, navTo("cross-site")...))
+	refusal(t, name, w, 503, textExchangeUnavailable)
+	if len(cookies(w)) != 0 || !strings.Contains(w.Body.String(), ">Try again<") {
+		t.Errorf("%s: cookies %q, %s", name, cookies(w), w.Body)
+	}
+	return w
+}
+
+// A post whose code cannot be redeemed for now — paced, the daemon down, no
+// exchange at all — is redirected to a GET page: reloading it twice shows it
+// again and posts nothing, and its link signs in once redemption is possible.
+// A paced code is still not remembered.
+func TestCode_Unavailable_PostRedirectGet(t *testing.T) {
+	for _, c := range []struct {
+		name       string
+		down, back func(e *codeEnv)
+	}{
+		{"paced", func(e *codeEnv) {
+			for e.d.exchanged.allow("from "+source(netip.MustParseAddr(peerIP)).String(), exchangeSourceRate, time.Now()) {
+			}
+		}, func(*codeEnv) { time.Sleep(1100 * time.Millisecond) }},
+		{"daemon down", func(e *codeEnv) { e.iss.err = wakesock.ErrUnavailable }, func(e *codeEnv) { e.iss.err = nil }},
+		{"no exchange", func(e *codeEnv) { e.d.exchange = nil }, func(e *codeEnv) { e.d.SetCodeExchange(e.iss) }},
+	} {
+		e := newCodeEnv(t)
+		c.down(e)
+		at := e.login(t, dhostA, "?return=%2Fp%3Fq%3D1")
+		w := e.codePost(t, dhostA, e.iss.authorize(at.loc, subOwnerA), at.state, at.cookie)
+		page := e.unavailable(t, c.name, dhostA, at, w)
+		calls, kept := e.iss.calls(), len(e.d.usedCodes)
+		loc := w.Header().Get("Location")
+		for i := range 2 {
+			if r := e.unavailablePage(t, c.name+" reloaded", dhostA, loc); r.Body.String() != page.Body.String() {
+				t.Errorf("%s: reload %d differs", c.name, i)
+			}
+		}
+		if e.iss.calls() != calls || len(e.d.usedCodes) != kept {
+			t.Errorf("%s: the page redeemed or recorded", c.name)
+		}
+		if c.name == "paced" && kept != 0 {
+			t.Errorf("paced: %d codes remembered", kept)
+		}
+		if l := e.signInLines(t); l[refA] != countsOf(map[string]int{"exchange_unavailable": 1}) {
+			t.Errorf("%s: counted %v", c.name, l)
+		}
+		c.back(e)
+		link := linkOf(t, page)
+		if link != "/-/auth/login?return=%2Fp%3Fq%3D1" {
+			t.Fatalf("%s: link %q", c.name, link)
+		}
+		again := e.login(t, dhostA, strings.TrimPrefix(link, "/-/auth/login"))
+		w = e.codePost(t, dhostA, e.iss.authorize(again.loc, subOwnerA), again.state, again.cookie)
+		if _, next := e.signedIn(t, c.name+": try again", w, again, refA, subOwnerA); next != "/p?q=1" {
+			t.Errorf("%s: next %q", c.name, next)
+		}
+	}
+}
+
+// The unavailable page takes its return path as the login does: anything
+// that is not a path of this origin becomes "/".
+func TestCode_UnavailablePage_HostileReturn(t *testing.T) {
+	e := newCodeEnv(t)
+	for _, q := range []string{"return=https%3A%2F%2Fevil.example.test%2F", "return=%2F%2Fevil.example.test", "return=%5Cevil",
+		"return=%2F%5Cevil", "return=evil.example.test", "return=%2F-%2Fauth%2Flogout", "return=%2Fapi%2Fx", "return=%2Fa&return=%2Fb",
+		"return=%zz", "return=%252F%252Fevil", ""} {
+		if l := linkOf(t, e.unavailablePage(t, q, dhostA, "/-/auth/unavailable?"+q)); l != "/-/auth/login?return=%2F" {
+			t.Errorf("%q: link %q", q, l)
+		}
+	}
+	// Control: a path of this origin is kept, on the sign-in host too.
+	if l := linkOf(t, e.unavailablePage(t, "kept", signInH, "/-/auth/unavailable?return=%2Fx")); l != "/-/auth/login?return=%2Fx" {
+		t.Errorf("kept: %q", l)
 	}
 }

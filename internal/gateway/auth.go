@@ -69,6 +69,7 @@ var tokenMessages = map[error]string{
 	jwtx.ErrNotYetValid:     "token is not yet valid",
 	jwtx.ErrNoRole:          "token has no role",
 	jwtx.ErrRole:            "token role is not allowed for its key",
+	errAudience:             "token audience is not accepted by this project",
 }
 
 func tokenMessage(err error) string {

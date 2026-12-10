@@ -658,7 +658,7 @@ func TestSignedOut_WordingFollowsTheChain(t *testing.T) {
 			}
 		}
 	}
-	if !strings.Contains(plainBody, textSignedOut) || !strings.Contains(textSignedOut, "sign-in page has ended") {
+	if !strings.Contains(plainBody, textSignedOut) || !strings.Contains(textSignedOut, "Projects you logged out of are signed out in this browser") {
 		t.Errorf("the plain page: %s", plainBody)
 	}
 	// The three sentences are three.

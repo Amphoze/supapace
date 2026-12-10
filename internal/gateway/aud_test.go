@@ -95,3 +95,14 @@ func TestAud_PlatformKeysExempt(t *testing.T) {
 	r.Header.Set("Authorization", "Bearer "+b.iss.token(t, "authenticated"))
 	e.expect(t, "other project", r, 200, "")
 }
+
+// A token refused for its audience is told so, as every other refusal names
+// its reason; the message names no audience of the project's list.
+func TestAud_RefusalNamesTheReason(t *testing.T) {
+	a, _, _ := keys()
+	p := &project{aud: []string{"app"}, userRoles: []string{"authenticated"}, keys: []jwtx.Key{{Pub: &a.iss.priv.PublicKey, KID: a.iss.kid, Class: "issuer"}}}
+	err := p.verifyBearer(audToken(t, a.iss, "x"), time.Now())
+	if m := tokenMessage(err); m != "token audience is not accepted by this project" {
+		t.Errorf("message %q (%v)", m, err)
+	}
+}

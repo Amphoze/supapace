@@ -150,8 +150,8 @@ func TestCLI_Usage(t *testing.T) {
 	}
 }
 
-const wantRevokeHint = "supapace: if this principal was removed in the last eight hours, a session cookie it kept is valid again; " +
-	"'supapace dashboard revoke ISSUER SUBJECT' ends it\n"
+const wantRevokeHint = "note: a removal does not end a session: if this principal was removed from this project within the " +
+	"session lifetime, a session cookie it kept is valid again; 'supapace dashboard revoke ISSUER SUBJECT' ends it\n"
 
 func TestCLI_MemberAdd_PrintsTheRevokeHint(t *testing.T) {
 	doc := memberDoc("owner", "", "unchanged", `,"rotation":null,"still_valid":null,"jobs":null`)

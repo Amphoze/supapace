@@ -469,10 +469,10 @@ func (a dashAttempt) session(t testing.TB, field, value string, cookies ...*http
 // page's answer and the session endpoint's.
 //
 // Under the code flow the gateway paces the redemptions of one address (one a
-// second after a burst of ten) and answers 503 beyond it. The suite signs in
-// from one address far more often than a person does, so a 503 is taken as
-// the gateway says — try again — with a new attempt after a second, for at
-// most half a minute.
+// second after a burst of ten) and, beyond it, redirects the post to its 503
+// page (dashUnavailable). The suite signs in from one address far more often
+// than a person does, so that answer is taken as the gateway says — try
+// again — with a new attempt after a second, for at most half a minute.
 func dashDrive(t testing.TB, ref, subject, name string) (relay, session *http.Response) {
 	t.Helper()
 	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(1100 * time.Millisecond) {
@@ -482,10 +482,16 @@ func dashDrive(t testing.TB, ref, subject, name string) (relay, session *http.Re
 			t.Fatalf("callback: %s", describe(relay))
 		}
 		session = a.session(t, field, value, a.Login)
-		if session.StatusCode != http.StatusServiceUnavailable || !dashFlowCode() || time.Now().After(deadline) {
+		if !dashUnavailable(session) || !dashFlowCode() || time.Now().After(deadline) {
 			return relay, session
 		}
 	}
+}
+
+// dashUnavailable reports whether r is a session post's answer when its code
+// could not be redeemed for now: 303 to the host's own unavailable page.
+func dashUnavailable(r *http.Response) bool {
+	return r.StatusCode == http.StatusSeeOther && strings.HasPrefix(r.Header.Get("Location"), "/-/auth/unavailable?return=")
 }
 
 // dashPaceFull waits, under the code flow, until this address's bucket of

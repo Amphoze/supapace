@@ -146,6 +146,8 @@ func serveSignIn(w http.ResponseWriter, r *http.Request, dr *dashRequest) {
 		s.callbackCode(query)
 	case get && path == "/-/auth/login":
 		s.login(query)
+	case get && path == "/-/auth/unavailable":
+		s.unavailable(query)
 	case get && path == "/-/auth/logout":
 		s.logout(query)
 	case get && path == "/-/auth/signed-out" && s.ref == "_":
@@ -324,6 +326,23 @@ func (s *signIn) stated(state string) (attempt, bool) {
 	return at, ok && at.code == s.code
 }
 
+// queryReturn is the return path of a query: its return parameter, present
+// exactly once in a query that parses, kept by returnPath; "/" otherwise.
+func queryReturn(query string) string {
+	q, err := url.ParseQuery(query)
+	if v := q["return"]; err == nil && len(v) == 1 {
+		return returnPath(v[0])
+	}
+	return "/"
+}
+
+// unavailable is the page a session post that could not redeem its code
+// redirects to: GET /-/auth/unavailable?return=<path>. It sets no cookie,
+// reads none and records nothing; its link begins a new attempt.
+func (s *signIn) unavailable(query string) {
+	s.refusalLink(http.StatusServiceUnavailable, textExchangeUnavailable, "/-/auth/login?return="+url.QueryEscape(queryReturn(query)), "Try again")
+}
+
 // login begins an attempt: GET /-/auth/login?return=<path>[&retry=1].
 func (s *signIn) login(query string) {
 	au, err := url.Parse(s.is.AuthorizeURL)
@@ -495,7 +514,9 @@ func (s *signIn) session() {
 			if tok, cause = s.redeem(tok, at.a, held[0].Value); cause != causeOK {
 				s.count(cause)
 				if cause == causeExchangeUnavailable {
-					s.refusal(http.StatusServiceUnavailable, textExchangeUnavailable, again)
+					// Post/Redirect/Get: a reload of what the browser shows
+					// reloads a GET page, never this post.
+					s.seeOther("/-/auth/unavailable?return=" + url.QueryEscape(at.ret))
 				} else {
 					s.refusal(http.StatusUnauthorized, textFailed, again)
 				}
@@ -517,6 +538,16 @@ func (s *signIn) session() {
 			s.refusal(http.StatusUnauthorized, textFailed, again)
 			return
 		}
+	}
+	// No cookie and a code this gateway already took: the relay's post sent
+	// again — a reload of the page it answered, whose first answer cleared
+	// the cookie. Not a browser that refuses cookies, and no retry under the
+	// old state: the page's link begins a new attempt. Nothing is verified
+	// or redeemed.
+	if s.code && len(held) == 0 && s.d.taken(tok, s.now) {
+		s.count(causeCodeReplayed)
+		s.refusal(http.StatusBadRequest, textUsedStep, again)
+		return
 	}
 	s.count(causeBinding) // the retry page and the final page alike
 	switch {

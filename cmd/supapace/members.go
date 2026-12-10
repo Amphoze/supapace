@@ -21,8 +21,10 @@ import (
 // it — a rotated key, a key left valid, a change not yet in force — goes to
 // stderr, cleaned of control characters.
 
-const revokeHint = "if this principal was removed in the last eight hours, a session cookie it kept is valid again; " +
-	"'supapace dashboard revoke ISSUER SUBJECT' ends it"
+// revokeHint is a condition the node cannot check: it keeps no record of a
+// removal, so the line is a note for every add, never a warning.
+const revokeHint = "a removal does not end a session: if this principal was removed from this project within the " +
+	"session lifetime, a session cookie it kept is valid again; 'supapace dashboard revoke ISSUER SUBJECT' ends it"
 
 // say prints one line to stderr; text the daemon sent is cleaned first.
 func say(w io.Writer, format string, args ...any) {
@@ -358,7 +360,7 @@ func memberNotes(verb, ref string) func(io.Writer, int, []byte) int {
 		}
 		switch verb {
 		case "member add":
-			say(w, revokeHint)
+			fmt.Fprintf(w, "note: %s\n", revokeHint)
 		case "member list":
 			if len(d.Members) == 0 {
 				say(w, "project %s has no members; add one with 'supapace member add %s --subject SUB --role ROLE'", ref, ref)

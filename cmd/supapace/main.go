@@ -255,9 +255,9 @@ Dashboard members (a node with a studio domain):
       --role ROLE          owner, developer or read_only
       --issuer ISS         the principal's issuer (default: the dashboard
                            issuer of 'dashboard issuer set')
-      A removal does not end a session: if the principal was removed in
-      the last eight hours and kept its session cookie, the cookie is
-      valid again once it is added back. 'supapace dashboard revoke
+      A removal does not end a session: if the principal was removed
+      within the session lifetime and kept its session cookie, the
+      cookie is valid again once it is added back. 'supapace dashboard revoke
       ISSUER SUBJECT' ends every session of a principal.
       While the node's containment is not verified (see 'supapace node
       check'), member add and a role change that raises a role are

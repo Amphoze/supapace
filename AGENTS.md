@@ -11971,3 +11971,19 @@ key set after its create.
 - The backup worker image: `xz-libs` pinned at 5.8.5. Alpine 3.24 replaced 5.8.4 in place and
   `make images` answered `unable to select packages` in every job that builds the image; both
   package lists of `deploy/worker/Dockerfile` resolve again on the locked base.
+
+## 2026-12-10 — sign-in after an outage, log-out wording, token audience reason
+- Code flow: reloading the session page of a sign-in begun while the token endpoint was down
+  re-sent the relay post without its login cookie (cleared by the first answer), so the gateway
+  showed "did not keep the sign-in cookie". A re-sent post whose code the gateway already took
+  now gets "This sign-in step has already been used", linking to a clean attempt; nothing is
+  redeemed or verified for it, and a cookie-less browser still gets the retry and the cookie page.
+- A code-flow session post that cannot redeem for now (paced, daemon down, no exchange) answers
+  `303` to `/-/auth/unavailable` on the same host: a GET 503 page whose reload posts nothing again
+  and whose Try again link starts a new attempt. Counts, cookie clearing and pacing are unchanged.
+- Signed-out page: says the sign-in page's session ended and the projects logged out of are
+  signed out "in this browser", true for a log-out from either host and never unconditional. The guide says a copied session cookie stays valid until
+  the session lifetime ends and `dashboard revoke` ends every session of a person.
+- `member add`: the reinstated-session line is a `note:` worded as a condition (no removal record).
+- A user token refused for its audience is answered `token audience is not accepted by this
+  project`, as other refusals name theirs. Guide: the stand-in's subject file and its TLS certificate.

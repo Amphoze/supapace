@@ -674,7 +674,8 @@ over the daemon's local socket, and the daemon calls `--token-url` from the host
   characters. Sending the secret in the form (`client_secret_post`) is not offered;
 - the daemon must be running. While it is stopped or restarting (during an upgrade, for one),
   or while its database does not answer, a new sign-in ends on "Sign-in is not available at
-  the moment. Try again shortly." and is counted `exchange_unavailable`; members already
+  the moment. Try again shortly." (a `503` page that can be reloaded safely; its Try again link
+  starts a new sign-in) and is counted `exchange_unavailable`; members already
   signed in are not affected. With the implicit flow a sign-in asks the daemon nothing;
 - a sign-in whose code cannot be redeemed ends on a fixed page; what the issuer answered is
   never shown to the browser. The daemon's log names the reason at most once a minute
@@ -698,6 +699,10 @@ Removing a member does not end a session that is already open. A member added ba
 session lifetime finds the old session valid again. `supapace dashboard revoke ISSUER SUB`
 ends every session of that person on the node; the person can sign in again afterwards.
 
+Log out ends the session in the browser it ran in: it clears that browser's cookies. A copy of
+the session cookie taken before the log-out stays valid until the session lifetime ends;
+`supapace dashboard revoke ISSUER SUB` ends every session of that person at once.
+
 **Trying it without a real issuer.** The repository's stand-in, `cmd/sp-dashstub issuer`, has
 no discovery document: register it with `--flow code`, `--authorize-url https://HOST/authorize`
 and `--token-url https://HOST/token`, plus `--token-ca` for its certificate. Its flags:
@@ -709,6 +714,13 @@ DER form, not PEM and not the PKCS #1 form some `openssl genpkey -outform DER` b
 Nothing prints its key set: write `{"keys":[{"kty":"RSA","use":"sig","alg":"RS256","kid":K,
 "n":N,"e":"AQAB"}]}` yourself, with `kid` the RFC 7638 thumbprint of the public key (base64url
 of the SHA-256 of `{"e":"AQAB","kty":"RSA","n":"N"}`), which is the `kid` the stand-in signs with.
+The subject file says who signs in: its first line is the `sub`, a second line, when there is
+one, the token's `name`. It is read again at every request, so editing it switches the person.
+Its modification time is when the stand-in's own session began: a sign-in that asks for an
+authentication newer than that (after a log-out, `max_age`) shows the stand-in's page with a
+Continue button instead of submitting itself. `--cert` and `--key` are a TLS certificate and key
+for HOST from a certificate authority of your choice; give that authority's PEM as `--token-ca`,
+and have the browser trust it too, since the browser opens HOST's authorize page.
 
 ## Smoke test after install
 

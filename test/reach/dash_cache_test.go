@@ -104,8 +104,12 @@ func TestDash17_ControlPlaneStopped(t *testing.T) {
 			t.Fatalf("the callback with the daemon stopped: %s", describe(r))
 		}
 		r := a.session(t, field, value, a.Login)
-		if r.StatusCode != http.StatusServiceUnavailable || slices.ContainsFunc(r.Cookies(), func(k *http.Cookie) bool { return k.Name == "__Host-sp-session" && k.Value != "" }) {
-			t.Fatalf("a new sign-in by the code flow with the daemon stopped: %s, want 503 and no session", describe(r))
+		if !dashUnavailable(r) || slices.ContainsFunc(r.Cookies(), func(k *http.Cookie) bool { return k.Name == "__Host-sp-session" && k.Value != "" }) {
+			t.Fatalf("a new sign-in by the code flow with the daemon stopped: %s, want the redirect to the 503 page and no session", describe(r))
+		}
+		c := dash(t, A.Ref)
+		if p := dashDo(t, c.H1, "GET", c.Origin+r.Header.Get("Location"), ""); p.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("the unavailable page with the daemon stopped: %s", describe(p))
 		}
 	} else {
 		fresh, onS = signIn(t, A.Ref, dashOwnerA), signIn(t, S.Ref, dashOwnerA)

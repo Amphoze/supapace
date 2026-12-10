@@ -529,7 +529,7 @@ func dashSignInEngine(t *testing.T, e *dashEnv, engine string) {
 		if !strings.Contains(dashStr(r.Steps[text]), e.A+", owner") {
 			t.Errorf("the picker does not show the role: %q", dashStr(r.Steps[text]))
 		}
-		if !strings.Contains(dashStr(r.Steps[out]), "Your session on this sign-in page has ended") {
+		if !strings.Contains(dashStr(r.Steps[out]), "session of the sign-in page has ended in this browser") {
 			t.Errorf("the signed-out page: %q", dashStr(r.Steps[out]))
 		}
 		dashNoSession(t, dashJarOf(t, r.Steps[jar]))
@@ -878,7 +878,7 @@ func dashSignInEngine(t *testing.T, e *dashEnv, engine string) {
 			jars[q] = b.add(dashCookies())
 		}
 		r := e.scene(t, engine, true, b.s...)
-		const signedOut, endedT, moreT = "Your session on this sign-in page has ended", "No dashboard session was shown", "Sessions on further projects stay valid"
+		const signedOut, endedT, moreT = "session of the sign-in page has ended in this browser", "No dashboard session was shown", "Sessions on further projects stay valid"
 		if txt := dashStr(r.Steps[ended]); !strings.Contains(txt, endedT) || strings.Contains(txt, signedOut) {
 			t.Errorf("log-out without a session: %q", txt)
 		}

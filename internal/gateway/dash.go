@@ -120,6 +120,16 @@ func (d *Dashboard) verifier(a, secret string) string {
 	return base64.RawURLEncoding.EncodeToString(m.Sum(nil))
 }
 
+// taken reports whether code was presented for redemption within
+// usedCodeSecs, recording nothing.
+func (d *Dashboard) taken(code string, now time.Time) bool {
+	sum := sha256.Sum256([]byte(code))
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	t, ok := d.usedCodes[sum]
+	return ok && now.Unix()-t <= usedCodeSecs
+}
+
 // firstUse records code as sent and reports whether it was not before. The
 // digests of the last maxUsedCodes codes are kept for usedCodeSecs; the
 // oldest go first, so a flood of codes costs a bounded memory and can at

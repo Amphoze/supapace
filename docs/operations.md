@@ -161,7 +161,8 @@ answers `401 invalid_token` with the reason otherwise:
 - `role` names one of the project's user roles (`user_roles` of `project show`). A token
   without a `role` is refused (`token has no role`) unless the project has a `default_role`
   (below);
-- when the project has an audience list, `aud` (a string or a list) holds one of its entries.
+- when the project has an audience list, `aud` (a string or a list) holds one of its entries
+  (`token audience is not accepted by this project` otherwise; the list is not shown).
 
 The REST service verifies the same token again against the same key set.
 
