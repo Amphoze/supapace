@@ -11950,3 +11950,9 @@ key set after its create.
   stand-in over TLS); `TestReach50` with its `default_role` case and `TestReach79` with its
   issuer-set case pass. `TestDash11/typegen` failed once and passed alone: the test uses a
   member within the second the gateway takes to read a new dashboard file, whatever the flow.
+- The browser sign-in suite under the code flow: every engine's sign-in cases and every
+  engine's log-out run begin with the redemption bucket full (`dashPaceFull`). The suite signs
+  in from one address and the gateway paces redemptions per address (ten, one a second), so an
+  engine that inherited a spent bucket had a later sign-in answered `503`
+  (`TestDash14_SignIn_Browser` two tabs in Chromium, the log-out run in WebKit). The product's
+  pacing is unchanged.
