@@ -703,7 +703,9 @@ no discovery document: register it with `--flow code`, `--authorize-url https://
 and `--token-url https://HOST/token`, plus `--token-ca` for its certificate. Its flags:
 `--listen ADDR --cert FILE --key FILE --signing-key FILE --issuer ISS --client-id ID
 --subject-file FILE [--client-secret-file FILE]`. The signing key is a PKCS #8 RSA key in
-DER form (not PEM; `openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -outform DER`).
+DER form, not PEM and not the PKCS #1 form some `openssl genpkey -outform DER` builds write:
+`openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 | openssl pkcs8 -topk8 -nocrypt
+-outform DER -out signing.der`.
 Nothing prints its key set: write `{"keys":[{"kty":"RSA","use":"sig","alg":"RS256","kid":K,
 "n":N,"e":"AQAB"}]}` yourself, with `kid` the RFC 7638 thumbprint of the public key (base64url
 of the SHA-256 of `{"e":"AQAB","kty":"RSA","n":"N"}`), which is the `kid` the stand-in signs with.
