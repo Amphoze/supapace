@@ -442,8 +442,14 @@ func dashMemberLive(t testing.TB, ref, sub, role string) {
 func TestDash14_SignIn_Browser(t *testing.T) {
 	e := dashBrowserEnv(t)
 	t.Run("client", func(t *testing.T) { dashSignInByClient(t, e) })
+	// Under the code flow every redemption of the suite, the client's and
+	// each engine's, is paced in one bucket: the suite's one address (ten,
+	// one a second). An engine's cases sign in once each and faster than
+	// that in Chromium, and a log-out run signs in eight times: each engine
+	// begins with the bucket full, or it inherits what the one before spent
+	// and its later sign-ins are answered 503.
 	for _, engine := range dashEngines {
-		t.Run(engine, func(t *testing.T) { dashSignInEngine(t, e, engine) })
+		t.Run(engine, func(t *testing.T) { dashPaceFull(); dashSignInEngine(t, e, engine) })
 	}
 	// Log-out by a member of three projects: A, B and a scratch project.
 	t.Run("log_out_three_projects", func(t *testing.T) {
@@ -453,7 +459,7 @@ func TestDash14_SignIn_Browser(t *testing.T) {
 		dashMemberLive(t, e.B, dashThree, dashcfg.RoleDeveloper)
 		dashMemberLive(t, C.Ref, dashThree, dashcfg.RoleOwner)
 		for _, engine := range dashEngines {
-			t.Run(engine, func(t *testing.T) { dashLogOutThree(t, e, engine, C.Ref) })
+			t.Run(engine, func(t *testing.T) { dashPaceFull(); dashLogOutThree(t, e, engine, C.Ref) })
 		}
 	})
 }
