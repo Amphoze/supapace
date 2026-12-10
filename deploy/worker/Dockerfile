@@ -26,7 +26,7 @@ RUN echo "${WORKER_SRC_SHA256#sha256:}  /tmp/src.tar.gz" | sha256sum -c - && \
 # owner by name. No /etc/pgbackrest/pgbackrest.conf: every option comes from
 # the job's environment.
 FROM ${WORKER_BASE}
-RUN apk add --no-cache libpq~18.7 libssl3~3.5.10 libcrypto3~3.5.10 libxml2~2.13.9 xz-libs~5.8.4 \
+RUN apk add --no-cache libpq~18.7 libssl3~3.5.10 libcrypto3~3.5.10 libxml2~2.13.9 xz-libs~5.8.5 \
 	zlib~1.4 lz4-libs~1.10.0 zstd-libs~1.6.0 libbz2~1.0.8 && \
 	echo 'postgres:x:70:70:postgres:/var/lib/postgresql:/sbin/nologin' >>/etc/passwd && \
 	echo 'postgres:x:70:' >>/etc/group

@@ -11968,3 +11968,6 @@ key set after its create.
   ("token_url must be an https URL ...") is already forwarded in the answer.
 - `docs/node-install.md`: open sessions after a member's removal and `dashboard revoke`;
   how to use the stand-in issuer (flags, DER signing key, how the `kid` is formed).
+- The backup worker image: `xz-libs` pinned at 5.8.5. Alpine 3.24 replaced 5.8.4 in place and
+  `make images` answered `unable to select packages` in every job that builds the image; both
+  package lists of `deploy/worker/Dockerfile` resolve again on the locked base.
