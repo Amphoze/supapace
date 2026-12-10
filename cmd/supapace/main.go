@@ -502,16 +502,25 @@ func parseQuota(s string) (int, error) {
 	return n << shift, nil
 }
 
-func readJWKS(path string) (json.RawMessage, error) {
-	b, err := readFile(path)
+func readJWKS(flag, path string) (json.RawMessage, error) {
+	b, err := readFile(flag, path)
 	if err == nil && !json.Valid(b) {
-		err = fmt.Errorf("%s: not a JSON document", path)
+		err = fmt.Errorf("--%s: %s: not a JSON document", flag, path)
 	}
 	return b, err
 }
 
-// readFile reads a file of at most maxFile bytes.
-func readFile(path string) ([]byte, error) {
+// readFile reads a file of at most maxFile bytes; an error names the flag
+// that gave the path.
+func readFile(flag, path string) ([]byte, error) {
+	b, err := readFileRaw(path)
+	if err != nil {
+		err = fmt.Errorf("--%s: %w", flag, err)
+	}
+	return b, err
+}
+
+func readFileRaw(path string) ([]byte, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -720,7 +729,7 @@ func parse(args []string) (c call, err error) {
 		if name == "" || jwks == "" {
 			return call{}, usagef("project create: --name and --issuer-jwks are required")
 		}
-		set, err := readJWKS(jwks)
+		set, err := readJWKS("issuer-jwks", jwks)
 		if err != nil {
 			return call{}, err
 		}

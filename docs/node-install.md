@@ -694,6 +694,20 @@ taken all the same: revoke it or remove the member). A session lasts `--session-
 host it was made for; `supapace dashboard revoke ISSUER SUB` ends every session of a person
 on the node. What a removal or a lowered role rotates is in `supapace member remove --help`.
 
+Removing a member does not end a session that is already open. A member added back within the
+session lifetime finds the old session valid again. `supapace dashboard revoke ISSUER SUB`
+ends every session of that person on the node; the person can sign in again afterwards.
+
+**Trying it without a real issuer.** The repository's stand-in, `cmd/sp-dashstub issuer`, has
+no discovery document: register it with `--flow code`, `--authorize-url https://HOST/authorize`
+and `--token-url https://HOST/token`, plus `--token-ca` for its certificate. Its flags:
+`--listen ADDR --cert FILE --key FILE --signing-key FILE --issuer ISS --client-id ID
+--subject-file FILE [--client-secret-file FILE]`. The signing key is a PKCS #8 RSA key in
+DER form (not PEM; `openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -outform DER`).
+Nothing prints its key set: write `{"keys":[{"kty":"RSA","use":"sig","alg":"RS256","kid":K,
+"n":N,"e":"AQAB"}]}` yourself, with `kid` the RFC 7638 thumbprint of the public key (base64url
+of the SHA-256 of `{"e":"AQAB","kty":"RSA","n":"N"}`), which is the `kid` the stand-in signs with.
+
 ## Smoke test after install
 
 As root on the node, after the install and `supapace node check` (exit 0). `D` is the base

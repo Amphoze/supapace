@@ -11956,3 +11956,15 @@ key set after its create.
   engine that inherited a spent bucket had a later sign-in answered `503`
   (`TestDash14_SignIn_Browser` two tabs in Chromium, the log-out run in WebKit). The product's
   pacing is unchanged.
+
+## 2026-12-10 — sign-in set-up messages and guide
+- `dashboard issuer set`: the issuer's `max_age` / `auth_time` requirement is now a `note:`
+  line printed after the daemon accepted the registration. It was a `supapace:` line before
+  the request, which read as the cause of any failure (a daemon that was down).
+- A file flag that cannot be read (`--jwks`, `--issuer-jwks`, `--client-secret-file`,
+  `--token-ca`) is named in the error: `--jwks: open PATH: no such file or directory`; the
+  shared helpers `readFile` and `readJWKS` take the flag name.
+- `--token-url`, `--authorize-url`, `--end-session-url`: unchanged. The daemon's refusal
+  ("token_url must be an https URL ...") is already forwarded in the answer.
+- `docs/node-install.md`: open sessions after a member's removal and `dashboard revoke`;
+  how to use the stand-in issuer (flags, DER signing key, how the `kid` is formed).

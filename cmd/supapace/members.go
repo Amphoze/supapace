@@ -141,7 +141,7 @@ func dashCall(verb string, fs *flag.FlagSet) func(pos []string, project string) 
 			if jwks == "" {
 				return call{}, usagef("project issuer set: --jwks is required")
 			}
-			set, err := readJWKS(jwks)
+			set, err := readJWKS("jwks", jwks)
 			if err != nil {
 				return call{}, err
 			}
@@ -199,7 +199,7 @@ func dashCall(verb string, fs *flag.FlagSet) func(pos []string, project string) 
 			if iss == "" || client == "" || authorize == "" || jwks == "" {
 				return call{}, usagef("dashboard issuer set: --issuer, --client-id, --authorize-url and --jwks are required")
 			}
-			set, err := readJWKS(jwks)
+			set, err := readJWKS("jwks", jwks)
 			if err != nil {
 				return call{}, err
 			}
@@ -226,7 +226,7 @@ func dashCall(verb string, fs *flag.FlagSet) func(pos []string, project string) 
 				if fi, err := os.Stat(secretFile); err == nil && fi.Mode().Perm()&0o077 != 0 {
 					return call{}, fmt.Errorf("%s is readable by others (mode %04o): chmod 600 it, then run the command again", secretFile, fi.Mode().Perm())
 				}
-				b, err := readFile(secretFile)
+				b, err := readFile("client-secret-file", secretFile)
 				if err != nil {
 					return call{}, err
 				}
@@ -236,7 +236,7 @@ func dashCall(verb string, fs *flag.FlagSet) func(pos []string, project string) 
 				}
 			}
 			if caFile != "" {
-				b, err := readFile(caFile)
+				b, err := readFile("token-ca", caFile)
 				if err != nil {
 					return call{}, err
 				}
@@ -249,7 +249,7 @@ func dashCall(verb string, fs *flag.FlagSet) func(pos []string, project string) 
 			var entries struct{ Keys []json.RawMessage }
 			json.Unmarshal(set, &entries)
 			return call{method: "PUT", path: "/v1/dashboard/issuer", body: body, look: "'supapace dashboard issuer show' and 'supapace dashboard show'",
-				before: issuerRequirement, notes: issuerNotes(len(entries.Keys))}, nil
+				notes: issuerNotes(len(entries.Keys))}, nil
 		}
 	case "dashboard issuer show":
 		return func([]string, string) (call, error) { return call{method: "GET", path: "/v1/dashboard/issuer"}, nil }
@@ -425,6 +425,7 @@ func issuerNotes(entries int) func(io.Writer, int, []byte) int {
 			return 1
 		}
 		if status/100 == 2 || d.Code == "not_in_force" {
+			fmt.Fprintf(w, "note: %s\n", issuerRequirement)
 			say(w, "dashboard sign-in trusts %d key(s) of the issuer: %s", len(d.Kids), strings.Join(d.Kids, ", "))
 			if len(d.Shared) > 0 {
 				say(w, "a key of this set is also an issuer key of project %s: whoever holds it can sign anyone in to the dashboard as "+

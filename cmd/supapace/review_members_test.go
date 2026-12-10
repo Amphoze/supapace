@@ -99,3 +99,35 @@ func TestReview_CLI_OwedSignalAndSkippedEntries(t *testing.T) {
 }
 
 func writeFile(p, s string) error { return os.WriteFile(p, []byte(s), 0o600) }
+
+// A file flag that cannot be read is named in the error; the issuer note is a
+// note, and only after the command succeeded.
+func TestSigninFlagNamedAndNoteAfterSuccess(t *testing.T) {
+	missing := t.TempDir() + "/none"
+	f := newFake(t, reply{200, "{}"})
+	for _, c := range []struct {
+		flag string
+		args []string
+	}{
+		{"--jwks", []string{"dashboard", "issuer", "set", "--issuer", "i", "--client-id", "c", "--authorize-url", "https://a", "--jwks", missing}},
+		{"--issuer-jwks", []string{"project", "create", "--name", "n", "--issuer-jwks", missing}},
+	} {
+		_, stderr, code := f.run(t, c.args...)
+		if code == 0 || !strings.Contains(stderr, c.flag+": open "+missing) {
+			t.Errorf("%s: %d %q", c.flag, code, stderr)
+		}
+	}
+	jf := t.TempDir() + "/jwks.json"
+	if err := writeFile(jf, `{"keys":[]}`); err != nil {
+		t.Fatal(err)
+	}
+	base := []string{"dashboard", "issuer", "set", "--issuer", "i", "--client-id", "c", "--authorize-url", "https://a", "--jwks", jf}
+	f = newFake(t, reply{400, `{"code":"bad_request","message":"no"}`})
+	if _, stderr, _ := f.run(t, base...); strings.Contains(stderr, "max_age") {
+		t.Errorf("note printed after a failure: %q", stderr)
+	}
+	f = newFake(t, reply{200, `{"kids":[]}`})
+	if _, stderr, _ := f.run(t, base...); !strings.Contains(stderr, "note: this issuer must honour max_age") {
+		t.Errorf("no note after success: %q", stderr)
+	}
+}
