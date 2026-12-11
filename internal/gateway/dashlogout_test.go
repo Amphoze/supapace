@@ -1,6 +1,8 @@
 package gateway
 
 import (
+	"crypto/rand"
+	"encoding/base64"
 	"html"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +14,7 @@ import (
 
 	"github.com/Amphoze/supapace/internal/dashfile"
 	"github.com/Amphoze/supapace/internal/dashtok"
+	"github.com/Amphoze/supapace/internal/wakesock"
 )
 
 const (
@@ -57,7 +60,7 @@ func (e *authEnv) chain(t *testing.T, host, cookie string) (hops []hop, end *htt
 			t.Fatalf("%s redirects to %q", u, h.loc)
 		}
 		if q := lu.Query(); lu.Path == "/-/auth/logout" {
-			if len(q) != 1 || len(q["t"]) != 1 {
+			if len(q["t"]) != 1 || len(q) != 1 && (len(q) != 2 || len(q["o"]) != 1) {
 				t.Fatalf("%s redirects to %q", u, h.loc)
 			}
 			tk, err := dashtok.VerifyTicket(e.d.pub, q.Get("t"), time.Now())
@@ -85,9 +88,13 @@ func hosts(hops []hop) []string {
 	return out
 }
 
+// sessionOf is a session cookie of sub for ref, of a fresh browser: one
+// log-out does not end the next session a test mints.
 func (e *authEnv) sessionOf(t *testing.T, ref, sub string) string {
 	t.Helper()
-	return sessionCookie + "=" + e.session(t, ref, issuer, sub, time.Now().Unix()-10, 3600)
+	b := make([]byte, 16)
+	rand.Read(b)
+	return sessionCookie + "=" + e.sessionIn(t, ref, issuer, sub, base64.RawURLEncoding.EncodeToString(b), time.Now().Unix()-10, 3600)
 }
 
 // signedOutPage checks the signed-out page and says which of its sentences
@@ -98,7 +105,7 @@ func signedOutPage(t *testing.T, name string, w *httptest.ResponseRecorder) (pla
 	if w.Code != 200 || !isPage(w) || w.Header().Get("Location") != "" || strings.Contains(body, "<script") || strings.Contains(body, "http-equiv") {
 		t.Fatalf("%s: not the signed-out page: %d %s", name, w.Code, body)
 	}
-	has := func(s string) bool { return strings.Contains(body, "<p>"+html.EscapeString(s)+"</p>") }
+	has := func(s string) bool { return strings.Contains(body, "<p>"+s+"</p>") } // template text, not escaped
 	if !strings.Contains(body, `<a href="/">Sign in again</a>`) {
 		t.Fatalf("%s: no Sign in again: %s", name, body)
 	}
@@ -141,7 +148,7 @@ func TestLogout_ChainFromAProjectOrigin(t *testing.T) {
 			if !slices.Equal(h.set, []string{clearSessionLine, clearLoginLine(shownLogin)}) {
 				t.Errorf("from %s: %s sets %q", c.start, h.host, h.set)
 			}
-			if last := i == len(hops)-1; last != (h.loc == signedOutURL) {
+			if last := i == len(hops)-1; last != strings.HasPrefix(h.loc, signedOutURL+"?o=") {
 				t.Errorf("from %s: %s redirects to %q", c.start, h.host, h.loc)
 			}
 		}
@@ -152,13 +159,12 @@ func TestLogout_ChainFromAProjectOrigin(t *testing.T) {
 			t.Errorf("from %s: the signed-out page sets %q", c.start, cookies(end))
 		}
 	}
-	// Every log-out is noted for the principal, at the host it starts on and at
-	// each hop: an open door socket of its sessions ends. Control: another principal.
-	if at := e.d.loggedOutAt(principal{issuer, subOwnerA}); at == 0 || at > time.Now().Unix() {
-		t.Errorf("the log-out was not noted: %d", at)
+	// Every log-out ends the browser's sessions of the principal. Control: another principal.
+	if n := endedOf(e.d, principal{issuer, subOwnerA}); n == 0 {
+		t.Error("the log-out was not recorded")
 	}
-	if at := e.d.loggedOutAt(principal{issuer, subOwnerB}); at != 0 {
-		t.Errorf("another principal noted as logged out: %d", at)
+	if at := endedOf(e.d, principal{issuer, subOwnerB}); at != 0 {
+		t.Errorf("another principal recorded as logged out: %d", at)
 	}
 	// A session of the host logs out whether or not its principal is still
 	// a member there: the chain is the principal's other projects.
@@ -168,14 +174,14 @@ func TestLogout_ChainFromAProjectOrigin(t *testing.T) {
 	}
 	// A principal of one project: no hop, straight to the page.
 	hops, end := e.chain(t, dhostA, e.sessionOf(t, refA, subROA))
-	if len(hops) != 1 || hops[0].ticket != nil || hops[0].loc != signedOutURL || !slices.Equal(hops[0].set, []string{clearSessionLine}) {
+	if len(hops) != 1 || hops[0].ticket != nil || e.outcomeFor(t, hops[0].loc) != logOutRecorded || !slices.Equal(hops[0].set, []string{clearSessionLine}) {
 		t.Errorf("a principal of one project: %+v", hops)
 	}
 	if plain, ended, more := signedOutPage(t, "one project", end); !plain || ended || more {
 		t.Errorf("one project: the page's sentences: %v %v %v", plain, ended, more)
 	}
-	if e.d.loggedOutAt(principal{issuer, subROA}) == 0 {
-		t.Error("a log-out with no hop was not noted")
+	if endedOf(e.d, principal{issuer, subROA}) == 0 {
+		t.Error("a log-out with no hop was not recorded")
 	}
 }
 
@@ -194,7 +200,7 @@ func TestLogout_ChainFromTheSignInHost(t *testing.T) {
 			t.Errorf("%s sets %q", h.host, h.set)
 		}
 	}
-	if hops[3].loc != signedOutURL {
+	if e.outcomeFor(t, hops[3].loc) != logOutRecorded {
 		t.Errorf("the last hop redirects to %q", hops[3].loc)
 	}
 	if plain, ended, more := signedOutPage(t, "picker", end); !plain || ended || more {
@@ -206,9 +212,9 @@ func TestLogout_ChainFromTheSignInHost(t *testing.T) {
 			t.Errorf("a ticket names the sign-in host: %+v", h.ticket)
 		}
 	}
-	// A principal of no project: straight to the page.
+	// A principal of no project: straight to the page, nothing recorded.
 	hops, _ = e.chain(t, signInH, e.sessionOf(t, "_", "nobody"))
-	if len(hops) != 1 || hops[0].ticket != nil || hops[0].loc != signedOutURL || !slices.Equal(hops[0].set, []string{clearSessionLine}) {
+	if len(hops) != 1 || hops[0].ticket != nil || e.outcomeFor(t, hops[0].loc) != logOutRefused || !slices.Equal(hops[0].set, []string{clearSessionLine}) {
 		t.Errorf("a principal of no project: %+v", hops)
 	}
 }
@@ -262,7 +268,7 @@ func TestLogout_AtMostSixteenOrigins(t *testing.T) {
 			t.Errorf("hop %d: %s sets %q", i+1, h.host, h.set)
 		}
 	}
-	if hops[16].loc != signedOutURL {
+	if e.outcomeFor(t, hops[16].loc) != logOutRecorded {
 		t.Errorf("the last hop redirects to %q", hops[16].loc)
 	}
 	if plain, ended, more := signedOutPage(t, "seventeen", end); !plain || ended || more {
@@ -271,7 +277,7 @@ func TestLogout_AtMostSixteenOrigins(t *testing.T) {
 	// From the picker with sixteen: the same, one redirect of its own first.
 	refs = e.manyProjects(t, 16)
 	hops, _ = e.chain(t, signInH, e.sessionOf(t, "_", subMany))
-	if len(hops) != 17 || !slices.Equal(hops[0].ticket.Refs, refs) || hops[0].ticket.More || hops[16].loc != signedOutURL {
+	if len(hops) != 17 || !slices.Equal(hops[0].ticket.Refs, refs) || hops[0].ticket.More || e.outcomeFor(t, hops[16].loc) != logOutRecorded {
 		t.Fatalf("sixteen projects from the picker: %d redirects, first ticket %+v", len(hops), hops[0].ticket)
 	}
 	// No ticket ever lists more than sixteen.
@@ -301,10 +307,7 @@ func TestLogout_TicketsKeepTheFirstTimes(t *testing.T) {
 			}
 			lu, _ := url.Parse(w.Header().Get("Location"))
 			if i == len(refs)-1 {
-				want := signedOutURL
-				if more {
-					want += "?more=1"
-				}
+				want := signedOutURL // the address carries no more: only the start host's signed outcome does
 				if lu.String() != want {
 					t.Errorf("more %v: the last hop redirects to %q, want %q", more, lu, want)
 				}
@@ -334,7 +337,10 @@ func TestLogout_MoreThanSixteen(t *testing.T) {
 	e := newAuthEnv(t)
 	refs := e.manyProjects(t, 18)
 	// From a project origin: seventeen others, the first sixteen visited.
-	hops, end := e.chain(t, hostOf(refs[0]), e.sessionOf(t, refs[0], subMany))
+	start := e.session(t, refs[0], issuer, subMany, time.Now().Unix()-10, 3600)
+	copy17 := sessionCookie + "=" + e.session(t, refs[17], issuer, subMany, time.Now().Unix()-10, 3600)
+	e.passes(t, "the seventeenth origin's session before the log-out", get(hostOf(refs[17]), "/p", "Cookie", copy17))
+	hops, end := e.chain(t, hostOf(refs[0]), sessionCookie+"="+start)
 	if len(hops) != 17 || !slices.Equal(hops[0].ticket.Refs, refs[1:17]) || !hops[0].ticket.More {
 		t.Fatalf("from a project origin: %d redirects, first ticket %+v", len(hops), hops[0].ticket)
 	}
@@ -343,21 +349,23 @@ func TestLogout_MoreThanSixteen(t *testing.T) {
 			t.Errorf("hop %d: the ticket lost its more", i)
 		}
 	}
-	if hops[16].loc != signedOutURL+"?more=1" {
+	if res, more := e.outcomeAt(t, hops[16].loc); res != logOutRecorded || !more {
 		t.Errorf("the last hop redirects to %q", hops[16].loc)
 	}
 	if plain, ended, more := signedOutPage(t, "eighteen", end); !plain || ended || !more {
 		t.Errorf("the page's sentences: %v %v %v", plain, ended, more)
 	}
-	// The seventeenth origin was never visited: its session still verifies.
+	// The seventeenth origin was never visited: its cookie stays in the
+	// browser, but the session is ended. Control: another browser's.
 	if slices.Contains(hosts(hops), hostOf(refs[17])) {
 		t.Error("the seventeenth origin was visited")
 	}
-	e.passes(t, "the seventeenth origin's session", get(hostOf(refs[17]), "/p", "Cookie", e.sessionOf(t, refs[17], subMany)))
+	e.dexpect(t, "the seventeenth origin's session", get(hostOf(refs[17]), "/p", "Cookie", copy17), 401, "login_required")
+	e.passes(t, "another browser's session there", get(hostOf(refs[17]), "/p", "Cookie", e.sessionOf(t, refs[17], subMany)))
 
 	// From the picker: eighteen, the first sixteen.
 	hops, end = e.chain(t, signInH, e.sessionOf(t, "_", subMany))
-	if len(hops) != 17 || !slices.Equal(hops[0].ticket.Refs, refs[:16]) || !hops[0].ticket.More || hops[16].loc != signedOutURL+"?more=1" {
+	if len(hops) != 17 || !slices.Equal(hops[0].ticket.Refs, refs[:16]) || !hops[0].ticket.More || !strings.HasPrefix(hops[16].loc, signedOutURL+"?o=") {
 		t.Fatalf("from the picker: %d redirects, first ticket %+v, last %q", len(hops), hops[0].ticket, hops[len(hops)-1].loc)
 	}
 	if _, _, more := signedOutPage(t, "eighteen, picker", end); !more {
@@ -374,7 +382,7 @@ func TestLogout_MoreThanSixteen(t *testing.T) {
 				t.Errorf("%d projects, hop %d: more", n, i)
 			}
 		}
-		if len(hops) != n || hops[n-1].loc != signedOutURL {
+		if len(hops) != n || e.outcomeFor(t, hops[n-1].loc) != logOutRecorded {
 			t.Errorf("%d projects: %d redirects, the last to %q", n, len(hops), hops[len(hops)-1].loc)
 		}
 		if _, _, more := signedOutPage(t, "no more", end); more {
@@ -389,11 +397,11 @@ func TestLogout_WithoutASession_NeverAnError(t *testing.T) {
 	e.setTable(t, func(f *dashfile.File) {
 		f.Revoked = []dashfile.Revocation{{Iss: issuer, Sub: subDevA, NotBefore: now - 100}}
 	})
-	other, _ := dashtok.SignSession(otherKey(t), dashtok.Session{Iss: issuer, Sub: subOwnerA, Ref: refA, Iat: now - 10, Exp: now + 100})
+	other, _ := dashtok.SignSession(otherKey(t), dashtok.Session{Iss: issuer, Sub: subOwnerA, Ref: refA, Bid: testBid, Iat: now - 10, Exp: now + 100})
 	good := e.session(t, refA, issuer, subOwnerA, now-10, 3600)
 	for name, session := range map[string]string{
 		"no cookie":          "",
-		"expired":            e.session(t, refA, issuer, subOwnerA, now-7200, 3600),
+		"run out too long":   e.session(t, refA, issuer, subOwnerA, now-40000, 3600),
 		"revoked":            e.session(t, refA, issuer, subDevA, now-101, 3600),
 		"another project's":  e.session(t, refB, issuer, subOwnerA, now-10, 3600),
 		"the sign-in host's": e.session(t, "_", issuer, subOwnerA, now-10, 3600),
@@ -431,7 +439,7 @@ func TestLogout_WithoutASession_NeverAnError(t *testing.T) {
 	}
 	// On the sign-in host the same.
 	for name, cookie := range map[string]string{"no cookie": "", "a project's session": sessionCookie + "=" + good,
-		"expired": sessionCookie + "=" + e.session(t, "_", issuer, subOwnerA, now-7200, 3600)} {
+		"run out too long": sessionCookie + "=" + e.session(t, "_", issuer, subOwnerA, now-40000, 3600)} {
 		r := get(signInH, "/-/auth/logout", navTo("none")...)
 		var want []string
 		if cookie != "" {
@@ -443,7 +451,7 @@ func TestLogout_WithoutASession_NeverAnError(t *testing.T) {
 		}
 	}
 	// Control: the session builds the chain.
-	if w := e.ask(t, get(dhostA, "/-/auth/logout", "Cookie", sessionCookie+"="+good)); w.Header().Get("Location") != signedOutURL {
+	if w := e.ask(t, get(dhostA, "/-/auth/logout", "Cookie", sessionCookie+"="+good)); e.outcomeFor(t, w.Header().Get("Location")) != logOutRecorded {
 		t.Errorf("control: %q", w.Header().Get("Location"))
 	}
 	// Only GET.
@@ -575,7 +583,8 @@ func TestLogout_TicketRefusals(t *testing.T) {
 func TestSignedOut_OnlyOnTheSignInHost_ClearsItsCookie(t *testing.T) {
 	e := newAuthEnv(t)
 	good := e.sessionOf(t, "_", subOwnerA)
-	// Whoever asks, with or without the cookie: it is cleared.
+	// Whoever asks, with or without the cookie: it is cleared. Without a
+	// log-out's proof the page claims nothing of the server.
 	for name, pairs := range map[string][]string{
 		"with the session":       append(navTo("none"), "Cookie", good),
 		"no cookie, cross-site":  navTo("cross-site"),
@@ -583,7 +592,7 @@ func TestSignedOut_OnlyOnTheSignInHost_ClearsItsCookie(t *testing.T) {
 		"a session not its own ": {"Cookie", e.sessionOf(t, refA, subOwnerA)},
 	} {
 		w := e.ask(t, get(signInH, "/-/auth/signed-out", pairs...))
-		if plain, ended, more := signedOutPage(t, name, w); !plain || ended || more {
+		if plain, ended, more := signedOutPage(t, name, w); plain || !ended || more {
 			t.Errorf("%s: the page's sentences: %v %v %v", name, plain, ended, more)
 		}
 		if !slices.Equal(cookies(w), []string{clearSessionLine}) {
@@ -623,56 +632,110 @@ func TestSignedOut_OnlyOnTheSignInHost_ClearsItsCookie(t *testing.T) {
 	}
 }
 
+// The page says what the node made of a log-out only on the start host's
+// signed outcome: recorded, pending (kept and sent again) or refused (not
+// recorded, not tried again). Without that proof — any link, a flag in the
+// query, a forged, expired or another browser's outcome — it says only that
+// this page's session is ended.
 func TestSignedOut_WordingFollowsTheChain(t *testing.T) {
 	e := newAuthEnv(t)
 	refs := e.manyProjects(t, 18)
+	type said struct{ ended, signed, more, pending, refused bool }
+	words := func(name string, w *httptest.ResponseRecorder) said {
+		t.Helper()
+		p, en, m := signedOutPage(t, name, w)
+		b := w.Body.String()
+		return said{en, p, m, strings.Contains(b, textNotRecorded), strings.Contains(b, textRefused)}
+	}
+	neutral := said{ended: true}
 
-	// After a log-out that visited every origin: the plain page.
+	// Recorded: every origin visited.
 	_, end := e.chain(t, dhostA, e.sessionOf(t, refA, subOwnerA))
-	plainBody := end.Body.String()
-	if plain, ended, more := signedOutPage(t, "every origin", end); !plain || ended || more {
-		t.Errorf("every origin: %v %v %v", plain, ended, more)
+	if got := words("recorded", end); got != (said{signed: true}) {
+		t.Errorf("recorded: %+v", got)
 	}
-	// After /-/auth/logout without a session: the sentence of ended=0, and
-	// not the claim that a dashboard's session ended.
-	hops, end := e.chain(t, dhostA, "")
-	if plain, ended, more := signedOutPage(t, "no session", end); plain || !ended || more || len(hops) != 1 {
-		t.Errorf("no session: %v %v %v after %d redirects", plain, ended, more, len(hops))
-	}
-	// After a chain whose ticket had more: the sentence of more=1.
+	// Recorded, with projects past the chain.
 	_, end = e.chain(t, hostOf(refs[0]), e.sessionOf(t, refs[0], subMany))
-	if plain, ended, more := signedOutPage(t, "more", end); !plain || ended || !more {
-		t.Errorf("more: %v %v %v", plain, ended, more)
+	if got := words("more", end); got != (said{signed: true, more: true}) {
+		t.Errorf("more: %+v", got)
+	}
+	// Pending: the daemon is down; the gateway keeps it and sends it again.
+	e.d.SetLogOutSink(&fakeSink{err: wakesock.ErrUnavailable})
+	_, end = e.chain(t, dhostA, e.sessionOf(t, refA, subROA))
+	if got := words("pending", end); got != (said{signed: true, pending: true}) {
+		t.Errorf("pending: %+v", got)
+	}
+	// Refused: the daemon has no room; nothing is tried again.
+	e.d.SetLogOutSink(&fakeSink{err: wakesock.ErrFull})
+	_, end = e.chain(t, dhostA, e.sessionOf(t, refA, subDevA))
+	if got := words("refused, full", end); got != (said{refused: true}) {
+		t.Errorf("refused, full: %+v", got)
+	}
+	// Refused: a principal of no project.
+	e.d.SetLogOutSink(&fakeSink{})
+	_, end = e.chain(t, signInH, e.sessionOf(t, "_", "nobody"))
+	if got := words("refused, no member", end); got != (said{refused: true}) {
+		t.Errorf("refused, no member: %+v", got)
 	}
 
-	// No page claims anything of the projects unconditionally: anyone can link
-	// a browser here, whether or not a log-out ran. The plain page says what
-	// ended for certain — this page's session — and what a log-out does.
-	_, endedPage := e.chain(t, dhostA, "")
-	_, morePage := e.chain(t, hostOf(refs[0]), e.sessionOf(t, refs[0], subMany))
-	for name, body := range map[string]string{"plain": plainBody, "ended=0": endedPage.Body.String(), "more=1": morePage.Body.String()} {
-		low := strings.ToLower(body)
-		for _, claim := range []string{"no session", "not signed in", "you are signed out", "you have been signed out", "all your projects", "all sessions", "every session"} {
-			if strings.Contains(low, claim) {
-				t.Errorf("the page of %s claims %q: %s", name, claim, body)
-			}
+	// No proof: no session shown to the log-out; a plain link; the flags.
+	if _, end := e.chain(t, dhostA, ""); words("no session", end) != neutral {
+		t.Errorf("no session: %+v", words("no session", end))
+	}
+	for _, q := range []string{"", "?pending=1", "?more=1", "?ended=0", "?more=1&pending=1", "?o=v1.x.y"} {
+		if got := words(q, e.ask(t, get(signInH, "/-/auth/signed-out"+q, navTo("cross-site")...))); got != neutral {
+			t.Errorf("%q: %+v", q, got)
 		}
 	}
-	if !strings.Contains(plainBody, textSignedOut) || !strings.Contains(textSignedOut, "Projects you logged out of are signed out in this browser") {
-		t.Errorf("the plain page: %s", plainBody)
+	now := time.Now().Unix()
+	outcome := func(o dashtok.Outcome) string {
+		tok, err := dashtok.SignOutcome(e.d.priv, o)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return "/-/auth/signed-out?o=" + url.QueryEscape(tok)
 	}
-	// The three sentences are three.
-	if textSignedOut == textEnded || textSignedOut == textMore || textEnded == textMore || textSignedOut == "" || textEnded == "" || textMore == "" {
-		t.Error("the page's three sentences are not three")
+	good := dashtok.Outcome{Iss: issuer, Sub: subOwnerA, Bid: testBid, Result: logOutRecorded, Iat: now, Exp: now + 60}
+	old := good
+	old.Iat, old.Exp = now-61, now-1
+	for name, r := range map[string]*http.Request{
+		"expired":           get(signInH, outcome(old)),
+		"another browser's": get(signInH, outcome(good), "Cookie", browserCookie+"=BBBBBBBBBBBBBBBBBBBBBB"),
+		"two browser ids":   get(signInH, outcome(good), "Cookie", browserCookie+"="+testBid+"; "+browserCookie+"="+testBid),
+		"twice":             get(signInH, outcome(good)+"&o=x"),
+	} {
+		if got := words(name, e.ask(t, r)); got != neutral {
+			t.Errorf("%s: %+v", name, got)
+		}
 	}
-	if !strings.Contains(textEnded, "not ended") && !strings.Contains(textEnded, "none was ended") {
-		t.Errorf("the sentence of ended=0 does not say that none was ended: %q", textEnded)
+	// Controls: the same outcome, this browser's or with no browser id shown.
+	for name, r := range map[string]*http.Request{
+		"this browser's": get(signInH, outcome(good), "Cookie", browserCookie+"="+testBid),
+		"no browser id":  get(signInH, outcome(good)),
+	} {
+		if got := words(name, e.ask(t, r)); got != (said{signed: true}) {
+			t.Errorf("control, %s: %+v", name, got)
+		}
 	}
-	if !strings.Contains(textMore, "expire") || !strings.Contains(textMore, "revoked") {
-		t.Errorf("the sentence of more=1: %q", textMore)
+
+	// The neutral page claims nothing of the server or of other hosts.
+	low := strings.ToLower(textEnded)
+	for _, claim := range []string{"server", "copy", "refused", "you are signed out", "all your projects", "every session", "none was ended"} {
+		if strings.Contains(low, claim) {
+			t.Errorf("the neutral sentence claims %q: %q", claim, textEnded)
+		}
+	}
+	if strings.Contains(textRefused, "keeps trying") || !strings.Contains(textRefused, "did not record") || !strings.Contains(textNotRecorded, "keeps trying") {
+		t.Errorf("refused %q, pending %q", textRefused, textNotRecorded)
+	}
+	if !strings.Contains(textSignedOut, "ended on the server") ||
+		!strings.Contains(textMore, "not visited") || !strings.Contains(textMore, "ended as well") {
+		t.Errorf("signed out %q, more %q", textSignedOut, textMore)
 	}
 }
 
+// Without a proof the query selects nothing: every query gives the one
+// neutral page, and what the page clears does not depend on it.
 func TestSignedOut_ParametersOnlyWords(t *testing.T) {
 	e := newAuthEnv(t)
 	shown := e.sessionOf(t, "_", subOwnerA) + "; " + shownLogin + "=x"
@@ -683,62 +746,19 @@ func TestSignedOut_ParametersOnlyWords(t *testing.T) {
 		}
 		return e.ask(t, get(signInH, target, append(navTo("cross-site"), "Cookie", shown)...))
 	}
-	type words struct{ plain, ended, more bool }
-	fixed := map[words]string{}
-	for q, want := range map[string]words{"": {true, false, false}, "ended=0": {false, true, false},
-		"more=1": {true, false, true}, "more=1&ended=0": {false, true, true}} {
-		w := page(q)
-		p, en, m := signedOutPage(t, q, w)
-		if got := (words{p, en, m}); got != want {
-			t.Fatalf("?%s: sentences %+v, want %+v", q, got, want)
-		}
-		fixed[want] = w.Body.String()
+	fixed := page("").Body.String()
+	if p, en, m := signedOutPage(t, "", page("")); p || !en || m {
+		t.Fatalf("the neutral page: %v %v %v", p, en, m)
 	}
-	for q, want := range map[string]words{
-		"ended=1":                 {true, false, false},
-		"more=0":                  {true, false, false},
-		"more=true":               {true, false, false},
-		"more=1&more=1":           {true, false, false},
-		"more=1&more=0":           {true, false, false},
-		"more=0&more=1":           {true, false, false},
-		"ended=0&ended=0":         {true, false, false},
-		"ended=%3Cscript%3E":      {true, false, false},
-		"ended=<script>alert(1)":  {true, false, false},
-		"x=1":                     {true, false, false},
-		"evil=<b>x</b>&y=//z":     {true, false, false},
-		"MORE=1":                  {true, false, false},
-		"more=1;ended=0":          {true, false, false},
-		"more%3D1":                {true, false, false},
-		"mor%65=1":                {true, false, false},
-		"more=%31":                {true, false, false},
-		"more=1%20":               {true, false, false},
-		"more=01":                 {true, false, false},
-		"more":                    {true, false, false},
-		"more=":                   {true, false, false},
-		"ended":                   {true, false, false},
-		"&":                       {true, false, false},
-		"ended=0&more=1":          {false, true, true},
-		"more=1&ended=0&x=1":      {false, true, true},
-		"x=1&more=1":              {true, false, true},
-		"&more=1&":                {true, false, true},
-		"ended=0&x=<script>":      {false, true, false},
-		"ended=0&more=2":          {false, true, false},
-		"ended=0&more=1&more=1":   {false, true, false},
-		"more=1&ended=1":          {true, false, true},
-		"more=1&ended=0&ended=00": {true, false, true},
-	} {
+	for _, q := range []string{"ended=0", "more=1", "pending=1", "more=1&ended=0", "more=1&pending=1", "ended=1", "more=1&more=1",
+		"ended=<script>alert(1)", "x=1", "evil=<b>x</b>&y=//z", "MORE=1", "more=1;ended=0", "more%3D1", "&", "o=", "o=<script>", "o=v1.a.b&o=v1.a.b"} {
 		w := page(q)
-		// The body is one of the fixed pages, so no byte of the request is in it.
-		if w.Body.String() != fixed[want] {
-			t.Errorf("?%s: the body is not the fixed page of %+v: %s", q, want, w.Body)
+		if w.Body.String() != fixed {
+			t.Errorf("?%s: the body is not the neutral page: %s", q, w.Body)
 		}
-		// What the page clears does not depend on the query.
 		if !slices.Equal(cookies(w), []string{clearSessionLine, clearLoginLine(shownLogin)}) {
 			t.Errorf("?%s: Set-Cookie %q", q, cookies(w))
 		}
-	}
-	if len(fixed) != 4 || fixed[words{true, false, false}] == fixed[words{true, false, true}] {
-		t.Fatal("the four fixed pages are not four")
 	}
 }
 
@@ -797,22 +817,48 @@ func endSessionOf(t *testing.T, w *httptest.ResponseRecorder) string {
 	return out[0]
 }
 
-// A log-out is noted for its principal where it starts and at each hop (an
-// open door socket of that principal's sessions then ends); nobody else is.
-func TestLogout_NotedForDoorSockets(t *testing.T) {
+// A log-out is recorded where it starts, for the principal's browser; a hop
+// records nothing (the start's record covers every host); nobody else is.
+func TestLogout_RecordedWhereItStarts(t *testing.T) {
 	e := newAuthEnv(t)
 	now := time.Now().Unix()
 	// a hop alone: the ticket's principal, who never started a log-out here
 	w := e.ask(t, get(dhostA, "/-/auth/logout?t="+e.ticket(t, dashtok.Ticket{Iss: issuer, Sub: subDevA, Refs: []string{refA}, Iat: now, Exp: now + 60})))
-	if w.Code != 302 || e.d.loggedOutAt(principal{issuer, subDevA}) == 0 {
-		t.Errorf("a hop: %d, noted at %d", w.Code, e.d.loggedOutAt(principal{issuer, subDevA}))
+	if w.Code != 302 || len(e.d.ended) != 0 {
+		t.Errorf("a hop: %d, %d records", w.Code, len(e.d.ended))
 	}
 	// the start of a chain with no hop
 	e.chain(t, dhostA, e.sessionOf(t, refA, subROA))
-	if e.d.loggedOutAt(principal{issuer, subROA}) == 0 {
-		t.Error("the start of a log-out was not noted")
+	if endedOf(e.d, principal{issuer, subROA}) == 0 {
+		t.Error("the start of a log-out was not recorded")
 	}
-	if at := e.d.loggedOutAt(principal{issuer, subOwnerB}); at != 0 {
-		t.Errorf("another principal noted: %d", at)
+	if at := endedOf(e.d, principal{issuer, subOwnerB}); at != 0 {
+		t.Errorf("another principal recorded: %d", at)
 	}
+}
+
+// outcomeAt is what the signed proof on the signed-out address loc says:
+// the result and whether more projects were left; "" without a proof.
+func (e *authEnv) outcomeAt(t *testing.T, loc string) (string, bool) {
+	t.Helper()
+	u, err := url.Parse(loc)
+	if err != nil || u.Path != "/-/auth/signed-out" {
+		t.Fatalf("not the signed-out page: %q", loc)
+	}
+	os := u.Query()["o"]
+	if len(os) == 0 {
+		return "", false
+	}
+	o, err := dashtok.VerifyOutcome(e.d.pub, os[0], time.Now())
+	if err != nil || len(os) != 1 || len(u.Query()) != 1 {
+		t.Fatalf("the outcome on %q: %v", loc, err)
+	}
+	return o.Result, o.More
+}
+
+// outcomeFor is outcomeAt's result alone.
+func (e *authEnv) outcomeFor(t *testing.T, loc string) string {
+	t.Helper()
+	res, _ := e.outcomeAt(t, loc)
+	return res
 }

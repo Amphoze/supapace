@@ -55,11 +55,10 @@ func (g *Gateway) serveDoor(w http.ResponseWriter, r *http.Request, dr *dashRequ
 		d.refuse(w, r, http.StatusNotFound, "not_found", true)
 		return
 	}
-	// A session from before the principal's last log-out noted here opens no
-	// door: the first check of the open socket would end it, and its page
-	// would open the next.
+	// A session its browser's log-out ended opens no door: the first check
+	// of the open socket would end it, and its page would open the next.
 	sess, role := dr.Session, dr.Role
-	if sess.Iat <= d.loggedOutAt(principal{sess.Iss, sess.Sub}) {
+	if dt := d.table.cur.Load(); dt == nil || sess.Iat < d.endedNotBefore(dt, principal{sess.Iss, sess.Sub}, sess.Bid) {
 		accessLine(r, dr, http.StatusUnauthorized, 0)
 		d.refuse(w, r, http.StatusUnauthorized, "login_required", true)
 		return
@@ -75,7 +74,7 @@ func (g *Gateway) serveDoor(w http.ResponseWriter, r *http.Request, dr *dashRequ
 			}
 			s, ok := d.session(cookies, dt, dr.Ref, doorNow())
 			p := principal{s.Iss, s.Sub}
-			return ok && s.Iss == sess.Iss && s.Sub == sess.Sub && dt.roles[dr.Ref][p] == role && s.Iat > d.loggedOutAt(p)
+			return ok && s.Iss == sess.Iss && s.Sub == sess.Sub && dt.roles[dr.Ref][p] == role
 		},
 		opened: func() { doorLine(dr, "open", "", 0) },
 		ended:  func(reason string, d time.Duration) { doorLine(dr, "close", reason, d.Milliseconds()) },
@@ -233,32 +232,4 @@ func (g *Gateway) servePlatform(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	g.serveProject(w, r, name, ref, p)
-}
-
-// loggedOutKeep is how long a log-out is remembered: longer than any session.
-const loggedOutKeep = 7 * 24 * 3600
-
-// noteLogout records that p logged out at now (unix seconds). A log-out
-// clears the browser's cookies and nothing on the server, so an open door
-// socket, opened under a session the browser no longer holds, learns of it
-// here. The record is this process's: a gateway restart ends every socket.
-func (d *Dashboard) noteLogout(p principal, now int64) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.loggedOut == nil {
-		d.loggedOut = map[principal]int64{}
-	}
-	for k, at := range d.loggedOut {
-		if now-at > loggedOutKeep {
-			delete(d.loggedOut, k)
-		}
-	}
-	d.loggedOut[p] = now
-}
-
-// loggedOutAt is when p last logged out here (0: never, as far as this process knows).
-func (d *Dashboard) loggedOutAt(p principal) int64 {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.loggedOut[p]
 }

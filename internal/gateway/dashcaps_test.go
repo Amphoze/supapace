@@ -10,6 +10,7 @@ import (
 	"runtime/debug"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Amphoze/supapace/internal/dashfile"
 )
@@ -46,6 +47,10 @@ func capsWorstFile(t *testing.T, gen int64) []byte {
 	}
 	for i := range dashfile.MaxRevocations {
 		f.Revoked = append(f.Revoked, dashfile.Revocation{Iss: long(255, ""), Sub: long(255, fmt.Sprint(i)), NotBefore: 1<<62 + int64(i)})
+	}
+	for i := range dashfile.MaxLogOuts {
+		f.LoggedOut = append(f.LoggedOut, dashfile.LogOut{Iss: long(255, ""), Sub: long(255, fmt.Sprint(i)),
+			Browser: strings.Repeat("A", 22), NotBefore: time.Now().Unix()}) // the file allows none further ahead than MaxLogOutAhead
 	}
 	perProject := dashfile.MaxMemberRows / dashfile.MaxProjects
 	for p := range dashfile.MaxProjects {
@@ -91,7 +96,9 @@ func TestDashTable_AtTheCaps_GatewayHeap(t *testing.T) {
 	}
 	dir, _ := dashDir(t)
 	b := capsWorstFile(t, 1)
-	if len(b) < dashfile.MaxBytes*97/100 {
+	// The caps' worst case is under the bound by a margin (94 % of it with
+	// the log-outs); the fixture comes within a few per cent of it.
+	if len(b) < dashfile.MaxBytes*92/100 {
 		t.Fatalf("the fixture is %d bytes, not near the worst case", len(b))
 	}
 	put(t, filepath.Join(dir, "dashboard.json"), b)

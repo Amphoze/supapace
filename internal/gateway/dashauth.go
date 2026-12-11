@@ -28,9 +28,15 @@ import (
 
 // Dashboard sign-in: an OpenID Connect ID token posted by the issuer to the
 // sign-in host, relayed once to the host that began the attempt, verified
-// there and exchanged for a session cookie of that host alone. The gateway
-// keeps no state: an attempt lives in its login cookie and its state, a
-// session in its cookie.
+// there and exchanged for a session cookie of that host alone. An attempt
+// lives in its login cookie and its state, a session in its cookie; the
+// gateway's own state is a bounded cache of the daemon's records of ended
+// sessions (log-outs), which the dashboard file also carries.
+//
+// Every session names the browser it was made in: a browser id, issued and
+// kept by the sign-in host in its cookie __Host-sp-browser, which every
+// callback passes on through the relay. A log-out ends the sessions of that
+// browser on every host; the id is no secret and is never logged.
 //
 // An attempt has an id a (8 random bytes, 11 characters), a secret R (32
 // random bytes, 43 characters) held only in the cookie __Host-sp-login-<a>,
@@ -74,6 +80,10 @@ const (
 	maxState        = 1404 // characters
 	maxReturn       = 1024 // bytes of a return path
 	maxIDToken      = 8 << 10
+	// browserCookie holds the browser id of the sign-in host's browser.
+	// SameSite=None: the issuer's post to the callback is cross-site.
+	browserCookie  = "__Host-sp-browser"
+	browserSeconds = reauthSeconds
 )
 
 var (
@@ -397,22 +407,27 @@ func (s *signIn) login(query string) {
 // application/x-www-form-urlencoded with id_token — code, for an issuer of
 // the code flow — and state each exactly once. Every other field is ignored,
 // the other flow's included; hasError reports the field "error" in any body
-// that parses. Nothing is read from the query.
-func (s *signIn) fields() (tok, state string, hasError, ok bool) {
+// that parses. bid is the field browser when it is there exactly once and a
+// browser id, "" otherwise. Nothing is read from the query.
+func (s *signIn) fields() (tok, state, bid string, hasError, ok bool) {
 	limit := int64(dashcfg.Limits.SignInBodyBytes)
 	mt, _, err := mime.ParseMediaType(s.r.Header.Get("Content-Type"))
 	if err != nil || mt != "application/x-www-form-urlencoded" || s.r.ContentLength > limit {
-		return "", "", false, false
+		return "", "", "", false, false
 	}
 	b, err := io.ReadAll(http.MaxBytesReader(s.w, s.r.Body, limit))
 	if err != nil {
-		return "", "", false, false
+		return "", "", "", false, false
 	}
 	f, err := url.ParseQuery(string(b))
 	if err != nil {
-		return "", "", false, false
+		return "", "", "", false, false
 	}
-	return s.pair(f)
+	if v := f["browser"]; len(v) == 1 && dashtok.ValidBrowser(v[0]) {
+		bid = v[0]
+	}
+	tok, state, hasError, ok = s.pair(f)
+	return tok, state, bid, hasError, ok
 }
 
 // credential is the name of the field that carries the issuer's answer.
@@ -435,18 +450,20 @@ func (s *signIn) pair(f url.Values) (cred, state string, hasError, ok bool) {
 }
 
 // callback is the issuer's post to the sign-in host, the one registered
-// redirect address. It reads no cookie, sets none and verifies nothing: it
-// answers the relay page, which posts the two fields unchanged to the session
-// endpoint of the state's target with the gateway's clock.
+// redirect address. It verifies nothing, and reads and sets one cookie, the
+// browser id's, when it relays: it answers the relay page, which posts the
+// two fields unchanged, and the browser id, to the session endpoint of the
+// state's target with the gateway's clock.
 func (s *signIn) callback() {
-	tok, state, hasError, ok := s.fields()
+	tok, state, _, hasError, ok := s.fields()
 	s.relay(tok, state, hasError, ok, len(tok) <= maxIDToken && idTokenRE.MatchString(tok))
 }
 
 // callbackCode is the callback of the code flow: the issuer's redirect, a
 // GET whose query carries code and state each exactly once (or error). Like
-// the post it reads no cookie, sets none and verifies nothing: the code is
-// relayed, unredeemed, to the host whose cookie alone can bind it.
+// the post it reads and sets the browser id's cookie alone and verifies
+// nothing: the code is relayed, unredeemed, to the host whose cookie alone
+// can bind it.
 func (s *signIn) callbackCode(query string) {
 	q, err := url.ParseQuery(query)
 	if err != nil || len(query) > dashcfg.Limits.SignInBodyBytes {
@@ -459,8 +476,8 @@ func (s *signIn) callbackCode(query string) {
 }
 
 // relay answers a callback: the relay page for a credential of its form
-// under a state of this flow that names a host of the table, a refusal
-// otherwise.
+// under a state of this flow that names a host of the table, with the
+// browser id; a refusal otherwise, which sets no cookie.
 func (s *signIn) relay(tok, state string, hasError, ok, formed bool) {
 	at, valid := s.stated(state)
 	if !ok || hasError || !valid || !s.hosted(at.target) || !formed {
@@ -478,17 +495,30 @@ func (s *signIn) relay(tok, state string, hasError, ok, formed bool) {
 		return
 	}
 	origin := s.origin(at.target)
-	s.page(http.StatusOK, "relay", struct{ Action, Field, Token, State string }{
-		origin + "/-/auth/session?at=" + strconv.FormatInt(s.now.Unix(), 10), s.credential(), tok, state}, relayHash, origin)
+	s.page(http.StatusOK, "relay", struct{ Action, Field, Token, State, Browser string }{
+		origin + "/-/auth/session?at=" + strconv.FormatInt(s.now.Unix(), 10), s.credential(), tok, state, s.browser()}, relayHash, origin)
+}
+
+// browser returns the request's browser id — its browserCookie when shown
+// exactly once and well formed — or a new one, and sets the cookie with it,
+// its life renewed. A cookie shown twice or malformed is replaced: the
+// callback never takes a value it did not write in this form.
+func (s *signIn) browser() string {
+	bid := random(16)
+	if c := s.r.CookiesNamed(browserCookie); len(c) == 1 && dashtok.ValidBrowser(c[0].Value) {
+		bid = c[0].Value
+	}
+	setCookie(s.w, browserCookie, bid, browserSeconds, http.SameSiteNoneMode)
+	return bid
 }
 
 // session is the relay's post to the host that began the attempt. In order:
-// the state's form and its target, which must be this host; the attempt's
-// cookie, present exactly once; for the code flow the code's redemption,
-// once; the token, its nonce last. The cookie is cleared on every answer
-// that read it.
+// the state's form and its target, which must be this host; the browser id,
+// exactly once; the attempt's cookie, present exactly once; for the code
+// flow the code's redemption, once; the token, its nonce last. The cookie is
+// cleared on every answer that read it.
 func (s *signIn) session() {
-	tok, state, _, ok := s.fields()
+	tok, state, bid, _, ok := s.fields()
 	at, valid := s.stated(state)
 	if !ok || !valid || at.target != s.ref {
 		c := causeState
@@ -499,12 +529,19 @@ func (s *signIn) session() {
 		s.refusal(http.StatusBadRequest, textDidNotComplete, "")
 		return
 	}
+	again := "/-/auth/login?return=" + url.QueryEscape(at.ret)
+	if bid == "" {
+		// A relay page of a build before browser ids, or a forged post:
+		// nothing is read or redeemed; the link begins a new attempt.
+		s.count(causeTokenForm)
+		s.refusal(http.StatusBadRequest, textDidNotComplete, again)
+		return
+	}
 	name := loginPrefix + at.a
 	held := s.r.CookiesNamed(name)
 	if len(held) > 0 {
 		s.clearLogin(name)
 	}
-	again := "/-/auth/login?return=" + url.QueryEscape(at.ret)
 	// Without the cookie exactly once, holding a secret, the binding has
 	// failed and the token is not verified at all.
 	if len(held) == 1 && secretRE.MatchString(held[0].Value) {
@@ -531,7 +568,7 @@ func (s *signIn) session() {
 				s.refusalLink(http.StatusUnauthorized, textNotReauthenticated, again, "Try again")
 				return
 			}
-			s.signedIn(c, at.ret)
+			s.signedIn(c, at.ret, bid)
 			return
 		case !errors.Is(err, jwtx.ErrNonce): // any failure before the nonce, whatever the nonce and whatever n
 			s.count(tokenCause(err))
@@ -647,13 +684,16 @@ func tokenCause(err error) signInCause {
 	return causeTokenForm // ErrMalformed, ErrDuplicateMember
 }
 
-// signedIn sets this host's session cookie and answers the page that
-// navigates to ret — a page, not a redirect, so that the request which
-// follows is the host's own and carries the cookie.
-func (s *signIn) signedIn(c jwtx.IDClaims, ret string) {
-	now := s.now.Unix()
+// signedIn sets this host's session cookie, of browser bid, and answers the
+// page that navigates to ret — a page, not a redirect, so that the request
+// which follows is the host's own and carries the cookie. A session made in
+// the second of a log-out of this browser is issued at the log-out's
+// not-before (one second ahead, inside the token's clock skew), so that the
+// log-out does not refuse it.
+func (s *signIn) signedIn(c jwtx.IDClaims, ret, bid string) {
+	iat := max(s.now.Unix(), s.d.endedNotBefore(s.dt, principal{s.is.Iss, c.Sub}, bid))
 	tok, err := dashtok.SignSession(s.d.priv, dashtok.Session{Iss: s.is.Iss, Sub: c.Sub, Name: displayName(c.Name),
-		Ref: s.ref, Iat: now, Exp: now + s.is.SessionSeconds})
+		Ref: s.ref, Bid: bid, Iat: iat, Exp: iat + s.is.SessionSeconds})
 	if err != nil {
 		s.refuse(http.StatusServiceUnavailable, "unavailable")
 		return

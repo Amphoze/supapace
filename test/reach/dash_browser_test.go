@@ -42,12 +42,54 @@ import (
 const (
 	dashListedDomain = "dyndns.org" // the CI job's listed studio domain
 	dashPage         = "/supabase-logo.svg"
-	dashThree        = "dash-browser-three" // a member of A, B and a scratch project
+	dashNobody       = "dash-browser-nobody" // a member of no project
+	dashBrowserName  = "__Host-sp-browser"
 	dashSessionName  = "__Host-sp-session"
 	dashLoginPrefix  = "__Host-sp-login-"
 )
 
 var dashEngines = []string{"chromium", "firefox", "webkit"}
+
+// The persons who log out are each run's own, and removed afterwards: a
+// person logging out from a ninth browser within a log-out's life has every
+// browser's sessions ended, and a run on the same node within that life
+// would count the earlier run's browsers.
+var (
+	dashRun   = strconv.FormatInt(time.Now().Unix(), 36)
+	dashThree = "dash-browser-three-" + dashRun // a member of A, B and a scratch project
+	dashDown  = "dash-browser-down-" + dashRun  // a member of B, logged out while the daemon is down
+)
+
+// Parts of the signed-out page's sentences (the gateway's dashpages.go): one
+// a proof of each outcome selects, and the neutral one.
+const (
+	dashTextSignedOut   = "are ended on the server: a copy of their cookies is refused too"
+	dashTextNotRecorded = "The node has not yet recorded this log-out"
+	dashTextRefused     = "but the node did not record this log-out"
+	dashTextEnded       = "The session of this sign-in page is ended in this browser"
+)
+
+// dashClaims is the outcome the signed-out page's text states: "" when none
+// (the neutral page), dashTextSignedOut (recorded), dashTextNotRecorded (with
+// the first: not recorded yet) or dashTextRefused (not recorded); any other
+// mix of them is returned joined, and matches none.
+func dashClaims(txt string) string {
+	var got []string
+	for _, s := range []string{dashTextSignedOut, dashTextNotRecorded, dashTextRefused} {
+		if strings.Contains(txt, s) {
+			got = append(got, s)
+		}
+	}
+	switch {
+	case len(got) == 0:
+		return ""
+	case len(got) == 1 && got[0] != dashTextNotRecorded:
+		return got[0]
+	case len(got) == 2 && got[0] == dashTextSignedOut && got[1] == dashTextNotRecorded:
+		return dashTextNotRecorded
+	}
+	return strings.Join(got, " + ")
+}
 
 type dashStep = map[string]any
 
@@ -417,6 +459,80 @@ func dashSessionSub(t testing.TB, tok string) string {
 	return s.Sub
 }
 
+// copyOf is a copy of every cookie the jar holds for host: what a person who
+// copied them from the browser holds.
+func (e *dashEnv) copyOf(jar []dashJar, host string) []*http.Cookie {
+	var cs []*http.Cookie
+	for _, c := range jar {
+		if c.Domain == host {
+			cs = append(cs, &http.Cookie{Name: c.Name, Value: c.Value})
+		}
+	}
+	return cs
+}
+
+// replay sends cookies to host from the suite's own client, as another
+// machine sends a copy of them: a request of a page, not a navigation — on a
+// project host an API path, on the sign-in host the picker. It returns the
+// status: 200 when the gateway accepts the session, 401 when it refuses it.
+func (e *dashEnv) replay(t testing.TB, cs []*http.Cookie, host string) int {
+	t.Helper()
+	ref, path := strings.TrimSuffix(host, "."+e.S), "/api/get-utc-time"
+	if host == e.signIn {
+		ref, path = "_", "/"
+	}
+	c := dash(t, ref, cs...)
+	return dashDo(t, c.H1, "GET", c.Origin+path, "").StatusCode
+}
+
+// refusedAll: a copy of what jar holds for each host is refused there.
+func (e *dashEnv) refusedAll(t testing.TB, what string, jar []dashJar, hosts []string) {
+	t.Helper()
+	for _, h := range hosts {
+		cs := e.copyOf(jar, h)
+		if len(cs) == 0 {
+			t.Errorf("%s: no cookie of %s was copied", what, h)
+			continue
+		}
+		if st := e.replay(t, cs, h); st != http.StatusUnauthorized {
+			t.Errorf("%s: the copy of %s's cookies: %d, want 401", what, h, st)
+		}
+	}
+}
+
+// dashBid is the one browser id of the session cookies jar holds for hosts;
+// it fails when they carry different ones.
+func dashBid(t testing.TB, jar []dashJar, hosts []string) string {
+	t.Helper()
+	pub := dashNodeKey(t).Public().(ed25519.PublicKey)
+	bid := ""
+	for _, c := range jar {
+		if c.Name != dashSessionName || !slices.Contains(hosts, c.Domain) {
+			continue
+		}
+		s, err := dashtok.OpenSession(pub, c.Value)
+		if err != nil || bid != "" && s.Bid != bid {
+			t.Fatalf("the session cookie of %s: browser id %q, %v; the others' %q", c.Domain, s.Bid, err, bid)
+		}
+		bid = s.Bid
+	}
+	return bid
+}
+
+// dashLogOuts is the browser log-outs in force, as supapace dashboard show
+// counts them.
+func dashLogOuts(t testing.TB) int {
+	t.Helper()
+	out, code := cli(t, "dashboard", "show")
+	var d struct {
+		LogOuts *int `json:"log_outs"`
+	}
+	if json.Unmarshal([]byte(out), &d) != nil || d.LogOuts == nil {
+		t.Fatalf("dashboard show: exit %d, no log_outs: %s", code, brief(out))
+	}
+	return *d.LogOuts
+}
+
 // dashMemberLive adds sub to ref with role when absent and waits until the
 // gateway serves sub there: it reads the dashboard file once a second.
 func dashMemberLive(t testing.TB, ref, sub, role string) {
@@ -437,6 +553,18 @@ func dashMemberLive(t testing.TB, ref, sub, role string) {
 	}
 }
 
+// dashMemberRun is dashMemberLive for a person of this run only: removed
+// from ref when the test ends, with the project's service key and database
+// password kept: an owner's removal would rotate the key of a fixture that
+// later tests use.
+func dashMemberRun(t testing.TB, ref, sub, role string) {
+	t.Helper()
+	dashMemberLive(t, ref, sub, role)
+	t.Cleanup(func() {
+		cli(t, "member", "remove", ref, "--subject", sub, "--keep-service-key", "--keep-db-password")
+	})
+}
+
 // ───────── sign-in and log-out ─────────
 
 func TestDash14_SignIn_Browser(t *testing.T) {
@@ -455,13 +583,69 @@ func TestDash14_SignIn_Browser(t *testing.T) {
 	t.Run("log_out_three_projects", func(t *testing.T) {
 		C := fixtureScratch(t)
 		e.withRef(C.Ref)
-		dashMemberLive(t, e.A, dashThree, dashcfg.RoleOwner)
-		dashMemberLive(t, e.B, dashThree, dashcfg.RoleDeveloper)
-		dashMemberLive(t, C.Ref, dashThree, dashcfg.RoleOwner)
+		dashMemberRun(t, e.A, dashThree, dashcfg.RoleOwner)
+		dashMemberRun(t, e.B, dashThree, dashcfg.RoleDeveloper)
+		dashMemberRun(t, C.Ref, dashThree, dashcfg.RoleOwner)
 		for _, engine := range dashEngines {
 			t.Run(engine, func(t *testing.T) { dashPaceFull(); dashLogOutThree(t, e, engine, C.Ref) })
 		}
 	})
+	// Log-out while the node's daemon is down.
+	t.Run("log_out_daemon_down", func(t *testing.T) {
+		// The browser signs in with the daemon down: under the code flow the
+		// daemon redeems the code, so only the implicit flow can.
+		dashImplicitOnly(t)
+		dashMemberRun(t, e.B, dashDown, dashcfg.RoleDeveloper)
+		for _, engine := range dashEngines {
+			t.Run(engine, func(t *testing.T) { dashPaceFull(); dashLogOutDaemonDown(t, e, engine) })
+		}
+	})
+}
+
+// dashLogOutDaemonDown: with the daemon stopped, a member signs in on B and
+// logs out. The signed-out page says the node has not recorded the log-out
+// yet, and a copy of the session cookie taken before it is refused at once —
+// by this gateway's memory; control: the browser's own request with it just
+// before was served. Once the daemon is back the gateway sends the log-out
+// again: supapace dashboard show counts one more browser log-out in force,
+// and the copy is still refused.
+func dashLogOutDaemonDown(t *testing.T, e *dashEnv, engine string) {
+	defer e.explain(t, time.Now())
+	e.iss.SetSubject(t, dashDown)
+	t.Cleanup(func() { e.iss.SetSubject(t, dashOwnerA) })
+	before := dashLogOuts(t)
+	release := holdDaemon(t)
+	page, host := e.page(e.B, "?tab=down"), e.host(e.B)
+	var b dashScript
+	b.add(dashGoto(page), dashWait(page), dashSecure(0))
+	served := b.add(dashStep{"op": "eval", "fetch": map[string]any{"url": "/api/get-utc-time"}})
+	jar := b.add(dashCookies())
+	b.add(dashNav("/-/auth/logout"), dashWaitHas("https://"+e.signIn+"/-/auth/signed-out?o="))
+	out := b.add(dashText())
+	r := e.scene(t, engine, true, b.s...)
+	if st, _ := r.Steps[served]["status"].(float64); st != http.StatusOK {
+		t.Fatalf("control: the browser's own request on %s before the log-out: %v, want 200", host, r.Steps[served]["status"])
+	}
+	if txt := dashStr(r.Steps[out]); dashClaims(txt) != dashTextNotRecorded {
+		t.Errorf("a log-out with the daemon down: %q, want that the sessions are ended and the log-out is not recorded yet", txt)
+	}
+	cs := e.copyOf(dashJarOf(t, r.Steps[jar]), host)
+	if st := e.replay(t, cs, host); st != http.StatusUnauthorized {
+		t.Errorf("the copy with the daemon still down: %d, want 401 at once", st)
+	}
+	release()
+	for deadline := time.Now().Add(time.Minute); ; time.Sleep(time.Second) {
+		n := dashLogOuts(t)
+		if n > before {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("a minute after the daemon is back: %d browser log-outs in force, %d before the log-out; want more", n, before)
+		}
+	}
+	if st := e.replay(t, cs, host); st != http.StatusUnauthorized {
+		t.Errorf("the copy once the daemon recorded the log-out: %d, want 401", st)
+	}
 }
 
 func dashSignInEngine(t *testing.T, e *dashEnv, engine string) {
@@ -511,15 +695,22 @@ func dashSignInEngine(t *testing.T, e *dashEnv, engine string) {
 		one(t, false, 5, page, e.host(e.A), dashGoto(page))
 	})
 
+	// The three log-outs below are this engine's own owner of A's, not
+	// dashOwnerA's: three browsers each, where the engines together would
+	// be a ninth browser of one person (see dashThree).
+	logOutSub := "dash-browser-out-" + engine + "-" + dashRun
+	dashMemberRun(t, e.A, logOutSub, dashcfg.RoleOwner)
+	t.Cleanup(func() { e.iss.SetSubject(t, dashOwnerA) })
+
 	// The picker and log-out from it: on the listed name this is the case
 	// WebKit once failed.
 	t.Run("picker_and_log_out", func(t *testing.T) {
 		defer e.explain(t, time.Now())
-		e.iss.SetSubject(t, dashOwnerA)
+		e.iss.SetSubject(t, logOutSub)
 		var b dashScript
 		b.add(dashGoto(e.picker()), dashWait(e.picker()), dashSecure(0))
 		text := b.add(dashText())
-		b.add(dashClick(0, `a[href="/-/auth/logout"]`), dashWait("https://"+e.signIn+"/-/auth/signed-out"))
+		b.add(dashClick(0, `a[href="/-/auth/logout"]`), dashWaitHas("https://"+e.signIn+"/-/auth/signed-out?o="))
 		out := b.add(dashText())
 		jar := b.add(dashCookies())
 		r := e.scene(t, engine, true, b.s...)
@@ -529,8 +720,8 @@ func dashSignInEngine(t *testing.T, e *dashEnv, engine string) {
 		if !strings.Contains(dashStr(r.Steps[text]), e.A+", owner") {
 			t.Errorf("the picker does not show the role: %q", dashStr(r.Steps[text]))
 		}
-		if !strings.Contains(dashStr(r.Steps[out]), "session of the sign-in page has ended in this browser") {
-			t.Errorf("the signed-out page: %q", dashStr(r.Steps[out]))
+		if dashClaims(dashStr(r.Steps[out])) != dashTextSignedOut {
+			t.Errorf("the signed-out page: %q, want that the sessions are ended on the server, recorded", dashStr(r.Steps[out]))
 		}
 		dashNoSession(t, dashJarOf(t, r.Steps[jar]))
 		e.noLeftovers(t, dashJarOf(t, r.Steps[jar]))
@@ -541,11 +732,11 @@ func dashSignInEngine(t *testing.T, e *dashEnv, engine string) {
 	// that Log out ends the session the browser holds there.
 	t.Run("refused_page", func(t *testing.T) {
 		defer e.explain(t, time.Now())
-		e.iss.SetSubject(t, dashOwnerA)
+		e.iss.SetSubject(t, logOutSub)
 		var b dashScript
 		b.add(dashGoto(e.page(e.B, "")), dashStep{"op": "wait", "url": e.page(e.B, ""), "text": "You are not a member of this project"}, dashSecure(0))
 		links := b.add(dashStep{"op": "eval", "expr": `[...document.links].map(a => a.textContent + " " + a.href).join("|")`})
-		b.add(dashClick(0, `a[href$="/-/auth/logout"]`), dashWait("https://"+e.signIn+"/-/auth/signed-out"))
+		b.add(dashClick(0, `a[href$="/-/auth/logout"]`), dashWaitHas("https://"+e.signIn+"/-/auth/signed-out?o="))
 		jar := b.add(dashCookies())
 		r := e.scene(t, engine, true, b.s...)
 		if got, want := dashStr(r.Steps[links]), "Your projects "+e.picker()+"|Log out https://"+e.host(e.B)+"/-/auth/logout"; got != want {
@@ -821,7 +1012,7 @@ func dashSignInEngine(t *testing.T, e *dashEnv, engine string) {
 		at := map[string]int{}
 		for _, to := range []string{"https://" + e.host(e.A) + "/-/auth/session?at=" + strconv.FormatInt(time.Now().Unix(), 10), "https://" + e.signIn + "/-/auth/callback"} {
 			tok, state := dashForeignAttempt(t, e, dashOwnerB)
-			b.add(dashGoto(e.away()), dashPost(to, [][2]string{{"id_token", tok}, {"state", state}}), dashWait(page))
+			b.add(dashGoto(e.away()), dashPost(to, [][2]string{{"id_token", tok}, {"state", state}, {"browser", dashBrowserID}}), dashWait(page))
 			at[to] = b.add(dashCookies())
 			b.add(dashClear(dashSessionName))
 		}
@@ -855,45 +1046,73 @@ func dashSignInEngine(t *testing.T, e *dashEnv, engine string) {
 		}
 	})
 
-	// Log-out without a session, and the signed-out page's parameters.
+	// The signed-out page states what the node made of a log-out only on the
+	// proof the log-out's own chain carries: an outcome the gateway signed,
+	// for this browser. Reached any other way — a log-out without a session,
+	// a direct visit, a link with flags of its own or a proof made up — it says
+	// only that this page's session is ended. A real log-out by a member ends
+	// on the sentence that it is recorded. (Not recorded yet:
+	// log_out_daemon_down; not recorded at all: log_out_not_a_member.)
 	t.Run("signed_out_page", func(t *testing.T) {
 		defer e.explain(t, time.Now())
-		e.iss.SetSubject(t, dashOwnerA)
+		e.iss.SetSubject(t, logOutSub)
 		so := "https://" + e.signIn + "/-/auth/signed-out"
 		var b dashScript
 		b.add(dashGoto("https://"+e.host(e.A)+"/-/auth/logout"), dashWait(so+"?ended=0"), dashSecure(0))
-		ended := b.add(dashText())
-		texts := map[string]int{}
+		const noSession = "(a log-out without a session)"
+		texts := map[string]int{noSession: b.add(dashText())}
 		jars := map[string]int{}
-		for _, q := range []string{"?more=1", "?ended=0&more=1", "?more=2", "?ended=1", "?more=1&more=1", "?x=1"} {
-			if q == "?more=1" {
-				// A session of the sign-in host for the page to end. After the
-				// log-out above the issuer is asked to authenticate again: its
-				// page waits for its button. (A second sign-in here would be
-				// served by this authentication: one per log-out.)
-				b.add(dashGoto(e.picker()), dashWaitHas(e.iss.AuthorizeURL), dashClick(0, "button"), dashWait(e.picker()))
-			}
+		for _, q := range []string{"", "?more=1", "?pending=1", "?ended=1", "?more=1&pending=1", "?o=x", "?o=a&o=b", "?x=1"} {
 			b.add(dashGoto(so+q), dashWait(so+q))
 			texts[q] = b.add(dashText())
 			jars[q] = b.add(dashCookies())
 		}
+		// A session of the sign-in host and its Log out. After the visits
+		// above the issuer is asked to authenticate again: its page waits for
+		// its button.
+		b.add(dashGoto(e.picker()), dashWaitHas(e.iss.AuthorizeURL), dashClick(0, "button"), dashWait(e.picker()),
+			dashClick(0, `a[href="/-/auth/logout"]`), dashWaitHas(so+"?o="))
+		recorded := b.add(dashText())
+		recordedJar := b.add(dashCookies())
 		r := e.scene(t, engine, true, b.s...)
-		const signedOut, endedT, moreT = "session of the sign-in page has ended in this browser", "No dashboard session was shown", "Sessions on further projects stay valid"
-		if txt := dashStr(r.Steps[ended]); !strings.Contains(txt, endedT) || strings.Contains(txt, signedOut) {
-			t.Errorf("log-out without a session: %q", txt)
-		}
-		for q, want := range map[string][]string{"?more=1": {signedOut, moreT}, "?ended=0&more=1": {endedT, moreT},
-			"?more=2": {signedOut}, "?ended=1": {signedOut}, "?more=1&more=1": {signedOut}, "?x=1": {signedOut}} {
-			txt := dashStr(r.Steps[texts[q]])
-			for _, s := range []string{signedOut, endedT, moreT} {
-				if strings.Contains(txt, s) != slices.Contains(want, s) {
-					t.Errorf("signed-out%s: %q", q, txt)
-				}
+		for q, i := range texts {
+			txt := dashStr(r.Steps[i])
+			if !strings.Contains(txt, dashTextEnded) || dashClaims(txt) != "" {
+				t.Errorf("signed-out%s: %q, want only that this page's session is ended", q, txt)
 			}
-			if strings.Contains(txt, "x=1") || strings.Contains(txt, "more=") {
+			if strings.Contains(txt, "x=1") || strings.Contains(txt, "more=") || strings.Contains(txt, "pending=") {
 				t.Errorf("signed-out%s renders its query: %q", q, txt)
 			}
-			dashNoSession(t, dashJarOf(t, r.Steps[jars[q]]))
+		}
+		for _, i := range jars {
+			dashNoSession(t, dashJarOf(t, r.Steps[i]))
+		}
+		if txt := dashStr(r.Steps[recorded]); dashClaims(txt) != dashTextSignedOut || strings.Contains(txt, dashTextEnded) {
+			t.Errorf("after a member's log-out: %q, want that the sessions are ended on the server, recorded", txt)
+		}
+		dashNoSession(t, dashJarOf(t, r.Steps[recordedJar]))
+	})
+
+	// A person who is a member of no project signs in on the sign-in host and
+	// logs out: the node records nothing, and the page says so — that a copy
+	// of the session cookie keeps working. It does: the copy of the picker's
+	// session taken before the log-out still opens the picker.
+	t.Run("log_out_not_a_member", func(t *testing.T) {
+		dashPaceFull()
+		defer e.explain(t, time.Now())
+		e.iss.SetSubject(t, dashNobody)
+		t.Cleanup(func() { e.iss.SetSubject(t, dashOwnerA) })
+		var b dashScript
+		b.add(dashGoto(e.picker()), dashStep{"op": "wait", "url": e.picker(), "text": "not a member of any project"}, dashSecure(0))
+		jar := b.add(dashCookies())
+		b.add(dashClick(0, `a[href="/-/auth/logout"]`), dashWaitHas("https://"+e.signIn+"/-/auth/signed-out?o="))
+		out := b.add(dashText())
+		r := e.scene(t, engine, true, b.s...)
+		if txt := dashStr(r.Steps[out]); dashClaims(txt) != dashTextRefused {
+			t.Errorf("a non-member's log-out: %q, want that the node did not record it", txt)
+		}
+		if st := e.replay(t, e.copyOf(dashJarOf(t, r.Steps[jar]), e.signIn), e.signIn); st != http.StatusOK {
+			t.Errorf("a non-member's picker session copied before the log-out: %d, want 200 (the page says a copy keeps working)", st)
 		}
 	})
 }
@@ -933,8 +1152,30 @@ func dashLogin(t testing.TB, ref, ret string) (*http.Cookie, *url.URL) {
 // dashLogOutThree: a member of three projects signs in on the sign-in host and
 // on each project, then logs out — from a page of a project origin, then
 // from the picker; either chain leaves no session and no login cookie.
+//
+// Each log-out ends its sessions on the server: a copy of every cookie the
+// browser held, taken before the log-out, is refused afterwards on every
+// project host and on the picker. Control: right before the log-out the
+// browser's own request with the same cookies was served there. Between the
+// two log-outs the browser drops its id cookie, so the second round's
+// sessions carry another browser id and the second log-out does not end the
+// first round's: what refuses the first copy is the log-out begun on a
+// project host, and the second copy the one begun on the sign-in host.
+// The same person signed in from a second browser (the suite's own client,
+// its own browser id) on the same hosts stays signed in through both; after
+// supapace dashboard revoke it is refused too.
 func dashLogOutThree(t *testing.T, e *dashEnv, engine, C string) {
 	defer e.explain(t, time.Now())
+	hosts := []string{e.signIn, e.host(e.A), e.host(e.B), e.host(C)}
+	other := map[string]*http.Cookie{}
+	for _, h := range hosts {
+		ref := strings.TrimSuffix(h, "."+e.S)
+		if h == e.signIn {
+			ref = "_"
+		}
+		other[h] = signIn(t, ref, dashThree)
+	}
+	dashPaceFull() // the second browser's sign-ins came from this address too
 	e.iss.SetSubject(t, dashThree)
 	so := "https://" + e.signIn + "/-/auth/signed-out"
 	var b dashScript
@@ -942,10 +1183,18 @@ func dashLogOutThree(t *testing.T, e *dashEnv, engine, C string) {
 	// Each round asks for the page with a query of its own: the public file
 	// is cacheable, and a navigation the engine answers from its cache
 	// reaches no gateway.
+	// Each host's own request with the cookies the copy takes next: served
+	// (the control of the copy's refusal after the log-out). On a project
+	// host a request of its page to the API path the copy asks for; on the
+	// sign-in host the picker itself, which its page's policy keeps from
+	// fetching: its title is the picker's only on a session it accepted.
+	served := map[string][]int{}
 	all := func(round string) int {
 		b.add(dashGoto(e.picker()), dashWait(e.picker()))
+		served[e.signIn] = append(served[e.signIn], b.add(dashStep{"op": "eval", "expr": "document.title"}))
 		for _, ref := range []string{e.A, e.B, C} {
 			b.add(dashGoto(e.page(ref, "?round="+round)), dashWait(e.page(ref, "?round="+round)), dashSecure(0))
+			served[e.host(ref)] = append(served[e.host(ref)], b.add(dashStep{"op": "eval", "fetch": map[string]any{"url": "/api/get-utc-time"}}))
 		}
 		return b.add(dashCookies())
 	}
@@ -959,8 +1208,9 @@ func dashLogOutThree(t *testing.T, e *dashEnv, engine, C string) {
 		dashStep{"op": "newTab"}, dashGotoTab(1, e.away()), dashStep{"op": "setCookie", "tab": 1, "name": "hold", "cookie": "hold=1; Path=/; Secure"},
 		// A second tab open on B during the log-out.
 		dashStep{"op": "newTab"}, dashGotoTab(2, second), dashWaitTab(2, second),
-		dashNav("/-/auth/logout"), dashWait(so))
+		dashNav("/-/auth/logout"), dashWaitHas(so+"?o="))
 	out1 := b.add(dashCookies())
+	b.add(dashClear(dashBrowserName)) // the next sign-in gives this browser a new id
 	b.add(dashStep{"op": "eval", "expr": "setTimeout(() => history.back(), 0), true"})
 	// WebKit does not honour the cache clearing on Back: it shows the page it
 	// kept (recorded; the end-user walk carries that engine).
@@ -984,7 +1234,7 @@ func dashLogOutThree(t *testing.T, e *dashEnv, engine, C string) {
 	// That one authentication serves every other host the log-out ended: the
 	// sign-in host, A and C sign in again without the issuer's page waiting.
 	in2 := all("2")
-	b.add(dashGoto(e.picker()), dashWait(e.picker()), dashClick(0, `a[href="/-/auth/logout"]`), dashWait(so))
+	b.add(dashGoto(e.picker()), dashWait(e.picker()), dashClick(0, `a[href="/-/auth/logout"]`), dashWaitHas(so+"?o="))
 	out2 := b.add(dashCookies())
 	reqs := b.add(dashRequests())
 	r := e.scene(t, engine, true, b.s...)
@@ -1019,6 +1269,43 @@ func dashLogOutThree(t *testing.T, e *dashEnv, engine, C string) {
 	if hops != 5 { // B and C from A; A, B and C from the picker
 		t.Errorf("%d ticket hops, want 5", hops)
 	}
+
+	for h, is := range served {
+		for _, i := range is {
+			if st, _ := r.Steps[i]["status"].(float64); st != http.StatusOK && dashStr(r.Steps[i]) != "Your projects" {
+				t.Errorf("control: the browser's own request on %s before a log-out: %v, want 200 (the picker: its title)", h, r.Steps[i])
+			}
+		}
+	}
+	jar1, jar2 := dashJarOf(t, r.Steps[in1]), dashJarOf(t, r.Steps[in2])
+	if b1, b2 := dashBid(t, jar1, hosts), dashBid(t, jar2, hosts); b1 == "" || b1 == b2 {
+		t.Fatalf("the two rounds' browser ids: %q and %q, want two (the browser dropped its id cookie between them)", b1, b2)
+	}
+	e.refusedAll(t, "after the log-out begun on a project host", jar1, hosts)
+	e.refusedAll(t, "after the log-out begun on the sign-in host", jar2, hosts)
+
+	// The second browser: untouched by either log-out; refused after revoke.
+	for _, h := range hosts {
+		if st := e.replay(t, []*http.Cookie{other[h]}, h); st != http.StatusOK {
+			t.Errorf("the same person's session in another browser, on %s after both log-outs: %d, want 200", h, st)
+		}
+	}
+	if out, code := cli(t, "dashboard", "revoke", e.iss.Iss, dashThree); code != 0 {
+		t.Fatalf("dashboard revoke: exit %d: %s", code, brief(out))
+	}
+	for _, h := range hosts {
+		for deadline := time.Now().Add(pushBound); ; time.Sleep(100 * time.Millisecond) {
+			st := e.replay(t, []*http.Cookie{other[h]}, h)
+			if st == http.StatusUnauthorized {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Errorf("control: the other browser's session on %s after dashboard revoke: %d, want 401 within %v", h, st, pushBound)
+				break
+			}
+		}
+	}
+	time.Sleep(1100 * time.Millisecond) // the next engine's sessions are of a later second than the revocation
 }
 
 // dashSignInByClient: what the test's own client shows better than an
@@ -1070,7 +1357,7 @@ func dashSignInByClient(t *testing.T, e *dashEnv) {
 			t.Fatalf("the callback: %s", describe(r))
 		}
 		session := strings.ReplaceAll(m[1], "&amp;", "&")
-		relayed := url.Values{"id_token": form["id_token"], "state": form["state"]}.Encode()
+		relayed := url.Values{"id_token": form["id_token"], "state": form["state"], "browser": {dashBrowserID}}.Encode()
 		r = dashDo(t, dash(t, e.A, login).H1, "POST", session, relayed, cross...)
 		docs++
 		if r.StatusCode != http.StatusOK || !slices.ContainsFunc(r.Cookies(), func(k *http.Cookie) bool { return k.Name == dashSessionName && k.Value != "" }) {
@@ -1143,7 +1430,7 @@ func dashSignInByClient(t *testing.T, e *dashEnv) {
 		dashImplicitOnly(t)
 		post := func(login *http.Cookie, tok, state string) *http.Response {
 			return dashDo(t, dash(t, e.A, login).H1, "POST", A.Origin+"/-/auth/session",
-				url.Values{"id_token": {tok}, "state": {state}}.Encode(), cross...)
+				url.Values{"id_token": {tok}, "state": {state}, "browser": {dashBrowserID}}.Encode(), cross...)
 		}
 		claims := func(nonce string, edit func(map[string]any)) string {
 			now := time.Now().Unix()
@@ -1240,7 +1527,7 @@ func dashSignInByClient(t *testing.T, e *dashEnv) {
 				t.Fatal(err)
 			}
 			r = dashDo(t, dash(t, e.A, login, mark).H1, "POST", A.Origin+"/-/auth/session",
-				url.Values{"id_token": {tok}, "state": {loc.Query().Get("state")}}.Encode(), cross...)
+				url.Values{"id_token": {tok}, "state": {loc.Query().Get("state")}, "browser": {dashBrowserID}}.Encode(), cross...)
 			signedIn := slices.ContainsFunc(r.Cookies(), func(k *http.Cookie) bool { return k.Name == dashSessionName && k.Value != "" })
 			cleared := slices.ContainsFunc(r.Cookies(), func(k *http.Cookie) bool { return k.Name == mark.Name && k.MaxAge < 0 })
 			if fresh := name == "fresh"; signedIn != fresh || cleared != fresh || !fresh && r.StatusCode != http.StatusUnauthorized {
@@ -1269,7 +1556,9 @@ func dashSignInByClient(t *testing.T, e *dashEnv) {
 		}
 		_, code := a.answer(t, dashOwnerA, "")
 		relay := a.callback(t, "code", code)
-		if body := string(bodyOf(relay)); relay.StatusCode != http.StatusOK || len(relay.Cookies()) != 0 || !strings.Contains(body, `name="code"`) || strings.Contains(body, "id_token") {
+		// The relay sets one cookie, the browser id's, and no other.
+		if cs, body := relay.Cookies(), string(bodyOf(relay)); relay.StatusCode != http.StatusOK || len(cs) != 1 || cs[0].Name != dashBrowserName ||
+			!strings.Contains(body, `name="code"`) || !strings.Contains(body, `name="browser"`) || strings.Contains(body, "id_token") {
 			t.Fatalf("the callback: %s", describe(relay))
 		}
 		// Without the attempt's cookie the code is not redeemed: no session,
@@ -1361,8 +1650,8 @@ func dashIssuerForm(t testing.TB, _ *dashEnv, authorize string) url.Values {
 
 func TestDash15_CrossSite_Browser(t *testing.T) {
 	e := dashBrowserEnv(t)
-	dashMemberLive(t, e.A, dashThree, dashcfg.RoleOwner)
-	dashMemberLive(t, e.B, dashThree, dashcfg.RoleDeveloper)
+	dashMemberRun(t, e.A, dashThree, dashcfg.RoleOwner)
+	dashMemberRun(t, e.B, dashThree, dashcfg.RoleDeveloper)
 	apiGet := "/api/get-utc-time"
 	apiPost := "/api/platform/pg-meta/" + e.A + "/query"
 	aOrigin := "https://" + e.host(e.A)

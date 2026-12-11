@@ -441,6 +441,9 @@ func TestPush_AtTheCapsStillParses(t *testing.T) {
 	for i := range dashfile.MaxRevocations {
 		tbl.Revoked = append(tbl.Revoked, store.Revocation{Issuer: long(255, ""), Subject: long(255, fmt.Sprint(i)), NotBefore: time.Now()})
 	}
+	for i := range dashfile.MaxLogOuts {
+		tbl.LoggedOut = append(tbl.LoggedOut, store.BrowserLogOut{Issuer: long(255, ""), Subject: long(255, fmt.Sprint(i)), Browser: strings.Repeat("A", 22), NotBefore: time.Now()})
+	}
 	per := dashfile.MaxMemberRows / dashfile.MaxProjects
 	for p := range dashfile.MaxProjects {
 		r := fmt.Sprintf("r%019d", p)
@@ -465,7 +468,36 @@ func TestPush_AtTheCapsStillParses(t *testing.T) {
 	for _, p := range f.Projects {
 		rows += len(p.Members)
 	}
-	if len(f.Projects) != dashfile.MaxProjects || rows != dashfile.MaxMemberRows || len(f.Revoked) != dashfile.MaxRevocations || len(f.Issuer.Keys) != dashfile.MaxKeys {
-		t.Fatalf("%d projects, %d rows, %d revocations", len(f.Projects), rows, len(f.Revoked))
+	if len(f.Projects) != dashfile.MaxProjects || rows != dashfile.MaxMemberRows || len(f.Revoked) != dashfile.MaxRevocations || len(f.LoggedOut) != dashfile.MaxLogOuts || len(f.Issuer.Keys) != dashfile.MaxKeys {
+		t.Fatalf("%d projects, %d rows, %d revocations, %d log-outs", len(f.Projects), rows, len(f.Revoked), len(f.LoggedOut))
+	}
+}
+
+func TestPush_LogOutsRenderedRoundedUp(t *testing.T) {
+	tbl := pushTable()
+	tbl.LoggedOut = []store.BrowserLogOut{
+		{Issuer: "https://issuer.test", Subject: "user-1", Browser: "AAAAAAAAAAAAAAAAAAAAAA", NotBefore: time.Unix(1800000000, 300_000_000)},
+		{Issuer: "https://issuer.test", Subject: "user-2", Browser: "", NotBefore: time.Unix(1800000000, 0)},
+	}
+	p, path := pushEnv(t, &fakeSource{tbl: tbl})
+	pushOK(t, p)
+	want := []dashfile.LogOut{
+		{Iss: "https://issuer.test", Sub: "user-1", Browser: "AAAAAAAAAAAAAAAAAAAAAA", NotBefore: 1800000001},
+		{Iss: "https://issuer.test", Sub: "user-2", Browser: "", NotBefore: 1800000000},
+	}
+	if got := pushRead(t, path).LoggedOut; !reflect.DeepEqual(got, want) {
+		t.Fatalf("logged_out %+v, want %+v", got, want)
+	}
+}
+
+func TestPush_NoLogOuts_NoMember(t *testing.T) {
+	p, path := pushEnv(t, &fakeSource{tbl: pushTable()})
+	pushOK(t, p)
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(b, []byte("logged_out")) || pushRead(t, path).LoggedOut != nil {
+		t.Fatalf("file carries logged_out: %s", b)
 	}
 }

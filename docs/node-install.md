@@ -700,9 +700,41 @@ Removing a member does not end a session that is already open. A member added ba
 session lifetime finds the old session valid again. `supapace dashboard revoke ISSUER SUB`
 ends every session of that person on the node; the person can sign in again afterwards.
 
-Log out ends the session in the browser it ran in: it clears that browser's cookies. A copy of
-the session cookie taken before the log-out stays valid until the session lifetime ends;
-`supapace dashboard revoke ISSUER SUB` ends every session of that person at once.
+Log out ends, on the server, every dashboard session the browser it ran in holds on this node:
+a copy of those session cookies is refused for every new request from the moment the log-out
+page answers (within a second, as the dashboard file arrives, in the rare case that the
+gateway's memory of 4,096 log-outs is full), on every project host and the sign-in host, also on projects the log-out did not
+visit (past 16); a live-update socket opened with a copy closes within 15 s. The sessions of a
+browser are those made since it kept its sign-in cookie (`__Host-sp-browser`, on the sign-in
+host, 30 days): a browser that dropped that cookie between two sign-ins has sessions the
+log-out does not reach on the server, though the chain still clears them in the browser.
+
+What a log-out does not end:
+
+- the same person's sessions in other browsers: they stay valid (a ninth browser within the life
+  of a log-out ends every browser's sessions of that person);
+- the person's MCP tokens;
+- anything for a person removed from every project before logging out: nothing is recorded, and
+  if the person is added back within the session lifetime, a copied cookie works again. Pair a
+  removal with `supapace dashboard revoke` when a copy is feared.
+
+The gateway refuses the copy at once and asks the daemon to record the log-out; the daemon
+stores it and writes it into the dashboard file, so it holds across a restart of the gateway.
+If the daemon is down (or busy past 2 s), the gateway keeps the log-out in memory and sends it
+again every 5 s until the daemon has it; the signed-out page says at that moment that the node
+has not recorded it yet. A restart or re-creation of the gateway before then forgets it, and an
+upgrade that changes the gateway re-creates it: such a log-out is then lost, and a copy of that
+browser's cookies works again until it expires. `supapace dashboard revoke ISSUER SUB` covers
+that case: it ends every session of that person in every browser, and the person's MCP tokens
+made before it, and survives every restart. When the node cannot record it at all (no room, or
+the person is no longer a member), the page says so, and that a copy keeps working until the
+session ends. The page says any of this only to the browser that logged out, within a minute, on
+a proof the gateway signed; opened any other way it says only that the sign-in page's session is
+ended. `supapace dashboard show` counts the log-outs in
+force (`log_outs`; text: `browser log-outs in force: N`); a log-out lives as long as the
+longest session, then goes. The gateway's sign-in line counts `log_out`, `log_out_pending`
+(not recorded yet when the page answered), `log_out_folded` (a ninth browser of one person:
+the record then covers every browser of that person) and `log_out_full` (no room).
 
 **Trying it without a real issuer.** The repository's stand-in, `cmd/sp-dashstub issuer`, has
 no discovery document: register it with `--flow code`, `--authorize-url https://HOST/authorize`
@@ -891,6 +923,15 @@ systemctl start supapaced
   `supapaced recover --worker-image-archive` needs when the escrow document records that
   worker image.
 - `supapace-arch` is installed with the daemon: projects take it from beside the daemon.
+- Dashboard sessions made by an older build are refused once the new gateway runs: every
+  person signs in once more (one redirect while the issuer's own session lives). A sign-in or
+  a log-out in progress at that moment starts again.
+- Log-outs made while the daemon is stopped are kept only by the running gateway, which the
+  upgrade re-creates when it changes: they are lost then (see the dashboard's Log out, above).
+  The signed-out page said so at the time; `supapace dashboard revoke ISSUER SUB` ends such a
+  person's sessions.
+- While the old daemon still runs beside a new gateway, log-outs are kept by the gateway and
+  recorded once the new daemon answers; an old gateway never asks the daemon to record one.
 
 ### Going back to an older build
 
@@ -900,6 +941,10 @@ Not supported. No downgrade is tested, and two things refuse one outright:
   start, and an older build refuses a store newer than it knows (`store: schema version N, this
   build knows M`); the daemon retries for three minutes, then exits, and systemd restarts it;
 - the node file: an older build refuses a key it does not know, before any containment step.
+
+Never put an older gateway back alone while browser log-outs are in force
+(`supapace dashboard show`, `log_outs`): it refuses the dashboard file that carries them and
+keeps serving its last good table, so no later change of members or revocation reaches it.
 
 The one move this release documents both ways is the control-plane database's
 ([going back](operations.md#the-control-plane-databases-move-and-going-back-to-an-older-build)),

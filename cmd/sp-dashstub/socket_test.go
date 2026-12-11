@@ -319,7 +319,7 @@ func TestSocketStub_RefusesBadAssertionAndForeignRole(t *testing.T) {
 			"another node": h.assertion(otherNode),
 			"expired":      h.assertion(expired),
 			"session token": func() string {
-				s, _ := dashtok.SignSession(h.priv, dashtok.Session{Iss: iss, Sub: "u-owner", Ref: refA, Iat: now, Exp: now + 60})
+				s, _ := dashtok.SignSession(h.priv, dashtok.Session{Iss: iss, Sub: "u-owner", Ref: refA, Bid: "AAECAwQFBgcICQoLDA0ODw", Iat: now, Exp: now + 60})
 				return s
 			}(),
 		} {

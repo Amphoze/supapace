@@ -157,9 +157,9 @@ func TestDoor_SocketFollowsItsSession(t *testing.T) {
 	// a socket its client ends
 	c = open(subOwnerA)
 	c.c.Close()
-	// a log-out of the principal, noted by the gateway (it clears the browser's cookie only)
+	// a log-out of the principal's browser, recorded by the gateway
 	c = open(subROA)
-	e.d.noteLogout(principal{issuer, subROA}, time.Now().Unix())
+	noteEnded(e.d, principal{issuer, subROA}, testBid, time.Now().Unix()+1)
 	if code := c.closed(t); code != 1008 {
 		t.Errorf("after a log-out: closed with %d, want 1008", code)
 	}
@@ -270,16 +270,16 @@ func TestDashRules_TokenPurpose(t *testing.T) {
 	}
 }
 
-// A log-out is noted for the principal, not for one browser: a session of
-// that principal issued before it — another browser's, still valid for the
-// pages — opens no door, instead of a socket the next check ends; a session
-// issued after it does, and so does another principal's.
+// A log-out ends the sessions of one browser of the principal: a session of
+// that browser issued before it opens no door, instead of a socket the next
+// check ends; a session issued after it does, and so do another browser's
+// and another principal's.
 func TestDoor_SessionFromBeforeALogOutOpensNoDoor(t *testing.T) {
 	a, _, _ := keys()
 	ws := wsQuery(a.anon.token(t, "anon"))
 	e, u, addr := doorEnv(t, false)
 	now := time.Now().Unix()
-	e.d.noteLogout(principal{issuer, subOwnerA}, now-20)
+	noteEnded(e.d, principal{issuer, subOwnerA}, testBid, now-19) // a log-out at now-20
 	lines := func(sub string, iat int64) []string {
 		return e.doorLines(t, dhostA, refA, "", "Cookie", "__Host-sp-session="+e.session(t, refA, issuer, sub, iat, 3600))
 	}
@@ -302,12 +302,20 @@ func TestDoor_SessionFromBeforeALogOutOpensNoDoor(t *testing.T) {
 	if resp, c := dialWSHost(t, addr, "", dhostA, ws, lines(subDevA, now-30)...); c == nil {
 		t.Errorf("control, another principal: %d", resp.StatusCode)
 	}
-	// The same session is still one for a page.
-	r := rawReq("GET", dhostA, "/project/"+refA)
-	r.Header.Set("Cookie", "__Host-sp-session="+e.session(t, refA, issuer, subOwnerA, now-30, 3600))
-	r.Header.Set("Sec-Fetch-Site", "same-origin")
-	e.resetSeams()
-	if w := e.do(r); w.Code != 200 {
-		t.Errorf("a page under the session from before the log-out: %d", w.Code)
+	other := e.doorLines(t, dhostA, refA, "", "Cookie", "__Host-sp-session="+e.sessionIn(t, refA, issuer, subOwnerA, otherBid, now-30, 3600))
+	if resp, c := dialWSHost(t, addr, "", dhostA, ws, other...); c == nil {
+		t.Errorf("control, the principal's other browser: %d", resp.StatusCode)
+	}
+	// A page under the ended session is refused too; another browser's is served.
+	for bid, want := range map[string]int{testBid: 302, otherBid: 200} {
+		r := rawReq("GET", dhostA, "/project/"+refA)
+		r.Header.Set("Cookie", "__Host-sp-session="+e.sessionIn(t, refA, issuer, subOwnerA, bid, now-30, 3600))
+		r.Header.Set("Sec-Fetch-Site", "same-origin")
+		r.Header.Set("Sec-Fetch-Mode", "navigate")
+		r.Header.Set("Sec-Fetch-Dest", "document")
+		e.resetSeams()
+		if w := e.do(r); w.Code != want {
+			t.Errorf("a page under a session of browser %s from before the log-out: %d, want %d", bid, w.Code, want)
+		}
 	}
 }

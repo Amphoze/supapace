@@ -284,15 +284,15 @@ func TestCLI_NotInForce_NonZeroExitAndTheLine(t *testing.T) {
 }
 
 func TestCLI_DashboardShow_ExitFollowsInForce(t *testing.T) {
-	in := `{"studio_domain":"studio.example.test","in_force":true,"dashboard_generation":5,"members":2,"revocations":0}` + "\n"
-	out := `{"studio_domain":"studio.example.test","in_force":false,"dashboard_generation":null,"members":2,"revocations":0}` + "\n"
+	in := `{"studio_domain":"studio.example.test","in_force":true,"dashboard_generation":5,"members":2,"revocations":0,"log_outs":3}` + "\n"
+	out := `{"studio_domain":"studio.example.test","in_force":false,"dashboard_generation":null,"members":2,"revocations":0,"log_outs":0}` + "\n"
 	f := newFake(t, reply{200, in})
-	if o, stderr, code := f.run(t, "dashboard", "show"); code != 0 || o != in || stderr != "" {
+	if o, stderr, code := f.run(t, "dashboard", "show"); code != 0 || o != in || stderr != "supapace: browser log-outs in force: 3\n" {
 		t.Fatalf("%d %q %q", code, o, stderr)
 	}
 	f = newFake(t, reply{200, out})
 	o, stderr, code := f.run(t, "dashboard", "show")
-	if code != 1 || o != out || !strings.Contains(stderr, "not in force") {
+	if code != 1 || o != out || !strings.Contains(stderr, "not in force") || !strings.Contains(stderr, "browser log-outs in force: 0\n") {
 		t.Fatalf("%d %q %q", code, o, stderr)
 	}
 	f = newFake(t, reply{200, "not json\n"})

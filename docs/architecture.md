@@ -17,6 +17,21 @@ per-package detail (bounds, caller rules, known limits); this page is the overvi
   its own files. A tenant process or a database reply never decides whether a container may
   start.
 - **The operator** is whoever can reach the root-only admin socket.
+- **Dashboard sessions** are signed cookies, one per dashboard host, each carrying the id of the
+  browser that signed in (a cookie of the sign-in host). The gateway keeps no state of its own
+  beyond bounded caches: a log-out is recorded by the daemon in the control-plane store and reaches
+  the gateway through the dashboard file, as a revocation does; the gateway holds it in memory
+  meanwhile, so it is in force on every host before the log-out page answers. Only the holder of a
+  validly signed session of a member can cause a record, at most one per person and browser (8
+  browsers, then one for every browser of the person; 4,096 on the node), and no answer says
+  whether one existed. A log-out made while the daemon is down is lost if the gateway is re-created
+  before the daemon is back; `dashboard revoke` is the operator's durable answer.
+- **Cost of a log-out.** Each log-out by a member costs the daemon one rewrite of the dashboard
+  file: milliseconds at ordinary sizes; at the largest file the caps allow, about one CPU-second
+  and 80 MiB written. A member causes at most one such rewrite per sign-in, and sign-ins are
+  paced; the gateway sends one log-out at a time. A rewrite slower than the gateway's 2 s send is
+  answered as not recorded yet; the row is stored all the same and the gateway's resend confirms it
+  once a later rendering fits in 2 s (if none does, the entry stays pending for its life: refused all the same).
 
 ## Components
 

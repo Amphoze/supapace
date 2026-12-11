@@ -375,26 +375,29 @@ func TestCaps_WorstCaseFromTheConstantsFitsMaxBytes(t *testing.T) {
 	// A token's id and hash are hex and its role one of three: no string of it is escaped.
 	token := marshalLen(t, MCPToken{ID: strings.Repeat("f", 16), Member: MaxMembers - 1, Role: dashcfg.RoleReadOnly,
 		SHA256: strings.Repeat("f", 64), Iat: maxInt64, Exp: maxInt64}) + 1
+	// A browser id is base64url: not escaped.
+	logOut := marshalLen(t, LogOut{Browser: strings.Repeat("A", 22), NotBefore: maxInt64}) + 1 - 2*2 + 2*worstString(255)
 	key := marshalLen(t, IssuerKey{}) + 1 - 4*2 + worstString(MaxKidBytes) + worstString(3) + worstString(MaxNBytes) + worstString(MaxEBytes)
 	head := marshalLen(t, File{Generation: maxInt64, Issuer: &Issuer{SessionSeconds: maxInt64, Keys: []IssuerKey{}},
 		Revoked: []Revocation{}, Projects: map[string]Project{}}) -
 		7*2 + worstString(MaxNodeBytes) + worstString(253) + worstString(len("http://255.255.255.255:3000")) +
-		worstString(255) + worstString(MaxClientIDBytes) + 2*worstString(MaxURLBytes)
+		worstString(255) + worstString(MaxClientIDBytes) + 2*worstString(MaxURLBytes) + len(`,"logged_out":[]`)
 	// The arithmetic the caps were chosen by: a member row of 3,099 bytes and a
 	// revocation of 3,113.
 	if member != 3099 || revocation != 3113 {
 		t.Fatalf("member row %d, revocation row %d; want 3099 and 3113", member, revocation)
 	}
-	total := head + MaxKeys*key + MaxMemberRows*member + MaxRevocations*revocation + MaxProjects*project + MaxMCPTokenRows*token
+	total := head + MaxKeys*key + MaxMemberRows*member + MaxRevocations*revocation + MaxProjects*project + MaxMCPTokenRows*token + MaxLogOuts*logOut
 	t.Logf("worst case %d bytes (%.1f MB) of %d", total, float64(total)/1e6, MaxBytes)
 	if total > MaxBytes {
 		t.Fatalf("the caps allow a file of %d bytes, above MaxBytes %d", total, MaxBytes)
 	}
 	// Every cap is part of the sum: 16,384 member rows and 4,096 revocations
 	// (63.5 MB), 4,096 projects of 454 bytes with their MCP member (1.9 MB),
-	// 4,096 MCP tokens of 204 bytes (0.7 MB), the head and sixteen keys (0.2 MB).
+	// 4,096 MCP tokens of 204 bytes (0.7 MB), 4,096 log-outs of 3,148 bytes
+	// (12.9 MB), the head and sixteen keys (0.2 MB): 79.3 MB.
 	// A cap changed without the bound being checked again fails here.
-	if want := 16384*3099 + 4096*3113 + 4096*454 + 4096*204 + 192_319; total != want {
+	if want := 16384*3099 + 4096*3113 + 4096*454 + 4096*204 + 4096*3148 + 192_335; total != want {
 		t.Fatalf("worst case %d bytes, want %d", total, want)
 	}
 }
@@ -501,5 +504,77 @@ func TestValidate_StringCaps(t *testing.T) {
 	// MaxRevocations: 4,096 is read, 4,097 is not.
 	if MaxRevocations != 4096 {
 		t.Fatalf("MaxRevocations %d", MaxRevocations)
+	}
+}
+
+const bid = "AAAAAAAAAAAAAAAAAAAAAA"
+
+func withLogOuts(rows string) string {
+	return strings.TrimSuffix(good, "}") + `,"logged_out":[` + rows + `]}`
+}
+
+func logOut(iss, sub, browser, notBefore string) string {
+	return `{"iss":"` + iss + `","sub":"` + sub + `","browser":"` + browser + `","not_before":` + notBefore + `}`
+}
+
+// The log-out member is optional, last, and strict when present; a file
+// without log-outs is written without it.
+func TestDashfile_LoggedOut(t *testing.T) {
+	f, err := Parse([]byte(good))
+	if err != nil || f.LoggedOut != nil {
+		t.Fatalf("absent: %v %+v", err, f.LoggedOut)
+	}
+	if b, err := f.Marshal(); err != nil || string(b) != good || strings.Contains(string(b), "logged_out") {
+		t.Fatalf("no log-outs, not byte-identical: %v\n%s", err, b)
+	}
+	ok := withLogOuts(logOut("https://issuer.test", "user-1", bid, "1800000000") + "," + logOut("https://issuer.test", "user-1", "", "0"))
+	f, err = Parse([]byte(ok))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []LogOut{{"https://issuer.test", "user-1", bid, 1800000000}, {"https://issuer.test", "user-1", "", 0}}
+	if len(f.LoggedOut) != 2 || f.LoggedOut[0] != want[0] || f.LoggedOut[1] != want[1] {
+		t.Fatalf("%+v", f.LoggedOut)
+	}
+	if b, err := f.Marshal(); err != nil || string(b) != ok {
+		t.Fatalf("round trip: %v\n%s\n%s", err, b, ok)
+	}
+	if MaxLogOuts != 4096 {
+		t.Fatalf("MaxLogOuts %d", MaxLogOuts)
+	}
+	many := func(n int) string { return repeat(n, func(int) string { return logOut("i", "s", bid, "1") }) }
+	if _, err := Parse([]byte(withLogOuts(many(MaxLogOuts)))); err != nil {
+		t.Fatalf("%d log-outs: %v", MaxLogOuts, err)
+	}
+	for name, s := range map[string]string{
+		"too many":       withLogOuts(many(MaxLogOuts + 1)),
+		"browser 21":     withLogOuts(logOut("i", "s", bid[1:], "1")),
+		"browser 23":     withLogOuts(logOut("i", "s", bid+"A", "1")),
+		"browser plus":   withLogOuts(logOut("i", "s", "+"+bid[1:], "1")),
+		"browser pad":    withLogOuts(logOut("i", "s", bid[2:]+"==", "1")),
+		"empty iss":      withLogOuts(logOut("", "s", bid, "1")),
+		"empty sub":      withLogOuts(logOut("i", "", bid, "1")),
+		"control sub":    withLogOuts(logOut("i", `s\n`, bid, "1")),
+		"negative":       withLogOuts(logOut("i", "s", bid, "-1")),
+		"null":           strings.TrimSuffix(good, "}") + `,"logged_out":null}`,
+		"unknown member": withLogOuts(`{"iss":"i","sub":"s","browser":"","not_before":1,"x":1}`),
+		"missing member": withLogOuts(`{"iss":"i","sub":"s","not_before":1}`),
+		"string number":  withLogOuts(logOut("i", "s", bid, `"1"`)),
+	} {
+		if _, err := Parse([]byte(s)); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	f, _ = Parse([]byte(good))
+	f.LoggedOut = []LogOut{{Iss: "i", Sub: "s", Browser: "bad"}}
+	if _, err := f.Marshal(); err == nil {
+		t.Fatal("Marshal wrote a bad browser")
+	}
+	f.LoggedOut = make([]LogOut, MaxLogOuts+1)
+	for i := range f.LoggedOut {
+		f.LoggedOut[i] = LogOut{Iss: "i", Sub: "s", NotBefore: 1}
+	}
+	if _, err := f.Marshal(); err == nil {
+		t.Fatalf("Marshal wrote %d log-outs", MaxLogOuts+1)
 	}
 }

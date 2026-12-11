@@ -988,7 +988,19 @@ func TestDashboardShow_InForce(t *testing.T) {
 	must(t, e.st.Revoke(ctx, dashIss, "x", time.Now()))
 	var s dashShowJSON
 	strict(t, e.wantOK(t, "GET", "/v1/dashboard", "", 200), &s)
-	if s.StudioDomain != "studio.example.test" || s.InForce || s.Generation == nil || *s.Generation != 1 || s.Members != 2 || s.Revocations != 1 {
+	if s.StudioDomain != "studio.example.test" || s.InForce || s.Generation == nil || *s.Generation != 1 || s.Members != 2 || s.Revocations != 1 ||
+		s.LogOuts != 0 {
+		t.Fatalf("%+v", s)
+	}
+	// Browser log-outs in force are counted; one aged past the longest session is not.
+	if _, err := e.st.LogOut(ctx, dashIss, "a", "AAAAAAAAAAAAAAAAAAAAAA", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.st.LogOut(ctx, dashIss, "b", "", time.Now().Add(-(store.MaxSessionSeconds+120)*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	strict(t, e.wantOK(t, "GET", "/v1/dashboard", "", 200), &s)
+	if s.LogOuts != 1 {
 		t.Fatalf("%+v", s)
 	}
 	d.mu.Lock()

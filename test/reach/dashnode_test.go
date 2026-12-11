@@ -454,12 +454,16 @@ func (a dashAttempt) callback(t testing.TB, field, value string) *http.Response 
 	return dashDo(t, si.H1, "POST", si.Origin+"/-/auth/callback", form, "Sec-Fetch-Site", "cross-site", "Origin", "null")
 }
 
+// dashBrowserID is the browser id the suite's own client posts, as the relay
+// page posts the one its sign-in host gave the browser.
+const dashBrowserID = "reachBrowserIdAAAAAAAA"
+
 // session is the relay's post to the attempt's own host, with the cookies
 // given beside nothing else (the attempt's own, for a sign-in that is to
 // succeed).
 func (a dashAttempt) session(t testing.TB, field, value string, cookies ...*http.Cookie) *http.Response {
 	t.Helper()
-	form := url.Values{field: {value}, "state": {a.Loc.Query().Get("state")}}.Encode()
+	form := url.Values{field: {value}, "state": {a.Loc.Query().Get("state")}, "browser": {dashBrowserID}}.Encode()
 	c := dash(t, a.Ref, cookies...)
 	return dashDo(t, c.H1, "POST", c.Origin+"/-/auth/session?at="+strconv.FormatInt(time.Now().Unix(), 10), form, "Sec-Fetch-Site", "cross-site", "Origin", "null")
 }

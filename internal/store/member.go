@@ -53,9 +53,10 @@ const maxSealedSecret, maxTokenCA = 1024, 64 << 10
 
 // DashboardTable is one snapshot of everything the dashboard file carries.
 type DashboardTable struct {
-	Issuer   *DashboardIssuer // nil while unset
-	Revoked  []Revocation
-	Projects []TableProject
+	Issuer    *DashboardIssuer // nil while unset
+	Revoked   []Revocation
+	Projects  []TableProject
+	LoggedOut []BrowserLogOut
 }
 
 type Revocation struct {
@@ -424,8 +425,8 @@ func (s *Store) GetDashboardIssuer(ctx context.Context) (DashboardIssuer, error)
 }
 
 // DashboardTable reads, in one repeatable-read snapshot, the issuer, the
-// revocations younger than MaxSessionSeconds by the database's clock, and
-// every project in state active, restarting or restoring with its members,
+// revocations younger than MaxSessionSeconds by the database's clock, the
+// browser log-outs younger than logOutKeep, and every project in state active, restarting or restoring with its members,
 // in ref order.
 func (s *Store) DashboardTable(ctx context.Context) (DashboardTable, error) {
 	var t DashboardTable
@@ -443,6 +444,14 @@ func (s *Store) DashboardTable(ctx context.Context) (DashboardTable, error) {
 			return err
 		}
 		if t.Revoked, err = pgx.CollectRows(rows, pgx.RowToStructByPos[Revocation]); err != nil {
+			return err
+		}
+		rows, err = tx.Query(ctx, `select issuer, subject, browser, not_before from browser_logout
+			where not_before > now() - $1 * interval '1 second' order by issuer, subject, browser`, logOutKeep)
+		if err != nil {
+			return err
+		}
+		if t.LoggedOut, err = pgx.CollectRows(rows, pgx.RowToStructByPos[BrowserLogOut]); err != nil {
 			return err
 		}
 		rows, err = tx.Query(ctx, `select p.ref, p.name, m.issuer, m.subject, m.role, m.added_at

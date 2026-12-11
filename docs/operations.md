@@ -1311,6 +1311,23 @@ The guide for developers is `docs/functions.md`. For the operator:
 - `fn_idle_stop_s` in the node file shortens the idle period, on a development node only (the `dev-mode`
   marker beside node.json); on any other node it is ignored.
 
+## Dashboard log-out and revoke
+
+- A member's Log out ends, on the server, the dashboard sessions of the browser it ran in, on every
+  dashboard host of the node, at once: a copied session cookie is refused. It does not end the member's
+  sessions in other browsers, nor the member's MCP tokens
+  ([dashboard sign-in](node-install.md#dashboard-sign-in)).
+- `supapace dashboard show` counts the browser log-outs in force (`log_outs`). Each lives as long as the
+  longest session (8 h and a minute), then goes; at most 8 browsers of one person, then one record for
+  every browser of that person, and 4,096 records on the node.
+- A log-out made while the daemon is down is kept by the gateway and sent when the daemon is back; the
+  signed-out page says at that moment that the node has not recorded it yet. It is lost if the gateway is
+  restarted or re-created first, which an upgrade that changes the gateway does. The gateway's sign-in line
+  counts these under `log_out_pending`. When such a person fears a copied cookie, or a device is lost, or a
+  person is removed from every project and should lose any session at once, run
+  `supapace dashboard revoke ISSUER SUBJECT`: every session of that person in every browser, and the
+  person's MCP tokens made before it, end; it survives every restart.
+
 ## The dashboard's temporary token
 
 - While a service that needs one — Storage, Realtime or Edge Functions — is on for a project, an owner or a
@@ -1341,7 +1358,7 @@ The guide for developers is `docs/functions.md`. For the operator:
   subscription by hand.
 - The project's clients on a channel the inspector joins see it as a presence member named after its role
   (`service_role_` and a number).
-- The inspector stops, and says so, when the member's session ends (a log-out in any tab), when the member is
+- The inspector stops, and says so, when the member's session ends (a log-out in any tab of that browser), when the member is
   removed or their role changes (within the gateway's 15 s re-check), when the connection drops for another
   reason (with that reason), or when no new token can be had. It does not reconnect by itself; Start listening
   begins again, with a new token (the old one may have ended with a rotation of the project's keys).

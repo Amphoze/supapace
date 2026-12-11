@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 
 	"github.com/Amphoze/supapace/internal/dashfile"
 	"github.com/Amphoze/supapace/internal/jwtx"
@@ -28,6 +29,7 @@ type dashTable struct {
 	file      dashfile.File
 	keys      []jwtx.Key                       // the issuer's keys as dashboard keys
 	notBefore map[principal]int64              // revocations
+	loggedOut map[browserKey]int64             // browser log-outs: sessions of the browser issued before are refused
 	roles     map[string]map[principal]string  // ref → principal → role
 	mcp       map[string]map[[32]byte]mcpToken // ref → token hash → token; only projects whose MCP endpoint is on
 }
@@ -133,6 +135,15 @@ func buildDash(f dashfile.File, domain string) (*dashTable, error) {
 			}
 			dt.keys = append(dt.keys, key)
 		}
+	}
+	dt.loggedOut = make(map[browserKey]int64, len(f.LoggedOut))
+	ahead := time.Now().Unix() + dashfile.MaxLogOutAhead
+	for _, l := range f.LoggedOut {
+		if l.NotBefore > ahead { // would hold a place, and refuse a browser, past any session's life
+			return nil, fmt.Errorf("dashboard file: a log-out of %q more than %d s ahead", l.Sub, dashfile.MaxLogOutAhead)
+		}
+		k := browserKey{principal{l.Iss, l.Sub}, l.Browser}
+		dt.loggedOut[k] = max(dt.loggedOut[k], l.NotBefore)
 	}
 	for _, r := range f.Revoked {
 		p := principal{r.Iss, r.Sub}

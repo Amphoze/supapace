@@ -1,6 +1,7 @@
-// Package dashtok signs and verifies the dashboard's three token formats: the
+// Package dashtok signs and verifies the dashboard's four token formats: the
 // principal assertion the gateway mints per request, the session token of the
-// session cookie, and the log-out ticket that carries a log-out chain.
+// session cookie, the log-out ticket that carries a log-out chain, and the
+// outcome a chain hands its signed-out page.
 //
 // A token is v1.<P>.<S>: P is the unpadded base64url of a JSON object with
 // exactly the members of its kind, in their order, without white space, and S
@@ -28,6 +29,7 @@ const (
 	assertionLabel = "supapace-assertion-v1."
 	sessionLabel   = "supapace-session-v1."
 	logoutLabel    = "supapace-logout-v1."
+	outcomeLabel   = "supapace-logout-outcome-v1."
 
 	maxToken    = 4096 // bytes, checked before anything else
 	sigChars    = 86   // unpadded base64url of a 64-byte signature
@@ -53,26 +55,44 @@ type Assertion struct {
 }
 
 // Session is the session token's payload. Ref is "_" on the sign-in host.
+// Bid is the browser id the session was made in: every session one browser
+// holds carries the same one, so a log-out can end them all.
 type Session struct {
 	Iss  string `json:"iss"`
 	Sub  string `json:"sub"`
 	Name string `json:"name"`
 	Ref  string `json:"ref"`
+	Bid  string `json:"bid"`
 	Iat  int64  `json:"iat"`
 	Exp  int64  `json:"exp"`
 }
 
 // Ticket is the log-out ticket's payload: the refs still to visit, in order,
-// and whether the principal has more project origins than the first ticket
-// of the chain listed.
+// whether the principal has more project origins than the first ticket of the
+// chain listed, and whether the node has not yet recorded the log-out.
 type Ticket struct {
-	Iss  string   `json:"iss"`
-	Sub  string   `json:"sub"`
-	Refs []string `json:"refs"`
-	More bool     `json:"more"`
-	Iat  int64    `json:"iat"`
+	Iss     string   `json:"iss"`
+	Sub     string   `json:"sub"`
+	Refs    []string `json:"refs"`
+	More    bool     `json:"more"`
+	Pending bool     `json:"pending"`
+	Iat     int64    `json:"iat"`
+	Exp     int64    `json:"exp"`
+}
 
-	Exp int64 `json:"exp"`
+// Outcome is what a log-out's start host made of it, for the signed-out
+// page: the principal and browser that logged out, whether the principal has
+// more project origins than the chain visited, and Result: "recorded" (the
+// node has it), "pending" (kept by the gateway, sent again until the node
+// has it) or "refused" (not recorded, and not tried again).
+type Outcome struct {
+	Iss    string `json:"iss"`
+	Sub    string `json:"sub"`
+	Bid    string `json:"bid"`
+	More   bool   `json:"more"`
+	Result string `json:"result"`
+	Iat    int64  `json:"iat"`
+	Exp    int64  `json:"exp"`
 }
 
 var (
@@ -176,11 +196,52 @@ func VerifySession(k ed25519.PublicKey, token string, maxSeconds int64, now time
 	return s, nil
 }
 
+// OpenSession checks a session token's envelope, signature and payload but
+// not its times: an expired session opens. Only a log-out may use it, to end
+// the sessions of a browser whose own session has run out.
+func OpenSession(k ed25519.PublicKey, token string) (Session, error) {
+	var s Session
+	if err := open(k, sessionLabel, token, &s); err != nil {
+		return Session{}, err
+	}
+	if !s.valid() {
+		return Session{}, ErrField
+	}
+	return s, nil
+}
+
 func SignTicket(k ed25519.PrivateKey, t Ticket) (string, error) {
 	if !t.valid() {
 		return "", ErrField
 	}
 	return sign(k, logoutLabel, t)
+}
+
+func SignOutcome(k ed25519.PrivateKey, o Outcome) (string, error) {
+	if !o.valid() {
+		return "", ErrField
+	}
+	return sign(k, outcomeLabel, o)
+}
+
+// VerifyOutcome accepts an outcome unexpired at now, issued at most 5 s ahead
+// of it, with a lifetime of at most 60 s.
+func VerifyOutcome(k ed25519.PublicKey, token string, now time.Time) (Outcome, error) {
+	var o Outcome
+	if err := open(k, outcomeLabel, token, &o); err != nil {
+		return Outcome{}, err
+	}
+	if !o.valid() {
+		return Outcome{}, ErrField
+	}
+	if err := times(o.Iat, o.Exp, maxShort, now); err != nil {
+		return Outcome{}, err
+	}
+	return o, nil
+}
+
+func (o Outcome) valid() bool {
+	return principal(o.Iss, o.Sub, "") && ValidBrowser(o.Bid) && (o.Result == "recorded" || o.Result == "pending" || o.Result == "refused")
 }
 
 // VerifyTicket accepts a log-out ticket unexpired at now, issued at most 5 s
@@ -305,8 +366,12 @@ func MCPPurpose(p string) (id string, readOnly, ok bool) {
 func mcpPurpose(p string) bool { _, _, ok := MCPPurpose(p); return ok }
 
 func (s Session) valid() bool {
-	return principal(s.Iss, s.Sub, s.Name) && (s.Ref == "_" || isRef(s.Ref))
+	return principal(s.Iss, s.Sub, s.Name) && (s.Ref == "_" || isRef(s.Ref)) && ValidBrowser(s.Bid)
 }
+
+// ValidBrowser reports whether s is a browser id: exactly 22 characters of
+// [A-Za-z0-9_-], 16 bytes in unpadded base64url.
+func ValidBrowser(s string) bool { return len(s) == 22 && alphabet(s) }
 
 func (t Ticket) valid() bool {
 	if !principal(t.Iss, t.Sub, "") || len(t.Refs) == 0 || len(t.Refs) > maxRefs {

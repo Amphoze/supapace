@@ -159,6 +159,7 @@ func newDashEnv(t *testing.T, routesFile *routes.File, table bool) *dashEnv {
 			t.Fatal(err)
 		}
 	}
+	e.d.SetLogOutSink(&fakeSink{}) // a daemon that records every log-out
 	e.gw.SetDashboard(e.d)
 	oldF, oldA := dashForward, dashAuth
 	t.Cleanup(func() { stopServers(t); dashForward, dashAuth = oldF, oldA })
@@ -223,9 +224,18 @@ func rawReq(method, host, raw string) *http.Request {
 	return r
 }
 
+// testBid is the browser id of the sessions the tests mint.
+const testBid = "AAAAAAAAAAAAAAAAAAAAAA"
+
 func (e *dashEnv) session(t *testing.T, ref, iss, sub string, iat, life int64) string {
 	t.Helper()
-	tok, err := dashtok.SignSession(e.priv, dashtok.Session{Iss: iss, Sub: sub, Name: "N", Ref: ref, Iat: iat, Exp: iat + life})
+	return e.sessionIn(t, ref, iss, sub, testBid, iat, life)
+}
+
+// sessionIn is session of the browser bid.
+func (e *dashEnv) sessionIn(t *testing.T, ref, iss, sub, bid string, iat, life int64) string {
+	t.Helper()
+	tok, err := dashtok.SignSession(e.priv, dashtok.Session{Iss: iss, Sub: sub, Name: "N", Ref: ref, Bid: bid, Iat: iat, Exp: iat + life})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -474,8 +484,8 @@ func TestDashTable_IssuerKeysBecomeDashboardKeys(t *testing.T) {
 }
 
 func TestDashTable_ReadBound(t *testing.T) {
-	if maxDashFile != 64<<20 {
-		t.Errorf("read bound %d, want 64 MiB", maxDashFile)
+	if maxDashFile != dashfile.MaxBytes {
+		t.Errorf("read bound %d, want the file's own bound %d", maxDashFile, dashfile.MaxBytes)
 	}
 	e := newDashEnv(t, active(), true)
 	// padded is a valid file of exactly n bytes: trailing white space is

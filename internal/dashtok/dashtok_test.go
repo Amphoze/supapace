@@ -135,10 +135,16 @@ const (
 	wantPrivate   = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
 	wantPublic    = "A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg"
 	wantAssertion = "v1.eyJub2RlIjoibG9jYWwiLCJpc3MiOiJodHRwczovL2lzc3Vlci50ZXN0Iiwic3ViIjoidXNlci0xIiwibmFtZSI6IkFkYSIsInJlZiI6ImFiY2RlZmdoaWowMTIzNDU2Nzg5Iiwicm9sZSI6Im93bmVyIiwicHVycG9zZSI6IiIsImlhdCI6MTgwMDAwMDAwMCwiZXhwIjoxODAwMDAwMDMwfQ.u-NX6bjeGRKmR--hl925dkQF5L7xolUDIL8IutaHHDCM6Bro_nbKj2SLogjhJNIpFWCN9tYXjYm7E0cEslruCQ"
-	wantSession   = "v1.eyJpc3MiOiJodHRwczovL2lzc3Vlci50ZXN0Iiwic3ViIjoidXNlci0xIiwibmFtZSI6IkFkYSIsInJlZiI6ImFiY2RlZmdoaWowMTIzNDU2Nzg5IiwiaWF0IjoxODAwMDAwMDAwLCJleHAiOjE4MDAwMjg4MDB9.yKaMO7c58uqlh301A_Ww5vuECs9uP4mpBbgtH_Wqd4VOg9H_D6OOrXtfl5Ojte-1zRV2AovaZ_5NnrYo_WIHBw"
-	wantTicket    = "v1.eyJpc3MiOiJodHRwczovL2lzc3Vlci50ZXN0Iiwic3ViIjoidXNlci0xIiwicmVmcyI6WyJhYmNkZWZnaGlqMDEyMzQ1Njc4OSIsImJjZGVmZ2hpajAxMjM0NTY3ODlhIl0sIm1vcmUiOmZhbHNlLCJpYXQiOjE4MDAwMDAwMDAsImV4cCI6MTgwMDAwMDA2MH0._twk6vOk39Ukg4_cltvF3UvSglLnsFJ5G3PPGxyEWs6vtRG_RZKki4Mdv8dxAiG1-9MlebgAkTLHX9Ly-_L8Dg"
+	wantSession   = "v1.eyJpc3MiOiJodHRwczovL2lzc3Vlci50ZXN0Iiwic3ViIjoidXNlci0xIiwibmFtZSI6IkFkYSIsInJlZiI6ImFiY2RlZmdoaWowMTIzNDU2Nzg5IiwiYmlkIjoiQUFFQ0F3UUZCZ2NJQ1FvTERBME9EdyIsImlhdCI6MTgwMDAwMDAwMCwiZXhwIjoxODAwMDI4ODAwfQ.YBI6lHl56MpqFziIcvyvFutsGTzxX05dzpDf5bCtwxWQwSs_SkU9FWmD_RM2GAas_l7_Izv8maoENDiBsb35BQ"
+	wantTicket    = "v1.eyJpc3MiOiJodHRwczovL2lzc3Vlci50ZXN0Iiwic3ViIjoidXNlci0xIiwicmVmcyI6WyJhYmNkZWZnaGlqMDEyMzQ1Njc4OSIsImJjZGVmZ2hpajAxMjM0NTY3ODlhIl0sIm1vcmUiOmZhbHNlLCJwZW5kaW5nIjpmYWxzZSwiaWF0IjoxODAwMDAwMDAwLCJleHAiOjE4MDAwMDAwNjB9.jBXbDtC8RGW-4RVDm-XotpttHJQIOQZjk_4my8Xn373M3VnJvG_F13DLn0REvf5EguIB0igORhph1IWtwuvXCg"
 	// The same ticket with "more" true.
-	wantTicketMore = "v1.eyJpc3MiOiJodHRwczovL2lzc3Vlci50ZXN0Iiwic3ViIjoidXNlci0xIiwicmVmcyI6WyJhYmNkZWZnaGlqMDEyMzQ1Njc4OSIsImJjZGVmZ2hpajAxMjM0NTY3ODlhIl0sIm1vcmUiOnRydWUsImlhdCI6MTgwMDAwMDAwMCwiZXhwIjoxODAwMDAwMDYwfQ.FzJMQqoZVmU_zNwNyPult2o0eT3fW1Nl7yMkBH0ubs-8y_3CE-iQJyOWK0-kep4nO-DQ6piMnloWKfYMgmVKDA"
+	wantTicketMore = "v1.eyJpc3MiOiJodHRwczovL2lzc3Vlci50ZXN0Iiwic3ViIjoidXNlci0xIiwicmVmcyI6WyJhYmNkZWZnaGlqMDEyMzQ1Njc4OSIsImJjZGVmZ2hpajAxMjM0NTY3ODlhIl0sIm1vcmUiOnRydWUsInBlbmRpbmciOmZhbHNlLCJpYXQiOjE4MDAwMDAwMDAsImV4cCI6MTgwMDAwMDA2MH0.6U_UEr1rEzLS4kvR-h-I-tHioyy3ChQ6PaYHcJeow0UrdYKPJYC8EfC8mLNbdpTKw64m8ULzJr7PRSN_AH40DQ"
+	// The same ticket with "pending" true.
+	wantTicketPending = "v1.eyJpc3MiOiJodHRwczovL2lzc3Vlci50ZXN0Iiwic3ViIjoidXNlci0xIiwicmVmcyI6WyJhYmNkZWZnaGlqMDEyMzQ1Njc4OSIsImJjZGVmZ2hpajAxMjM0NTY3ODlhIl0sIm1vcmUiOmZhbHNlLCJwZW5kaW5nIjp0cnVlLCJpYXQiOjE4MDAwMDAwMDAsImV4cCI6MTgwMDAwMDA2MH0.qhJkWCtAnYjG-aWt0Ct4nHp7vq-B5A-P-_jITTOSIThYBgzd_5YHWKEMhA-hF1GxoYmarkvjlNKg0gs5jKz6Bg"
+	// The session and the ticket of the previous formats, validly signed:
+	// refused since "bid" and "pending" are required.
+	oldSession      = "v1.eyJpc3MiOiJodHRwczovL2lzc3Vlci50ZXN0Iiwic3ViIjoidXNlci0xIiwibmFtZSI6IkFkYSIsInJlZiI6ImFiY2RlZmdoaWowMTIzNDU2Nzg5IiwiaWF0IjoxODAwMDAwMDAwLCJleHAiOjE4MDAwMjg4MDB9.yKaMO7c58uqlh301A_Ww5vuECs9uP4mpBbgtH_Wqd4VOg9H_D6OOrXtfl5Ojte-1zRV2AovaZ_5NnrYo_WIHBw"
+	ticketNoPending = "v1.eyJpc3MiOiJodHRwczovL2lzc3Vlci50ZXN0Iiwic3ViIjoidXNlci0xIiwicmVmcyI6WyJhYmNkZWZnaGlqMDEyMzQ1Njc4OSIsImJjZGVmZ2hpajAxMjM0NTY3ODlhIl0sIm1vcmUiOmZhbHNlLCJpYXQiOjE4MDAwMDAwMDAsImV4cCI6MTgwMDAwMDA2MH0._twk6vOk39Ukg4_cltvF3UvSglLnsFJ5G3PPGxyEWs6vtRG_RZKki4Mdv8dxAiG1-9MlebgAkTLHX9Ly-_L8Dg"
 	// The ticket of the five-member format, validly signed: refused since
 	// the member "more" is required.
 	oldTicket = "v1.eyJpc3MiOiJodHRwczovL2lzc3Vlci50ZXN0Iiwic3ViIjoidXNlci0xIiwicmVmcyI6WyJhYmNkZWZnaGlqMDEyMzQ1Njc4OSIsImJjZGVmZ2hpajAxMjM0NTY3ODlhIl0sImlhdCI6MTgwMDAwMDAwMCwiZXhwIjoxODAwMDAwMDYwfQ.QEl0ba6GAYbQ6effdDziYy-qPSMm2P6o01VS19DNzM5k8dfMMud0WhosA9U4ZdNkmRQtLn7Kk1bKMW4Lb728Ag"
@@ -240,7 +246,10 @@ func TestVerify_RefusesEveryListedCase(t *testing.T) {
 		case "assertion":
 			cases = append(cases[:len(cases):len(cases)], "node")
 		case "ticket":
-			cases = append(cases[:len(cases):len(cases)], "more-missing", "more-null", "more-zero", "more-string", "more-after-iat")
+			cases = append(cases[:len(cases):len(cases)], "more-missing", "more-null", "more-zero", "more-string", "more-after-iat",
+				"pending-missing", "pending-null", "pending-string")
+		case "session":
+			cases = append(cases[:len(cases):len(cases)], "bid-missing", "bid-empty", "bid-short", "bid-long", "bid-plus")
 		}
 
 		for _, c := range cases {
@@ -284,13 +293,16 @@ var (
 
 const ref1, ref2 = "abcdefghij0123456789", "bcdefghij0123456789a"
 
+// bid1 is the base64url of the bytes 00..0f: a browser id.
+const bid1 = "AAECAwQFBgcICQoLDA0ODw"
+
 func baseAssertion() Assertion {
 	return Assertion{Node: "local", Iss: "https://issuer.test", Sub: "user-1", Name: "Ada", Ref: ref1,
 		Role: "owner", Purpose: "", Iat: t0, Exp: t0 + 30}
 }
 
 func baseSession() Session {
-	return Session{Iss: "https://issuer.test", Sub: "user-1", Name: "Ada", Ref: ref1, Iat: t0, Exp: t0 + 28800}
+	return Session{Iss: "https://issuer.test", Sub: "user-1", Name: "Ada", Ref: ref1, Bid: bid1, Iat: t0, Exp: t0 + 28800}
 }
 
 func baseTicket() Ticket {
@@ -534,7 +546,7 @@ func TestTicket_MoreIsRequiredAndKept(t *testing.T) {
 			t.Fatalf("more %v: Verify = %+v, %v", more, got, err)
 		}
 	}
-	const good = `{"iss":"https://issuer.test","sub":"user-1","refs":["abcdefghij0123456789","bcdefghij0123456789a"],"more":false,"iat":1800000000,"exp":1800000060}`
+	const good = `{"iss":"https://issuer.test","sub":"user-1","refs":["abcdefghij0123456789","bcdefghij0123456789a"],"more":false,"pending":false,"iat":1800000000,"exp":1800000060}`
 	if tok := signRaw(logoutLabel, good); tok != wantTicket {
 		t.Fatalf("control: the payload does not sign to the vector: %q", tok)
 	}
@@ -544,12 +556,12 @@ func TestTicket_MoreIsRequiredAndKept(t *testing.T) {
 	const refs = `"refs":["abcdefghij0123456789","bcdefghij0123456789a"]`
 	for name, payload := range map[string]string{
 		"without more":    strings.Replace(good, `"more":false,`, "", 1),
-		"a seventh":       strings.Replace(good, `}`, `,"all":true}`, 1),
+		"a further":       strings.Replace(good, `}`, `,"all":true}`, 1),
 		"more null":       strings.Replace(good, `"more":false`, `"more":null`, 1),
 		"more 0":          strings.Replace(good, `"more":false`, `"more":0`, 1),
 		"more 1":          strings.Replace(good, `"more":false`, `"more":1`, 1),
 		"more a string":   strings.Replace(good, `"more":false`, `"more":"true"`, 1),
-		"more after iat":  strings.Replace(good, `"more":false,"iat":1800000000`, `"iat":1800000000,"more":false`, 1),
+		"more after iat":  strings.Replace(strings.Replace(good, `"more":false,`, "", 1), `"iat":1800000000`, `"iat":1800000000,"more":false`, 1),
 		"more before":     strings.Replace(good, refs+`,"more":false`, `"more":false,`+refs, 1),
 		"more twice":      strings.Replace(good, `"more":false`, `"more":false,"more":false`, 1),
 		"more, then true": strings.Replace(good, `"more":false`, `"more":false,"more":true`, 1),
@@ -571,7 +583,7 @@ func TestTicket_MoreIsRequiredAndKept(t *testing.T) {
 }
 
 func TestPayload_StrictMembersAndOrder(t *testing.T) {
-	const good = `{"iss":"https://issuer.test","sub":"user-1","name":"Ada","ref":"abcdefghij0123456789","iat":1800000000,"exp":1800028800}`
+	const good = `{"iss":"https://issuer.test","sub":"user-1","name":"Ada","ref":"abcdefghij0123456789","bid":"AAECAwQFBgcICQoLDA0ODw","iat":1800000000,"exp":1800028800}`
 	if _, err := VerifySession(vPub, signRaw(sessionLabel, good), 28800, at(t0)); err != nil {
 		t.Fatalf("control: %v", err)
 	}
@@ -579,23 +591,23 @@ func TestPayload_StrictMembersAndOrder(t *testing.T) {
 		payload string
 		want    error
 	}{
-		"unknown member":          {`{"iss":"https://issuer.test","sub":"user-1","name":"Ada","ref":"abcdefghij0123456789","iat":1800000000,"exp":1800028800,"role":"owner"}`, ErrField},
-		"missing member":          {`{"iss":"https://issuer.test","sub":"user-1","ref":"abcdefghij0123456789","iat":1800000000,"exp":1800028800}`, ErrField},
-		"duplicate member":        {`{"iss":"https://issuer.test","sub":"user-1","name":"Ada","name":"Ada","ref":"abcdefghij0123456789","iat":1800000000,"exp":1800028800}`, ErrField},
-		"duplicate, last differs": {`{"iss":"https://issuer.test","sub":"user-0","sub":"user-1","name":"Ada","ref":"abcdefghij0123456789","iat":1800000000,"exp":1800028800}`, ErrField},
-		"reordered":               {`{"sub":"user-1","iss":"https://issuer.test","name":"Ada","ref":"abcdefghij0123456789","iat":1800000000,"exp":1800028800}`, ErrField},
-		"name in other case":      {`{"iss":"https://issuer.test","Sub":"user-1","name":"Ada","ref":"abcdefghij0123456789","iat":1800000000,"exp":1800028800}`, ErrField},
-		"wrong type":              {`{"iss":"https://issuer.test","sub":"user-1","name":"Ada","ref":"abcdefghij0123456789","iat":"1800000000","exp":1800028800}`, ErrField},
-		"null member":             {`{"iss":"https://issuer.test","sub":"user-1","name":null,"ref":"abcdefghij0123456789","iat":1800000000,"exp":1800028800}`, ErrField},
-		"escaped character":       {`{"iss":"https://issuer.test","sub":"user-1","name":"\u0041da","ref":"abcdefghij0123456789","iat":1800000000,"exp":1800028800}`, ErrField},
-		"escaped slash":           {`{"iss":"https:\/\/issuer.test","sub":"user-1","name":"Ada","ref":"abcdefghij0123456789","iat":1800000000,"exp":1800028800}`, ErrField},
-		"fraction":                {`{"iss":"https://issuer.test","sub":"user-1","name":"Ada","ref":"abcdefghij0123456789","iat":1800000000.0,"exp":1800028800}`, ErrField},
-		"exponent":                {`{"iss":"https://issuer.test","sub":"user-1","name":"Ada","ref":"abcdefghij0123456789","iat":18e8,"exp":1800028800}`, ErrField},
+		"unknown member":          {`{"iss":"https://issuer.test","sub":"user-1","name":"Ada","ref":"abcdefghij0123456789","bid":"AAECAwQFBgcICQoLDA0ODw","iat":1800000000,"exp":1800028800,"role":"owner"}`, ErrField},
+		"missing member":          {`{"iss":"https://issuer.test","sub":"user-1","ref":"abcdefghij0123456789","bid":"AAECAwQFBgcICQoLDA0ODw","iat":1800000000,"exp":1800028800}`, ErrField},
+		"duplicate member":        {`{"iss":"https://issuer.test","sub":"user-1","name":"Ada","name":"Ada","ref":"abcdefghij0123456789","bid":"AAECAwQFBgcICQoLDA0ODw","iat":1800000000,"exp":1800028800}`, ErrField},
+		"duplicate, last differs": {`{"iss":"https://issuer.test","sub":"user-0","sub":"user-1","name":"Ada","ref":"abcdefghij0123456789","bid":"AAECAwQFBgcICQoLDA0ODw","iat":1800000000,"exp":1800028800}`, ErrField},
+		"reordered":               {`{"sub":"user-1","iss":"https://issuer.test","name":"Ada","ref":"abcdefghij0123456789","bid":"AAECAwQFBgcICQoLDA0ODw","iat":1800000000,"exp":1800028800}`, ErrField},
+		"name in other case":      {`{"iss":"https://issuer.test","Sub":"user-1","name":"Ada","ref":"abcdefghij0123456789","bid":"AAECAwQFBgcICQoLDA0ODw","iat":1800000000,"exp":1800028800}`, ErrField},
+		"wrong type":              {`{"iss":"https://issuer.test","sub":"user-1","name":"Ada","ref":"abcdefghij0123456789","bid":"AAECAwQFBgcICQoLDA0ODw","iat":"1800000000","exp":1800028800}`, ErrField},
+		"null member":             {`{"iss":"https://issuer.test","sub":"user-1","name":null,"ref":"abcdefghij0123456789","bid":"AAECAwQFBgcICQoLDA0ODw","iat":1800000000,"exp":1800028800}`, ErrField},
+		"escaped character":       {`{"iss":"https://issuer.test","sub":"user-1","name":"\u0041da","ref":"abcdefghij0123456789","bid":"AAECAwQFBgcICQoLDA0ODw","iat":1800000000,"exp":1800028800}`, ErrField},
+		"escaped slash":           {`{"iss":"https:\/\/issuer.test","sub":"user-1","name":"Ada","ref":"abcdefghij0123456789","bid":"AAECAwQFBgcICQoLDA0ODw","iat":1800000000,"exp":1800028800}`, ErrField},
+		"fraction":                {`{"iss":"https://issuer.test","sub":"user-1","name":"Ada","ref":"abcdefghij0123456789","bid":"AAECAwQFBgcICQoLDA0ODw","iat":1800000000.0,"exp":1800028800}`, ErrField},
+		"exponent":                {`{"iss":"https://issuer.test","sub":"user-1","name":"Ada","ref":"abcdefghij0123456789","bid":"AAECAwQFBgcICQoLDA0ODw","iat":18e8,"exp":1800028800}`, ErrField},
 		"bad utf-8":               {"{\"iss\":\"https://issuer.test\",\"sub\":\"user-1\",\"name\":\"A\xffda\",\"ref\":\"abcdefghij0123456789\",\"iat\":1800000000,\"exp\":1800028800}", ErrField},
 		"null":                    {`null`, ErrField},
 		"array":                   {`[]`, ErrField},
 		"string":                  {`"x"`, ErrField},
-		"white space":             {`{"iss": "https://issuer.test","sub":"user-1","name":"Ada","ref":"abcdefghij0123456789","iat":1800000000,"exp":1800028800}`, ErrMalformed},
+		"white space":             {`{"iss": "https://issuer.test","sub":"user-1","name":"Ada","ref":"abcdefghij0123456789","bid":"AAECAwQFBgcICQoLDA0ODw","iat":1800000000,"exp":1800028800}`, ErrMalformed},
 		"trailing new line":       {good + "\n", ErrMalformed},
 		"trailing value":          {good + `{}`, ErrMalformed},
 		"truncated":               {good[:len(good)-1], ErrMalformed},
@@ -840,6 +852,15 @@ func TestVectors_UpdateRefused(t *testing.T) {
 		}
 		add("standard-alphabet", "v1."+seg[1]+"."+std, now, "ErrMalformed")
 		add("signature-s-plus-l", "v1."+seg[1]+"."+base64.RawURLEncoding.EncodeToString(plusL(t, tc.Token)), now, "ErrSignature")
+		if tc.Kind == "session" {
+			// "bid" is required and a browser id: the session of the format
+			// without it is refused under its valid signature.
+			add("bid-missing", oldSession, now, "ErrField")
+			add("bid-empty", signRaw(label, with(map[string]string{"bid": `""`})), now, "ErrField")
+			add("bid-short", signRaw(label, with(map[string]string{"bid": strconv.Quote(bid1[1:])})), now, "ErrField")
+			add("bid-long", signRaw(label, with(map[string]string{"bid": strconv.Quote(bid1 + "A")})), now, "ErrField")
+			add("bid-plus", signRaw(label, with(map[string]string{"bid": strconv.Quote("+" + bid1[1:])})), now, "ErrField")
+		}
 		if tc.Kind != "ticket" {
 			// The display name may not hold U+2028 or U+2029, written raw or
 			// escaped: encoders disagree on how to write them.
@@ -854,7 +875,11 @@ func TestVectors_UpdateRefused(t *testing.T) {
 			add("more-zero", signRaw(label, with(map[string]string{"more": "0"})), now, "ErrField")
 			add("more-string", signRaw(label, with(map[string]string{"more": `"true"`})), now, "ErrField")
 			iatText := `"iat":` + strconv.FormatInt(iat, 10)
-			add("more-after-iat", signRaw(label, strings.Replace(p, `"more":false,`+iatText, iatText+`,"more":false`, 1)), now, "ErrField")
+			add("more-after-iat", signRaw(label, strings.Replace(strings.Replace(p, `"more":false,`, "", 1), iatText, iatText+`,"more":false`, 1)), now, "ErrField")
+			// "pending" likewise: the six-member ticket is refused.
+			add("pending-missing", ticketNoPending, now, "ErrField")
+			add("pending-null", signRaw(label, with(map[string]string{"pending": "null"})), now, "ErrField")
+			add("pending-string", signRaw(label, with(map[string]string{"pending": `"true"`})), now, "ErrField")
 		}
 		// A validly signed token of exactly 4096 bytes passes the size check
 		// and is refused for its extra member; one byte more is refused first.
@@ -956,5 +981,156 @@ func TestSign_LargestPayloadFits(t *testing.T) {
 	s, _ := SignAssertion(vPriv, a)
 	if got, err := VerifyAssertion(vPub, s, a.Node, at(t0)); err != nil || got != a {
 		t.Fatalf("largest assertion: %v", err)
+	}
+}
+
+// TestSession_BidRequired: a session carries a browser id, exactly 22
+// base64url characters; the format without it is refused under a valid
+// signature.
+func TestSession_BidRequired(t *testing.T) {
+	if !ValidBrowser(bid1) || !ValidBrowser("abc-_ABC0123456789xyzQ") {
+		t.Fatal("control: a browser id refused")
+	}
+	for _, b := range []string{"", bid1[1:], bid1 + "A", "+" + bid1[1:], "/" + bid1[1:], bid1[:21] + "=", bid1[:21] + " ", bid1[:21] + "é"} {
+		if ValidBrowser(b) {
+			t.Errorf("ValidBrowser(%q)", b)
+		}
+		s := baseSession()
+		s.Bid = b
+		if _, err := SignSession(vPriv, s); !errors.Is(err, ErrField) {
+			t.Errorf("bid %q: sign %v", b, err)
+		}
+		p, _ := canonical(s)
+		if _, err := VerifySession(vPub, signRaw(sessionLabel, string(p)), 28800, at(t0)); !errors.Is(err, ErrField) {
+			t.Errorf("bid %q: verify %v", b, err)
+		}
+	}
+	got, err := VerifySession(vPub, wantSession, 28800, at(t0))
+	if err != nil || got.Bid != bid1 || !equal(got, baseSession()) {
+		t.Fatalf("control: %+v %v", got, err)
+	}
+	if _, err := VerifySession(vPub, oldSession, 28800, at(t0)); !errors.Is(err, ErrField) {
+		t.Errorf("the session without bid: got %v, want ErrField", err)
+	}
+}
+
+// TestTicket_PendingRequiredAndKept: "pending" is a boolean, always present,
+// between more and iat; both values round-trip.
+func TestTicket_PendingRequiredAndKept(t *testing.T) {
+	for pending, want := range map[bool]string{false: wantTicket, true: wantTicketPending} {
+		tk := baseTicket()
+		tk.Pending = pending
+		tok, err := SignTicket(vPriv, tk)
+		if err != nil || tok != want {
+			t.Fatalf("pending %v: Sign = %q, %v\nwant %q", pending, tok, err, want)
+		}
+		got, err := VerifyTicket(vPub, tok, at(t0+10))
+		if err != nil || got.Pending != pending || !equal(got, tk) {
+			t.Fatalf("pending %v: Verify = %+v, %v", pending, got, err)
+		}
+	}
+	if _, err := VerifyTicket(vPub, ticketNoPending, at(t0+10)); !errors.Is(err, ErrField) {
+		t.Errorf("the ticket without pending: got %v, want ErrField", err)
+	}
+	const good = `{"iss":"https://issuer.test","sub":"user-1","refs":["abcdefghij0123456789","bcdefghij0123456789a"],"more":false,"pending":false,"iat":1800000000,"exp":1800000060}`
+	for name, payload := range map[string]string{
+		"pending null":   strings.Replace(good, `"pending":false`, `"pending":null`, 1),
+		"pending 1":      strings.Replace(good, `"pending":false`, `"pending":1`, 1),
+		"pending before": strings.Replace(good, `"more":false,"pending":false`, `"pending":false,"more":false`, 1),
+		"pending twice":  strings.Replace(good, `"pending":false`, `"pending":false,"pending":true`, 1),
+	} {
+		if payload == good {
+			t.Fatalf("%s: the case changes nothing", name)
+		}
+		if _, err := VerifyTicket(vPub, signRaw(logoutLabel, payload), at(t0+10)); !errors.Is(err, ErrField) {
+			t.Errorf("%s: got %v, want ErrField", name, err)
+		}
+	}
+}
+
+// TestOpenSession: it opens a session whatever its times, and checks all else.
+func TestOpenSession(t *testing.T) {
+	for _, now := range []int64{t0, t0 + 28800, t0 + 10*28800} {
+		if _, err := VerifySession(vPub, wantSession, 28800, at(now)); (err == nil) != (now == t0) {
+			t.Fatalf("control at %d: %v", now, err)
+		}
+	}
+	got, err := OpenSession(vPub, wantSession)
+	if err != nil || !equal(got, baseSession()) {
+		t.Fatalf("expired session: %+v %v", got, err)
+	}
+	s := baseSession()
+	s.Iat, s.Exp = 1, 2 // long expired, and any lifetime
+	tok, _ := SignSession(vPriv, s)
+	if got, err := OpenSession(vPub, tok); err != nil || got != s {
+		t.Fatalf("old session: %+v %v", got, err)
+	}
+	seg := strings.Split(wantSession, ".")
+	sig, _ := base64.RawURLEncoding.DecodeString(seg[2])
+	sig[0] ^= 1
+	for name, c := range map[string]struct {
+		tok  string
+		want error
+	}{
+		"forged signature": {"v1." + seg[1] + "." + base64.RawURLEncoding.EncodeToString(sig), ErrSignature},
+		"another key":      {wantSession, ErrSignature},
+		"a ticket":         {wantTicket, ErrSignature},
+		"without bid":      {oldSession, ErrField},
+		"malformed":        {wantSession + "==", ErrMalformed},
+	} {
+		k := vPub
+		if name == "another key" {
+			k = ed25519.NewKeyFromSeed(make([]byte, 32)).Public().(ed25519.PublicKey)
+		}
+		if _, err := OpenSession(k, c.tok); !errors.Is(err, c.want) {
+			t.Errorf("%s: got %v, want %v", name, err, c.want)
+		}
+	}
+}
+
+// The outcome a chain hands its signed-out page: its members exactly, a
+// browser id, one of three results, a short life, and a label of its own.
+func TestOutcome(t *testing.T) {
+	o := Outcome{Iss: "https://issuer.example.test", Sub: "user-1", Bid: bid1, More: true, Result: "pending", Iat: t0, Exp: t0 + 60}
+	tok, err := SignOutcome(vPriv, o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := VerifyOutcome(vPub, tok, at(t0+10)); err != nil || got != o {
+		t.Fatalf("control: %+v %v", got, err)
+	}
+	if _, err := VerifyOutcome(vPub, tok, at(t0+60)); !errors.Is(err, ErrExpired) {
+		t.Errorf("expired: %v", err)
+	}
+	for name, edit := range map[string]func(*Outcome){
+		"no browser":     func(o *Outcome) { o.Bid = "" },
+		"short browser":  func(o *Outcome) { o.Bid = bid1[1:] },
+		"another result": func(o *Outcome) { o.Result = "ended" },
+		"no result":      func(o *Outcome) { o.Result = "" },
+		"no subject":     func(o *Outcome) { o.Sub = "" },
+	} {
+		b := o
+		edit(&b)
+		if _, err := SignOutcome(vPriv, b); !errors.Is(err, ErrField) {
+			t.Errorf("%s: signed: %v", name, err)
+		}
+		p, _ := json.Marshal(b)
+		if _, err := VerifyOutcome(vPub, signRaw(outcomeLabel, string(p)), at(t0+10)); !errors.Is(err, ErrField) {
+			t.Errorf("%s: verified: %v", name, err)
+		}
+	}
+	p, _ := json.Marshal(o)
+	if _, err := VerifyOutcome(vPub, signRaw(logoutLabel, string(p)), at(t0+10)); !errors.Is(err, ErrSignature) {
+		t.Errorf("under the ticket's label: %v", err)
+	}
+	if _, err := VerifyTicket(vPub, tok, at(t0+10)); err == nil {
+		t.Error("an outcome verified as a ticket")
+	}
+	long := o
+	long.Exp = t0 + 61
+	if tok, _ := SignOutcome(vPriv, long); tok == "" {
+		t.Fatal("not signed")
+	} else if _, err := VerifyOutcome(vPub, tok, at(t0+10)); !errors.Is(err, ErrLifetime) {
+		t.Errorf("61 s: %v", err)
 	}
 }

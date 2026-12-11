@@ -143,7 +143,7 @@ func (e *codeEnv) callback(t *testing.T, query string) *httptest.ResponseRecorde
 func (e *codeEnv) codePost(t *testing.T, host, code, state, cookie string) *httptest.ResponseRecorder {
 	t.Helper()
 	r := post(host, "/-/auth/session?at="+strconv.FormatInt(time.Now().Unix(), 10),
-		url.Values{"code": {code}, "state": {state}}.Encode(), "Sec-Fetch-Site", "cross-site", "Origin", "null")
+		url.Values{"code": {code}, "state": {state}, "browser": {testBid}}.Encode(), "Sec-Fetch-Site", "cross-site", "Origin", "null")
 	if cookie != "" {
 		r.Header.Set("Cookie", cookie)
 	}
@@ -216,11 +216,11 @@ func TestCode_SignIn(t *testing.T) {
 	code := e.iss.authorize(at.loc, subOwnerA)
 	w := e.callback(t, url.Values{"code": {code}, "state": {at.state}, "session_state": {"ignored"}}.Encode())
 	action, fields := relayOf(t, w)
-	if !strings.HasPrefix(action, "https://"+dhostA+"/-/auth/session?at=") || len(fields) != 2 || fields.Get("code") != code || fields.Get("state") != at.state {
+	if !strings.HasPrefix(action, "https://"+dhostA+"/-/auth/session?at=") || len(fields) != 3 || fields.Get("code") != code || fields.Get("state") != at.state || fields.Get("browser") != browserOf(t, w) {
 		t.Fatalf("relay to %q with %v", action, fields)
 	}
-	if len(w.Header().Values("Set-Cookie")) != 0 || e.iss.calls() != 0 {
-		t.Fatalf("the callback set a cookie or redeemed the code (%d calls)", e.iss.calls())
+	if len(w.Header().Values("Set-Cookie")) != 1 || e.iss.calls() != 0 {
+		t.Fatalf("the callback set a cookie but the browser id's or redeemed the code (%d calls)", e.iss.calls())
 	}
 	w = e.codePost(t, dhostA, code, at.state, at.cookie)
 	_, next := e.signedIn(t, "code flow", w, at, refA, subOwnerA)
@@ -427,7 +427,7 @@ func TestCode_FlowsDoNotMix(t *testing.T) {
 			}
 			// Both fields at once: the code is read, the token is not, and the
 			// implicit state is still no state here.
-			body := url.Values{"id_token": {tok}, "code": {"not-" + code}, "state": {state}}.Encode()
+			body := url.Values{"id_token": {tok}, "code": {"not-" + code}, "state": {state}, "browser": {testBid}}.Encode()
 			r := post(dhostA, "/-/auth/session?at=1", body, "Sec-Fetch-Site", "cross-site", "Origin", "null", "Cookie", at.cookie)
 			if w := e.ask(t, r); sessionSet(w) {
 				t.Errorf("code-flow issuer, %s beside a bad code: signed in", name)
@@ -610,7 +610,7 @@ func TestCode_ExchangeFailures_FixedPages(t *testing.T) {
 func (e *codeEnv) codePostFrom(t *testing.T, addr, host, code, state, cookie string) *httptest.ResponseRecorder {
 	t.Helper()
 	r := post(host, "/-/auth/session?at="+strconv.FormatInt(time.Now().Unix(), 10),
-		url.Values{"code": {code}, "state": {state}}.Encode(), "Sec-Fetch-Site", "cross-site", "Origin", "null", "Cookie", cookie)
+		url.Values{"code": {code}, "state": {state}, "browser": {testBid}}.Encode(), "Sec-Fetch-Site", "cross-site", "Origin", "null", "Cookie", cookie)
 	r.RemoteAddr = addr
 	return e.ask(t, r)
 }
@@ -714,7 +714,7 @@ func TestCode_ExchangesBounded(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			r := post(dhostA, "/-/auth/session?at=1", url.Values{"code": {code}, "state": {at.state}}.Encode(), "Cookie", at.cookie)
+			r := post(dhostA, "/-/auth/session?at=1", url.Values{"code": {code}, "state": {at.state}, "browser": {testBid}}.Encode(), "Cookie", at.cookie)
 			if w := e.do(r); !sessionSet(w) {
 				t.Errorf("a held redemption: %d", w.Code)
 			}
@@ -737,7 +737,7 @@ func TestCode_ExchangesBounded(t *testing.T) {
 	code := e.iss.authorize(at.loc, subOwnerA)
 	waited := make(chan *httptest.ResponseRecorder, 1)
 	go func() {
-		waited <- e.do(post(dhostA, "/-/auth/session?at=1", url.Values{"code": {code}, "state": {at.state}}.Encode(), "Cookie", at.cookie))
+		waited <- e.do(post(dhostA, "/-/auth/session?at=1", url.Values{"code": {code}, "state": {at.state}, "browser": {testBid}}.Encode(), "Cookie", at.cookie))
 	}()
 	time.Sleep(100 * time.Millisecond)
 	if n := e.iss.calls(); n != maxExchanges {
@@ -755,7 +755,7 @@ func TestCode_ExchangesBounded(t *testing.T) {
 	at = e.login(t, dhostA, "")
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
-	r := post(dhostA, "/-/auth/session?at=1", url.Values{"code": {e.iss.authorize(at.loc, subOwnerA)}, "state": {at.state}}.Encode(), "Cookie", at.cookie)
+	r := post(dhostA, "/-/auth/session?at=1", url.Values{"code": {e.iss.authorize(at.loc, subOwnerA)}, "state": {at.state}, "browser": {testBid}}.Encode(), "Cookie", at.cookie)
 	if w := e.do(r.WithContext(ctx)); w.Code != 303 || len(e.d.exchanges) != 0 {
 		t.Errorf("a cancelled request: %d, %d still in flight", w.Code, len(e.d.exchanges))
 	}

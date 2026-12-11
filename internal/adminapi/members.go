@@ -157,6 +157,7 @@ type dashShowJSON struct {
 	Generation   *int64 `json:"dashboard_generation"`
 	Members      int    `json:"members"`
 	Revocations  int    `json:"revocations"`
+	LogOuts      int    `json:"log_outs"`
 }
 
 type jobsJSON struct {
@@ -988,5 +989,6 @@ func (a *api) dashboard(r *http.Request) (any, error) {
 		out.Members += len(p.Members)
 	}
 	out.Revocations = len(t.Revoked)
+	out.LogOuts = len(t.LoggedOut)
 	return out, nil
 }

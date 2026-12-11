@@ -189,7 +189,7 @@ func TestDashSession_Refusals(t *testing.T) {
 	e.passes(t, "as long as the table allows", api(e.session(t, refA, issuer, subOwnerA, now-10, 3600)))
 	e.dexpect(t, "garbage", api("v1.x.y"), 401, "login_required")
 
-	forged, _ := dashtok.SignSession(otherKey(t), dashtok.Session{Iss: issuer, Sub: subOwnerA, Ref: refA, Iat: now - 10, Exp: now + 100})
+	forged, _ := dashtok.SignSession(otherKey(t), dashtok.Session{Iss: issuer, Sub: subOwnerA, Ref: refA, Bid: testBid, Iat: now - 10, Exp: now + 100})
 	e.dexpect(t, "another key", api(forged), 401, "login_required")
 	as, _ := dashtok.SignAssertion(e.priv, dashtok.Assertion{Node: "local", Iss: issuer, Sub: subOwnerA, Ref: refA,
 		Role: "owner", Iat: now - 1, Exp: now + 29})

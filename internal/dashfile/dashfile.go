@@ -1,8 +1,9 @@
 // Package dashfile is the gateway's dashboard file: the node's sign-in issuer,
-// the revocations still in force and every live project's members. One writer
-// renders it whole; the gateway reads it with Parse, which is strict — every
-// member exactly once and in its exact spelling, nothing unknown, nothing
-// trailing — and enforces every cap while it reads, before it builds the value.
+// the revocations and browser log-outs still in force and every live project's
+// members. One writer renders it whole; the gateway reads it with Parse, which
+// is strict — every member exactly once and in its exact spelling, nothing
+// unknown, nothing trailing — and enforces every cap while it reads, before it
+// builds the value.
 package dashfile
 
 import (
@@ -28,6 +29,9 @@ type File struct {
 	Issuer       *Issuer            `json:"issuer"`
 	Revoked      []Revocation       `json:"revoked"`
 	Projects     map[string]Project `json:"projects"`
+	// LoggedOut is absent when empty, so a node without log-outs writes the
+	// file it always did.
+	LoggedOut []LogOut `json:"logged_out,omitempty"`
 }
 
 type Issuer struct {
@@ -60,6 +64,16 @@ type IssuerKey struct {
 type Revocation struct {
 	Iss       string `json:"iss"`
 	Sub       string `json:"sub"`
+	NotBefore int64  `json:"not_before"`
+}
+
+// LogOut refuses the sessions of the principal made in one browser (Browser,
+// a browser id; "" every browser of the principal) before NotBefore (unix
+// seconds).
+type LogOut struct {
+	Iss       string `json:"iss"`
+	Sub       string `json:"sub"`
+	Browser   string `json:"browser"`
 	NotBefore int64  `json:"not_before"`
 }
 
@@ -100,15 +114,23 @@ type Member struct {
 // it written as six, the largest file they allow is under MaxBytes, the bound
 // of Parse's input, of Marshal's output and of the gateway's read.
 const MaxProjects, MaxMembers, MaxRevocations, MaxKeys = 4096, 256, 4096, 16
+const MaxLogOuts = 4096
 const MaxMemberRows = 16384                                              // the whole file
 const MaxMCPTokens, MaxMCPTokensPerMember, MaxMCPTokenRows = 32, 4, 4096 // per project, per member of it, the whole file
-const MaxBytes = 64 << 20
+const MaxBytes = 80 << 20
 const MaxClientIDBytes, MaxURLBytes, MaxKidBytes, MaxNBytes, MaxEBytes, MaxNameBytes, MaxNodeBytes = 255, 2048, 255, 1400, 16, 64, 255
 
 // maxSessionSeconds is the longest session an issuer row may set (8 h).
 const maxSessionSeconds = 8 * 3600
 
+// MaxLogOutAhead is how far ahead of now, in seconds, a log-out's not_before
+// may be: the longest session and a minute. A row further ahead would hold a
+// place, and refuse a browser's sessions, past any session's life. This
+// package reads no clock: the gateway checks it when it loads the file.
+const MaxLogOutAhead = maxSessionSeconds + 60
+
 var refRE = regexp.MustCompile(`^[a-z0-9]{20}$`)
+var browserRE = regexp.MustCompile(`^[A-Za-z0-9_-]{22}$`)
 var tokIDRE, sha256RE = regexp.MustCompile(`^[0-9a-f]{16}$`), regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 // Parse reads the file strictly and validates it.
@@ -246,6 +268,14 @@ func (f File) validate() error {
 			bad("revocation of %q: bad principal or not_before", r.Sub)
 		}
 	}
+	if len(f.LoggedOut) > MaxLogOuts {
+		bad("%d log-outs, more than %d", len(f.LoggedOut), MaxLogOuts)
+	}
+	for _, l := range f.LoggedOut {
+		if !principal(l.Iss) || !principal(l.Sub) || (l.Browser != "" && !browserRE.MatchString(l.Browser)) || l.NotBefore < 0 {
+			bad("log-out of %q: bad principal, browser or not_before", l.Sub)
+		}
+	}
 	if len(f.Projects) > MaxProjects {
 		bad("%d projects, more than %d", len(f.Projects), MaxProjects)
 	}
@@ -327,8 +357,10 @@ var (
 	mcpShape  = &shape{kind: 'o', fields: []string{"tokens"}, sub: []*shape{{kind: 'a', max: MaxMCPTokens, sub: []*shape{tokShape}}}}
 	projShape = &shape{kind: 'o', fields: []string{"name", "members", "mcp"}, optional: 1,
 		sub: []*shape{str, {kind: 'a', max: MaxMembers, sub: []*shape{memShape}}, mcpShape}}
-	fileShape = &shape{kind: 'o', fields: []string{"generation", "node", "studio_domain", "studio", "issuer", "revoked", "projects"},
-		sub: []*shape{num, str, str, str, issShape, {kind: 'a', max: MaxRevocations, sub: []*shape{revShape}}, {kind: 'm', max: MaxProjects, sub: []*shape{projShape}}}}
+	outShape  = &shape{kind: 'o', fields: []string{"iss", "sub", "browser", "not_before"}, sub: []*shape{str, str, str, num}}
+	fileShape = &shape{kind: 'o', fields: []string{"generation", "node", "studio_domain", "studio", "issuer", "revoked", "projects", "logged_out"}, optional: 1,
+		sub: []*shape{num, str, str, str, issShape, {kind: 'a', max: MaxRevocations, sub: []*shape{revShape}}, {kind: 'm', max: MaxProjects, sub: []*shape{projShape}},
+			{kind: 'a', max: MaxLogOuts, sub: []*shape{outShape}}}}
 )
 
 // walk reads one value of shape s from dec: exact member names, each once and

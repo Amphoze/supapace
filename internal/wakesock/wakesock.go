@@ -9,11 +9,17 @@
 //	POST /v1/idle         {"refs":[<ref>,…], "fn":[<ref>,…]}, at most 1,024 refs each   204
 //
 //	POST /v1/code         {"code":…, "verifier":…}   200 {"id_token":…} | 502 refused | 504 no answer
+//	POST /v1/logout       {"iss":…, "sub":…, "browser":…, "not_before":…}
+//	                      204 recorded | 409 full | 409 not_member | 503 unavailable
 //
 // "refs" are projects whose REST service is idle, "fn" projects whose function
 // runtime is. A handler without the functions' calls (FnHandler) answers
 // wake-fn 404 and is not told of "fn"; one without the dashboard's code
-// exchange (CodeHandler) answers code 404.
+// exchange (CodeHandler) answers code 404; one without the dashboard's
+// log-out record (LogOutHandler) answers logout 404.
+//
+// The log-out request records that the principal's dashboard sessions made in
+// one browser ("" every browser) before not_before (unix seconds) are ended.
 //
 // The code request is the dashboard sign-in's: the gateway has no route out
 // of the node, so the daemon redeems an authorization code at the issuer's
@@ -62,7 +68,12 @@ const (
 	wakeFnPath = "/v1/wake-fn/"
 	idlePath   = "/v1/idle"
 	codePath   = "/v1/code"
+	logOutPath = "/v1/logout"
 )
+
+// logOutAhead is how far ahead of now, in seconds, a log-out's not_before may
+// be: the longest dashboard session (8 h) and a minute.
+const logOutAhead = 8*3600 + 60
 
 // Bounds of a code exchange's members, both sides: an authorization code of
 // printable ASCII without a space, a PKCE verifier (RFC 7636: 43 to 128 unreserved
@@ -73,6 +84,7 @@ const (
 )
 
 var (
+	browserRE  = regexp.MustCompile(`^[A-Za-z0-9_-]{22}$`)
 	verifierRE = regexp.MustCompile(`^[A-Za-z0-9._~-]{43,128}$`)
 	idTokenRE  = regexp.MustCompile(`^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$`)
 )
@@ -92,7 +104,30 @@ var (
 	ErrUnavailable = errors.New("wakesock: no answer from the wake socket")
 )
 
+var (
+	ErrFull      = errors.New("wakesock: no room for the log-out")
+	ErrNotMember = errors.New("wakesock: the principal is no member")
+)
+
 var refRE = regexp.MustCompile(`^[a-z0-9]{20}$`)
+
+// LogOut is a browser log-out: the principal, the browser id ("" every
+// browser of the principal) and the second from which its earlier sessions
+// are refused.
+type LogOut struct {
+	Iss       string `json:"iss"`
+	Sub       string `json:"sub"`
+	Browser   string `json:"browser"`
+	NotBefore int64  `json:"not_before"`
+}
+
+// LogOutHandler is the daemon's half of the dashboard's log-out record: nil
+// once it is committed and the dashboard file written, ErrFull when there is
+// no room for it, ErrNotMember when the principal is no member and nothing was
+// written; any other error is answered as unavailable.
+type LogOutHandler interface {
+	LogOut(ctx context.Context, l LogOut) error
+}
 
 // Handler is the daemon's half.
 type Handler interface {
@@ -225,6 +260,37 @@ func (c *Client) Exchange(ctx context.Context, code, verifier string) (string, e
 	return a.IDToken, nil
 }
 
+// LogOut asks the daemon to record l: nil once it is, ErrFull when there is
+// no room for it, ErrNotMember when the principal is no member, ErrUnavailable
+// for everything else (no socket, a daemon without the record, no answer in
+// time). It returns within WakeBound.
+func (c *Client) LogOut(ctx context.Context, l LogOut) error {
+	b, err := json.Marshal(l)
+	if err != nil {
+		return ErrUnavailable
+	}
+	status, answer, err := c.do(ctx, logOutPath, b)
+	switch {
+	case err != nil:
+		return err
+	case status == http.StatusNoContent:
+		return nil
+	case status == http.StatusConflict:
+		var a struct {
+			Code string `json:"code"`
+		}
+		if json.Unmarshal(answer, &a) == nil {
+			switch a.Code {
+			case "full":
+				return ErrFull
+			case "not_member":
+				return ErrNotMember
+			}
+		}
+	}
+	return ErrUnavailable
+}
+
 // post sends one request and reads at most maxBody of the answer. Without a
 // socket at the path nothing is dialled.
 func (c *Client) post(ctx context.Context, target string, body []byte) (int, error) {
@@ -322,11 +388,13 @@ func (s server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	ch, hasCode := s.h.(CodeHandler)
 	isCode := hasCode && r.RequestURI == codePath
+	lh, hasLogOut := s.h.(LogOutHandler)
+	isLogOut := hasLogOut && r.RequestURI == logOutPath
 	switch {
 	case r.ProtoMajor != 1 || r.ProtoMinor != 1:
 		answer(w, http.StatusHTTPVersionNotSupported, "http_version_not_supported")
 		return
-	case isWake && !refRE.MatchString(ref), !isWake && !isCode && r.RequestURI != idlePath:
+	case isWake && !refRE.MatchString(ref), !isWake && !isCode && !isLogOut && r.RequestURI != idlePath:
 		answer(w, http.StatusNotFound, "not_found")
 		return
 	case r.Method != http.MethodPost:
@@ -335,6 +403,10 @@ func (s server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if isCode {
 		serveCode(w, r, ch)
+		return
+	}
+	if isLogOut {
+		serveLogOut(w, r, lh)
 		return
 	}
 	if isWake {
@@ -423,6 +495,45 @@ func serveCode(w http.ResponseWriter, r *http.Request, h CodeHandler) {
 			IDToken string `json:"id_token"`
 		}{tok})
 	}
+}
+
+// serveLogOut answers a log-out: a body of exactly the four members in their
+// forms, then the handler's result: 204, 409 full, 409 not_member or 503. The
+// handler's error is never written.
+func serveLogOut(w http.ResponseWriter, r *http.Request, h LogOutHandler) {
+	var body struct {
+		LogOut
+		Browser *string `json:"browser"` // "" is a value: present it must be
+	}
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBody))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&body); err != nil || body.Browser == nil || !printable(body.Iss) || !printable(body.Sub) ||
+		(*body.Browser != "" && !browserRE.MatchString(*body.Browser)) || body.NotBefore <= 0 ||
+		body.NotBefore > time.Now().Unix()+logOutAhead {
+		answer(w, http.StatusBadRequest, "bad_request")
+		return
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		answer(w, http.StatusBadRequest, "bad_request")
+		return
+	}
+	l := body.LogOut
+	l.Browser = *body.Browser
+	switch err := bounded(r.Context(), func(ctx context.Context) error { return h.LogOut(ctx, l) }); {
+	case err == nil:
+		w.WriteHeader(http.StatusNoContent)
+	case errors.Is(err, ErrFull):
+		answer(w, http.StatusConflict, "full")
+	case errors.Is(err, ErrNotMember):
+		answer(w, http.StatusConflict, "not_member")
+	default:
+		answer(w, http.StatusServiceUnavailable, "unavailable")
+	}
+}
+
+// printable: 1 to 255 bytes of printable ASCII, as an issuer and a subject are.
+func printable(s string) bool {
+	return s != "" && len(s) <= 255 && !strings.ContainsFunc(s, func(r rune) bool { return r < 0x20 || r > 0x7e })
 }
 
 // bounded runs f with a context that ends at WakeBound and returns its

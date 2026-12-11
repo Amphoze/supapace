@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
@@ -387,8 +388,10 @@ func goodToken(t *testing.T, at attemptT) string {
 	return idToken(t, issuerSigner, idClaims(subOwnerA, at.nonce))
 }
 
+// form is a relay's post: the pair, and the browser id of the tests'
+// sessions.
 func form(tok, state string) string {
-	return url.Values{"id_token": {tok}, "state": {state}}.Encode()
+	return url.Values{"id_token": {tok}, "state": {state}, "browser": {testBid}}.Encode()
 }
 
 // sessionPost posts the pair to host's session endpoint with the cookie
@@ -683,7 +686,7 @@ func TestCallback_VerifiesNothing_RelaysOnce(t *testing.T) {
 		}
 		before := time.Now().Unix()
 		r := post(signInH, "/-/auth/callback", f.Encode(), "Sec-Fetch-Site", "cross-site", "Origin", "https://issuer.test",
-			"Cookie", "__Host-sp-login-AAAAAAAAAAA=x; __Host-sp-session="+e.session(t, "_", issuer, subOwnerA, before-10, 3600))
+			"Cookie", "__Host-sp-login-AAAAAAAAAAA=x; __Host-sp-browser="+testBid+"; __Host-sp-session="+e.session(t, "_", issuer, subOwnerA, before-10, 3600))
 		w := e.askAction(t, r, origin)
 		after := time.Now().Unix()
 		action, fields := relayOf(t, w)
@@ -692,15 +695,16 @@ func TestCallback_VerifiesNothing_RelaysOnce(t *testing.T) {
 		if !ok || err != nil || strconv.FormatInt(n, 10) != at || n < before || n > after {
 			t.Errorf("%s: the relay posts to %q, want %s/-/auth/session?at=<%d to %d>", c.Name, action, origin, before, after)
 		}
-		if len(fields) != 2 || !slices.Equal(fields["id_token"], f["id_token"]) || !slices.Equal(fields["state"], f["state"]) {
+		if len(fields) != 3 || !slices.Equal(fields["id_token"], f["id_token"]) || !slices.Equal(fields["state"], f["state"]) || fields.Get("browser") != testBid {
 			t.Errorf("%s: the relay's fields are %v", c.Name, fields)
 		}
-		if len(cookies(w)) != 0 || w.Header().Get("Location") != "" {
+		if browserOf(t, w) != testBid || w.Header().Get("Location") != "" {
 			t.Errorf("%s: Set-Cookie %q, Location %q", c.Name, cookies(w), w.Header().Get("Location"))
 		}
-		// It reads no cookie: without any the answer is the same.
+		// It reads no other cookie: without any the answer is the same but
+		// for a new browser id.
 		bare := e.askAction(t, post(signInH, "/-/auth/callback", f.Encode()), origin)
-		strip := regexp.MustCompile(`at=[0-9]+`)
+		strip := regexp.MustCompile(`at=[0-9]+|name="browser" value="[A-Za-z0-9_-]{22}"`)
 		if a, b := strip.ReplaceAllString(w.Body.String(), ""), strip.ReplaceAllString(bare.Body.String(), ""); a != b {
 			t.Errorf("%s: the answer differs with cookies", c.Name)
 		}
@@ -1382,7 +1386,7 @@ func TestPicker_OnlyThePrincipalsProjects_NamesEscaped(t *testing.T) {
 	})
 	now := time.Now().Unix()
 	picker := func(sub, name string) *httptest.ResponseRecorder {
-		tok, err := dashtok.SignSession(e.priv, dashtok.Session{Iss: issuer, Sub: sub, Name: name, Ref: "_", Iat: now - 10, Exp: now + 3590})
+		tok, err := dashtok.SignSession(e.priv, dashtok.Session{Iss: issuer, Sub: sub, Name: name, Ref: "_", Bid: testBid, Iat: now - 10, Exp: now + 3590})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1431,7 +1435,7 @@ func TestPicker_NoSession_NavigationRedirected_Other401(t *testing.T) {
 	e.setTable(t, func(f *dashfile.File) {
 		f.Revoked = []dashfile.Revocation{{Iss: issuer, Sub: subDevA, NotBefore: now - 100}}
 	})
-	other, _ := dashtok.SignSession(otherKey(t), dashtok.Session{Iss: issuer, Sub: subOwnerA, Ref: "_", Iat: now - 10, Exp: now + 100})
+	other, _ := dashtok.SignSession(otherKey(t), dashtok.Session{Iss: issuer, Sub: subOwnerA, Ref: "_", Bid: testBid, Iat: now - 10, Exp: now + 100})
 	good := e.session(t, "_", issuer, subOwnerA, now-10, 3600)
 	for name, cookie := range map[string]string{
 		"no cookie":                "",
@@ -1830,7 +1834,7 @@ func TestSignIn_EndToEnd_RequestCounts(t *testing.T) {
 	if dr := e.lastFwd(t); dr.Session.Sub != subOwnerA || dr.Session.Ref != refA || dr.Role != "owner" {
 		t.Errorf("forwarded as %+v, role %q", dr.Session, dr.Role)
 	}
-	if len(b.jar[studioDom]) != 0 || len(b.jar[dhostA]) != 1 || len(b.jar[signInH]) != 0 {
+	if len(b.jar[studioDom]) != 0 || len(b.jar[dhostA]) != 1 || len(b.jar[signInH]) != 1 || !dashtok.ValidBrowser(b.jar[signInH][browserCookie]) {
 		t.Errorf("cookies after the sign-in: %v", b.jar)
 	}
 	// Signed in, the page is one request.
@@ -1955,7 +1959,7 @@ func countsOf(n map[string]int) string {
 	var b strings.Builder
 	for _, c := range []string{"ok", "state", "binding", "token_key", "token_signature", "token_claim", "token_time",
 		"token_form", "issuer_error", "ticket", "cross_origin", "not_presented", "token_auth_time",
-		"exchange_refused", "exchange_unavailable", "code_replayed"} {
+		"exchange_refused", "exchange_unavailable", "code_replayed", "log_out", "log_out_pending", "log_out_folded", "log_out_full"} {
 		fmt.Fprintf(&b, " %s %d", c, n[c])
 	}
 	return b.String()
@@ -2147,7 +2151,8 @@ func TestSignInCounts_OneLineAMinutePerRef_ByCause(t *testing.T) {
 	e.ask(t, get(dhostA, "/-/auth/login"))
 	e.setTable(t, func(f *dashfile.File) { f.Issuer = nil })
 	e.ask(t, post(signInH, "/-/auth/callback", ""))
-	if got := e.signInLines(t); len(got) != 0 {
+	// The member's log-out in the chain above is counted, under the sign-in host.
+	if got := e.signInLines(t); len(got) != 1 || got["_"] != countsOf(map[string]int{"log_out": 1}) {
 		t.Errorf("answers that are not counted were: %v", got)
 	}
 	// Two refs in one minute: a line each, and no line for a ref without one.
@@ -2283,4 +2288,196 @@ func TestSignInCounts_LogWriteHoldsNoLockARequestTakes(t *testing.T) {
 	}
 	close(sw.release)
 	<-done
+}
+
+var browserLineRE = regexp.MustCompile(`^__Host-sp-browser=([A-Za-z0-9_-]{22}); Path=/; Max-Age=2592000; HttpOnly; Secure; SameSite=None$`)
+
+// browserOf is the browser id an answer sets: its one Set-Cookie, the
+// browser id's cookie with its attributes.
+func browserOf(t *testing.T, w *httptest.ResponseRecorder) string {
+	t.Helper()
+	sc := cookies(w)
+	if len(sc) != 1 {
+		t.Fatalf("Set-Cookie %q, want the browser id's alone", sc)
+	}
+	m := browserLineRE.FindStringSubmatch(sc[0])
+	if m == nil {
+		t.Fatalf("browser cookie %q", sc[0])
+	}
+	return m[1]
+}
+
+// The callback of either flow keeps a browser id shown exactly once and well
+// formed, makes a new one for anything else, sets it again each time and
+// relays it with the credential.
+func TestBrowser_CallbackSetsAndKeepsTheBrowserID(t *testing.T) {
+	const other = "BBBBBBBBBBBBBBBBBBBBBB"
+	for _, flow := range []string{"implicit", "code"} {
+		e := newAuthEnv(t)
+		var ask func(cookie string) *httptest.ResponseRecorder
+		if flow == "code" {
+			ce := newCodeEnv(t)
+			at := ce.login(t, dhostA, "")
+			q := url.Values{"code": {ce.iss.authorize(at.loc, subOwnerA)}, "state": {at.state}}.Encode()
+			ask = func(cookie string) *httptest.ResponseRecorder {
+				r := get(signInH, "/-/auth/callback?"+q, navTo("cross-site")...)
+				if cookie != "" {
+					r.Header.Set("Cookie", cookie)
+				}
+				return ce.askAction(t, r, "https://"+dhostA)
+			}
+		} else {
+			at := e.login(t, dhostA, "")
+			ask = func(cookie string) *httptest.ResponseRecorder {
+				r := post(signInH, "/-/auth/callback", url.Values{"id_token": {goodToken(t, at)}, "state": {at.state}}.Encode(), "Sec-Fetch-Site", "cross-site")
+				if cookie != "" {
+					r.Header.Set("Cookie", cookie)
+				}
+				return e.askAction(t, r, "https://"+dhostA)
+			}
+		}
+		relayed := func(name, cookie string) string {
+			t.Helper()
+			w := ask(cookie)
+			bid := browserOf(t, w)
+			if _, fields := relayOf(t, w); len(fields["browser"]) != 1 || fields.Get("browser") != bid {
+				t.Errorf("%s %s: the relay posts browser %v, the cookie is %s", flow, name, fields["browser"], bid)
+			}
+			return bid
+		}
+		// Control: one well-formed id is kept, and set again.
+		if bid := relayed("one id", browserCookie+"="+testBid); bid != testBid {
+			t.Errorf("%s: one id shown, %s set", flow, bid)
+		}
+		if bid := relayed("one id among others", "a=b; "+browserCookie+"="+other+"; c=d"); bid != other {
+			t.Errorf("%s: one id among other cookies, %s set", flow, bid)
+		}
+		seen := map[string]bool{testBid: true, other: true}
+		for name, cookie := range map[string]string{
+			"none":                           "",
+			"twice, the same":                browserCookie + "=" + testBid + "; " + browserCookie + "=" + testBid,
+			"twice, two ids":                 browserCookie + "=" + testBid + "; " + browserCookie + "=" + other,
+			"one char short":                 browserCookie + "=" + testBid[1:],
+			"one char long":                  browserCookie + "=" + testBid + "A",
+			"a plus":                         browserCookie + "=" + "+" + testBid[1:],
+			"empty":                          browserCookie + "=",
+			"a well-formed id, another name": "__Host-sp-browsers=" + testBid,
+		} {
+			bid := relayed(name, cookie)
+			if seen[bid] {
+				t.Errorf("%s %s: the id %s is not new", flow, name, bid)
+			}
+			seen[bid] = true
+		}
+	}
+}
+
+// The session endpoint takes the browser id exactly once and well formed and
+// writes it into the session; anything else is refused before the attempt's
+// cookie is read or a code redeemed, with a link to start again.
+func TestSession_BrowserIDRequired(t *testing.T) {
+	e := newAuthEnv(t)
+	ce := newCodeEnv(t)
+	for name, b := range map[string][]string{
+		"none":           nil,
+		"twice":          {testBid, testBid},
+		"two ids":        {testBid, "BBBBBBBBBBBBBBBBBBBBBB"},
+		"one char short": {testBid[1:]},
+		"a plus":         {"+" + testBid[1:]},
+		"empty":          {""},
+	} {
+		at := e.login(t, dhostA, "?return=%2Fp")
+		f := url.Values{"id_token": {goodToken(t, at)}, "state": {at.state}, "browser": b}
+		w := e.ask(t, post(dhostA, "/-/auth/session?at=1", f.Encode(), "Sec-Fetch-Site", "cross-site", "Origin", "null", "Cookie", at.cookie))
+		if link := refusal(t, name, w, 400, textDidNotComplete); link != "/-/auth/login?return=%2Fp" {
+			t.Errorf("%s: link %q", name, link)
+		}
+		if len(cookies(w)) != 0 {
+			t.Errorf("%s: Set-Cookie %q", name, cookies(w))
+		}
+		if l := e.signInLines(t); l[refA] != countsOf(map[string]int{"token_form": 1}) {
+			t.Errorf("%s: counted %v", name, l)
+		}
+		// The code flow: the code is not redeemed.
+		cat := ce.login(t, dhostA, "")
+		cf := url.Values{"code": {ce.iss.authorize(cat.loc, subOwnerA)}, "state": {cat.state}, "browser": b}
+		w = ce.ask(t, post(dhostA, "/-/auth/session?at=1", cf.Encode(), "Sec-Fetch-Site", "cross-site", "Origin", "null", "Cookie", cat.cookie))
+		refusal(t, "code flow, "+name, w, 400, textDidNotComplete)
+		if ce.iss.calls() != 0 {
+			t.Fatalf("code flow, %s: the code was redeemed", name)
+		}
+	}
+	// Control: the id given is the session's.
+	const bid = "Zz_-0123456789abcdefgh"
+	at := e.login(t, dhostA, "")
+	f := url.Values{"id_token": {goodToken(t, at)}, "state": {at.state}, "browser": {bid}}
+	w := e.ask(t, post(dhostA, "/-/auth/session?at=1", f.Encode(), "Sec-Fetch-Site", "cross-site", "Origin", "null", "Cookie", at.cookie))
+	if s, _ := e.signedIn(t, "control", w, at, refA, subOwnerA); s.Bid != bid {
+		t.Errorf("control: the session's browser is %q", s.Bid)
+	}
+}
+
+// A sign-in in the second of a log-out of the same browser is issued at the
+// log-out's not-before, so that the log-out does not refuse it; another
+// browser's sign-in is issued now.
+func TestSession_SignInInTheSecondOfALogOut(t *testing.T) {
+	e := newAuthEnv(t)
+	now := time.Now().Unix()
+	p := principal{issuer, subOwnerA}
+	e.d.endLogOut(context.Background(), e.d.table.cur.Load(), p, testBid, now) // no sink: kept, pending
+	nb := e.d.endedNotBefore(e.d.table.cur.Load(), p, testBid)
+	if nb <= now {
+		t.Fatalf("the log-out recorded nothing: %d", nb)
+	}
+	for _, c := range []struct {
+		name, bid string
+		ended     bool
+	}{{"the browser that logged out", testBid, true}, {"another browser (control)", "BBBBBBBBBBBBBBBBBBBBBB", false}} {
+		at := e.login(t, dhostA, "")
+		f := url.Values{"id_token": {goodToken(t, at)}, "state": {at.state}, "browser": {c.bid}}
+		w := e.ask(t, post(dhostA, "/-/auth/session?at=1", f.Encode(), "Sec-Fetch-Site", "cross-site", "Origin", "null", "Cookie", at.cookie))
+		var m []string
+		for _, l := range cookies(w) {
+			if mm := sessionLineRE.FindStringSubmatch(l); mm != nil {
+				m = mm
+			}
+		}
+		if w.Code != 200 || m == nil {
+			t.Fatalf("%s: %d %q", c.name, w.Code, cookies(w))
+		}
+		s, err := dashtok.VerifySession(e.d.pub, m[1], e.d.table.cur.Load().file.Issuer.SessionSeconds, time.Now())
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		if c.ended && s.Iat != nb || !c.ended && (s.Iat > time.Now().Unix() || s.Iat < now) || s.Exp-s.Iat != e.d.table.cur.Load().file.Issuer.SessionSeconds {
+			t.Errorf("%s: iat %d exp %d, log-out not-before %d", c.name, s.Iat, s.Exp, nb)
+		}
+		// The session is one the host takes.
+		if _, ok := e.d.session(hdr(get(dhostA, "/"), "Cookie", sessionCookie+"="+m[1]), e.d.table.cur.Load(), refA, time.Now()); !ok {
+			t.Errorf("%s: the new session is refused", c.name)
+		}
+	}
+}
+
+// The signed-out page says a log-out is not yet recorded when, and only
+// when, it is told so.
+func TestSignedOutPage_NotRecorded(t *testing.T) {
+	for _, pending := range []bool{true, false} {
+		var b bytes.Buffer
+		data := struct {
+			Result     string
+			More       bool
+			EndSession string
+		}{Result: map[bool]string{true: logOutPending, false: logOutRecorded}[pending], More: true}
+		if err := pages.ExecuteTemplate(&b, "signedout", data); err != nil {
+			t.Fatal(err)
+		}
+		body := b.String()
+		if strings.Contains(body, textNotRecorded) != pending || !strings.Contains(body, "<p>"+textSignedOut+"</p>") || !strings.Contains(body, "<p>"+textMore+"</p>") {
+			t.Errorf("pending %v: %s", pending, body)
+		}
+		if pending && !strings.Contains(body, "<p>"+textMore+"</p><p>"+textNotRecorded+"</p>") {
+			t.Errorf("the sentence is not after the more paragraph: %s", body)
+		}
+	}
 }

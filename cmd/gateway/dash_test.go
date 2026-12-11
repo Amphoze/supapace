@@ -205,3 +205,15 @@ func TestStudioPairBroken_ProjectAPIServed(t *testing.T) {
 		}
 	})
 }
+
+// The log-out sink is given before the dashboard's watcher starts, whose
+// goroutine reads it at every resend (5 s): run with -race, a sink set after
+// it is reported.
+func TestStart_LogOutSinkBeforeTheResends(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if _, _, err := start(ctx, gatewayDir(t)); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(6 * time.Second) // one resend pass
+}

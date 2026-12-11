@@ -2490,7 +2490,7 @@ Provides (internal/gateway):
   under it, nil otherwise (the first pair answers).
 - (*Dashboard).Reload / Watch(ctx, every): dashboard.json is opened once per check and re-read
   when the open file's inode, size or mtime changed. A missing file unloads the table (every
-  studio host 503). A file over maxDashFile (64 MiB) is refused by its size before anything is
+  studio host 503). A file over maxDashFile (80 MiB) is refused by its size before anything is
   allocated, and again if more arrives while it is read; otherwise it is read into one buffer of
   its size. The path is opened without blocking; anything but a regular file (a FIFO, a device,
   a directory) is refused before it is read. A bad file, another studio_domain, a key whose kty
@@ -3245,8 +3245,8 @@ the bytes it reads":
 - Caps: MaxProjects 4096, MaxMembers 256, MaxRevocations 4096, MaxKeys 16, MaxMemberRows 16384
   (whole file). Strings, in bytes before encoding: node 255, issuer and subject 255, client_id
   255, authorize_url and end_session_url 2048, kid 255, n 1400, e 16, project name 64.
-- MaxBytes = 64 MiB bounds Parse's input, Marshal's output and the gateway's read. The largest
-  file the caps allow is 65,486,655 bytes (every byte escaped to six);
+- MaxBytes = 80 MiB bounds Parse's input, Marshal's output and the gateway's read. The largest
+  file the caps allow is 79,306,575 bytes (every byte escaped to six, 4,096 log-out rows included);
   TestCaps_WorstCaseFromTheConstantsFitsMaxBytes pins that figure: a cap raised fails it.
 - TestDashTable_AtTheCaps_GatewayHeap (internal/gateway, run without -race) bounds the heap
   growth of one reload at the caps under 128 MiB (measured in a child process, GOGC=10); a
@@ -11983,8 +11983,9 @@ key set after its create.
   `303` to `/-/auth/unavailable` on the same host: a GET 503 page whose reload posts nothing again
   and whose Try again link starts a new attempt. Counts, cookie clearing and pacing are unchanged.
 - Signed-out page: says the sign-in page's session ended and the projects logged out of are
-  signed out "in this browser", true for a log-out from either host and never unconditional. The guide says a copied session cookie stays valid until
-  the session lifetime ends and `dashboard revoke` ends every session of a person.
+  signed out "in this browser", true for a log-out from either host and never unconditional. The guide says `dashboard revoke`
+  ends every session of a person (the copied-cookie sentence of that day is replaced by the
+  server-side log-out below).
 - `member add`: the reinstated-session line is a `note:` worded as a condition (no removal record).
 - A user token refused for its audience is answered `token audience is not accepted by this
   project`, as other refusals name theirs. Guide: the stand-in's subject file and its TLS certificate.
@@ -12026,3 +12027,35 @@ key set after its create.
   the run's throwaway node values: the daemon never logs keys or environment values, the
   gateway's access lines carry no cookie, token, query or body, and no repository secret
   reaches a node job.
+## 2026-12-10 — dashboard log-out ends the session on the server
+- Sign-in gives each browser an id (`__Host-sp-browser`, sign-in host, 30 days, set again at every
+  callback); the relay posts it as `browser` and every session token carries it (`bid`, required).
+  Sessions made by an older build are refused: every person signs in once more after the upgrade.
+- Log out records (issuer, subject, browser, not_before = now + 1) in the gateway's memory at once,
+  so a copied session cookie of that browser is refused on every host of the node, including hosts
+  past the chain's 16, before the log-out page answers; a door socket of that browser closes within
+  15 s. Other browsers of the person (a ninth within a log-out's life ends them all), and MCP
+  tokens, are untouched. Only a member's validly signed
+  session (or an expired one not yet ended, issued under 8 h ago) records one; a hop records nothing.
+- The gateway sends the record to the daemon on the wake socket (`POST /v1/logout`, one in flight,
+  2 s); the daemon stores it (store v10, table `browser_logout`; 8 browsers per person, then one
+  row for every browser; 4,096 rows) and writes it into the dashboard file (`logged_out`). Rows live
+  8 h and a minute; a not_before more than that ahead is refused by the socket, the store and the
+  gateway's load of the file. Not acknowledged: kept pending in gateway memory, resent every 5 s;
+  the signed-out page says the node has not recorded it yet. Lost if the gateway is re-created
+  first (an upgrade that changes it): `dashboard revoke` is the durable answer.
+- The signed-out page states an outcome (recorded, pending, refused) only on a 60 s outcome token
+  the start host signs (`dashtok.Outcome`, its own label), passed through the hops as `o`, of the
+  browser whose id cookie the page is shown; otherwise one neutral sentence. Query flags select
+  nothing.
+- `dashboard show` gains `log_outs`; the sign-in line counts `log_out`, `log_out_pending`,
+  `log_out_folded`, `log_out_full`. `dashfile.MaxBytes` is 80 MiB (the file at every cap, log-outs
+  included). A gateway-only downgrade with log-outs in force freezes its table: never run one.
+- A log-out's not_before is one second past the later of now and its own session's issue time: a
+  session made in the second of an earlier log-out of its browser is issued a second ahead, and a
+  log-out with it in that second ends it too. An expired cookie starts a log-out only when issued
+  less than the longest session (8 h) ago: a revocation's row lives no longer, so a revoked copy
+  never starts one. With the default 8 h sessions an expired cookie starts none; with shorter ones
+  it may until 8 h after its issue.
+- Later hardening: record only on a top-level navigation; coalesce the daemon's file rewrites of
+  several log-outs.

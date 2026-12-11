@@ -38,19 +38,21 @@ const (
 	textExchangeUnavailable = "Sign-in is not available at the moment. Try again shortly."
 	textUsedStep            = "This sign-in step has already been used and cannot be repeated. Start again to sign in."
 	textBadTicket           = "Log out did not complete: this log-out address is not valid or is no longer valid."
-	textSignedOut           = "The session of the sign-in page has ended in this browser. Projects you logged out of are signed out in this browser: they need a new sign-in, and their other open tabs will ask for one."
+	textSignedOut           = "You are signed out. The sessions this browser held on this node's dashboards, made since it kept its sign-in cookie, are ended on the server: a copy of their cookies is refused too."
 	textNoProject           = "You are signed in, but you are not a member of any project. Ask the platform's operator to add you."
-	textEnded               = "No dashboard session was shown with this log-out, so none was ended. The session of this sign-in page is ended. A session still open on a dashboard is ended by Log out from a page of that dashboard."
-	textMore                = "Sessions on further projects stay valid until they expire or your access is revoked."
+	textEnded               = "The session of this sign-in page is ended in this browser. A session still open on a dashboard is ended by Log out from a page of that dashboard."
+	textMore                = "Some of your projects were not visited by this log-out: their cookies stay in this browser, but their sessions are ended as well."
+	textNotRecorded         = "The node has not yet recorded this log-out; it keeps trying. Until it has, a restart of the node's gateway would let a copy of this browser's session cookies work again until they expire. The platform's operator can end every session of yours with 'supapace dashboard revoke'."
+	textRefused             = "You are signed out in this browser, but the node did not record this log-out: a copy of this browser's session cookies keeps working until the session ends. Ask the platform's operator to end your sessions with 'supapace dashboard revoke'."
 )
 
 var pages = template.Must(template.New("").Parse(`
 {{define "head"}}<!doctype html><html lang="en"><meta name="viewport" content="width=device-width"><title>{{.}}</title><style>` + pageStyle + `</style>{{end}}
-{{define "relay"}}{{template "head" "Signing in"}}<form method="post" action="{{.Action}}"><input type="hidden" name="{{.Field}}" value="{{.Token}}"><input type="hidden" name="state" value="{{.State}}"><button>Continue</button></form><script>` + relayScript + `</script>{{end}}
+{{define "relay"}}{{template "head" "Signing in"}}<form method="post" action="{{.Action}}"><input type="hidden" name="{{.Field}}" value="{{.Token}}"><input type="hidden" name="state" value="{{.State}}"><input type="hidden" name="browser" value="{{.Browser}}"><button>Continue</button></form><script>` + relayScript + `</script>{{end}}
 {{define "next"}}{{template "head" "Signing in"}}<noscript><meta http-equiv="refresh" content="0;url={{.}}"></noscript><p><a id="next" href="{{.}}">Continue</a></p><script>` + nextScript + `</script>{{end}}
 {{define "refusal"}}{{template "head" "Dashboard"}}<p>{{.Text}}</p>{{if .Link}}<p><a href="{{.Link}}">{{or .LinkText "Start again"}}</a></p>{{end}}{{if .LogOut}}<p><a href="/-/auth/logout">Log out</a></p>{{end}}{{end}}
-{{define "signedout"}}{{template "head" "Signed out"}}<h1>Signed out</h1>{{if .Ended}}
-<p>` + textEnded + `</p>{{else}}<p>` + textSignedOut + `</p>{{end}}{{if .More}}<p>` + textMore + `</p>{{end}}<p><a href="/">Sign in again</a></p>{{if .EndSession}}<p><a href="{{.EndSession}}">Sign out at the identity provider</a></p>{{end}}{{end}}
+{{define "signedout"}}{{template "head" "Signed out"}}<h1>Signed out</h1>{{if eq .Result "recorded" "pending"}}
+<p>` + textSignedOut + `</p>{{if .More}}<p>` + textMore + `</p>{{end}}{{if eq .Result "pending"}}<p>` + textNotRecorded + `</p>{{end}}{{else if eq .Result "refused"}}<p>` + textRefused + `</p>{{else}}<p>` + textEnded + `</p>{{end}}<p><a href="/">Sign in again</a></p>{{if .EndSession}}<p><a href="{{.EndSession}}">Sign out at the identity provider</a></p>{{end}}{{end}}
 {{define "picker"}}{{template "head" "Your projects"}}<h1>Your projects</h1>{{if .Name}}<p>Signed in as <bdi>{{.Name}}</bdi>.</p>{{end}}{{if .Projects}}<ul>{{range .Projects}}<li><a href="{{.URL}}">{{.Name}}</a> <small>{{.Ref}}, {{.Role}}</small></li>{{end}}</ul>{{else}}<p>` + textNoProject + `</p>{{end}}<p><a href="/-/auth/logout">Log out</a></p>{{end}}
 {{define "refused"}}{{template "head" "Dashboard"}}<p>{{.Text}}</p><p><a href="{{.Projects}}">Your projects</a></p><p><a href="{{.LogOut}}">Log out</a></p>{{end}}
 `))

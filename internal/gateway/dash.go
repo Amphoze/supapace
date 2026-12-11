@@ -46,12 +46,15 @@ type Dashboard struct {
 
 	slots chan struct{} // dashboard requests in flight, node-wide
 
-	mu        sync.Mutex
-	byRef     map[string]int                   // dashboard requests in flight per ref; no zero entries
-	refused   map[string]*[5]int64             // refusals of rules 0 to 4 per ref ("_": the sign-in host) since the last log line
-	signIns   map[string]*[nSignInCauses]int64 // the sign-in seam's answers per ref and cause, the same way
-	projects  int                              // GatewayDashProject
-	loggedOut map[principal]int64              // when each principal last logged out here, unix seconds (door sockets)
+	mu       sync.Mutex
+	byRef    map[string]int                   // dashboard requests in flight per ref; no zero entries
+	refused  map[string]*[5]int64             // refusals of rules 0 to 4 per ref ("_": the sign-in host) since the last log line
+	signIns  map[string]*[nSignInCauses]int64 // the sign-in seam's answers per ref and cause, the same way
+	projects int                              // GatewayDashProject
+	ended    map[browserKey]*endedRec         // browser log-outs, a bounded cache of the daemon's records (dashended.go)
+
+	logOut      logOutSink    // who records log-outs with the daemon (nil: nobody, every record stays pending)
+	logOutSends chan struct{} // log-out sends in flight, node-wide
 
 	mcp mcpLimits // the MCP endpoint's own limits
 
@@ -197,7 +200,7 @@ func LoadDashboard(dir string) *Dashboard {
 	l := dashcfg.Limits
 	d := &Dashboard{slots: make(chan struct{}, l.GatewayDashNode), byRef: map[string]int{},
 		refused: map[string]*[5]int64{}, signIns: map[string]*[nSignInCauses]int64{}, projects: l.GatewayDashProject,
-		exchanges: make(chan struct{}, maxExchanges), usedCodes: map[[sha256.Size]byte]int64{}}
+		exchanges: make(chan struct{}, maxExchanges), logOutSends: make(chan struct{}, maxLogOutSends), usedCodes: map[[sha256.Size]byte]int64{}}
 	if d.broken = d.load(dir, b, err); d.broken != nil {
 		log.Printf("gateway: dashboard unavailable until restarted, project API served: %v", d.broken)
 		return d
@@ -287,6 +290,7 @@ func (d *Dashboard) Watch(ctx context.Context, every time.Duration) {
 	if !d.usable() {
 		return
 	}
+	go d.resendLogOuts(ctx)
 	tick, minute := time.NewTicker(every), time.NewTicker(time.Minute)
 	defer tick.Stop()
 	defer minute.Stop()
@@ -345,12 +349,17 @@ const (
 	causeExchangeRefused                        // the code flow: the token endpoint gave no ID token for the code
 	causeExchangeUnavailable                    // the code flow: no answer from the daemon or the token endpoint; too many at once
 	causeCodeReplayed                           // the code flow: a code presented a second time, not sent again
+	causeLogOut                                 // a log-out recorded and acknowledged by the daemon
+	causeLogOutPending                          // a log-out recorded, not acknowledged when answered
+	causeLogOutFolded                           // a log-out folded into its principal's every-browser record
+	causeLogOutFull                             // a log-out the daemon or the memory had no room for
 	nSignInCauses
 )
 
 var signInCauseNames = [nSignInCauses]string{"ok", "state", "binding", "token_key", "token_signature", "token_claim",
 	"token_time", "token_form", "issuer_error", "ticket", "cross_origin", "not_presented", "token_auth_time",
-	"exchange_refused", "exchange_unavailable", "code_replayed"}
+	"exchange_refused", "exchange_unavailable", "code_replayed",
+	"log_out", "log_out_pending", "log_out_folded", "log_out_full"}
 
 // countSignIn records an answer of the sign-in seam for ref by its cause.
 func (d *Dashboard) countSignIn(ref string, c signInCause) {

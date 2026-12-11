@@ -126,7 +126,8 @@ func (d *Dashboard) rules(w http.ResponseWriter, r *http.Request, dt *dashTable,
 
 // session returns the request's session when it carries exactly one session
 // cookie, signed by this gateway, for ref and the table's issuer, within the
-// table's lifetime and issued no earlier than the principal's revocation.
+// table's lifetime and issued no earlier than the principal's revocation
+// and the log-outs of its browser.
 func (d *Dashboard) session(r *http.Request, dt *dashTable, ref string, now time.Time) (dashtok.Session, bool) {
 	cs := r.CookiesNamed(sessionCookie)
 	is := dt.file.Issuer
@@ -134,7 +135,7 @@ func (d *Dashboard) session(r *http.Request, dt *dashTable, ref string, now time
 		return dashtok.Session{}, false
 	}
 	s, err := dashtok.VerifySession(d.pub, cs[0].Value, is.SessionSeconds, now)
-	if err != nil || s.Ref != ref || s.Iss != is.Iss || s.Iat < dt.notBefore[principal{s.Iss, s.Sub}] {
+	if err != nil || s.Ref != ref || s.Iss != is.Iss || s.Iat < d.endedNotBefore(dt, principal{s.Iss, s.Sub}, s.Bid) {
 		return dashtok.Session{}, false
 	}
 	return s, true

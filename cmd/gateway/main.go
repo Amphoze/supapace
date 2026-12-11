@@ -90,6 +90,7 @@ func start(ctx context.Context, dir string) (*gateway.Gateway, tls.Certificate, 
 		if err := d.Reload(); err != nil {
 			log.Printf("gateway: no dashboard table yet (503 until one is read): %v", err)
 		}
+		d.SetLogOutSink(wake) // the daemon records log-outs; set before Watch, which sends pending ones again
 		go d.Watch(ctx, time.Second)
 		d.SetCodeExchange(wake) // the code flow's token endpoint is the daemon's to call
 		g.SetDashboard(d)

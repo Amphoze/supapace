@@ -118,6 +118,9 @@ func (p *Pusher) render(ctx context.Context) (dashfile.File, error) {
 	for _, r := range t.Revoked {
 		f.Revoked = append(f.Revoked, dashfile.Revocation{Iss: r.Issuer, Sub: r.Subject, NotBefore: ceilSeconds(r.NotBefore)})
 	}
+	for _, l := range t.LoggedOut {
+		f.LoggedOut = append(f.LoggedOut, dashfile.LogOut{Iss: l.Issuer, Sub: l.Subject, Browser: l.Browser, NotBefore: ceilSeconds(l.NotBefore)})
+	}
 	for _, tp := range t.Projects {
 		ms := make([]dashfile.Member, 0, len(tp.Members))
 		for _, m := range tp.Members {

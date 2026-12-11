@@ -464,16 +464,18 @@ func revokeNotes(w io.Writer, status int, body []byte) int {
 	return exit(status)
 }
 
-// showNotes: dashboard show exits 0 only while the gateway reads the file
-// the store renders.
+// showNotes: dashboard show says how many browser log-outs are in force and
+// exits 0 only while the gateway reads the file the store renders.
 func showNotes(w io.Writer, status int, body []byte) int {
 	var d struct {
 		InForce    bool   `json:"in_force"`
 		Generation *int64 `json:"dashboard_generation"`
+		LogOuts    int    `json:"log_outs"`
 	}
 	if status != http.StatusOK || json.Unmarshal(body, &d) != nil {
 		return 1
 	}
+	say(w, "browser log-outs in force: %d", d.LogOuts)
 	if !d.InForce {
 		say(w, "the dashboard file is not in force: the gateway does not yet apply the latest member, issuer and "+
 			"revocation changes; the daemon writes it again in each round")

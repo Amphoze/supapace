@@ -19,6 +19,9 @@ package main
 // authorisation page submits itself unless the issuer host holds the cookie
 // hold=1, which keeps an attempt open at the issuer until its button is
 // pressed.
+//
+// Its log-out is the earlier one: no browser id, no outcome, nothing ended on
+// a server; the gateway's own tests and the reach suite check those.
 
 import (
 	"crypto/rand"
