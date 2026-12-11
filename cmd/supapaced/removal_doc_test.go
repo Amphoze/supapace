@@ -33,6 +33,10 @@ func TestRemovalDoc_NamesEveryInstalledFile(t *testing.T) {
 	for _, m := range regexp.MustCompile(`(?m)^\s*install_bin ([a-z-]+)$`).FindAllStringSubmatch(string(script), -1) {
 		want = append(want, "/usr/local/bin/"+m[1])
 	}
+	// A host service the install masks is unmasked by the removal.
+	for _, m := range regexp.MustCompile(`(?m)^\s*systemctl mask ([a-z.-]+)$`).FindAllStringSubmatch(string(script), -1) {
+		want = append(want, "systemctl unmask "+m[1])
+	}
 	if len(want) < 6 {
 		t.Fatalf("read %d installed files from the script: %v", len(want), want)
 	}

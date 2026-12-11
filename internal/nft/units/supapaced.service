@@ -3,6 +3,7 @@ Description=supapace daemon
 After=docker.service supapace-nft.service
 PartOf=docker.service
 StartLimitIntervalSec=0
+RequiresMountsFor=/var/lib/supapace/projects /var/lib/supapace/repo
 
 [Service]
 ExecStart=/usr/local/bin/supapaced serve

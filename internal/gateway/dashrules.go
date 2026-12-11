@@ -77,7 +77,10 @@ func (d *Dashboard) rules(w http.ResponseWriter, r *http.Request, dt *dashTable,
 	// 6. The role, read from the table on every request.
 	role := dt.roles[dr.Ref][principal{s.Iss, s.Sub}]
 	if role == "" {
-		return refuse(6, http.StatusForbidden, "not_a_member")
+		// The page shows the session's own subject: the operator adds a member by it.
+		accessLine(r, dr, http.StatusForbidden, 0)
+		d.refuseTo(w, r, http.StatusForbidden, "not_a_member", true, s.Sub)
+		return false
 	}
 	dr.Role = role
 	// 7. Same origin, but for a top-level navigation to a page.

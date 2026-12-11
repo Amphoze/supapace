@@ -9,7 +9,8 @@ with the client libraries as on any Supabase project.
 
 The node never builds code and never sees source. A function is deployed as a
 pre-built eszip bundle, made with the node's pinned runtime image on your own
-machine:
+machine (or on the node, which has the image once the services' images are pulled; the
+command below runs it without a network and leaves no container):
 
 ```
 docker run --rm --network none --read-only --tmpfs /tmp --cap-drop ALL \

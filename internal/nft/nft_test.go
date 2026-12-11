@@ -749,8 +749,11 @@ func TestUnits_Ordering(t *testing.T) {
 	expect(dropIn, "Unit.After", "supapace-nft.service")
 	// A stop and a later start of Docker bring the daemon back.
 	expect(dropIn, "Unit.Wants", "supapaced.service")
-	if d := unitDirectives(t, dropIn, u[dropIn]); len(d) != 3 {
-		t.Errorf("%s holds %d directives, want exactly Requires, After and Wants: %q", dropIn, len(d), d)
+	// Docker restarts the control-plane database, whose data is on the
+	// projects filesystem: not before the two data filesystems are mounted.
+	expect(dropIn, "Unit.RequiresMountsFor", "/var/lib/supapace/projects", "/var/lib/supapace/repo")
+	if d := unitDirectives(t, dropIn, u[dropIn]); len(d) != 4 {
+		t.Errorf("%s holds %d directives, want exactly Requires, After, Wants and RequiresMountsFor: %q", dropIn, len(d), d)
 	}
 	if bytes.Contains(u[dropIn], []byte("BR_NETFILTER")) {
 		t.Errorf("%s overrides Docker's bridge-netfilter check", dropIn)
@@ -771,6 +774,12 @@ func TestUnits_Ordering(t *testing.T) {
 	expect(daemon, "Service.RuntimeDirectory", "supapace")
 	expect(daemon, "Service.RuntimeDirectoryMode", "0700")
 	expect(daemon, "Service.RuntimeDirectoryPreserve", "yes")
+	// The daemon starts once both data filesystems are mounted, not before.
+	expect(daemon, "Unit.RequiresMountsFor", "/var/lib/supapace/projects", "/var/lib/supapace/repo")
+	p := nodecfg.Paths{}
+	if p.ProjectsDir() != "/var/lib/supapace/projects" || p.RepoRoot() != "/var/lib/supapace/repo" {
+		t.Errorf("the units name other data paths than the daemon's: %s %s", p.ProjectsDir(), p.RepoRoot())
+	}
 }
 
 // Stopping the tables unit must leave the tables in place: a stop of Docker or

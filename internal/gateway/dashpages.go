@@ -14,13 +14,13 @@ import (
 // The gateway's own pages are constant templates. A page has at most one
 // script and one style, both constants, each admitted by its hash in the
 // page's policy; nothing of a request is ever inside either. The untrusted
-// strings a page shows — a display name, a project's name, a return path —
+// strings a page shows — a display name, a subject, a project's name, a return path —
 // go through the template's escaping, a path only as an attribute's value.
 
 const (
 	relayScript = `document.forms[0].submit()`
 	nextScript  = `location.replace(document.getElementById("next").getAttribute("href"))`
-	pageStyle   = `body{font:16px/1.5 system-ui,sans-serif;max-width:36rem;margin:4rem auto;padding:0 1rem}`
+	pageStyle   = `body{font:16px/1.5 system-ui,sans-serif;max-width:36rem;margin:4rem auto;padding:0 1rem}code{overflow-wrap:anywhere}`
 )
 
 // The pages' words. None holds anything of a request.
@@ -44,6 +44,7 @@ const (
 	textMore                = "Some of your projects were not visited by this log-out: their cookies stay in this browser, but their sessions are ended as well."
 	textNotRecorded         = "The node has not yet recorded this log-out; it keeps trying. Until it has, a restart of the node's gateway would let a copy of this browser's session cookies work again until they expire. The platform's operator can end every session of yours with 'supapace dashboard revoke'."
 	textRefused             = "You are signed out in this browser, but the node did not record this log-out: a copy of this browser's session cookies keeps working until the session ends. Ask the platform's operator to end your sessions with 'supapace dashboard revoke'."
+	textSubject             = "Your subject at the sign-in service, which the platform's operator needs to add you:"
 )
 
 var pages = template.Must(template.New("").Parse(`
@@ -53,8 +54,9 @@ var pages = template.Must(template.New("").Parse(`
 {{define "refusal"}}{{template "head" "Dashboard"}}<p>{{.Text}}</p>{{if .Link}}<p><a href="{{.Link}}">{{or .LinkText "Start again"}}</a></p>{{end}}{{if .LogOut}}<p><a href="/-/auth/logout">Log out</a></p>{{end}}{{end}}
 {{define "signedout"}}{{template "head" "Signed out"}}<h1>Signed out</h1>{{if eq .Result "recorded" "pending"}}
 <p>` + textSignedOut + `</p>{{if .More}}<p>` + textMore + `</p>{{end}}{{if eq .Result "pending"}}<p>` + textNotRecorded + `</p>{{end}}{{else if eq .Result "refused"}}<p>` + textRefused + `</p>{{else}}<p>` + textEnded + `</p>{{end}}<p><a href="/">Sign in again</a></p>{{if .EndSession}}<p><a href="{{.EndSession}}">Sign out at the identity provider</a></p>{{end}}{{end}}
-{{define "picker"}}{{template "head" "Your projects"}}<h1>Your projects</h1>{{if .Name}}<p>Signed in as <bdi>{{.Name}}</bdi>.</p>{{end}}{{if .Projects}}<ul>{{range .Projects}}<li><a href="{{.URL}}">{{.Name}}</a> <small>{{.Ref}}, {{.Role}}</small></li>{{end}}</ul>{{else}}<p>` + textNoProject + `</p>{{end}}<p><a href="/-/auth/logout">Log out</a></p>{{end}}
-{{define "refused"}}{{template "head" "Dashboard"}}<p>{{.Text}}</p><p><a href="{{.Projects}}">Your projects</a></p><p><a href="{{.LogOut}}">Log out</a></p>{{end}}
+{{define "picker"}}{{template "head" "Your projects"}}<h1>Your projects</h1>{{if .Name}}<p>Signed in as <bdi>{{.Name}}</bdi>.</p>{{end}}{{if .Projects}}<ul>{{range .Projects}}<li><a href="{{.URL}}">{{.Name}}</a> <small>{{.Ref}}, {{.Role}}</small></li>{{end}}</ul>{{else}}<p>` + textNoProject + `</p>{{template "subject" .Subject}}{{end}}<p><a href="/-/auth/logout">Log out</a></p>{{end}}
+{{define "subject"}}<p>` + textSubject + `</p><p><code>{{.}}</code></p>{{end}}
+{{define "refused"}}{{template "head" "Dashboard"}}<p>{{.Text}}</p>{{if .Subject}}{{template "subject" .Subject}}{{end}}<p><a href="{{.Projects}}">Your projects</a></p><p><a href="{{.LogOut}}">Log out</a></p>{{end}}
 `))
 
 // cspHash is the policy's source expression for an inline script or style.
@@ -170,6 +172,12 @@ var refusedText = map[string]string{
 // error body, unchanged. The status and the headers of a refusal are the
 // same either way; the page carries the policy of the gateway's pages.
 func (d *Dashboard) refuse(w http.ResponseWriter, r *http.Request, status int, code string, local bool) {
+	d.refuseTo(w, r, status, code, local, "")
+}
+
+// refuseTo is refuse whose page also shows sub, the subject of the request's
+// verified session, when it is not empty.
+func (d *Dashboard) refuseTo(w http.ResponseWriter, r *http.Request, status int, code string, local bool, sub string) {
 	if !navigation(r) {
 		writeDash(w, status, code)
 		return
@@ -179,7 +187,7 @@ func (d *Dashboard) refuse(w http.ResponseWriter, r *http.Request, status int, c
 		text = "This address is not one the dashboard serves."
 	}
 	signIn := "https://" + dashcfg.SignInLabel + "." + d.domain
-	data := struct{ Text, Projects, LogOut string }{text, signIn + "/", signIn + "/-/auth/logout"}
+	data := struct{ Text, Projects, LogOut, Subject string }{text, signIn + "/", signIn + "/-/auth/logout", sub}
 	if local {
 		data.LogOut = "/-/auth/logout"
 	}

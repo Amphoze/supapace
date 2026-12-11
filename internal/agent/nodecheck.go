@@ -35,7 +35,8 @@ import (
 // control-plane-db report the platform services (running, with this
 // daemon's configuration), and wake-socket (where the daemon serves one)
 // whether the gateway's uid can reach the wake socket: they fail but do not
-// block (Blocking). On a node
+// block (Blocking), as certificates (a served certificate within 30 days of
+// its expiry) does not. On a node
 // whose dashboard is configured the wire proxy has two rows: proxy, its
 // liveness, which does not block either, and proxy-networks, which does.
 // On a node with a pooler label the rows platform-db and pooler report the
@@ -125,15 +126,16 @@ func (a *Agent) NodeCheck(ctx context.Context) []nodecfg.CheckResult {
 		}
 		rows = append(rows, nodecfg.CheckResult{Name: "drift-hold", OK: true, Detail: d})
 	}
+	rows = append(rows, a.certificatesRow())
 	add(rowControlPlane, a.checkPlatformContainer(ctx, cpName, nil, func() (string, error) {
 		_, _, conf, err := a.cpConfig()
 		return conf, err
 	}))
-	add(rowGateway, a.checkPlatformContainer(ctx, gatewayName,
+	add(rowGateway, a.gatewayWhy(a.checkPlatformContainer(ctx, gatewayName,
 		map[string]string{ingressNet: a.cfg.GatewayIngressIP, platformNet: a.cfg.GatewayIP}, func() (string, error) {
 			_, _, conf, err := a.gatewayConfig(ctx)
 			return conf, err
-		}))
+		})))
 	if a.wake != "" {
 		add(rowWakeSocket, a.checkWakeSocket())
 	}
@@ -149,6 +151,34 @@ func (a *Agent) NodeCheck(ctx context.Context) []nodecfg.CheckResult {
 	return rows
 }
 
+// gatewayWhy appends the daemon's last gateway start error to a "not
+// running" failure: Docker's own message (the call's arguments are never in
+// it), on one line and bounded; a host port in use also names its remedy.
+func (a *Agent) gatewayWhy(err error) error {
+	g := a.gwErr.Load()
+	if err == nil || g == nil || g.err == nil ||
+		!strings.HasSuffix(err.Error(), gatewayName+" not running") && !strings.HasSuffix(err.Error(), gatewayName+" absent") {
+		return err
+	}
+	// Lines joined by a space before the cap: Docker's message is often longer
+	// than it (a 64-hex endpoint id), so the port is read from the whole of it.
+	full := strings.Join(strings.Fields(g.err.Error()), " ")
+	why := pgsock.Sanitize(full, 300)
+	if m := portInUse.FindStringSubmatch(full); m != nil && inUse.MatchString(full) {
+		why += "; find what listens on port " + m[1] + " with ss -ltnp 'sport = :" + m[1] + "' and stop it, the daemon retries every minute"
+	}
+	return fmt.Errorf("%w: %s", err, why)
+}
+
+// portInUse reads the host port of Docker's bind failure, in its three
+// wordings: "failed to bind host port for 0.0.0.0:443:<ip>:8443/tcp"
+// (Docker 28+), "Bind for 0.0.0.0:443 failed" and the userland proxy's
+// "listen tcp4 0.0.0.0:443: bind".
+var (
+	portInUse = regexp.MustCompile(`(?i)(?:host port for|bind for|listen tcp[46]?) \S*?:(\d+)\b`)
+	inUse     = regexp.MustCompile(`(?i)already in use|already allocated`)
+)
+
 // DriftHoldMax: the drift timer honours a hold file younger than this.
 const DriftHoldMax = 15 * time.Minute
 
@@ -159,6 +189,7 @@ const (
 	rowControlPlane = "control-plane-db"
 	rowGateway      = "gateway"
 	rowWakeSocket   = "wake-socket"
+	rowCertificates = "certificates"
 )
 
 // checkWakeSocket: the gateway's uid can reach the wake socket, that is
@@ -209,7 +240,7 @@ func gatewayMay(fi os.FileInfo, want os.FileMode) bool {
 // control-plane database, the gateway, the wake socket and the wire proxy's liveness (a proxy
 // that is down, or between an ensure's removal and creation, is an outage;
 // where it sits is the row proxy-networks, which blocks), the platform
-// database and the pooler; process-visibility, a warning — and the
+// database and the pooler; process-visibility and certificates, warnings — and the
 // dashboard's reported rows: its three containers (absent
 // at a first start, failing for a minute after any restart), dashboard-config
 // (a refused configuration keeps no dashboard; the member rows judge a
@@ -219,7 +250,7 @@ func Blocking(r nodecfg.CheckResult) bool {
 	return !r.OK && !slices.Contains(notBlocking, r.Name)
 }
 
-var notBlocking = []string{rowControlPlane, rowGateway, rowWakeSocket, rowProxy, rowPlatformDB, rowPooler, rowProcessVisibility,
+var notBlocking = []string{rowControlPlane, rowGateway, rowWakeSocket, rowCertificates, rowProxy, rowPlatformDB, rowPooler, rowProcessVisibility,
 	dashcfg.StudioName, dashcfg.PgMeta0Name, dashcfg.PgMeta1Name, rowDashConfig, rowDashFilesPresent, rowSvcStorage, rowSvcRealtime}
 
 // checkPlatformContainer: name exists, runs, carries the configuration label
@@ -863,9 +894,74 @@ func (a *Agent) checkCorePattern() error {
 		return err
 	}
 	if strings.HasPrefix(string(b), "|") {
-		return errors.New("kernel.core_pattern pipes core dumps to a helper")
+		return errors.New("kernel.core_pattern pipes core dumps to a helper (usually a crash reporter such as apport, which sets it at boot): disable it, then sysctl -p /etc/sysctl.d/90-supapace.conf")
 	}
 	return nil
+}
+
+// certWarnDays: the row certificates fails once a served certificate has
+// this many days left, or fewer.
+const certWarnDays = 30
+
+// certificatesRow is the row certificates (not blocking): the leaf of every
+// certificate file the gateway and the pooler serve — the operator's, and
+// the studio's and the pooler's on a node with them — is valid now and for
+// more than certWarnDays days. A file that cannot be read or parsed fails it.
+func (a *Agent) certificatesRow() nodecfg.CheckResult {
+	files := []string{filepath.Join(a.p.TLSDir(), "cert.pem")}
+	if a.cfg.StudioDomain != "" {
+		files = append(files, filepath.Join(dashcfg.PathsFor(a.p).StudioTLS(), "cert.pem"))
+	}
+	if a.cfg.PoolerLabel != "" {
+		files = append(files, filepath.Join(a.p.PoolerTLS(), "cert.pem"))
+	}
+	dev := isRegular(filepath.Join(filepath.Dir(a.p.NodeJSON()), "dev-mode"))
+	remedy := "renew it and load it with supapaced init (docs/node-install.md, Renewing certificates)"
+	if dev {
+		remedy = "run supapaced init --dev again as at the install, which re-issues it from the node's CA"
+	}
+	now := time.Now()
+	var bad []string
+	least := int64(-1)
+	for _, f := range files {
+		b, err := readRegularFile(f)
+		if err != nil { // the error names the file already
+			bad = append(bad, err.Error())
+			continue
+		}
+		c, err := firstCert(b)
+		if err != nil {
+			bad = append(bad, fmt.Sprintf("%s: %v", f, err))
+			continue
+		}
+		names := strings.Join(c.DNSNames, ", ")
+		if names == "" {
+			names = c.Subject.CommonName
+		}
+		days := int64(c.NotAfter.Sub(now) / (24 * time.Hour))
+		switch {
+		case now.Before(c.NotBefore):
+			bad = append(bad, fmt.Sprintf("%s (%s): not valid before %s", f, names, c.NotBefore.UTC().Format(time.RFC3339)))
+		case !now.Before(c.NotAfter):
+			bad = append(bad, fmt.Sprintf("%s (%s): expired on %s", f, names, c.NotAfter.UTC().Format(time.RFC3339)))
+		case c.NotAfter.Sub(now) <= certWarnDays*24*time.Hour:
+			bad = append(bad, fmt.Sprintf("%s (%s): expires in %d days", f, names, days))
+		}
+		if least < 0 || days < least {
+			least = days
+		}
+	}
+	if len(bad) > 0 {
+		return nodecfg.CheckResult{Name: rowCertificates, Detail: strings.Join(bad, "; ") + "; " + remedy}
+	}
+	d := fmt.Sprintf("%d certificates, the nearest expiry in %d days", len(files), least)
+	if len(files) == 1 {
+		d = fmt.Sprintf("1 certificate, expiring in %d days", least)
+	}
+	if dev {
+		d += " (development node: issued by the node's own CA)"
+	}
+	return nodecfg.CheckResult{Name: rowCertificates, OK: true, Detail: d}
 }
 
 // modprobeDirs are where a modprobe `install` line may live.

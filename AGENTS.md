@@ -12059,3 +12059,42 @@ key set after its create.
   it may until 8 h after its issue.
 - Later hardening: record only on a top-level navigation; coalesce the daemon's file rewrites of
   several log-outs.
+## 2026-12-12 — install guide: the path to a production node, ports, renewal, sign-in failures
+- `docs/node-install.md`: build prerequisites and the full source sequence (`make build`,
+  `make studio` then `make images PULL_ONLY=1 DASH=1`, `SVC=1`, `POOLER=1`); `nofail` on both
+  fstab lines and what the daemon does without a data volume (blocking quota rows, control-plane
+  database refused, exit and restart every second); what "separate filesystem" means (another
+  device: two partitions of one disk pass); repository sizing worked example, `replicator`
+  named as `repo-capacity` names it; `--ack-escrow` for sessions without a terminal, output to a
+  root-only file; `--dev` is one-way: remove, re-make both filesystems, reinstall; new
+  "Ports and firewalls" (inbound 443/80/5432/6543, outbound needs, node tables are not a host
+  firewall, `node check` does not see other firewalls); new "Renewing certificates" (the node
+  renews nothing; `supapaced init` with the new pairs, gateway re-created within 60 s, in-flight
+  requests cut); apport and `core_pattern` after reboot; a sign-in failure table (page, counted
+  cause, usual cause); members are matched on `iss` and `sub` only, the node shows no `sub`;
+  smoke test: a throwaway key set, create progress on stderr; removal: `docker rm -fv`, what
+  stays, a clean-host check, data filesystems still hold the old node's data.
+- `node check` row `core_pattern` names the usual cause and the remedy in its detail.
+- `docs/functions.md`: a bundle may be built on the node. README's docs line lists the new sections.
+## 2026-12-12 — operator gaps: subject on the non-member pages, certificate row, mount ordering, apport
+- Gateway: the picker of a principal of no project and the `not_a_member` page of a dashboard
+  host show the verified session's `sub` (escaped, `<code>` with `overflow-wrap:anywhere`, at
+  most 255 bytes as `dashtok` bounds it) and one sentence for the operator; nothing else shows
+  it. `Dashboard.refuseTo` carries it; rule 6 calls it. Tests: `dashsubject_test.go`.
+- `node check` row `certificates` (not blocking): the served leaves (`tls/`, studio's and
+  pooler's where configured) readable, valid and more than 30 days from expiry; the detail
+  names file, names, days and the renewal step; a development node says so.
+- `supapaced.service` and Docker's drop-in: `RequiresMountsFor=` both data paths (a path that
+  is no mount point requires only the mounts above it).
+- Install script: masks `apport.service` where present and not already masked and stopped
+  (row `core_pattern`). `systemd-coredump` untouched: its pipe comes from a sysctl file the
+  install's `90-supapace.conf` overrides.
+## 2026-12-12 — gateway row says why; install refuses taken ports
+- `node check` row `gateway`: when `sp-gateway` is not running, the detail appends the last
+  `EnsureGateway` error (`Agent.gwErr`, cleared by a success; Docker's message only, one line, 300
+  bytes); a host port in use adds the `ss -ltnp` remedy. Tests: `nodecheck_certs_test.go`.
+- `scripts/install-node.sh`: refuses when something listens on TCP 443 or 80 (`ss`, else a bash
+  connect probe), unless the `sp-gateway` container exists (a rerun). Tests: `install_ports_test.go`.
+- Review fix: the port is read from the whole Docker message (Docker 28+ wording exceeds the
+  300-byte cap; the userland proxy's names the port before `bind`); lines join with a space; the
+  row's `sp-gateway absent` carries the error too.

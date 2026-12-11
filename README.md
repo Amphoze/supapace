@@ -171,7 +171,9 @@ make node-down               # removes the node container and its two volumes
 - [docs/architecture.md](docs/architecture.md) — components, trust boundaries, the operation
   worker, routes and keys, start-up, repair and containment.
 - [docs/node-install.md](docs/node-install.md) — preparing and installing a real node: kernel,
-  Docker, XFS quota, the units, `supapaced init`, TLS and DNS.
+  Docker, XFS quota, the units, `supapaced init`, TLS and DNS, ports and firewalls, renewing
+  certificates, dashboard sign-in, removing a node (and moving from a development node to a
+  production one).
 - [docs/operations.md](docs/operations.md) — every CLI command with its JSON, states, checks,
   runbooks and known limits.
 - [docs/measurements.md](docs/measurements.md) — what is measured and how.

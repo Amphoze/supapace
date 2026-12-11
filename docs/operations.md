@@ -447,7 +447,7 @@ from its step.
 $ supapace node check
 {"ok":true,"containment_failed":false,"checks":[{"name":"nft","ok":true,"detail":""},
  {"name":"docker-version","ok":true,"detail":""},…,
- {"name":"core_pattern","ok":true,"detail":"informational (dev-mode): kernel.core_pattern pipes core dumps to a helper"},
+ {"name":"core_pattern","ok":true,"detail":"informational (dev-mode): kernel.core_pattern pipes core dumps to a helper (usually …)"},
  …,{"name":"docker-firewall-backend","ok":true,"detail":"iptables"},
  {"name":"control-plane-db","ok":true,"detail":""},{"name":"gateway","ok":true,"detail":""}]}
 ```
@@ -571,7 +571,9 @@ exit 1): fix it before the next daemon start, which would otherwise flag the nod
   member (`docker network disconnect`).
 - `core_pattern`, `br_netfilter`, `file-max`, `protected-hardlinks`, `kernel-modules` —
   host-global settings the install sets ([prerequisites](node-install.md#prerequisites));
-  informational on a development node. `process-visibility` (a node with a pooler label: the
+  informational on a development node. `core_pattern` failing after a reboot: a service
+  rewrote it at boot (Ubuntu's `apport`, which the install masks, or another); disable that
+  service and run `sysctl -p /etc/sysctl.d/90-supapace.conf`. `process-visibility` (a node with a pooler label: the
   host's `/proc` mount option, which is the operator's) fails without blocking.
 - `docker-firewall-backend`, `drift-hold` — informational, never failing. `drift-hold`
   appears only while the file exists: `present, age Ns: drift check and project repairs
@@ -597,7 +599,10 @@ exit 1): fix it before the next daemon start, which would otherwise flag the nod
   false and the exit code 1, but the node stays contained; the repair round re-creates them
   within 60 s. While `sp-cp-db` is down, every CLI call but `node check` answers
   `internal error` (`node check` shows `control-plane-db`: `sp-cp-db not running`); running
-  projects keep serving.
+  projects keep serving. While `sp-gateway` is not running, its detail carries the daemon's last
+  start error (`sp-gateway not running: …`); for a host port already in use it names the
+  remedy: find the listener with `ss -ltnp 'sport = :443'` and stop it; the daemon retries every
+  minute.
 - `wake-socket` — the gateway's uid (65531) can reach the daemon's wake socket: the directory
   `/var/lib/supapace/platform/wake` traversable by it (root `0755`) and the socket in it
   `root:65531 0660`. It **fails without blocking**. While it fails every dashboard sign-in of
@@ -608,6 +613,13 @@ exit 1): fix it before the next daemon start, which would otherwise flag the nod
   The row reads the host's path; the gateway holds the directory as it was when its container
   started. After removing or replacing that directory by hand, restart the daemon and then
   `docker restart sp-gateway`, or wakes fail while the row passes.
+- `certificates` — every certificate the node serves (`/etc/supapace/tls/cert.pem`, and the
+  studio's and the pooler's on a node with them) is readable, valid now and for more than 30
+  days. It **fails without blocking**, naming the file, its names and the days left (or that it
+  has expired, is not yet valid, or cannot be read): renew as
+  [renewing certificates](node-install.md#renewing-certificates) says. On a development node
+  the detail says the certificates are the node's own CA's, which `supapaced init --dev`
+  re-issues.
 
 The top-level `containment_failed` is the daemon's flag, which the drift timer clears (see
 below), not a re-evaluation of these rows.

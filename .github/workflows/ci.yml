@@ -451,6 +451,8 @@ jobs:
       # The key escrow goes to a file the runner user writes, not to the job log.
       - name: Install the node
         run: |
+          # What holds the gateway's host ports before the install (nothing, normally).
+          sudo ss -tanp '( sport = :443 or sport = :80 )' || true
           # shellcheck disable=SC2024
           sudo scripts/install-node.sh --domain sp.test --dev --ack-escrow >"$RUNNER_TEMP/init.out"
           # The daemon serves, then has ensured the gateway.
@@ -498,6 +500,12 @@ jobs:
         run: |
           sudo systemctl status docker.service --no-pager -l || true
           sudo journalctl -u docker.service --no-pager -n 80 || true
+          # Who holds the gateway's host ports, and Docker's view of its containers.
+          sudo ss -tanp '( sport = :443 or sport = :80 )' || true
+          pgrep -a docker-proxy || true
+          sudo docker ps -a --no-trunc --format '{{.ID}} {{.Names}} {{.Status}} {{.Networks}} {{.Ports}}' || true
+          sudo docker inspect --format '{{json .HostConfig.PortBindings}} {{json .NetworkSettings.Networks}}' sp-gateway || true
+          sudo systemctl list-jobs --no-pager || true
 
   # The limit table, on a runner that has its kernel modules: the experiment that judges
   # the table's form, the ruleset package's own node tests in the same bare node (every

@@ -27,8 +27,8 @@
 #
 # Steps: check the tools and the two filesystems; block br_netfilter, list the
 # kernel modules a node needs for the host's boot (loaded by nothing here: the
-# command is printed for a host that is not rebooted), set
-# kernel.core_pattern, fs.protected_hardlinks, fs.file-max and, on a host
+# command is printed for a host that is not rebooted), mask apport where
+# installed, set kernel.core_pattern, fs.protected_hardlinks, fs.file-max and, on a host
 # where it is 0, kernel.yama.ptrace_scope (every host setting `supapace node
 # check` reads, but for the pooler's /proc mount option); install the binaries
 # (supapaced, supapace-arch, supapace when built); supapaced init; enable the
@@ -140,6 +140,27 @@ command -v dockerd >/dev/null || die "Docker is not installed"
 # Docker's drop-in requires the tables unit, which runs nft: without it Docker
 # would not start again.
 command -v nft >/dev/null || die "nftables (nft) is required"
+# The gateway publishes host ports 443 and 80: refuse before anything is changed
+# when another process listens on either. A rerun on an installed node (its
+# sp-gateway container exists, and holds them) is not refused. ss reads every
+# listening address; without it a bash connect to 127.0.0.1 is the probe, which
+# misses listeners bound to other addresses only; without both, nothing is checked.
+listener() {
+	if command -v ss >/dev/null; then
+		ss -Hltnp "sport = :$1" | awk 'NR == 1 { n = "another process"; if (match($0, /users:\(\("[^"]*"/)) n = substr($0, RSTART + 9, RLENGTH - 10); print n; f = 1 } END { exit !f }'
+	elif command -v bash >/dev/null && bash -c 'exec 3<>"/dev/tcp/127.0.0.1/$0"' "$1" 2>/dev/null; then
+		echo "another process"
+	else
+		return 1
+	fi
+}
+if ! { command -v docker >/dev/null && docker container inspect sp-gateway >/dev/null 2>&1; }; then
+	for port in 443 80; do
+		if who=$(listener "$port"); then
+			die "TCP port $port is already in use by $who; the gateway needs 443 and 80 on this host. Stop or disable it (ss -ltnp 'sport = :$port' shows it); a host that must keep another web server on them cannot run a node"
+		fi
+	done
+fi
 # node check requires kernel.yama.ptrace_scope of at least 1: set to 1 below
 # where it is 0 (and kept on a rerun while it is 1), left alone where the host
 # has it higher: a rerun never lowers a value raised since.
@@ -231,6 +252,21 @@ for m in $modules; do
 		log "the kernel modules of /etc/modules-load.d/supapace.conf load at the next boot; to load them now, run: modprobe -a $modules"
 		break
 	fi
+done
+# Ubuntu's crash reporter, apport, pipes core dumps to itself by setting
+# kernel.core_pattern at every boot, after the sysctl files: the node check's
+# row core_pattern would then fail after each reboot. Stopped, disabled and
+# masked where installed and not already masked and stopped. (systemd-coredump
+# sets its pipe from a sysctl file, which the file below overrides at boot.)
+for d in /etc/systemd/system /lib/systemd/system /usr/lib/systemd/system /etc/init.d; do
+	[ -e "$ROOT$d/apport.service" ] || [ -e "$ROOT$d/apport" ] || continue
+	if [ "$(systemctl is-enabled apport.service 2>/dev/null)" != masked ] ||
+		systemctl is-active --quiet apport.service; then
+		systemctl disable --now apport.service
+		systemctl mask apport.service
+		log "apport (crash reporter) stopped, disabled and masked: the node needs core dumps kept in the crashing container, and apport resets kernel.core_pattern at boot (supapace node check, row core_pattern)"
+	fi
+	break
 done
 write "$ROOT/etc/sysctl.d/90-supapace.conf" 0644 "kernel.core_pattern = core
 fs.protected_hardlinks = 1

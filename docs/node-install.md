@@ -48,7 +48,14 @@ The node's firewall tables and checks assume nothing else runs on the host:
   - `fs.file-max` at least 1073741824 (row `file-max`): the install sets the largest value,
     9223372036854775807, as systemd itself does;
   - `kernel.core_pattern` not a pipe to a helper (row `core_pattern`; the install sets
-    `core`);
+    `core`). A service that rewrites it after the boot has read the sysctl files makes the row
+    fail after every reboot, and the node starts `containment_failed`. Ubuntu's crash reporter
+    `apport` is one: where it is installed, the install stops, disables and masks
+    `apport.service` and says so (a rerun leaves a masked one alone). Any other such service
+    is yours to disable: `systemctl disable --now <service>; sysctl -p
+    /etc/sysctl.d/90-supapace.conf`. `systemd-coredump` sets its pipe from a sysctl file,
+    which the install's file overrides at boot. A development node shows the row as
+    informational, so only a production node meets this;
   - `fs.protected_hardlinks` 1 (row `protected-hardlinks`);
   - `br_netfilter` not loaded and a modprobe line `install br_netfilter /bin/false` present
     (row `br_netfilter`);
@@ -114,7 +121,7 @@ The node's firewall tables and checks assume nothing else runs on the host:
   ```sh
   mkfs.xfs /dev/DEVICE
   mkdir -p /var/lib/supapace/projects
-  echo '/dev/DEVICE /var/lib/supapace/projects xfs defaults,usrquota,prjquota 0 0' >>/etc/fstab
+  echo "UUID=$(blkid -s UUID -o value /dev/DEVICE) /var/lib/supapace/projects xfs defaults,usrquota,prjquota,nofail 0 0" >>/etc/fstab
   mount /var/lib/supapace/projects
   grep ' /var/lib/supapace/projects ' /proc/mounts   # must show xfs and usrquota,prjquota
   ```
@@ -122,10 +129,25 @@ The node's firewall tables and checks assume nothing else runs on the host:
   A project's disk limit is the XFS user quota of its uid: blocks and an inode limit of
   `max(65536, 256 × MiB)`.
 - **The repository filesystem:** before installing, create a second XFS filesystem for the
-  backup repositories, separate from the projects filesystem (not a bind mount of it), and
-  mount it at `/var/lib/supapace/repo` with `usrquota,nosuid,nodev,noexec` (fstab:
-  `<dev> /var/lib/supapace/repo xfs defaults,usrquota,nosuid,nodev,noexec 0 0`). The install
-  script refuses to run without it.
+  backup repositories, separate from the projects filesystem, and mount it at
+  `/var/lib/supapace/repo` with `usrquota,nosuid,nodev,noexec` (fstab:
+  `UUID=<uuid> /var/lib/supapace/repo xfs defaults,usrquota,nosuid,nodev,noexec,nofail 0 0`).
+  The install script refuses to run without it. "Separate" means another device number: the
+  install compares the two mounts' sources and the row `repo-filesystem` their devices, so two
+  partitions of one disk are two filesystems and pass; a bind mount or a directory of the
+  projects filesystem does not.
+- **`nofail` on both lines**, so that a data volume missing at boot does not hold the host in
+  emergency mode. The daemon's unit and Docker's drop-in carry
+  `RequiresMountsFor=/var/lib/supapace/projects /var/lib/supapace/repo`: at every boot they
+  start after both mounts, and when a volume is missing the boot goes on but Docker and the
+  daemon are not started at all (`systemctl status supapaced` shows the failed dependency),
+  so no container restarts on an empty directory. Attach the volume, then `systemctl start
+  docker.service`, which mounts both and pulls in the daemon. On a host where a path is no
+  mount point of its own (a development node on one filesystem) the directive requires only
+  the mounts above it, and the units start as before. With a volume missing the boot waits
+  for its device first (systemd's default is about 90 seconds). The same tie works the other
+  way: unmounting either filesystem stops Docker and the daemon, and with them every project,
+  so plan a volume's resize or replacement as downtime.
 - **Address space.** These ranges are fixed in this release and must not be used or routed by
   anything else on the host:
   - `10.212.0.0/21` the platform network (gateway `10.212.0.2`, PostgREST containers from
@@ -156,11 +178,18 @@ The node's firewall tables and checks assume nothing else runs on the host:
   pushes fail); and, on the repository filesystem, a repository quota of `repo_quota_factor`
   (default 2) times its disk quota. Size the repository filesystem for the sum of the
   projects' repository quotas, plus the control plane's (32 GiB), plus twice the largest
-  project's (a fetch): N projects at the defaults need N × 16 GiB + 32 GiB + 32 GiB. Less is
+  project's (a fetch; `repo-capacity` calls it `replicator`): N projects at the defaults need
+  N × 16 GiB + 32 GiB + 32 GiB. Less is
   allowed (`node check`, row `repo-capacity`, then says `overcommitted`): a repository holds
   what the project's data and its changes need, not its quota (docs/measurements.md has the
   sizes for 1 GiB of data), but a full repository filesystem fails every project's pushes at
-  once.
+  once. Worked example, five projects at the defaults: the projects filesystem holds
+  5 × 8 GiB of project quotas plus the control plane's 32 GiB (`cp_disk_quota_mb`; 4 GiB more
+  with a dashboard), 76 GiB; the repository filesystem 5 × 16 + 32 + 32 = 144 GiB. One project
+  alone already needs 16 + 32 + 32 = 80 GiB of repository: a smaller one reads
+  `overcommitted`, and `real-data-ready` says `repository filesystem overcommitted`. A
+  filesystem is a little smaller than its partition; compare with `df -m`. Both can be grown
+  later, online (`xfs_growfs`).
 - **Connections.** Admission also counts each project's share of the node's connection proxy:
   72 connections at the default `max_connections` (120), more above it (`max_connections`
   − 48), against a node ceiling of 2,144 (28 × 72 and 128 for the proxy's own terms). So a node admits at most 28 projects at the default
@@ -212,15 +241,33 @@ on a build machine; the host builds nothing). The install script is the same.
 
 ### From source
 
-As root, from a checkout with `bin/` built (`make build`) and the images in the host's Docker
-(`make images PULL_ONLY=1`: the pinned images pulled by digest, the gateway and worker images
-built):
+The host builds: besides the prerequisites above it needs Go 1.25 or later (`go.mod`), GNU
+make, bash, git, curl and coreutils (`make images` fetches the backup worker's source and
+checks it against `images.lock`), and with a dashboard `flock` and 10 GiB of available memory
+for the Studio build. As root, from a checkout:
+
+```sh
+make build                                  # bin/
+make images PULL_ONLY=1                     # pinned images by digest; gateway and worker built
+# with a dashboard (--studio-domain), instead of the line above:
+make studio                                 # Studio image: many minutes, 10 GiB of memory
+make images PULL_ONLY=1 DASH=1              # also postgres-meta and the wire proxy
+# add SVC=1 to the make images line for Realtime and Edge Functions (below),
+# POOLER=1 for a node with --pooler-label
+```
+
+Then:
 
 ```sh
 scripts/install-node.sh --domain example.test --tls-cert /path/cert.pem --tls-key /path/key.pem
-# or, for a development node with its own CA:
+# or, for a development node with its own CA (it can never become a production node:
+# see "The domain and development mode are fixed" below):
 scripts/install-node.sh --domain example.test --dev
 ```
+
+A dashboard node adds `--studio-domain S --studio-tls-cert F --studio-tls-key F`. Over a
+session without a terminal, add `--ack-escrow` and capture the key as
+[`supapaced init`](#supapaced-init) says (the key-encryption key).
 
 The script, which is safe to rerun:
 
@@ -357,8 +404,8 @@ lock) answers for each of the three.
   replaces the whole ruleset); after a stop and start of that service the daemon's drift check
   reloads the tables within 10 s. It has no stop action: stopping it leaves the tables in place.
 - `/etc/systemd/system/docker.service.d/10-supapace.conf` makes Docker require the tables
-  unit and pull in the daemon.
-- `supapaced.service` runs `supapaced serve` as root with `UMask=0077`, restarts it one
+  unit and both data mounts, and pull in the daemon.
+- `supapaced.service` requires both data mounts, runs `supapaced serve` as root with `UMask=0077`, restarts it one
   second after any exit, is part of Docker's lifecycle and keeps `/run/supapace` (0700)
   across daemon restarts. Its binary path `/usr/local/bin/supapaced` is fixed. The daemon
   logs to the journal: `journalctl -u supapaced`.
@@ -384,7 +431,16 @@ nothing on a second run with the same inputs. It writes:
 - the three unit files, unless `--no-systemd`.
 
 The domain and development mode are fixed at the first init: a later run with another domain,
-or with `--dev` added or dropped, is refused before anything is written.
+or with `--dev` added or dropped, is refused before anything is written (`this node was
+initialised with --dev; run init with --dev`). A development node therefore never becomes a
+production one. To move a host from `--dev` to operator certificates, or to another domain:
+remove the node ([Removing a node](#removing-a-node), steps 1 to 9; keep the images), re-make
+both data filesystems (`umount`, `mkfs.xfs -f`, update the UUIDs in `/etc/fstab`, `mkdir -p` the two mount
+points, which step 9 removed, mount) or
+empty them, then install again without `--dev`. Nothing carries over: the new node has a new
+key-encryption key, control plane and projects. Do not reinstall on filesystems that still
+hold the old node's files: a fresh install whose projects filesystem holds a control-plane
+database starts that database again.
 
 `--public-addr A`, once for each address, declares every IPv4 address under which the outside
 sees the node: what its names resolve to, and every source address the provider gives its
@@ -406,7 +462,25 @@ Type "escrowed" once it is stored:
 
 Store it offline, then type `escrowed`. Until you do (or pass `--ack-escrow`, which is
 refused when standard output is the null device), every init run shows the same key again
-and writes no `kek.escrowed` marker. The key is never replaced: if the key file is damaged
+and writes no `kek.escrowed` marker. The prompt reads standard input: in a session without a
+terminal (a remote command, automation) it reads nothing, init stops with `key escrow not
+acknowledged; run init again to see the key`, and so does the install script.
+
+`--ack-escrow` prints the key and acknowledges it at once, without a prompt: use it there,
+and send standard output to a file only root can read, since the key is in it. The install
+script passes the flag to init and writes its own progress to standard error:
+
+```sh
+(umask 077; scripts/install-node.sh --domain example.test … --ack-escrow >/root/sp-install.out)
+grep -A2 '^Key-encryption key' /root/sp-install.out   # the 64 hex digits
+# copy them offline (not to another file on this host), then:
+shred -u /root/sp-install.out
+```
+
+The acknowledgement is final: init never shows the key again, and its only copy on the node
+is `/etc/supapace/kek` (see also [the escrow set](operations.md#the-escrow-set)).
+
+The key is never replaced: if the key file is damaged
 after the acknowledgement, init refuses and asks for the escrowed key. To put it back, write
 the 32 bytes as a root-owned regular file of mode 0400 (in bash; `xxd` is in the vim package
 on some distributions):
@@ -417,7 +491,8 @@ read -rs HEX            # paste the 64 hex digits; not echoed, not in history
 unset HEX
 ```
 
-Without the key, no project secret on the node can be read.
+Without the key, no project secret on the node can be read: a node that loses its key file
+with no offline copy has lost them.
 
 ### TLS and DNS
 
@@ -432,9 +507,9 @@ Without the key, no project secret on the node can be read.
   other hosts.
 - **Operator certificate:** `--tls-cert`/`--tls-key` (PEM) must match, cover a project host
   of the domain (a `*.<domain>` name), be valid now, and, if it lists extended key usages,
-  include serverAuth. To renew, run init again with the new pair; the gateway is re-created
-  with the new certificate at the daemon's next repair round (within 60 s; in-flight requests
-  are cut).
+  include serverAuth. A wildcard certificate is issued by DNS validation: the gateway answers
+  port 80 with a redirect to HTTPS and serves no other path there. To renew, see
+  [renewing certificates](#renewing-certificates).
 - **Development CA (`--dev`):** init issues a CA name-constrained to the domain and the
   gateway's ingress address, and a server certificate for `*.<domain>` valid 825 days,
   re-issued from the same CA when it cannot be loaded or expires within 30 days. Clients trust
@@ -452,8 +527,8 @@ Without the key, no project secret on the node can be read.
   `*.<L>.<domain>` at the node's public IPv4 address (a `*.<domain>` record covers it only
   where your DNS service extends a wildcard over several labels and no record exists at
   `<L>.<domain>`). Clients connect with `sslmode=verify-full` against that name: `supapace
-  project connection REF --role owner` prints the connection string. To renew, run init again
-  with the new pair.
+  project connection REF --role owner` prints the connection string. To renew, see
+  [renewing certificates](#renewing-certificates).
 - **Resolvers of the function runtimes:** a project's function runtime resolves names through
   the node file's `functions_dns` (one to three public IPv4 addresses), never through the
   host's resolvers, and with no search domain. Without the member the runtimes use two
@@ -472,6 +547,64 @@ Without the key, no project secret on the node can be read.
   and count among its flows. Without the member there is no default: such a cluster reaches
   public addresses over TCP and resolves no names, and `node check` says so (row
   `outbound-dns`). A change reaches a cluster when it is next started.
+
+### Ports and firewalls
+
+Inbound, from clients, to the node's public IPv4 address:
+
+- TCP 443: the gateway (project APIs, and the dashboard on a node with a studio domain);
+- TCP 80: optional; the gateway answers every request there with a `308` redirect to the same
+  URL over HTTPS, and nothing else;
+- TCP 5432 and 6543: only on a node with a pooler label (above);
+- your own SSH. The install refuses, before it changes anything, when another process already
+  listens on TCP 443 or 80 (a rerun on a node whose own gateway holds them is not refused).
+  Nothing else of the platform listens on the host's addresses: clusters,
+  PostgREST and the control-plane database have no published port.
+
+Outbound, from the host: the image registries at install and upgrade; the issuer's token
+endpoint ([code flow](#dashboard-sign-in)); the off-site store and the alert destination where
+declared; and, from function runtimes and clusters with the outbound option, the public
+addresses and resolvers above. The node never fetches an issuer's keys.
+
+The node's tables are not a host firewall: they filter what enters and leaves the platform's
+bridges, open nothing and close nothing else, and leave every other table alone. Published
+ports reach the gateway as routed (forwarded) traffic, through Docker's own rules, not
+through the host's input chain. A firewall of your own, on the host or in front of it (the
+provider's network firewall), must therefore admit the ports above, and on the host must not drop
+forwarded traffic to them. With Docker's iptables backend (row `docker-firewall-backend`)
+Docker puts its chains at the head of the `FORWARD` chain, ahead of any final reject rule
+already there; a rule placed before them, or a drop in another table
+at the forward hook, refuses clients. `supapace node check` reads the
+node's own tables and Docker, never another firewall: a closed port is no failing row. Test
+from another machine after the install and after each reboot (`curl -sI
+http://<ref>.<domain>/` → `308`, and the REST request of the
+[smoke test](#smoke-test-after-install) → `200`).
+
+### Renewing certificates
+
+The node renews nothing: the operator pair (and the studio and pooler pairs) are yours to
+renew before they expire, by DNS validation for the wildcards. `supapace node check` warns 30
+days ahead: its row `certificates` fails, without blocking, naming the file and the days left. A
+development node's own server certificate is the exception: `supapaced init` re-issues it
+when run within 30 days of its expiry (above).
+
+To load a renewed pair, run `supapaced init` again (not the install script, which restarts
+Docker), as root, with the same `--domain` and the pairs that changed:
+
+```sh
+supapaced init --domain example.test --tls-cert new-cert.pem --tls-key new-key.pem \
+    [--studio-domain studio.example.test --studio-tls-cert F --studio-tls-key F] \
+    [--pooler-label L --pooler-tls-cert F --pooler-tls-key F]
+```
+
+Init checks each pair as at the install and changes nothing else. The gateway is re-created
+with the new project and studio certificates at the daemon's next repair round, within 60 s;
+requests in flight at that moment are cut, so there is no reload without that short break.
+The pooler's pair is copied into place at the same round and served without re-creating the
+pooler. Check what each port serves: `openssl s_client -connect <ref>.<domain>:443 -servername
+<ref>.<domain> </dev/null 2>/dev/null | openssl x509 -noout -enddate`, and for the pooler
+`openssl s_client -starttls postgres -connect <ref>.<L>.<domain>:5432 </dev/null 2>/dev/null |
+openssl x509 -noout -enddate`.
 
 ## The node file (`node.json`)
 
@@ -684,7 +817,27 @@ over the daemon's local socket, and the daemon calls `--token-url` from the host
   counts `exchange_refused`, `exchange_unavailable` and `code_replayed`.
 
 The node must be able to resolve the issuer's host name and reach its port from the host
-itself; a host firewall of your own must allow that outbound connection.
+itself; a host firewall of your own must allow that outbound connection. The browser, not the
+node, reaches the authorize and end-session addresses.
+
+**When a sign-in fails.** What the browser shows, and where the cause is named. The gateway
+counts every sign-in answer by cause, one line a minute (`supapace node logs --container
+gateway --tail 1000 2>&1 >/dev/null | grep 'dashboard sign-in'`: the lines are on standard
+error); the code flow's redemption is in the
+daemon's log (`journalctl -u supapaced | grep 'code was not redeemed'`).
+
+| The browser shows | Cause counted | Usual cause |
+|---|---|---|
+| `503` on every sign-in | — | no issuer in force: `supapace dashboard show` |
+| an error page of the issuer, no return | — | redirect URI or client id not as registered at the issuer |
+| "Sign-in did not complete." | `issuer_error`, `state`, `token_form` | the issuer returned an error (the person is not allowed this client, consent refused), or the callback was malformed |
+| "Sign-in could not be completed." | `exchange_refused` | the token endpoint refused the code: wrong secret (`HTTP 401` in the daemon's log), public client without PKCE or code grant at the issuer |
+| the same | `token_key`, `token_signature` | the `--jwks` file lacks the key the issuer signs with: save it again, `issuer set` again |
+| the same | `token_claim`, `token_time` | `--issuer` or `--client-id` not exactly the token's `iss` and `aud`; the host's clock |
+| "Sign-in is not available at the moment. Try again shortly." | `exchange_unavailable` | the daemon is down, the token endpoint unreachable from the host (resolver, outbound firewall, `--token-ca`), the bounds above, or row `wake-socket` |
+| "… the sign-in service did not confirm a new authentication …" | `token_auth_time` | after a log-out, an issuer that ignores `max_age` or sends no `auth_time` |
+| "This browser did not keep the sign-in cookie." (or "Sign-in could not be completed." when it sent another sign-in cookie) | `binding` | cookies blocked for the studio domain |
+| "You are signed in, but you are not a member of any project." | `ok` | sign-in works: add the person as a member (below) |
 
 **Members.** Access is per project and per person, kept on the node: a member is an issuer
 and a `sub` with a role, `owner`, `developer` or `read_only` (`supapace member add REF
@@ -695,6 +848,15 @@ to the dashboard while that issuer is not the dashboard's (a token of the
 taken all the same: revoke it or remove the member). A session lasts `--session-hours` (1 to 8) on the
 host it was made for; `supapace dashboard revoke ISSUER SUB` ends every session of a person
 on the node. What a removal or a lowered role rotates is in `supapace member remove --help`.
+
+The member is matched on the token's `iss` and `sub` alone. A person signed in who is a
+member of no project, or who opens a project they are not a member of, sees their own `sub`
+on that page, exactly as the verified token carried it, with a sentence asking them to give
+it to the operator: add it with `supapace member add REF --subject 'SUB' --role ROLE` (quote
+it for the shell: a `sub` is any printable ASCII, up to 255 bytes). No other page and no log line before the
+person is a member shows it. It can also be taken from the issuer: its record of the person,
+or the `sub` of an ID token it issues to the dashboard's client (an issuer may give one person
+a different `sub` for each client, and an opaque one). An e-mail address or a name is no member.
 
 Removing a member does not end a session that is already open. A member added back within the
 session lifetime finds the old session valid again. `supapace dashboard revoke ISSUER SUB`
@@ -759,12 +921,26 @@ and have the browser trust it too, since the browser opens HOST's authorize page
 
 As root on the node, after the install and `supapace node check` (exit 0). `D` is the base
 domain; on a development node add `--cacert /etc/supapace/ca/ca.pem` to each `curl`. Use a
-scratch project: the restore below replaces its data.
+scratch project: the restore below replaces its data. The commands need `jq`.
+
+`issuer.jwks` is the public key set of the issuer of your users' tokens (the document at its
+`jwks_uri`). The steps below sign no user token, so before an issuer is chosen a throwaway
+set does (`openssl` and `xxd`):
+
+```sh
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out smoke.key
+N=$(openssl rsa -in smoke.key -noout -modulus | cut -d= -f2 | xxd -r -p | base64 -w0 | tr '+/' '-_' | tr -d '=')
+printf '{"keys":[{"kty":"RSA","use":"sig","alg":"RS256","kid":"smoke","n":"%s","e":"AQAB"}]}\n' "$N" >issuer.jwks
+```
 
 ```sh
 supapace project create --name smoke --issuer-jwks issuer.jwks   # exit 0, state "done"
 REF=…; supapace project keys $REF >keys.json; ANON=$(jq -r .anon_key keys.json)
 ```
+
+The create waits for its first full backup, a minute or two; meanwhile it prints a line on
+standard error at each step (`operation N: running, after step 4a`). With `--no-wait` it
+returns at once and `supapace op show N` follows it.
 
 - REST: `curl -s -o /dev/null -w '%{http_code}\n' -H "apikey: $ANON" https://$REF.$D/rest/v1/`
   → `200`; without the header → `401` (`no_apikey`).
@@ -797,8 +973,9 @@ REF=…; supapace project keys $REF >keys.json; ANON=$(jq -r .anon_key keys.json
   ([Dashboard sign-in](#dashboard-sign-in)) → the list of your projects, not "Sign-in is not
   available at the moment".
 
-Then `supapace project delete $REF` and `supapace project purge $REF`, and remove `keys.json`
-and `conn.json`: they hold the project's keys and its database password.
+Then `supapace project delete $REF` and `supapace project purge $REF`, and remove `keys.json`,
+`conn.json` and, if you made them, `smoke.key` and `issuer.jwks`: they hold the project's
+keys and its database password.
 
 ## The reboot check
 
@@ -818,6 +995,12 @@ supapace project list --state active                  # then a request to each p
 and must be empty after a reboot (tenant containers have no restart policy: only the daemon
 starts them, behind the start gate). Every active project is served again within seconds of
 the daemon's start.
+
+A `node check` that fails only after the reboot is usually a host setting that something at boot
+rewrote; `core_pattern` is the usual one ([prerequisites](#prerequisites)). Once the row
+passes, the daemon's drift check clears `containment_failed` within 10 s; a `node check` run
+in between can still answer `"ok": false, "containment_failed": true` (exit 1) with every row
+passing: run it again.
 
 ## Drift after an nftables upgrade
 
@@ -969,8 +1152,9 @@ must be pointed at the node that holds its project.
 
 ## Removing a node
 
-Removal is final: it deletes every project's data and the backups on the node (the repository
-filesystem). Copies in a declared off-site store stay: nothing is deleted off-site, so remove
+Removal is final: the node's key is destroyed (step 8), and every project's data and the
+backups on the node (the repository filesystem) are left only on the two data filesystems,
+which you re-make (step 9). Copies in a declared off-site store stay: nothing is deleted off-site, so remove
 the bucket's objects yourself when they must not be kept. Copy out first whatever you keep (each project's database,
 through `docker exec` on its cluster). Then, as root:
 
@@ -982,7 +1166,9 @@ through `docker exec` on its cluster). Then, as root:
 2. Stop the daemon and the tables unit, so that nothing re-creates a container:
    `systemctl disable --now supapaced.service supapace-nft.service`.
 3. Remove the platform's containers, every one of which carries the label `supapace.role`:
-   `docker ps -aq --filter label=supapace.role | xargs -r docker rm -f`.
+   `docker ps -aq --filter label=supapace.role | xargs -r docker rm -fv` (`-v` also removes
+   the anonymous volumes an image declares, as the daemon does; data is on the host's
+   filesystems, not in volumes).
 4. Remove its networks: `platform`, `ingress`, `backup`, `tenant-egress`, `edge` and every
    `proj-*` network (`docker network rm NAME`).
 5. Remove the two units, then reload systemd: `/etc/systemd/system/supapaced.service`,
@@ -992,16 +1178,33 @@ through `docker exec` on its cluster). Then, as root:
 7. Remove the host files the install wrote: `/etc/modprobe.d/supapace.conf`,
    `/etc/modules-load.d/supapace.conf`, `/etc/sysctl.d/90-supapace.conf` (the values stay in
    force until the next boot), and the binaries `/usr/local/bin/supapaced`,
-   `/usr/local/bin/supapace-arch` and `/usr/local/bin/supapace`.
+   `/usr/local/bin/supapace-arch` and `/usr/local/bin/supapace`. Where the install masked
+   apport, unmask it: `systemctl unmask apport.service`, then `systemctl enable --now
+   apport.service` if you want it back (it pipes `kernel.core_pattern` to itself again).
 8. Remove what init wrote: `/etc/supapace` (the node's keys: destroy it, and the escrow
    parts you hold, if the node's data must not be recoverable), and from
    `/etc/docker/daemon.json` the four keys init set (`default-address-pools`, `ipv6`,
    `log-driver`, `log-opts`): delete the file when it holds nothing else, keep whatever you
    merged into it yourself. Then restart Docker.
-9. Remove the state, `/var/lib/supapace`, once nothing is mounted under it, and
-   `/run/supapace`; the filesystems you prepared for the state (projects, repositories) are
-   yours to unmount and reuse.
+9. Unmount the two data filesystems, then remove the state, `/var/lib/supapace`, and
+   `/run/supapace`. The filesystems are yours, and still hold the node's control-plane
+   database, every project's data directory and the backup repositories: re-make them
+   (`mkfs.xfs -f`) before any reuse, a new node's install included
+   ([`supapaced init`](#supapaced-init)), and remove their `/etc/fstab` lines if they go.
 10. Remove the images if you want the disk back: `docker image ls` lists the pinned and local
    ones (`supapace-gateway:local`, `supapace-worker:local` and the others).
 
-No user or group was created: project uids and gids are numbers only.
+No user or group was created: project uids and gids are numbers only. What stays: the
+sysctl values until the next boot, the data filesystems and their `/etc/fstab` lines, the
+images unless removed, keys of your own in `daemon.json`, and anything you set yourself (a
+firewall rule, a service you disabled). The node's own firewall rules are its three tables
+and the rules Docker made for its containers and networks, gone with them. A clean host
+answers:
+
+```sh
+systemctl list-unit-files 'supapace*'                   # 0 unit files listed
+nft list tables | grep supapace                         # nothing
+docker ps -aq --filter label=supapace.role              # nothing
+docker network ls --format '{{.Name}}'                  # bridge, host, none
+ls -d /etc/supapace /var/lib/supapace /run/supapace     # No such file or directory, three times
+```

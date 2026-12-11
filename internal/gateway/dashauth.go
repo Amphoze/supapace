@@ -764,9 +764,9 @@ func (s *signIn) picker() {
 	}
 	type project struct{ URL, Name, Ref, Role string }
 	data := struct {
-		Name     string
-		Projects []project
-	}{Name: sess.Name}
+		Name, Subject string
+		Projects      []project
+	}{Name: sess.Name, Subject: sess.Sub}
 	for _, ref := range s.projects(principal{sess.Iss, sess.Sub}, "") {
 		data.Projects = append(data.Projects, project{s.origin(ref) + "/", s.dt.file.Projects[ref].Name, ref,
 			strings.ReplaceAll(s.dt.roles[ref][principal{sess.Iss, sess.Sub}], "_", "-")})

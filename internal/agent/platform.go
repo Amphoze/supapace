@@ -358,6 +358,16 @@ func configHash(opts, cmd []string, extra ...string) string {
 // copied) and runs sp-gateway on ingress and platform at their fixed
 // addresses.
 func (a *Agent) EnsureGateway(ctx context.Context) error {
+	err := a.ensureGateway(ctx)
+	a.gwErr.Store(&gatewayErr{err})
+	return err
+}
+
+// gatewayErr is the outcome of the last EnsureGateway (nil: it succeeded);
+// the gateway row reads it to say why the container is not running.
+type gatewayErr struct{ err error }
+
+func (a *Agent) ensureGateway(ctx context.Context) error {
 	cert, err := os.ReadFile(filepath.Join(a.p.TLSDir(), "cert.pem"))
 	if err != nil {
 		return fmt.Errorf("agent: gateway certificate: %w", err)
