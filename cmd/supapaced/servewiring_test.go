@@ -16,7 +16,7 @@ func TestServe_WiresTheRulesStepWithLoad(t *testing.T) {
 		t.Fatal(err)
 	}
 	src := string(b)
-	const wired = "d.nftEnsure = func(ctx context.Context) (bool, error) { return nft.EnsureRules(ctx, paths, cfg, true) }"
+	const wired = "d.nftEnsure = func(ctx context.Context, held func() bool) (bool, error) {\n\t\treturn nft.EnsureRulesUnless(ctx, paths, cfg, held)\n\t}"
 	if strings.Count(src, wired) != 1 {
 		t.Errorf("serve.go does not wire the rules step once as %q", wired)
 	}

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/Amphoze/supapace/internal/agent"
 	"github.com/Amphoze/supapace/internal/store"
@@ -330,5 +331,56 @@ func TestEnv_Refusals(t *testing.T) {
 	off := e.active()
 	if _, _, err := r.SetFunctionEnv(ctx, files, off, map[string]string{"MY_VAR": "1"}, nil); !errors.Is(err, ErrFunctionsOff) {
 		t.Errorf("functions off: %v", err)
+	}
+}
+
+// An environment change, a delete and a deploy return only once the gateway
+// serves the route they wrote, so a request after the call carries the header
+// secret of the new generation. The change and the delete render the
+// generation the gateway held before as the previous one: the runtime accepts
+// it while the gateway loads the new route. A deploy changes no generation.
+func TestFunctionWrites_WaitForTheGateway(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	ref := e.fnActive()
+	r := e.runner()
+	files := &fakeFiles{}
+	waited := func(what string, f func() error) {
+		t.Helper()
+		before := len(e.ag.methods(""))
+		e.ag.locked(func() { e.ag.gwLag = 3 })
+		if err := f(); err != nil {
+			t.Fatalf("%s: %v", what, err)
+		}
+		var lag int
+		e.ag.locked(func() { lag = e.ag.gwLag })
+		got := e.ag.methods("")[before:]
+		if lag != 0 || len(got) == 0 || got[len(got)-1] != "GatewayGeneration" {
+			t.Errorf("%s returned before the gateway loaded its route: %d polls left, calls %v", what, lag, got)
+		}
+	}
+	waited("deploy", func() error { _, err := r.DeployFunction(ctx, files, ref, "hello", true, testBundle("x")); return err })
+	if p := files.last().Functions.PrevGen; p != nil {
+		t.Errorf("a deploy rendered previous generation %d", *p)
+	}
+	waited("env set", func() error {
+		_, _, err := r.SetFunctionEnv(ctx, files, ref, map[string]string{"A": "1"}, nil)
+		return err
+	})
+	if s := files.last().Functions; s.EnvGen != 1 || s.PrevGen == nil || *s.PrevGen != 0 {
+		t.Errorf("env set rendered generation %d, previous %v", s.EnvGen, s.PrevGen)
+	}
+	waited("delete", func() error { return r.DeleteFunction(ctx, files, ref, "hello") })
+	for _, s := range files.rendered[len(files.rendered)-2:] { // generations 2 and 3; the gateway held 1
+		if s.Functions.PrevGen == nil || *s.Functions.PrevGen != 1 {
+			t.Errorf("delete rendered generation %d, previous %v", s.Functions.EnvGen, s.Functions.PrevGen)
+		}
+	}
+	// A gateway that never loads it: the call says so instead of returning as if in force.
+	e.ag.locked(func() { e.ag.gwLag = 1 << 30 })
+	cctx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancel()
+	if _, _, err := r.SetFunctionEnv(cctx, files, ref, map[string]string{"A": "2"}, nil); err == nil || !strings.Contains(err.Error(), "gateway") {
+		t.Errorf("a gateway that never loads the route: %v", err)
 	}
 }

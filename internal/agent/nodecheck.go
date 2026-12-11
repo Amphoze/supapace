@@ -24,6 +24,7 @@ import (
 	"github.com/Amphoze/supapace/internal/pgsock"
 	"github.com/Amphoze/supapace/internal/poolcfg"
 	"github.com/Amphoze/supapace/internal/svccfg"
+	"github.com/Amphoze/supapace/internal/wakesock"
 )
 
 // NodeCheck reports one row per node-wide condition containment rests on.
@@ -32,7 +33,9 @@ import (
 // development node (the dev-mode marker) the host-global rows core_pattern,
 // br_netfilter, file-max, protected-hardlinks and kernel-modules are informational too. The rows gateway and
 // control-plane-db report the platform services (running, with this
-// daemon's configuration): they fail but do not block (Blocking). On a node
+// daemon's configuration), and wake-socket (where the daemon serves one)
+// whether the gateway's uid can reach the wake socket: they fail but do not
+// block (Blocking). On a node
 // whose dashboard is configured the wire proxy has two rows: proxy, its
 // liveness, which does not block either, and proxy-networks, which does.
 // On a node with a pooler label the rows platform-db and pooler report the
@@ -131,6 +134,9 @@ func (a *Agent) NodeCheck(ctx context.Context) []nodecfg.CheckResult {
 			_, _, conf, err := a.gatewayConfig(ctx)
 			return conf, err
 		}))
+	if a.wake != "" {
+		add(rowWakeSocket, a.checkWakeSocket())
+	}
 	if proxied {
 		add(rowProxy, proxyLive)
 	}
@@ -152,11 +158,55 @@ const DriftHoldMax = 15 * time.Minute
 const (
 	rowControlPlane = "control-plane-db"
 	rowGateway      = "gateway"
+	rowWakeSocket   = "wake-socket"
 )
+
+// checkWakeSocket: the gateway's uid can reach the wake socket, that is
+// traverse its directory and read and write the socket. Without it every
+// sign-in through the dashboard's code exchange fails and no sleeping project
+// wakes, while the daemon logs nothing (no request reaches it).
+func (a *Agent) checkWakeSocket() error {
+	const remedy = "; systemctl restart supapaced makes the directory 0755 and the socket root:%d 0660"
+	sock := filepath.Join(a.wake, wakesock.SocketName)
+	fi, err := os.Lstat(a.wake)
+	switch {
+	case err != nil:
+		return fmt.Errorf("%w"+remedy, err, gatewayUID)
+	case !fi.IsDir(): // the start refuses it (ensureWakeDir): a restart alone does not help
+		return fmt.Errorf("%s is not a directory (%s); remove it, systemctl restart supapaced, then docker restart %s (its mount holds the old entry)", a.wake, fi.Mode(), gatewayName)
+	case !gatewayMay(fi, 0o1):
+		return fmt.Errorf("uid %d cannot traverse %s (%s)"+remedy, gatewayUID, a.wake, fi.Mode(), gatewayUID)
+	}
+	if fi, err = os.Lstat(sock); err != nil {
+		return fmt.Errorf("%w"+remedy, err, gatewayUID)
+	}
+	if fi.Mode().Type() != os.ModeSocket || !gatewayMay(fi, 0o6) {
+		return fmt.Errorf("uid %d cannot open %s (%s)"+remedy, gatewayUID, sock, fi.Mode(), gatewayUID)
+	}
+	return nil
+}
+
+// gatewayMay reports whether the gateway's uid and gid (both gatewayUID, no
+// other group) hold the permission bits want (r 4, w 2, x 1) on fi: the class
+// the kernel picks, owner, else group, else other, alone decides.
+func gatewayMay(fi os.FileInfo, want os.FileMode) bool {
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return false
+	}
+	m := fi.Mode().Perm()
+	switch {
+	case st.Uid == gatewayUID:
+		m >>= 6
+	case st.Gid == gatewayUID:
+		m >>= 3
+	}
+	return m&want == want
+}
 
 // Blocking reports whether r is a failing row that makes the node
 // containment_failed: every failing row except the platform services' — the
-// control-plane database, the gateway and the wire proxy's liveness (a proxy
+// control-plane database, the gateway, the wake socket and the wire proxy's liveness (a proxy
 // that is down, or between an ensure's removal and creation, is an outage;
 // where it sits is the row proxy-networks, which blocks), the platform
 // database and the pooler; process-visibility, a warning — and the
@@ -169,7 +219,7 @@ func Blocking(r nodecfg.CheckResult) bool {
 	return !r.OK && !slices.Contains(notBlocking, r.Name)
 }
 
-var notBlocking = []string{rowControlPlane, rowGateway, rowProxy, rowPlatformDB, rowPooler, rowProcessVisibility,
+var notBlocking = []string{rowControlPlane, rowGateway, rowWakeSocket, rowProxy, rowPlatformDB, rowPooler, rowProcessVisibility,
 	dashcfg.StudioName, dashcfg.PgMeta0Name, dashcfg.PgMeta1Name, rowDashConfig, rowDashFilesPresent, rowSvcStorage, rowSvcRealtime}
 
 // checkPlatformContainer: name exists, runs, carries the configuration label

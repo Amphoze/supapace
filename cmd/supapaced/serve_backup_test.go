@@ -1497,9 +1497,9 @@ func TestDrift_ReloadRendersFromTheSavedSet(t *testing.T) {
 	w := driftWorld(t)
 	var ensures atomic.Int32
 	model := w.d.nftEnsure
-	w.d.nftEnsure = func(ctx context.Context) (bool, error) {
+	w.d.nftEnsure = func(ctx context.Context, held func() bool) (bool, error) {
 		ensures.Add(1)
-		return model(ctx)
+		return model(ctx, held)
 	}
 	w.d.driftTick(context.Background())
 	if ensures.Load() != 0 {
@@ -1517,7 +1517,7 @@ func TestDrift_ReloadRendersFromTheSavedSet(t *testing.T) {
 	}
 	// An ensure that fails is the tick's verdict.
 	w.nftCheckErr = nil
-	w.d.nftEnsure = func(context.Context) (bool, error) {
+	w.d.nftEnsure = func(context.Context, func() bool) (bool, error) {
 		ensures.Add(1)
 		return true, errors.New("nft: the saved address set is refused")
 	}

@@ -73,7 +73,14 @@ func (d *daemon) driftTick(ctx context.Context) {
 	if err != nil {
 		slog.Error("drift: firewall tables wrong; rendering from the saved address set and reloading", "err", clean(err))
 		// Not the file as it is: a set left ahead by a stopped install would stick.
-		if _, err = d.nftEnsure(ctx); err == nil {
+		// The hold is read again under the ruleset lock: one taken since the
+		// read above (a test that then changes a rule) stops the reload.
+		_, err = d.nftEnsure(ctx, d.holdHonoured)
+		switch {
+		case errors.Is(err, nft.ErrHeld):
+			slog.Warn("drift check skipped: hold file present; nothing reloaded")
+			return
+		case err == nil:
 			d.strikes = 0
 			slog.Info("drift: tables restored by the reload")
 		}
@@ -120,6 +127,13 @@ func (d *daemon) stopTenants(ctx context.Context) {
 			slog.Error("containment: stopping tenants", "err", clean(err))
 		}
 	})
+}
+
+// holdHonoured is hold's answer alone; an unreadable hold is not honoured,
+// as at the start of a tick.
+func (d *daemon) holdHonoured() bool {
+	honoured, _, err := d.hold()
+	return err == nil && honoured
 }
 
 // hold reads the drift hold file: honoured when present, not dated in the

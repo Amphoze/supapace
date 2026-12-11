@@ -843,7 +843,11 @@ func delSourceAddr() error {
 // ───────── drift hold and rule changes ─────────
 
 // driftHold creates /run/supapace/drift-hold (refreshing its age) and removes
-// it in cleanup once its last user is done.
+// it in cleanup once its last user is done. It returns once no drift check
+// can still reload the tables: a check that looked before the file existed
+// reloads only under the ruleset lock and reads the hold again under it, so
+// once the lock has been free after the file was made, no reload can undo a
+// rule the caller changes next.
 func driftHold(t testing.TB) {
 	t.Helper()
 	holdMu.Lock()
@@ -854,6 +858,7 @@ func driftHold(t testing.TB) {
 	}
 	now := time.Now()
 	os.Chtimes(f, now, now)
+	rulesetLockFree(t)
 	holds++
 	var once sync.Once
 	t.Cleanup(func() {
@@ -867,6 +872,23 @@ func driftHold(t testing.TB) {
 			}
 		})
 	})
+}
+
+// rulesetLockFree takes the ruleset lock (exclusive, as every writer does)
+// once and lets it go.
+func rulesetLockFree(t testing.TB) {
+	t.Helper()
+	l, err := os.OpenFile(paths.NftLock(), os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0o600)
+	if err != nil {
+		t.Fatalf("drift hold: the ruleset lock: %v", err)
+	}
+	defer l.Close()
+	for end := time.Now().Add(cmdTimeout); syscall.Flock(int(l.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil; {
+		if time.Now().After(end) {
+			t.Fatalf("drift hold: the ruleset lock was not free within %s", cmdTimeout)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 // restoreRules returns an idempotent function that reloads our tables and

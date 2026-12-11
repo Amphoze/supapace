@@ -598,6 +598,16 @@ exit 1): fix it before the next daemon start, which would otherwise flag the nod
   within 60 s. While `sp-cp-db` is down, every CLI call but `node check` answers
   `internal error` (`node check` shows `control-plane-db`: `sp-cp-db not running`); running
   projects keep serving.
+- `wake-socket` — the gateway's uid (65531) can reach the daemon's wake socket: the directory
+  `/var/lib/supapace/platform/wake` traversable by it (root `0755`) and the socket in it
+  `root:65531 0660`. It **fails without blocking**. While it fails every dashboard sign-in of
+  the code flow ends on "Sign-in is not available at the moment" (`exchange_unavailable`) and
+  no sleeping project wakes, and the daemon logs nothing (no request reaches it). Remedy:
+  `systemctl restart supapaced`, whose start sets both modes; a row still failing after it
+  means something else changes them.
+  The row reads the host's path; the gateway holds the directory as it was when its container
+  started. After removing or replacing that directory by hand, restart the daemon and then
+  `docker restart sp-gateway`, or wakes fail while the row passes.
 
 The top-level `containment_failed` is the daemon's flag, which the drift timer clears (see
 below), not a re-evaluation of these rows.

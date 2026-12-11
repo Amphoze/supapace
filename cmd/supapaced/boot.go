@@ -148,7 +148,7 @@ func (d *daemon) ensureRules(ctx context.Context) error {
 	if err := d.bridgeNF(); err != nil {
 		slog.Warn("boot: bridge-nf switches", "err", clean(err))
 	}
-	changed, err := d.nftEnsure(ctx)
+	changed, err := d.nftEnsure(ctx, nil) // a start honours no hold: it removed it
 	if changed {
 		slog.Info("boot: rules file differed from this binary's ruleset for the saved address set; written and loaded")
 	}

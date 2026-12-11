@@ -146,7 +146,9 @@ func TestServe_AnOlderNodeGetsTheLimitFile(t *testing.T) {
 		}
 		dir := fakeNft(t)
 		d := newDaemon(n.p, nil)
-		d.nftEnsure = func(ctx context.Context) (bool, error) { return nft.EnsureRules(ctx, n.p, cfg, true) } // as serve wires it
+		d.nftEnsure = func(ctx context.Context, held func() bool) (bool, error) { // as serve wires it
+			return nft.EnsureRulesUnless(ctx, n.p, cfg, held)
+		}
 		d.bridgeNF = func() error { return nil }
 		return n, d, dir
 	}

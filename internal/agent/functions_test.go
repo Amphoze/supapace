@@ -198,7 +198,15 @@ func TestMain_GuardsAsShipped(t *testing.T) {
 		`const SLUG = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;`,
 		`Object.hasOwn(man, slug)`,
 		`if (f.verify_jwt !== false && !(await verifyJWT(req, env))) return j(401, "invalid_jwt");`,
-		`if (s.length < 16) throw new Error("gateway secret missing");`,
+		`if (cur.length < 16) throw new Error("gateway secret missing");`,
+		// The previous generation's secret: in constant time, from the file's
+		// second line only, for PREV_GRACE_MS after the file was written.
+		`const PREV_GRACE_MS = 5_000;`,
+		`return { cur, prev: prev && prev.length >= 16 ? prev : undefined, written: st.mtime?.getTime() ?? 0 };`,
+		`return s.prev !== undefined && now >= s.written && now - s.written < PREV_GRACE_MS && eq(got, s.prev);`,
+		// Every request is decided on the file read for it: no cached secret
+		// outlives the file's rewrite (a key rotation, the grace's end).
+		"const got = te.encode(req.headers.get(HDR) ?? \"\");\n  let s: Secrets;\n  try { s = await readSecrets(); } catch { return false; }\n  return accepts(got, s, Date.now());\n}",
 		`if (h?.alg !== "RS256" || typeof p?.exp !== "number" || p.exp * 1000 < Date.now()) return false;`,
 		`if (await crypto.subtle.verify(alg, key, sig, data)) return true;`,
 		`if (!(await admit())) return j(429, "too_many_requests");`,
@@ -265,6 +273,36 @@ func TestFnFiles_ModesOwnersAndContent(t *testing.T) {
 	for _, k := range keys {
 		if k.KID == kid {
 			t.Error("the dashboard's key is among a project's keys")
+		}
+	}
+}
+
+// gw is the current generation's header secret alone, or with PrevGen set
+// that and the previous one's on a second line; a previous generation that is
+// not below the current one is refused.
+func TestFnFiles_PreviousGeneration(t *testing.T) {
+	a, _, s := fnAgent(t)
+	key := svccfg.Secret(secrets.KEK{7}, "node", svccfg.FnKeyName, 32)
+	gw := func() (string, error) {
+		files, err := a.fnFiles(s, key)
+		if err != nil {
+			return "", err
+		}
+		return string(files[1].data), nil
+	}
+	if got, err := gw(); err != nil || got != svccfg.FnHeader(key, s.Ref, 3) {
+		t.Errorf("no previous: %q %v", got, err)
+	}
+	for _, p := range []int64{2, 0} {
+		s.Functions.PrevGen = &p
+		if got, err := gw(); err != nil || got != svccfg.FnHeader(key, s.Ref, 3)+"\n"+svccfg.FnHeader(key, s.Ref, p) {
+			t.Errorf("previous %d: %q %v", p, got, err)
+		}
+	}
+	for _, p := range []int64{3, 4, -1} {
+		s.Functions.PrevGen = &p
+		if _, err := gw(); err == nil {
+			t.Errorf("previous %d of 3 accepted", p)
 		}
 	}
 }

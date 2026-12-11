@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/Amphoze/supapace/internal/agent"
 	"github.com/Amphoze/supapace/internal/secrets"
@@ -21,9 +22,10 @@ import (
 // A project's functions outside an operation: deploy, delete and the
 // environment. Each writes under the project's lock, taken without waiting,
 // only while the project is active with no open operation (the conditions of
-// RewriteRoute), then writes the project's route entry again from RouteFor.
-// A deploy or an environment change restarts nothing: the runtime reads the
-// files at its next request.
+// RewriteRoute), then writes the project's route entry again from RouteFor
+// and waits until the gateway has loaded it: when the call returns, requests
+// run with what it wrote. A deploy or an environment change restarts
+// nothing: the runtime reads the files at its next request.
 
 // FnFiles is the agent's side of a project's function files.
 type FnFiles interface {
@@ -31,6 +33,10 @@ type FnFiles interface {
 	RemoveBundles(s agent.Spec, slug string) error
 	RenderFunctionFiles(s agent.Spec) error
 }
+
+// fnGatewayWait bounds the wait for the gateway to load a route entry the
+// functions calls wrote; it reloads its route table every second.
+const fnGatewayWait = 30 * time.Second
 
 // fnEnvSecret is the sealed secret of a project's function environment:
 // fnEnvDoc as JSON.
@@ -148,9 +154,9 @@ func (r *Runner) putFnEnv(ctx context.Context, ref string, doc fnEnvDoc) error {
 // lock, taken without waiting, while the project is active, has no open
 // operation and its newest service operation has not failed; then writes
 // ref's route entry again from RouteFor, in the state the entry has (active,
-// or asleep while its REST service sleeps). ErrFnBusy when the lock or an
-// operation is in the way, ErrFunctionsOff when functions are off; f is
-// not run then.
+// or asleep while its REST service sleeps), and waits (fnGatewayWait) until
+// the gateway serves that entry. ErrFnBusy when the lock or an operation is
+// in the way, ErrFunctionsOff when functions are off; f is not run then.
 func (r *Runner) writeFunctions(ctx context.Context, ref string, f func(context.Context, agent.Spec) error) error {
 	unlock, held, ok, err := r.st.TryLockRefChecked(ctx, ref)
 	if err != nil {
@@ -209,11 +215,19 @@ func (r *Runner) writeFunctions(ctx context.Context, ref string, f func(context.
 	if err := held(ctx); err != nil { // the lock's connection died: an operation may own the project now
 		return err
 	}
-	_, written, err := r.ag.ReplaceRoute(ctx, ref, r.ag.RouteFor(s, state))
+	gen, written, err := r.ag.ReplaceRoute(ctx, ref, r.ag.RouteFor(s, state))
 	if err == nil && !written {
 		return ErrFnBusy
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	wctx, cancel := context.WithTimeout(ctx, fnGatewayWait)
+	defer cancel()
+	if err := r.waitGateway(wctx, gen); err != nil {
+		return fmt.Errorf("saga: %s: written, but the gateway has not loaded it: %w", ref, err)
+	}
+	return nil
 }
 
 // DeployFunction stores b as the next version of ref's function slug: the
@@ -244,7 +258,7 @@ func (r *Runner) DeployFunction(ctx context.Context, files FnFiles, ref, slug st
 		if err := r.st.PutFunction(ctx, ref, &out); err != nil {
 			return err // the directory is no stored version's: the next deploy replaces it
 		}
-		return r.renderFunctions(ctx, files, ref)
+		return r.renderFunctions(ctx, files, ref, nil)
 	})
 	return out, err
 }
@@ -268,7 +282,9 @@ func (r *Runner) DeleteFunction(ctx context.Context, files FnFiles, ref, slug st
 		if err := r.st.DeleteFunction(ctx, ref, slug); err != nil {
 			return err
 		}
-		if err := r.renderFunctions(ctx, files, ref); err != nil {
+		// The gateway holds generation prev until the route is written at the end.
+		prev := s.Functions.EnvGen
+		if err := r.renderFunctions(ctx, files, ref, &prev); err != nil {
 			return err
 		}
 		ns := s
@@ -284,7 +300,7 @@ func (r *Runner) DeleteFunction(ctx context.Context, files FnFiles, ref, slug st
 		if err := r.bumpFnEnv(ctx, ref, func(map[string]string) {}); err != nil {
 			return err
 		}
-		return r.renderFunctions(ctx, files, ref)
+		return r.renderFunctions(ctx, files, ref, &prev)
 	})
 }
 
@@ -324,6 +340,8 @@ func (r *Runner) SetFunctionEnv(ctx context.Context, files FnFiles, ref string, 
 			return err
 		}
 		gen = ns.Functions.EnvGen
+		prev := s.Functions.EnvGen // the generation the gateway holds until the route is written
+		ns.Functions.PrevGen = &prev
 		return files.RenderFunctionFiles(ns)
 	})
 	return gen, names, err
@@ -365,11 +383,15 @@ func (r *Runner) FunctionEnvNames(ctx context.Context, ref string) (int64, []str
 	return doc.Gen, slices.Sorted(maps.Keys(doc.Vars)), err
 }
 
-// renderFunctions writes ref's function files from the store as it is now.
-func (r *Runner) renderFunctions(ctx context.Context, files FnFiles, ref string) error {
+// renderFunctions writes ref's function files from the store as it is now,
+// with prev as the previous generation (FunctionsSpec.PrevGen).
+func (r *Runner) renderFunctions(ctx context.Context, files FnFiles, ref string, prev *int64) error {
 	s, err := r.FunctionsSpecFor(ctx, ref)
 	if err != nil {
 		return err
+	}
+	if s.Functions != nil {
+		s.Functions.PrevGen = prev
 	}
 	return files.RenderFunctionFiles(s)
 }

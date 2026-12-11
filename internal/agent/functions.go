@@ -458,7 +458,8 @@ type fnEnv struct {
 // project's API URL, the two platform tokens and the project's own
 // variables (a name of the platform's prefixes refused, at most EnvMaxBytes
 // of names and values together); gw is the header secret of the current
-// generation, derived from fnKey.
+// generation, derived from fnKey, and on a second line the one of PrevGen
+// when it is set.
 func (a *Agent) fnFiles(s Spec, fnKey []byte) ([]renderedFile, error) {
 	fn := s.Functions
 	if fn.EnvGen < 0 {
@@ -500,9 +501,16 @@ func (a *Agent) fnFiles(s Spec, fnKey []byte) ([]renderedFile, error) {
 	if err != nil {
 		return nil, err
 	}
+	gw := svccfg.FnHeader(fnKey, s.Ref, fn.EnvGen)
+	if p := fn.PrevGen; p != nil {
+		if *p < 0 || *p >= fn.EnvGen {
+			return nil, fmt.Errorf("agent: %s: previous generation %d of %d", s.Ref, *p, fn.EnvGen)
+		}
+		gw += "\n" + svccfg.FnHeader(fnKey, s.Ref, *p)
+	}
 	dir := a.fnRenderDir(s.Ref)
 	return []renderedFile{{dir, fnEnvFile, b, 0o400, s.UID, s.GID},
-		{dir, fnGwFile, []byte(svccfg.FnHeader(fnKey, s.Ref, fn.EnvGen)), 0o400, s.UID, s.GID}}, nil
+		{dir, fnGwFile, []byte(gw), 0o400, s.UID, s.GID}}, nil
 }
 
 // fnManifestJSON is manifest.json of fns: each slug once, of the route's

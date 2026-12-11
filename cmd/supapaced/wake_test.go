@@ -4,14 +4,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net"
 	"os"
 	"path/filepath"
 	"slices"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/Amphoze/supapace/internal/agent"
+	"github.com/Amphoze/supapace/internal/nodecfg"
 	"github.com/Amphoze/supapace/internal/store"
 	"github.com/Amphoze/supapace/internal/wakesock"
 )
@@ -490,5 +493,58 @@ func TestWake_WaitsBoundedlyForAHeldLock(t *testing.T) {
 	releaseAfter(200 * time.Millisecond)
 	if err := fw.WakeFn(ctx, wkA); err != nil || w.c.count("WakeFn:"+wkA) != 1 {
 		t.Fatalf("a runtime's wake under a lock held 200 ms: %v", err)
+	}
+}
+
+// Under the daemon's umask (0077) the wake directory is still 0755, whether
+// it is made now (with its parents) or exists with mode 0700; a link there
+// is refused.
+func TestEnsureWakeDir_ModeWhateverTheUmask(t *testing.T) {
+	old := syscall.Umask(0o077)
+	defer syscall.Umask(old)
+	p := nodecfg.Paths{Root: t.TempDir()}
+	dir := p.WakeDir()
+	mode := func() fs.FileMode {
+		t.Helper()
+		fi, err := os.Lstat(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fi.Mode().Perm()
+	}
+	if err := ensureWakeDir(dir); err != nil || mode() != 0o755 {
+		t.Fatalf("made: %v %v", mode(), err)
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureWakeDir(dir); err != nil || mode() != 0o755 {
+		t.Fatalf("existing 0700: %v %v", mode(), err)
+	}
+	if err := os.Remove(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(t.TempDir(), dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureWakeDir(dir); err == nil {
+		t.Fatal("a link was taken for the directory")
+	}
+}
+
+// The start makes the wake directory 0755 under the daemon's umask.
+func TestServe_WakeDirModeUnderDaemonUmask(t *testing.T) {
+	old := syscall.Umask(0o077)
+	defer syscall.Umask(old)
+	w, f, _ := wakeWorld(t)
+	if err := os.MkdirAll(w.d.p.WakeDir(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	w.d.ag = f
+	stop := w.start()
+	eventually(t, 10*time.Second, "the gateway ensured", func() bool { return w.c.index("EnsureGateway") >= 0 })
+	stop()
+	if fi, err := os.Stat(w.d.p.WakeDir()); err != nil || fi.Mode().Perm() != 0o755 {
+		t.Fatalf("wake directory: %v %v", fi, err)
 	}
 }

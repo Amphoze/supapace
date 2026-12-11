@@ -3,7 +3,7 @@
 //   /srv/functions/manifest.json                    {slug: {version, verify_jwt}}
 //   /srv/functions/<slug>/<version>/bundle.eszip    the deployed bundle
 //   /srv/fn/env.json                                {gen, ref, vars, jwks}
-//   /srv/fn/gw                                      the gateway's header secret
+//   /srv/fn/gw                                      the gateway's header secret (and the previous one)
 // Guards: the gateway's header secret is required on every path (health too) and stripped before
 // a function sees the request; a function runs only from its eszip bundle; its pool key carries the
 // environment's generation; every permission class it is not granted is null; each worker has its
@@ -20,12 +20,21 @@ const LIMITS = { memoryLimitMb: 150, cpuTimeSoftLimitMs: 1_000, cpuTimeHardLimit
 const TMP_QUOTA = 16 << 20;
 
 const te = new TextEncoder();
-async function readSecret(): Promise<Uint8Array> {
-  const s = te.encode((await Deno.readTextFile(GW)).trim());
-  if (s.length < 16) throw new Error("gateway secret missing");
-  return s;
+// The file's first line is the current secret; a second line, written by an environment change
+// or a delete (never by a key rotation), is the secret the gateway was last given, accepted until
+// PREV_GRACE_MS after the file was written: the gateway reloads its routes every second, and the
+// change returns only once it has.
+const PREV_GRACE_MS = 5_000;
+type Secrets = { cur: Uint8Array; prev?: Uint8Array; written: number };
+async function readSecrets(): Promise<Secrets> {
+  const f = await Deno.open(GW); // content and time of one file, whatever replaces it meanwhile
+  let st;
+  try { st = await f.stat(); } catch (e) { f.close(); throw e; }
+  const [cur, prev] = (await new Response(f.readable).text()).trim().split("\n").map((l) => te.encode(l.trim()));
+  if (cur.length < 16) throw new Error("gateway secret missing");
+  return { cur, prev: prev && prev.length >= 16 ? prev : undefined, written: st.mtime?.getTime() ?? 0 };
 }
-let gwSecret = await readSecret();
+await readSecrets(); // a runtime without its secret does not start
 
 type Env = { gen: number; ref: string; vars: Record<string, string>; jwks?: { keys: JsonWebKey[] } };
 type Fn = { version: number; verify_jwt: boolean };
@@ -43,13 +52,20 @@ function eq(a: Uint8Array, b: Uint8Array) { // length leaks only; the secret has
   return d === 0;
 }
 
-// The header secret changes with the environment's generation: before a refusal the file is
-// read again, once.
+// accepts: the current secret, or the previous one within PREV_GRACE_MS of the file's write.
+function accepts(got: Uint8Array, s: Secrets, now: number): boolean {
+  if (eq(got, s.cur)) return true;
+  return s.prev !== undefined && now >= s.written && now - s.written < PREV_GRACE_MS && eq(got, s.prev);
+}
+
+// The header secret changes with the environment's generation: every request is decided on the
+// file as it is now, never on a secret kept from an earlier read, so a secret the file no longer
+// names (a key rotation's, or a previous one past its grace) is refused from its write on.
 async function fromGateway(req: Request): Promise<boolean> {
   const got = te.encode(req.headers.get(HDR) ?? "");
-  if (eq(got, gwSecret)) return true;
-  try { gwSecret = await readSecret(); } catch { return false; }
-  return eq(got, gwSecret);
+  let s: Secrets;
+  try { s = await readSecrets(); } catch { return false; }
+  return accepts(got, s, Date.now());
 }
 
 const j = (status: number, code: string) => Response.json({ code }, { status });

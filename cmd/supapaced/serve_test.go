@@ -26,6 +26,7 @@ import (
 	"github.com/Amphoze/supapace/internal/agent"
 	"github.com/Amphoze/supapace/internal/bootstrap"
 	"github.com/Amphoze/supapace/internal/dockerx"
+	"github.com/Amphoze/supapace/internal/nft"
 	"github.com/Amphoze/supapace/internal/nodecfg"
 	"github.com/Amphoze/supapace/internal/offsite"
 	"github.com/Amphoze/supapace/internal/pgsock"
@@ -620,7 +621,11 @@ func newWorld(t *testing.T) *world {
 	d := newDaemon(p, w.ag)
 	// As nft.EnsureRules with load: the file follows the rendering; a file
 	// that was written, or a failing check, loads; then the check decides.
-	d.nftEnsure = func(ctx context.Context) (bool, error) {
+	d.nftEnsure = func(ctx context.Context, held func() bool) (bool, error) {
+		if held != nil && held() {
+			c.add("nftHeld")
+			return false, nft.ErrHeld
+		}
 		have, err := os.ReadFile(p.NftFile())
 		changed := err != nil || !bytes.Equal(have, w.rules)
 		if changed {
@@ -1483,7 +1488,7 @@ func TestServe_RulesFileFollowsBinary(t *testing.T) {
 	refused := errors.New("nft: the saved address set is refused")
 	for _, want := range []error{nil, refused} {
 		w0.c.log = nil
-		w0.d.nftEnsure = func(context.Context) (bool, error) { w0.c.add("nftEnsure"); return want == nil, want }
+		w0.d.nftEnsure = func(context.Context, func() bool) (bool, error) { w0.c.add("nftEnsure"); return want == nil, want }
 		if err := w0.d.ensureRules(context.Background()); err != want {
 			t.Fatalf("ensureRules returned %v, want the ensure's %v", err, want)
 		}

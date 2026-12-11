@@ -9307,7 +9307,8 @@ Calls (internal/saga/functions.go; all under the project's lock, tried, never wa
   separately, so a request during the delete may pool the removed code under the first new
   generation; none can under the second. Keep that order when changing the delete.
 - Environment: one sealed secret `fn.env` = `{gen, vars}`; every change is gen+1 and with it
-  a new header secret and new pool keys. Names `^[A-Za-z_][A-Za-z0-9_]{0,255}$`, none
+  a new header secret and new pool keys (the previous secret stays accepted for 5 s after an
+  environment change or a delete, never after a key rotation: see 2026-12-11). Names `^[A-Za-z_][A-Za-z0-9_]{0,255}$`, none
   beginning `SUPABASE_`, `SP_` or `SB_` in any case; no NUL in a value; names and values at
   most `svccfg.EnvMaxBytes`. Values are write-only: no answer, error or log line carries one.
   The CLI takes them on its command line.
@@ -11987,3 +11988,41 @@ key set after its create.
 - `member add`: the reinstated-session line is a `note:` worded as a condition (no removal record).
 - A user token refused for its audience is answered `token audience is not accepted by this
   project`, as other refusals name theirs. Guide: the stand-in's subject file and its TLS certificate.
+
+## 2026-12-11 — wake socket directory mode, node check `wake-socket`
+- The daemon made the wake socket's directory with `MkdirAll(0755)`, which the unit's
+  `UMask=0077` turned into `0700`: the gateway (uid 65531, no capabilities) could not traverse
+  it, so every code-flow sign-in ended `exchange_unavailable` and no sleeping project woke,
+  with nothing in the daemon's log. The start now sets the directory `0755` explicitly and puts
+  right an existing one (`ensureWakeDir`); every other directory a container of another uid
+  reads was already set explicitly (agent `ensureDir`, `dashsock.Listen`).
+- `node check` gains `wake-socket` (non-blocking): fails when uid 65531 cannot traverse the
+  directory or open the socket, with the remedy. Documented in operations.md; the install
+  smoke test checks it and, with the code flow, signs in once.
+- The test node's daemon now runs under `umask 077` as the shipped unit does (node-init.sh);
+  before, it inherited the container's `0022`, which hid the defect.
+## 2026-12-11 — functions changes in force on return; drift hold re-read before a reload
+- `functions env set`/`unset`, `deploy` and `delete` (and the key rotation's functions step)
+  return only once the gateway serves the route entry they wrote (`writeFunctions` waits with
+  `waitGateway`, at most `fnGatewayWait`); a gateway that does not load it is an error, not a
+  silent success.
+- The header secret file `gw` may carry a second line: the secret of the generation the
+  gateway was last given (`FunctionsSpec.PrevGen`). Only an environment change and a delete set
+  it; a key rotation's render never does. The runtime's main accepts it, in constant time, until
+  `PREV_GRACE_MS` (5 s) after the file's write (its mtime), then refuses it again. Every request
+  is decided on the file read for it (no secret cached from an earlier read), so a secret the file
+  no longer names, a rotated-away one included, is refused from the write on. Before, a
+  request carrying the previous generation's secret while the gateway's 1 s reload lagged the
+  file was refused `403 forbidden` (a socket `502`).
+- Drift check: the reload reads the drift hold again under the ruleset lock
+  (`nft.EnsureRulesUnless`, `nft.ErrHeld`), so a hold taken while a check is under way stops its
+  reload. The suite's `driftHold` takes and releases the ruleset lock once after making the file:
+  when it returns no check that missed the hold is still reloading. The hold's rules (who may
+  create it, `DriftHoldMax`, removed at every start) are unchanged. Not hold-aware by design: a
+  daemon start (removes the hold, then loads) and the off-site resolver's `InstallSet` (a real
+  change of the egress set, only when the declared endpoint's addresses change).
+- CI: every job that runs a node uploads, on failure, the whole daemon log and the gateway's
+  log (`docker logs sp-gateway`) as a 7-day artifact beside the console tail. They hold only
+  the run's throwaway node values: the daemon never logs keys or environment values, the
+  gateway's access lines carry no cookie, token, query or body, and no repository secret
+  reaches a node job.

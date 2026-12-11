@@ -673,9 +673,10 @@ over the daemon's local socket, and the daemon calls `--token-url` from the host
   `exchange_refused` and the daemon's log says `HTTP 401`; give that client a secret of those
   characters. Sending the secret in the form (`client_secret_post`) is not offered;
 - the daemon must be running. While it is stopped or restarting (during an upgrade, for one),
-  or while its database does not answer, a new sign-in ends on "Sign-in is not available at
-  the moment. Try again shortly." (a `503` page that can be reloaded safely; its Try again link
-  starts a new sign-in) and is counted `exchange_unavailable`; members already
+  or while its database does not answer, or while the gateway cannot reach the daemon's wake
+  socket (`supapace node check`, row `wake-socket`), a new sign-in ends on "Sign-in is not
+  available at the moment. Try again shortly." (a `503` page that can be reloaded safely; its
+  Try again link starts a new sign-in) and is counted `exchange_unavailable`; members already
   signed in are not affected. With the implicit flow a sign-in asks the daemon nothing;
 - a sign-in whose code cannot be redeemed ends on a fixed page; what the issuer answered is
   never shown to the browser. The daemon's log names the reason at most once a minute
@@ -758,6 +759,11 @@ REF=…; supapace project keys $REF >keys.json; ANON=$(jq -r .anon_key keys.json
   CA) to `system` (libpq 16 or later) or to the host's CA bundle; without one psql refuses
   to connect.
 - Storage: not built in this release; nothing to test.
+- Wake socket (the gateway's only way to the daemon: a code-flow sign-in, the wake of a
+  sleeping project): `supapace node check | jq '.checks[] | select(.name == "wake-socket")'`
+  → `"ok": true`; on a node with `--flow code`, also sign in to the dashboard once
+  ([Dashboard sign-in](#dashboard-sign-in)) → the list of your projects, not "Sign-in is not
+  available at the moment".
 
 Then `supapace project delete $REF` and `supapace project purge $REF`, and remove `keys.json`
 and `conn.json`: they hold the project's keys and its database password.

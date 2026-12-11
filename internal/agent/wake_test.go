@@ -5,18 +5,21 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/Amphoze/supapace/internal/dockerx"
 	"github.com/Amphoze/supapace/internal/nodecfg"
 	"github.com/Amphoze/supapace/internal/routes"
+	"github.com/Amphoze/supapace/internal/wakesock"
 )
 
 // wkAgent is a running, served project: its PostgREST up, its route
@@ -399,3 +402,96 @@ func TestSleep_EntryKeepsAudiencesAndRate(t *testing.T) {
 		t.Fatalf("entry: %s", b)
 	}
 }
+
+// The row wake-socket fails, without blocking and with its remedy, while the
+// gateway's uid cannot reach the socket: the directory not traversable, the
+// socket absent or not open to it.
+func TestNodeCheck_WakeSocketRow(t *testing.T) {
+	a, _ := goodNode(t)
+	if _, ok := rows(t, a)[rowWakeSocket]; ok {
+		t.Fatal("a wake-socket row without a wake directory")
+	}
+	dir := a.p.WakeDir()
+	a.SetWakeDir(dir)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	l, err := net.Listen("unix", filepath.Join(dir, wakesock.SocketName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	sock := filepath.Join(dir, wakesock.SocketName)
+	for _, c := range []struct {
+		dirMode, sockMode os.FileMode
+		ok                bool
+	}{
+		{0o700, 0o666, false}, // the directory, as the daemon made it under umask 0077
+		{0o755, 0o600, false}, // the test runs as neither root nor the gateway: other's bits decide
+		{0o755, 0o666, true},
+	} {
+		if err := os.Chmod(dir, c.dirMode); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(sock, c.sockMode); err != nil {
+			t.Fatal(err)
+		}
+		r := rows(t, a)[rowWakeSocket]
+		if r.OK != c.ok || Blocking(r) || (!r.OK && !strings.Contains(r.Detail, "systemctl restart supapaced")) {
+			t.Errorf("directory %v, socket %v: %+v", c.dirMode, c.sockMode, r)
+		}
+	}
+	l.Close()
+	os.Remove(sock)
+	if r := rows(t, a)[rowWakeSocket]; r.OK {
+		t.Errorf("no socket: %+v", r)
+	}
+	// A link where the directory belongs: the start refuses it, so the remedy
+	// is to remove it first.
+	if err := os.Remove(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(t.TempDir(), dir); err != nil {
+		t.Fatal(err)
+	}
+	if r := rows(t, a)[rowWakeSocket]; r.OK || Blocking(r) || !strings.Contains(r.Detail, "remove it") {
+		t.Errorf("a link for the directory: %+v", r)
+	}
+}
+
+// gatewayMay judges by the one class the kernel picks: owner, else group,
+// else other.
+func TestGatewayMay_Classes(t *testing.T) {
+	for _, c := range []struct {
+		uid, gid uint32
+		mode     os.FileMode
+		want     os.FileMode
+		ok       bool
+	}{
+		{0, gatewayUID, 0o660, 0o6, true},  // the socket as served
+		{0, gatewayUID, 0o606, 0o6, false}, // other's bits do not count for the group
+		{0, 0, 0o755, 0o1, true},           // the directory
+		{0, 0, 0o700, 0o1, false},
+		{gatewayUID, 0, 0o066, 0o6, false}, // the owner's class alone
+	} {
+		fi := statInfo{mode: c.mode, st: &syscall.Stat_t{Uid: c.uid, Gid: c.gid}}
+		if got := gatewayMay(fi, c.want); got != c.ok {
+			t.Errorf("%d:%d %v want %o: %v", c.uid, c.gid, c.mode, c.want, got)
+		}
+	}
+}
+
+type statInfo struct {
+	mode os.FileMode
+	st   *syscall.Stat_t
+}
+
+func (s statInfo) Name() string       { return "x" }
+func (s statInfo) Size() int64        { return 0 }
+func (s statInfo) Mode() os.FileMode  { return s.mode }
+func (s statInfo) ModTime() time.Time { return time.Time{} }
+func (s statInfo) IsDir() bool        { return false }
+func (s statInfo) Sys() any           { return s.st }

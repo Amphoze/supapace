@@ -261,6 +261,17 @@ jobs:
         run: |
           docker logs --tail 50 sp-node || true
           docker exec sp-node tail -n 200 /var/log/supapaced.log || true
+          docker exec sp-node cat /var/log/supapaced.log >"$RUNNER_TEMP/supapaced.log" || true
+          docker exec sp-node docker logs --timestamps sp-gateway >"$RUNNER_TEMP/gateway.log" 2>&1 || true
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: reach-node-logs
+          path: |
+            ${{ runner.temp }}/supapaced.log
+            ${{ runner.temp }}/gateway.log
+          if-no-files-found: ignore
+          retention-days: 7
       - name: Node down
         if: always()
         run: make node-down
@@ -364,6 +375,7 @@ jobs:
           docker logs --tail 50 sp-node || true
           docker exec sp-node tail -n 200 /var/log/supapaced.log || true
           docker exec sp-node cat /var/log/supapaced.log >"$RUNNER_TEMP/supapaced.log" || true
+          docker exec sp-node docker logs --timestamps sp-gateway >"$RUNNER_TEMP/gateway.log" 2>&1 || true
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
@@ -372,6 +384,7 @@ jobs:
             ${{ runner.temp }}/reach.log
             ${{ runner.temp }}/drill.log
             ${{ runner.temp }}/supapaced.log
+            ${{ runner.temp }}/gateway.log
           if-no-files-found: ignore
           retention-days: 7
       - name: Node down
@@ -467,7 +480,19 @@ jobs:
         run: echo "::notice title=skipped suite tests (reach-host)::$(grep -c -- '--- SKIP' "$RUNNER_TEMP/reach.log" 2>/dev/null) skipped"
       - name: Daemon log
         if: failure()
-        run: sudo journalctl -u supapaced --no-pager -n 300 || true
+        run: |
+          sudo journalctl -u supapaced --no-pager -n 300 || true
+          sudo journalctl -u supapaced --no-pager >"$RUNNER_TEMP/supapaced.log" || true
+          sudo docker logs --timestamps sp-gateway >"$RUNNER_TEMP/gateway.log" 2>&1 || true
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: reach-host-node-logs
+          path: |
+            ${{ runner.temp }}/supapaced.log
+            ${{ runner.temp }}/gateway.log
+          if-no-files-found: ignore
+          retention-days: 7
       - name: Docker unit state
         if: failure()
         run: |
@@ -651,6 +676,17 @@ jobs:
         run: |
           docker logs --tail 50 sp-lab || true
           docker exec sp-lab tail -n 200 /var/log/supapaced.log || true
+          docker exec sp-lab cat /var/log/supapaced.log >"$RUNNER_TEMP/supapaced.log" || true
+          docker exec sp-lab docker logs --timestamps sp-gateway >"$RUNNER_TEMP/gateway.log" 2>&1 || true
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: lab-limits-node-logs
+          path: |
+            ${{ runner.temp }}/supapaced.log
+            ${{ runner.temp }}/gateway.log
+          if-no-files-found: ignore
+          retention-days: 7
       - name: Node down
         if: always()
         run: make node-down NODE=sp-lab
@@ -800,6 +836,17 @@ jobs:
         run: |
           docker logs --tail 50 sp-node || true
           docker exec sp-node tail -n 200 /var/log/supapaced.log || true
+          docker exec sp-node cat /var/log/supapaced.log >"$RUNNER_TEMP/supapaced.log" || true
+          docker exec sp-node docker logs --timestamps sp-gateway >"$RUNNER_TEMP/gateway.log" 2>&1 || true
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: dash-${{ matrix.config }}-node-logs
+          path: |
+            ${{ runner.temp }}/supapaced.log
+            ${{ runner.temp }}/gateway.log
+          if-no-files-found: ignore
+          retention-days: 7
       - name: Node down
         if: always()
         run: make node-down
@@ -872,6 +919,17 @@ jobs:
         run: |
           docker logs --tail 50 sp-node || true
           docker exec sp-node tail -n 200 /var/log/supapaced.log || true
+          docker exec sp-node cat /var/log/supapaced.log >"$RUNNER_TEMP/supapaced.log" || true
+          docker exec sp-node docker logs --timestamps sp-gateway >"$RUNNER_TEMP/gateway.log" 2>&1 || true
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: svc-node-logs
+          path: |
+            ${{ runner.temp }}/supapaced.log
+            ${{ runner.temp }}/gateway.log
+          if-no-files-found: ignore
+          retention-days: 7
       - name: Node down
         if: always()
         run: make node-down

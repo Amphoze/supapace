@@ -148,8 +148,9 @@ type daemon struct {
 
 	// nftEnsure renders the ruleset from the saved address set, writes the
 	// file when it differs, loads when it wrote or the check fails, and
-	// checks again (nft.EnsureRules with load).
-	nftEnsure   func(context.Context) (changed bool, err error)
+	// checks again (nft.EnsureRulesUnless): when held (nil: never) answers
+	// true under the ruleset lock it does nothing and returns nft.ErrHeld.
+	nftEnsure   func(ctx context.Context, held func() bool) (changed bool, err error)
 	nftCheck    func(context.Context) error
 	bridgeNF    func() error
 	listTenants func(context.Context) ([]string, error) // names of the running tenant containers
@@ -253,7 +254,9 @@ func serveCmd(args []string) int {
 	ag := agent.New(cfg, paths)
 	d := newDaemon(paths, ag)
 	d.cfg = cfg
-	d.nftEnsure = func(ctx context.Context) (bool, error) { return nft.EnsureRules(ctx, paths, cfg, true) }
+	d.nftEnsure = func(ctx context.Context, held func() bool) (bool, error) {
+		return nft.EnsureRulesUnless(ctx, paths, cfg, held)
+	}
 	d.connect = func(ctx context.Context) (*backend, error) {
 		st, err := openStore(ctx, paths, cfg)
 		if err != nil {

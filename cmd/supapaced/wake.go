@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"maps"
 	"net"
@@ -78,7 +79,7 @@ func (d *daemon) serveWake(ctx context.Context) {
 		return
 	}
 	dir := d.p.WakeDir()
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := ensureWakeDir(dir); err != nil {
 		slog.Error("wake socket: its directory", "err", clean(err))
 		return
 	}
@@ -114,6 +115,28 @@ func (d *daemon) serveWake(ctx context.Context) {
 		}
 	}
 	slog.Warn("wake socket: not listening within 5 s")
+}
+
+// ensureWakeDir makes dir a directory (never a link) of mode 0755 whatever
+// the umask, and puts right the mode of one that exists: the gateway, another
+// uid, must traverse it to reach the socket (the socket's own owner and mode
+// keep every other uid out). The daemon runs with umask 0077, so the mode is
+// always set explicitly.
+func ensureWakeDir(dir string) error {
+	if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
+		return err
+	}
+	if err := os.Mkdir(dir, 0o755); err != nil && !errors.Is(err, fs.ErrExist) {
+		return err
+	}
+	fi, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if !fi.IsDir() {
+		return fmt.Errorf("%s is not a directory", dir)
+	}
+	return os.Chmod(dir, 0o755)
 }
 
 // waker is the socket's handler (wakesock.Handler).

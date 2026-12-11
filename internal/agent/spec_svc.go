@@ -41,6 +41,12 @@ type FunctionsSpec struct {
 	Env    map[string]string `json:"-"`
 	Fns    []Fn
 	Asleep bool // the runtime is stopped for idleness: the route turns asleep
+	// PrevGen is set by an environment change and a delete only: the
+	// generation the gateway was last given. Its header secret is rendered
+	// after the current one, and the runtime's main accepts it for a few
+	// seconds after the write (PREV_GRACE_MS), while the gateway loads the
+	// new route. Nil for every other render, a key rotation's included.
+	PrevGen *int64 `json:"-"`
 }
 
 // Fn is one deployed function.

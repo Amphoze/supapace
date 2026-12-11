@@ -115,6 +115,35 @@ func TestDrift_HoldFile(t *testing.T) {
 	}
 }
 
+// A hold taken while a tick is under way, after its first read of the hold
+// and before its reload (a test that then changes a rule), stops the reload:
+// the tick reads the hold again under the ruleset lock. Nothing is flagged.
+func TestDrift_HoldTakenDuringATickStopsItsReload(t *testing.T) {
+	w := driftWorld(t)
+	w.nftCheckErr = func(n int) error {
+		if n == 1 { // the tick's check: past its first read of the hold
+			hold(t, w, 0)
+		}
+		return nft.ErrDrift
+	}
+	w.d.driftTick(context.Background())
+	if w.c.index("nftLoad") >= 0 || w.c.index("nftHeld") < 0 || w.c.index("StopAllTenants") >= 0 || w.ag.ContainmentFailed() {
+		t.Fatalf("a hold taken during the tick: %q", w.c.all())
+	}
+	// Control: the same tick with no hold reloads.
+	os.Remove(w.d.p.DriftHold())
+	w.nftCheckErr = func(n int) error {
+		if n <= 3 {
+			return nft.ErrDrift
+		}
+		return nil
+	}
+	w.d.driftTick(context.Background())
+	if w.c.count("nftLoad") != 1 || w.ag.ContainmentFailed() {
+		t.Fatalf("control: %q", w.c.all())
+	}
+}
+
 func TestDrift_HoldFileExpires(t *testing.T) {
 	w := driftWorld(t)
 	w.nftCheckErr = failFrom(1, nft.ErrDrift)

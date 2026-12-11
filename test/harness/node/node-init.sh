@@ -317,7 +317,9 @@ if [ "$mode" = full ]; then
 		fi
 		# The shell reports a daemon killed by a signal on the waited command's
 		# stderr: that is /dev/null here, and the loop says what ended instead.
-		{ sh -c 'exec "$0" serve 2>&1' "$BIN/supapaced" 2>/dev/null && s=0 || s=$?
+		# The daemon runs under the shipped unit's UMask=0077, not the container's
+		# default (0022): a mode left to the umask shows here as on a real node.
+		{ sh -c 'umask 077 && exec "$0" serve 2>&1' "$BIN/supapaced" 2>/dev/null && s=0 || s=$?
 			[ "$s" -gt 128 ] && s="signal $((s - 128))" || s="status $s"
 			echo "node-init: supapaced serve ended ($s); starting it again in 1 s"; } | tee -a "$LOG" >&2 || :
 		sleep 1

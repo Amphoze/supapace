@@ -53,6 +53,10 @@ func TestRefreshFunctionKeys(t *testing.T) {
 	if m := e.ag.methods(ref); len(m) != 1 || m[0] != "ReplaceRoute" {
 		t.Errorf("agent calls %v, want the route written with the new generation", m)
 	}
+	// A rotation revokes: no previous generation's header secret is kept.
+	if s.Functions.PrevGen != nil {
+		t.Errorf("a key rotation rendered previous generation %d", *s.Functions.PrevGen)
+	}
 }
 
 // A functions enable passes the shared services' not-built stubs, and only

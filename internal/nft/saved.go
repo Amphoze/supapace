@@ -282,6 +282,26 @@ func EnsureRules(ctx context.Context, p nodecfg.Paths, c nodecfg.Config, load bo
 	return ensureRules(ctx, p, c, load)
 }
 
+// ErrHeld: EnsureRulesUnless found held true and changed nothing.
+var ErrHeld = errors.New("nft: held; nothing written or loaded")
+
+// EnsureRulesUnless is EnsureRules with load, except that held (nil: never)
+// is asked first, under the exclusive lock: when it answers true nothing is
+// written or loaded and the error is ErrHeld. So a condition that became true
+// before a writer took the lock is seen by that writer, and one who sets it
+// and then takes the lock once knows no write that missed it is still running.
+func EnsureRulesUnless(ctx context.Context, p nodecfg.Paths, c nodecfg.Config, held func() bool) (changed bool, err error) {
+	unlock, err := lock(ctx, p, syscall.LOCK_EX)
+	if err != nil {
+		return false, err
+	}
+	defer unlock()
+	if held != nil && held() {
+		return false, ErrHeld
+	}
+	return ensureRules(ctx, p, c, true)
+}
+
 func ensureRules(ctx context.Context, p nodecfg.Paths, c nodecfg.Config, load bool) (bool, error) {
 	set, err := savedSetLocked(p)
 	if err != nil {

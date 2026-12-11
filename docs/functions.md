@@ -36,7 +36,8 @@ supapace functions list REF
 supapace functions delete REF hello
 ```
 
-Each deploy is a new version; requests that arrive after it run the new one.
+Each deploy is a new version; `deploy` and `delete` return once the gateway
+serves the change, and requests that arrive after that run the new version.
 Nothing restarts. At most 64 functions a project. A name is a letter, then
 letters, digits, `_` or `-`, at most 64 characters.
 
@@ -64,8 +65,9 @@ Every function of the project reads the variables with `Deno.env.get`. Values ar
 write-only: no command shows them again. Names beginning `SUPABASE_`, `SP_` or `SB_`
 (in any case) are the platform's and the runtime's and are refused. The platform
 sets `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY` and
-`SUPABASE_FUNCTION_SLUG`. Names and values together are at most 64 KiB. A change
-takes effect at the next request; nothing restarts. `env set` takes the values on
+`SUPABASE_FUNCTION_SLUG`. Names and values together are at most 64 KiB. `env set`
+and `env unset` return once the gateway serves the change: every request after
+that runs with the new values, and none is refused while it lands; nothing restarts. `env set` takes the values on
 its command line: they are in the node's process list while it runs and in the
 shell's history unless you keep them out of it.
 
@@ -95,7 +97,9 @@ The platform gives every function `SUPABASE_ANON_KEY` and
 the next request runs with the new `SUPABASE_SERVICE_ROLE_KEY` (no worker keeps
 the old one), and a `verify_jwt` function accepts the new key and refuses the old.
 A function that copied the old key into its own variable (`functions env set`)
-keeps that copy: read the platform's variable instead. Between the rotation and
+keeps that copy: read the platform's variable instead. For about a second after a
+rotation a function call can be answered `403`, a WebSocket `502` (the gateway
+takes the change at its next reload); a retry succeeds. Between the rotation and
 the moment the functions get the new key (at once as a rule; when the project is
 busy, the daemon's next round, and the operator's answer says `functions: owed`)
 they still hold the old one: their own calls with it are refused, and a function

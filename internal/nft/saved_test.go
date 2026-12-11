@@ -566,6 +566,45 @@ func TestInstallSet_StoppedAfterTheLoad_TheNextEnsureRulesReturnsToTheSavedSet(t
 
 // ───────── EnsureRules ─────────
 
+// EnsureRulesUnless asks held while it holds the ruleset lock, before any
+// write or load: true writes and loads nothing (ErrHeld); false is
+// EnsureRules with load.
+func TestEnsureRulesUnless_HeldUnderTheLock(t *testing.T) {
+	p, dir, _ := freshNode(t)
+	c := defaultConfig(t)
+	asked := 0
+	held := func(answer bool) func() bool {
+		return func() bool {
+			asked++
+			f, err := os.OpenFile(p.NftLock(), os.O_RDWR, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); !errors.Is(err, syscall.EWOULDBLOCK) {
+				t.Errorf("held asked without the ruleset lock: %v", err)
+			}
+			return answer
+		}
+	}
+	n := loads(t, dir)
+	if changed, err := EnsureRulesUnless(t.Context(), p, c, held(true)); !errors.Is(err, ErrHeld) || changed {
+		t.Fatalf("held: %v, %v; want ErrHeld", changed, err)
+	}
+	if _, err := os.Stat(p.NftFile()); !errors.Is(err, os.ErrNotExist) || loads(t, dir) != n {
+		t.Fatalf("held wrote the file (%v) or loaded (%d)", err, loads(t, dir)-n)
+	}
+	if changed, err := EnsureRulesUnless(t.Context(), p, c, held(false)); err != nil || !changed || loads(t, dir) != n+1 {
+		t.Fatalf("not held: %v, %v, %d loads; want written and loaded once", changed, err, loads(t, dir)-n)
+	}
+	if asked != 2 {
+		t.Errorf("held asked %d times", asked)
+	}
+	if _, err := EnsureRulesUnless(t.Context(), p, c, nil); err != nil {
+		t.Errorf("nil held: %v", err)
+	}
+}
+
 func TestEnsureRules_WithLoad_LoadsWhenTheFileChangedOrTheCheckFails(t *testing.T) {
 	p, dir, _ := freshNode(t)
 	c := defaultConfig(t)
