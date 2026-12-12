@@ -208,11 +208,11 @@ func (s *Store) AdmitService(ctx context.Context, ref, service string, memMB, pi
 		}
 		var memAlloc, pidsAlloc, usedMem, usedPids int64
 		if err := tx.QueryRow(ctx, `select n.mem_alloc_mb, n.pids_alloc, coalesce(sum(p.mem_mb), 0), coalesce(sum(p.pids), 0)
-			from node n left join project p on p.node_id = n.id and p.uid is not null and p.state in `+countedStates+`
+			from node n left join project p on p.node_id = n.id and p.uid is not null and `+counted+`
 			where n.id = $1 group by n.mem_alloc_mb, n.pids_alloc`, node).Scan(&memAlloc, &pidsAlloc, &usedMem, &usedPids); err != nil {
 			return err
 		}
-		svcMem, svcPids, err := svcTerm(ctx, tx, node, false)
+		svcMem, svcPids, err := svcTerm(ctx, tx, node, "", false)
 		if err != nil {
 			return err
 		}
@@ -232,13 +232,21 @@ func (s *Store) AdmitService(ctx context.Context, ref, service string, memMB, pi
 	})
 }
 
-// countedStates are the project states admission counts.
-const countedStates = `('provisioning', 'active', 'restarting', 'restoring', 'deleting')`
+// counted is the condition of the projects, as p, that admission counts: those
+// in a state that holds a cluster's share, and one moved to another node
+// until its cleanup gives it a retention date, so that a take-back or a
+// give-back never fails for room. The date is read through the row's JSON so
+// that the condition also holds on a schema older than the column, which only
+// a migration test builds (as atV4): no row is moved there. A moved project
+// without its slice is an import given back and wiped: nothing of it is left
+// to start here, and it gets no cleanup, so it holds no share.
+const counted = `(p.state in ('provisioning', 'active', 'restarting', 'restoring', 'deleting', 'parked', 'importing')
+	or p.state = 'moved' and to_jsonb(p) ->> 'keep_until' is null and p.subnet_index is not null)`
 
-// svcTerm is what the services of the projects admission counts hold of the
-// node: each project's own shares, and each shared container once while a
-// project holds its service. Zero below schema version 5.
-func svcTerm(ctx context.Context, tx pgx.Tx, node string, unplaced bool) (mem, pids int64, err error) {
+// svcTerm is what the services of the projects admission counts, other than
+// ref, hold of the node: each project's own shares, and each shared container
+// once while a project holds its service. Zero below schema version 5.
+func svcTerm(ctx context.Context, tx pgx.Tx, node, ref string, unplaced bool) (mem, pids int64, err error) {
 	var v5 bool
 	if err := tx.QueryRow(ctx, "select schema_ver >= 5 from cp_meta").Scan(&v5); err != nil || !v5 {
 		return 0, 0, err
@@ -247,7 +255,7 @@ func svcTerm(ctx context.Context, tx pgx.Tx, node string, unplaced bool) (mem, p
 	if err := tx.QueryRow(ctx, `select coalesce(sum((e.value->>'mem_mb')::bigint), 0), coalesce(sum((e.value->>'pids')::bigint), 0),
 			coalesce(array_agg(distinct e.key), '{}')
 		from project p, jsonb_each(p.svc_admit) e
-		where p.node_id = $1 and (p.uid is not null or $2) and p.state in `+countedStates, node, unplaced).Scan(&mem, &pids, &held); err != nil {
+		where p.node_id = $1 and p.ref <> $3 and (p.uid is not null or $2) and `+counted, node, unplaced, ref).Scan(&mem, &pids, &held); err != nil {
 		return 0, 0, err
 	}
 	for _, svc := range held {
@@ -339,7 +347,7 @@ func proxyTerm(ctx context.Context, tx pgx.Tx, node, service string) error {
 	}
 	var rt, st int
 	if err := tx.QueryRow(ctx, `select count(*) filter (where svc_admit ? 'realtime'), count(*) filter (where svc_admit ? 'storage')
-		from project where node_id = $1 and uid is not null and state in `+countedStates, node).Scan(&rt, &st); err != nil {
+		from project p where node_id = $1 and uid is not null and `+counted, node).Scan(&rt, &st); err != nil {
 		return err
 	}
 	projects, rtUnit, stUnit := proxyUnits()

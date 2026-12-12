@@ -34,6 +34,14 @@
 #               runner that has loaded the limit table's kernel modules. On a dispatch
 #               the job can be green with the experiment's verdict FAIL: the run's
 #               summary says so, and FAIL is not a pass
+#   fleet       two full nodes of one fleet and a ledger store (make fleet-up), the fleet suite
+#               from the runner through the coordinator (make reach-fleet), once per ledger
+#               store implementation (FLEET_S3: the stand-in, the second), all but the move cases
+#   fleet-move  the same, on a lab of its own, for the move cases (make reach-fleet-move)
+#   fleet-probe by dispatch only: the runner's figures for two nodes and three object stores
+#               on one machine (make fleet-probe): cores, memory, disk, the memory
+#               available as each starts and each container's use. It prints figures and
+#               decides nothing
 #
 # Pull requests from forks get no secrets: the public job then runs the gate's built-in
 # rules with a stand-in deny-list and says so.
@@ -135,6 +143,8 @@ jobs:
           [ -z "$out" ] || { printf 'not gofmt-formatted:\n%s\n' "$out"; exit 1; }
       - run: go vet ./...
       - run: go vet -tags reach ./...
+      - run: go vet -tags fleet ./...
+      - run: make fleet-split-check
       - run: go vet -tags 'reach dash' ./...
       - run: go vet -tags browser ./...
       # The experiments' kit is compiled and linted here, never run (it needs a bare node).
@@ -714,6 +724,153 @@ jobs:
             pooler-check-reboot.json
             pooler-reboot.log
           if-no-files-found: warn
+
+  # Two full nodes of one fleet and the ledger's store; the fleet suite (test/fleet) from the
+  # runner, for each implementation of the ledger's store: here all of it but the move cases,
+  # which are fleet-move's (make fleet-split-check, in unit, keeps the two parts whole).
+  fleet:
+    needs: [public, unit]
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        store: [standin, second]
+    concurrency:
+      group: fleet-${{ matrix.store }}-${{ github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    # About 30 minutes of tests (estimate: never measured whole) and 15 of set-up, with headroom.
+    timeout-minutes: 65
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+      - name: Node modules
+        run: |
+          grep -qw xfs /proc/filesystems || sudo modprobe xfs
+          sudo modprobe -a nf_conntrack_bridge nft_connlimit nft_reject_inet
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+      # Archives by digest need the containerd image store (scripts/cache-images.sh).
+      - name: Containerd image store
+        run: |
+          f=/etc/docker/daemon.json
+          sudo test -s "$f" || echo '{}' | sudo tee "$f" >/dev/null
+          sudo jq '.features["containerd-snapshotter"] = true' "$f" | sudo tee "$f.new" >/dev/null
+          sudo mv "$f.new" "$f"
+          sudo systemctl restart docker
+      - uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/supapace/images
+          key: images-${{ runner.arch }}-${{ hashFiles('internal/nodecfg/images.lock') }}
+      - run: make images
+      - run: make fleet-up FLEET_S3=${{ matrix.store }}
+      - run: make reach-fleet FLEET_S3=${{ matrix.store }}
+      - name: Node logs
+        if: failure()
+        run: |
+          for n in sp-fleet-a sp-fleet-b; do docker exec $n tail -n 100 /var/log/supapaced.log || true; done
+          docker logs --tail 50 sp-fleet-ledger || true
+      - name: Fleet down
+        if: always()
+        run: make fleet-down
+
+  # The fleet suite's move cases (make reach-fleet-move), on a lab of their own, for each
+  # implementation of the ledger's store.
+  fleet-move:
+    needs: [public, unit]
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        store: [standin, second]
+    concurrency:
+      group: fleet-move-${{ matrix.store }}-${{ github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    # Measured on a workstation: 2.5 to 5.5 minutes a move case, about 80 minutes for the 19,
+    # and 15 of set-up.
+    timeout-minutes: 140
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+      - name: Node modules
+        run: |
+          grep -qw xfs /proc/filesystems || sudo modprobe xfs
+          sudo modprobe -a nf_conntrack_bridge nft_connlimit nft_reject_inet
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+      # Archives by digest need the containerd image store (scripts/cache-images.sh).
+      - name: Containerd image store
+        run: |
+          f=/etc/docker/daemon.json
+          sudo test -s "$f" || echo '{}' | sudo tee "$f" >/dev/null
+          sudo jq '.features["containerd-snapshotter"] = true' "$f" | sudo tee "$f.new" >/dev/null
+          sudo mv "$f.new" "$f"
+          sudo systemctl restart docker
+      - uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/supapace/images
+          key: images-${{ runner.arch }}-${{ hashFiles('internal/nodecfg/images.lock') }}
+      - run: make images
+      - run: make fleet-up FLEET_S3=${{ matrix.store }}
+      - run: make reach-fleet-move FLEET_S3=${{ matrix.store }}
+      - name: Node logs
+        if: failure()
+        run: |
+          for n in sp-fleet-a sp-fleet-b; do docker exec $n tail -n 100 /var/log/supapaced.log || true; done
+          docker logs --tail 50 sp-fleet-ledger || true
+      - name: Fleet down
+        if: always()
+        run: make fleet-down
+
+  # The runner's figures for two nodes and three object stores, printed by make fleet-probe.
+  fleet-probe:
+    needs: [public, unit]
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+      # A full node's mount and tables, as in the reach job.
+      - name: Node modules
+        run: |
+          grep -qw xfs /proc/filesystems || sudo modprobe xfs
+          sudo modprobe -a nf_conntrack_bridge nft_connlimit nft_reject_inet
+          test -e /sys/module/nf_conntrack_bridge && test -e /sys/module/nft_connlimit && test -e /sys/module/nft_reject_inet
+      # Archives by digest need the containerd image store (scripts/cache-images.sh).
+      - name: Containerd image store
+        run: |
+          f=/etc/docker/daemon.json
+          sudo test -s "$f" || echo '{}' | sudo tee "$f" >/dev/null
+          sudo jq '.features["containerd-snapshotter"] = true' "$f" | sudo tee "$f.new" >/dev/null
+          sudo mv "$f.new" "$f"
+          sudo systemctl restart docker
+      # The reach job's image cache, restored only.
+      - uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/supapace/images
+          key: images-${{ runner.arch }}-${{ hashFiles('internal/nodecfg/images.lock') }}
+      - run: make images
+      # The third store is the second implementation: the nodes' stand-ins are the first.
+      - run: make fleet-probe FLEET_S3=second
+      - name: Fleet down
+        if: always()
+        run: make fleet-probe-down
 
   # A dashboard node: the node of the reach job with a studio domain and 6 GiB, the
   # Studio and wire-proxy archives loaded. Two configurations: a studio domain off

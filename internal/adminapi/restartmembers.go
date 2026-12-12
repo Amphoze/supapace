@@ -44,10 +44,10 @@ type ioJSON struct {
 
 // The bounds of one IO limit: bytes a second, operations a second.
 const (
-	minBPS  = 1 << 20
-	maxBPS  = 4 << 30
-	minIOPS = 100
-	maxIOPS = 100_000
+	minBPS  = store.MinBPS
+	maxBPS  = store.MaxBPS
+	minIOPS = store.MinIOPS
+	maxIOPS = store.MaxIOPS
 )
 
 var imageRefRE = regexp.MustCompile(`^[a-z0-9][a-z0-9._/:-]{0,254}@sha256:[0-9a-f]{64}$`)

@@ -32,7 +32,21 @@ var compensation = []step{
 		}
 		return x.purgeRepo(ctx)
 	}},
-	{id: "C7", do: func(x *job, ctx context.Context) error { return x.r.st.MarkAborted(ctx, x.op.Ref) }},
+	{id: "C7", do: (*job).markAborted},
+}
+
+// C7: aborted; a create that stored a claim, published or not, leaves its
+// tombstone in the same transaction (the coordinator publishes both in order).
+func (x *job) markAborted(ctx context.Context) error {
+	p, err := x.r.st.GetProject(ctx, x.op.Ref)
+	if err != nil {
+		return err
+	}
+	tomb, err := x.fleetTomb(ctx, p)
+	if err != nil {
+		return err
+	}
+	return x.r.st.MarkAbortedTomb(ctx, x.op.Ref, tomb)
 }
 
 // C0: a layout-2 create's queued jobs cancelled and its running one ended

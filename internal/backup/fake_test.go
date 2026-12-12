@@ -166,6 +166,8 @@ type fakeAgent struct {
 	state       func(n int) (promoted, exited bool, err error)
 	ensureErr   error
 	notShort    bool // the recovery start's log lacks the end-before-target line
+	control     agent.ControlData
+	controlErr  error
 	target      pgconf.RecoveryTarget
 	polls       int
 	started     chan agent.JobSpec
@@ -240,6 +242,12 @@ func (f *fakeAgent) RecoveryEnd(_ context.Context, ref string) (string, error) {
 		return "FATAL: requested recovery stop point is before consistent recovery point", nil
 	}
 	return "FATAL: " + agent.RecoveryShortLine, nil
+}
+func (f *fakeAgent) ControlData(_ context.Context, ref string) (agent.ControlData, error) {
+	f.call("ControlData " + ref)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.control, f.controlErr
 }
 func (f *fakeAgent) QuotaUse(_ context.Context, uid int) (agent.QuotaUse, error) {
 	f.call(fmt.Sprintf("QuotaUse %d", uid))

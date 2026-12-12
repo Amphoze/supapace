@@ -19,12 +19,13 @@ const (
 )
 
 const projectCols = `ref, name, node_id, state, epoch, generation, applied_gen, uid, subnet_index,
-	mem_mb, pids, config, user_roles, created_at, deleted_at, purge_after`
+	mem_mb, pids, config, user_roles, created_at, deleted_at, purge_after, owner_epoch, coalesce(moved_to, ''), keep_until`
 
 func scanProject(row pgx.Row) (Project, error) {
 	var p Project
 	err := row.Scan(&p.Ref, &p.Name, &p.NodeID, &p.State, &p.Epoch, &p.Generation, &p.AppliedGen, &p.UID,
-		&p.SubnetIndex, &p.MemMB, &p.Pids, &p.Config, &p.UserRoles, &p.CreatedAt, &p.DeletedAt, &p.PurgeAfter)
+		&p.SubnetIndex, &p.MemMB, &p.Pids, &p.Config, &p.UserRoles, &p.CreatedAt, &p.DeletedAt, &p.PurgeAfter,
+		&p.OwnerEpoch, &p.MovedTo, &p.KeepUntil)
 	return p, err
 }
 
@@ -130,47 +131,55 @@ func lockProject(ctx context.Context, tx pgx.Tx, ref string) (state string, err 
 // MarkDeleted moves a deleting project to deleted and queues its purge at
 // now + retention. On a project already deleted it returns that purge.
 func (s *Store) MarkDeleted(ctx context.Context, ref string, retention time.Duration) (purgeOpID int64, err error) {
-	err = s.tx(ctx, func(tx pgx.Tx) error {
-		state, err := lockProject(ctx, tx, ref)
-		if err != nil {
-			return err
-		}
-		switch state {
-		case "deleted":
-			return tx.QueryRow(ctx, "select id from operation where ref = $1 and kind = 'purge' order by id desc limit 1", ref).Scan(&purgeOpID)
-		case "deleting":
-		default:
-			return fmt.Errorf("%w: project is %s", ErrConflict, state)
-		}
-		// Nothing is left to terminate: the project's re-keys, settling or
-		// failed, end superseded, and its queued logins are dropped.
-		if _, err := tx.Exec(ctx, `update operation set state = 'superseded', updated_at = now(),
-				result = coalesce(result, '{}'::jsonb) || '{"second_termination":"superseded"}'
-			where ref = $1 and kind = 'rekey-login' and state in ('pending', 'failed')`, ref); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, "update project set rekey_pending = '[]' where ref = $1", ref); err != nil {
-			return err
-		}
-		return tx.QueryRow(ctx, `with p as (
-				update project set state = 'deleted', deleted_at = now(),
-					purge_after = now() + $2 * interval '1 microsecond'
-				where ref = $1 returning ref, generation, purge_after)
-			insert into operation (ref, kind, state, epoch, generation, not_before)
-			select ref, 'purge', 'pending', (select epoch from cp_meta), generation, purge_after from p
-			returning id`, ref, retention.Microseconds()).Scan(&purgeOpID)
-	})
+	return s.MarkDeletedTomb(ctx, ref, retention, nil)
+}
+
+func markDeletedTx(ctx context.Context, tx pgx.Tx, ref string, retention time.Duration) (purgeOpID int64, err error) {
+	state, err := lockProject(ctx, tx, ref)
+	if err != nil {
+		return 0, err
+	}
+	switch state {
+	case "deleted":
+		err = tx.QueryRow(ctx, "select id from operation where ref = $1 and kind = 'purge' order by id desc limit 1", ref).Scan(&purgeOpID)
+		return purgeOpID, err
+	case "deleting":
+	default:
+		return 0, fmt.Errorf("%w: project is %s", ErrConflict, state)
+	}
+	// Nothing is left to terminate: the project's re-keys, settling or
+	// failed, end superseded, and its queued logins are dropped.
+	if _, err := tx.Exec(ctx, `update operation set state = 'superseded', updated_at = now(),
+			result = coalesce(result, '{}'::jsonb) || '{"second_termination":"superseded"}'
+		where ref = $1 and kind = 'rekey-login' and state in ('pending', 'failed')`, ref); err != nil {
+		return 0, err
+	}
+	if _, err := tx.Exec(ctx, "update project set rekey_pending = '[]' where ref = $1", ref); err != nil {
+		return 0, err
+	}
+	err = tx.QueryRow(ctx, `with p as (
+			update project set state = 'deleted', deleted_at = now(),
+				purge_after = now() + $2 * interval '1 microsecond'
+			where ref = $1 returning ref, generation, purge_after)
+		insert into operation (ref, kind, state, epoch, generation, not_before)
+		select ref, 'purge', 'pending', (select epoch from cp_meta), generation, purge_after from p
+		returning id`, ref, retention.Microseconds()).Scan(&purgeOpID)
 	return purgeOpID, err
 }
 
 // release frees a project's slice and moves it to a terminal state; the uid
 // stays on the row, retired. allowed decides, under the row locks, whether the
 // current state admits it. Repeating it is a no-op.
-func (s *Store) release(ctx context.Context, ref, to string, allowed func(tx pgx.Tx, state string) (bool, error)) error {
+// after, when given, runs in the same transaction once the state is to (also
+// on a repeat).
+func (s *Store) release(ctx context.Context, ref, to string, allowed func(tx pgx.Tx, state string) (bool, error), after ...func(pgx.Tx) error) error {
 	return s.tx(ctx, func(tx pgx.Tx) error {
 		state, err := lockProject(ctx, tx, ref)
-		if err != nil || state == to {
+		if err != nil {
 			return err
+		}
+		if state == to {
+			return runAfter(tx, after)
 		}
 		ok, err := allowed(tx, state)
 		if err != nil {
@@ -194,9 +203,20 @@ func (s *Store) release(ctx context.Context, ref, to string, allowed func(tx pgx
 				return err
 			}
 		}
-		_, err = tx.Exec(ctx, "update project set state = $2, subnet_index = null where ref = $1", ref, to)
-		return err
+		if _, err = tx.Exec(ctx, "update project set state = $2, subnet_index = null where ref = $1", ref, to); err != nil {
+			return err
+		}
+		return runAfter(tx, after)
 	})
+}
+
+func runAfter(tx pgx.Tx, after []func(pgx.Tx) error) error {
+	for _, f := range after {
+		if err := f(tx); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // MarkPurged: deleted → purged; frees the slice, keeps the uid.
@@ -208,9 +228,7 @@ func (s *Store) MarkPurged(ctx context.Context, ref string) error {
 // aborting create: step 12 and RequestAbort exclude each other). Frees the
 // slice, keeps the uid.
 func (s *Store) MarkAborted(ctx context.Context, ref string) error {
-	return s.release(ctx, ref, "aborted", func(_ pgx.Tx, state string) (bool, error) {
-		return state == "provisioning", nil
-	})
+	return s.MarkAbortedTomb(ctx, ref, nil)
 }
 
 // Place gives a provisioning project its uid (= gid) from the node's monotonic
@@ -248,7 +266,7 @@ func (s *Store) Place(ctx context.Context, ref string) (Placement, error) {
 			Scan(&base, &count, &next, &memAlloc, &pidsAlloc, &slices); err != nil {
 			return err
 		}
-		if err := admit(ctx, tx, node, ref, false, mem, pids, 0, memAlloc, pidsAlloc); err != nil {
+		if err := admit(ctx, tx, node, ref, false, false, mem, pids, 0, memAlloc, pidsAlloc); err != nil {
 			return err
 		}
 		if next >= base+count {
@@ -297,21 +315,22 @@ func (s *Store) Place(ctx context.Context, ref string) (Placement, error) {
 
 // admit is the admission rule: a project needing mem MiB and pids fits when
 // the projects counted against the node's ceilings leave room for it. Counted
-// are the projects other than ref in provisioning, active, restarting,
-// restoring (it holds its cluster's memory) or
-// deleting — placed ones only, or with unplaced also those not placed yet.
+// are the projects other than ref that the condition counted takes (a
+// restoring one holds its cluster's memory) — placed ones only, or with unplaced also those not placed yet.
 // Two more terms follow (connTerm): the proxy's connections, with ref's
-// stored share — a project not created yet (ref "") at the share conns
-// given —, and the descriptors its memory admission counts.
+// stored share — or, given, the share conns: the need is the caller's, not a
+// row's (a project not created yet, ref "", or an import before its row) —,
+// and the descriptors its memory admission counts. ref's own row is never
+// counted.
 // ErrNodeFull carries the figures.
-func admit(ctx context.Context, q pgx.Tx, node, ref string, unplaced bool, mem, pids, conns, memAlloc, pidsAlloc int64) error {
+func admit(ctx context.Context, q pgx.Tx, node, ref string, unplaced, given bool, mem, pids, conns, memAlloc, pidsAlloc int64) error {
 	var n, usedMem, usedPids int64
-	if err := q.QueryRow(ctx, `select count(*), coalesce(sum(mem_mb), 0), coalesce(sum(pids), 0) from project
-			where node_id = $1 and ref <> $2 and (uid is not null or $3) and state in ('provisioning', 'active', 'restarting', 'restoring', 'deleting')`,
+	if err := q.QueryRow(ctx, `select count(*), coalesce(sum(mem_mb), 0), coalesce(sum(pids), 0) from project p
+			where node_id = $1 and ref <> $2 and (uid is not null or $3) and `+counted,
 		node, ref, unplaced).Scan(&n, &usedMem, &usedPids); err != nil {
 		return err
 	}
-	svcMem, svcPids, err := svcTerm(ctx, q, node, unplaced) // the services: each project's shares and the shared containers
+	svcMem, svcPids, err := svcTerm(ctx, q, node, ref, unplaced) // the services: each project's shares and the shared containers
 	if err != nil {
 		return err
 	}
@@ -327,7 +346,7 @@ func admit(ctx context.Context, q pgx.Tx, node, ref string, unplaced bool, mem, 
 	if v4, err := atV4(ctx, q); err != nil || !v4 {
 		return err
 	}
-	if ref != "" {
+	if !given {
 		if err := q.QueryRow(ctx, "select conns from project where ref = $1", ref).Scan(&conns); err != nil {
 			return err
 		}
@@ -399,7 +418,7 @@ func (s *Store) CheckAdmission(ctx context.Context, clusterMemMB, conns int) err
 		} else if err != nil {
 			return err
 		}
-		return admit(ctx, tx, node, "", true, int64(clusterMemMB+postgrestMemMB), projectPids, int64(conns), memAlloc, pidsAlloc)
+		return admit(ctx, tx, node, "", true, true, int64(clusterMemMB+postgrestMemMB), projectPids, int64(conns), memAlloc, pidsAlloc)
 	})
 }
 

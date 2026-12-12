@@ -643,6 +643,7 @@ started. Every key the daemon reads:
 | `retention` | duration | `168h` | The backup recovery window ([the schedule](operations.md#backups-the-schedule)). |
 | `retention_full` | integer | unset | Full sets kept, 1 to 99, in place of the count from `retention`. |
 | `dev_schedule_day` | duration | unset | Development nodes only: the schedule's day, `1m` to `24h`. Ignored elsewhere. |
+| `fleet_recheck` | duration | unset | Development nodes only: the period of the per-project ledger check, `1s` to `24h`; one hour elsewhere. |
 | `repo_quota_factor` | integer | `2` | A project's repository quota as a multiple of its disk quota, 1 to 8. |
 | `uplinks` | list of strings | interfaces with a default route at the first init | The uplinks the `uplinks` and `docker-networks` rows check. Edit when the host's uplink changes. |
 | `images` | object | `images.lock` at the first init | `postgres`, `postgrest`, `control_plane` (pinned by digest), `gateway` and `worker` (always `supapace-gateway:local` and `supapace-worker:local`). Kept by a later init; moved to the running build's lock only by `supapaced images upgrade` ([upgrading](#upgrading)). Every other pinned image comes from the running build's `images.lock`. |
@@ -652,7 +653,7 @@ started. Every key the daemon reads:
 | `studio_domain` | string | unset | The dashboard's domain (`--studio-domain`); unset: no dashboard and no services. Set once. |
 | `dashboard_mcp` | boolean | `false` | The node's switch for the project MCP endpoint (see `docs/operations.md`, "The project MCP endpoint"); it needs `studio_domain`. A project also needs its `mcp` service enabled. |
 | `pooler_label` | string | unset | The pooler zone `<label>.<domain>` (`--pooler-label`). Set once. |
-| `public_addrs` | list of IPv4 addresses | unset | The addresses the outside sees the node under (`--public-addr`, at most 32). Validated and kept; no feature of this release acts on it. |
+| `public_addrs` | list of IPv4 addresses | unset | The addresses the outside sees the node under (`--public-addr` of `supapaced init`, at most 32). Validated and kept; nothing reads this member in this release. A fleet node's addresses are another setting: `supapaced fleet init --public-addr` (see [a fleet of nodes](#a-fleet-of-nodes)), signed into its enrolment, which a move's DNS records point at. |
 | `no_flow_limits` | boolean | `false` | `true`: the node has no flow-limit table (`--flow-limits off`). |
 | `egress_subnet` | IPv4 network | `10.212.10.0/24` | The outbound network of clusters given the outbound option: private, at least a `/27`. Set it before any project uses the option. |
 | `proxy_max_conns` | integer | `2144` | The node's connection ceiling (admission); 200 to 2190 on a node with a pooler label. |
@@ -1141,14 +1142,97 @@ is lost with the node.
 ## Several nodes
 
 A node is a whole, independent installation: its own control plane, its own projects, its own
-gateway, keys and escrow. There is no cluster, no shared state, no failover and no moving of a
-project between nodes. Several nodes are several separate installations: install each one
+gateway, keys and escrow. There is no cluster, no shared state and no failover. Nodes that are
+enrolled in one fleet can move a project between them ([a fleet of nodes](#a-fleet-of-nodes));
+otherwise several nodes are several separate installations: install each one
 as above, with its own base domain (and studio domain), its own DNS records and certificates,
 its own alert destination. Every node the install script sets up has the `node_id` `local`
 (the script starts the daemon, and the key is fixed from the first start: init has no flag
 for it), so tell the nodes apart by the alert destination: give each its own path or query.
 Projects, members and dashboard issuers are registered on each node separately; a client
 must be pointed at the node that holds its project.
+
+## A fleet of nodes
+
+Nodes enrolled in one fleet can move a project from one to another. The steps are in
+[enrolling nodes in a fleet](operations.md#enrolling-nodes-in-a-fleet); this section is what to
+prepare before them. Every `supapace fleet …` command runs on the operator's machine (the
+coordinator), never on a node.
+
+**The nodes.** Install each node as above, each with its own off-site store declared, and give
+every node of the fleet the **same base domain** (a move between nodes of different base domains
+is refused) and **the same certificate**: a `*.<domain>` pair from a public CA, or from one
+private CA whose certificate every client trusts, passed to `supapaced init --tls-cert …
+--tls-key …` on every node. A project keeps its host name when it moves, so a client checks the
+target node's certificate against what it trusted for the source: with development nodes
+(`--dev`) each node issues its own CA, and a client that trusts only the source's
+`/etc/supapace/ca/ca.pem` fails after a move with a certificate error (curl: `(60) … key
+identifier mismatch`). On development nodes give clients every node's `ca.pem`.
+
+**The ledger bucket.** One bucket at one site (no multi-site replication), on an S3-compatible
+store that clients reach over HTTPS, with versioning enabled, no lifecycle rule that expires
+objects or noncurrent versions, and no default retention lock. Use a bucket of its own, not one
+of a node's off-site buckets. Make three kinds of credential for it, each a file of two lines
+(access key, then secret key, mode `0600`):
+
+| Credential | Held by | Rights on the ledger bucket |
+|---|---|---|
+| ledger-write | the coordinator only (`fleet root init --write-keys`) | get, list versions, put; no delete of any kind |
+| ledger-read | the coordinator (`fleet root init --read-keys`) | get, list versions; no put, no delete |
+| one ledger-read per node | that node (`supapaced fleet init --ledger-read-keys`) | get, list versions; no put, no delete |
+
+No node ever holds the ledger-write credential. Give each node a read credential of its own, so
+that one node's can be revoked alone. In the store's policy language (an S3-style policy; the
+read policies are the same without `s3:PutObject`), with deletes denied explicitly where the
+store allows a user to delete by default:
+
+```json
+{"Version": "2012-10-17", "Statement": [
+  {"Effect": "Allow", "Action": ["s3:GetObject", "s3:GetObjectVersion", "s3:ListBucket",
+     "s3:ListBucketVersions", "s3:GetBucketVersioning", "s3:PutObject"],
+   "Resource": ["arn:aws:s3:::LEDGER", "arn:aws:s3:::LEDGER/*"]},
+  {"Effect": "Deny", "Action": ["s3:DeleteObject", "s3:DeleteObjectVersion", "s3:PutLifecycleConfiguration",
+     "s3:PutBucketObjectLockConfiguration", "s3:PutObjectRetention"],
+   "Resource": ["arn:aws:s3:::LEDGER", "arn:aws:s3:::LEDGER/*"]}]}
+```
+
+Then check the bucket and the two coordinator credentials before anything else; it changes
+nothing but small objects under `.probe/`, which stay:
+
+```sh
+supapace fleet store probe --endpoint https://ledger.example.test --bucket LEDGER \
+    --write-keys ledger-write.keys --read-keys ledger-read.keys \
+    [--ca ledger-ca.pem] [--addr IP:PORT]
+```
+
+The repository's two-node lab (`make fleet-up`) makes such a bucket for you: it is named
+`sp-ledger`, and the lab's directory (`FLEET_DIR`) holds the files `endpoint`, `addr`, `bucket`
+(that name), `ca.pem` and the credentials (`ledger-write.keys`, `ledger-read.keys`, one
+`ledger-read-NODE.keys` per node).
+
+A store behind a private CA needs that CA on both sides: `--ca FILE` for the coordinator's
+commands (`fleet store probe`, `fleet root init`) and `--ledger-ca-file FILE` for
+`supapaced fleet init` on each node. `--addr IP:PORT` dials that address instead of resolving
+the endpoint's name (the name stays the one the certificate is checked against).
+
+The probe, and with it `fleet root init` and every `fleet node add`, can take minutes: its
+`create-race` row runs 20 rounds (`--rounds`) of 16 concurrent conditional creates of one key,
+and a store that answers each losing create slowly (about a second each on some stores: about
+five minutes for the 20 rounds) takes that long. The command says on stderr what it runs and,
+every 30 seconds, that it still runs. Fewer rounds are a weaker check of the store.
+
+**A node's addresses.** `supapaced fleet init --public-addr IP` (repeatable) names the addresses
+the node's projects are reached at: the address the `*.<domain>` record points at for that node.
+They are signed into the node's enrolment, and after a move `supapace fleet dns list` prints the
+project's records from the target's addresses.
+
+**The transfer credential.** A move's target fetches the project's backup set from the
+source's off-site projects bucket. Before moving a project away from node SOURCE, write
+`DIR/nodes/SOURCE.transfer.keys` on the coordinator (two lines, mode `0600`): a credential that
+can only get and list SOURCE's projects bucket (and prefix) — the read-only credential you gave
+SOURCE as `supapaced offsite set --projects-read-keys`, or a second credential with the same
+rights. It travels to the target sealed and is used only for that fetch; replace it in your
+store to revoke it.
 
 ## Removing a node
 

@@ -50,11 +50,13 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Amphoze/supapace/internal/fleet"
 	"github.com/Amphoze/supapace/internal/jwtx"
 	"github.com/Amphoze/supapace/internal/nodecfg"
 	"github.com/Amphoze/supapace/internal/pgconf"
 	"github.com/Amphoze/supapace/internal/pgsock"
 	"github.com/Amphoze/supapace/internal/poolcfg"
+	"github.com/Amphoze/supapace/internal/saga"
 	"github.com/Amphoze/supapace/internal/secrets"
 	"github.com/Amphoze/supapace/internal/store"
 )
@@ -99,9 +101,9 @@ type Drift struct {
 const (
 	maxBody        = 128 << 10 // a request body; an issuer key set is at most 64 KiB
 	maxIssuerKeys  = 16
-	maxUserRoles   = 16
-	minDiskQuotaMB = 1024
-	maxDiskQuotaMB = 1 << 24 // 16 TiB
+	maxUserRoles   = store.MaxUserRoles // the bounds of a project's row are the store's
+	minDiskQuotaMB = store.MinDiskQuotaMB
+	maxDiskQuotaMB = store.MaxDiskQuotaMB
 	defaultQuotaMB = 8192
 	clusterMemMB   = 512 // the cluster container's memory limit
 	maxMessage     = 1024
@@ -117,7 +119,6 @@ const (
 var (
 	refRE  = regexp.MustCompile(`^[a-z0-9]{20}$`)
 	idRE   = regexp.MustCompile(`^[1-9][0-9]{0,18}$`)
-	nameRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$`)
 	roleRE = regexp.MustCompile(`^[a-z_][a-z0-9_]{0,62}$`)
 )
 
@@ -163,20 +164,20 @@ type api struct {
 func New(st *store.Store, kek secrets.KEK, ops Ops, domain string, p nodecfg.Paths) http.Handler {
 	a := &api{st: st, kek: kek, ops: ops, domain: domain, paths: p, createSlot: make(chan struct{}, 1)}
 	m := http.NewServeMux()
-	m.HandleFunc("POST /v1/projects", a.mutation(a.create))
+	m.HandleFunc("POST /v1/projects", a.mutation(a.notLost(a.create)))
 	m.HandleFunc("GET /v1/projects", read(a.listProjects))
 	m.HandleFunc("GET /v1/projects/{ref}", read(a.showProject))
 	m.HandleFunc("GET /v1/projects/{ref}/keys", read(a.keys))
 	m.HandleFunc("GET /v1/projects/{ref}/connection", read(a.connection))
 	m.HandleFunc("POST /v1/projects/{ref}/check", read(a.check))
-	m.HandleFunc("POST /v1/projects/{ref}/restart", a.mutation(a.restart))
+	m.HandleFunc("POST /v1/projects/{ref}/restart", a.mutation(a.notLost(a.restart)))
 	m.HandleFunc("GET /v1/projects/{ref}/backups", read(a.backups))
-	m.HandleFunc("POST /v1/projects/{ref}/restore", a.mutation(a.restore))
-	m.HandleFunc("DELETE /v1/projects/{ref}", a.mutation(a.delete))
+	m.HandleFunc("POST /v1/projects/{ref}/restore", a.mutation(a.notLost(a.restore)))
+	m.HandleFunc("DELETE /v1/projects/{ref}", a.mutation(a.notLost(a.delete)))
 	m.HandleFunc("POST /v1/projects/{ref}/purge", a.mutation(a.purge))
 	m.HandleFunc("POST /v1/projects/{ref}/abort", a.mutation(a.abort))
 	m.HandleFunc("GET /v1/projects/{ref}/services", read(a.services))
-	m.HandleFunc("PUT /v1/projects/{ref}/services/{name}", a.mutation(a.setService))
+	m.HandleFunc("PUT /v1/projects/{ref}/services/{name}", a.mutation(a.notLost(a.setService)))
 	m.HandleFunc("GET /v1/operations", read(a.listOperations))
 	m.HandleFunc("GET /v1/operations/{id}", read(a.showOperation))
 	m.HandleFunc("POST /v1/operations/{id}/retry", a.mutation(a.retry))
@@ -204,6 +205,10 @@ func New(st *store.Store, kek secrets.KEK, ops Ops, domain string, p nodecfg.Pat
 	m.HandleFunc("PUT /v1/dashboard/issuer", read(a.setIssuer))
 	m.HandleFunc("POST /v1/dashboard/revocations", read(a.revoke))
 	a.routeFunctions(m)
+	a.routeFleet(m)
+	a.routeFleetOwn(m)
+	a.routeFleetImport(m)
+	a.routeFleetMoveOut(m)
 	noRoute := read(func(*http.Request) (any, error) { return nil, notFound("no such route") })
 	m.HandleFunc("/", noRoute)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -259,6 +264,12 @@ func toError(r *http.Request, err error) (int, any) {
 		return http.StatusConflict, outOfWindowJSON{errorJSON{"out_of_window", msg}, w}
 	case errors.As(err, &ae):
 		return ae.status, errorJSON{ae.Code, clean(ae.Message, maxMessage, ae.Code)}
+	case errors.Is(err, ErrNodeLost):
+		return http.StatusConflict, errorJSON{"node_lost", ErrNodeLost.Error()}
+	case errors.Is(err, fleet.ErrLostUnknown):
+		slog.Warn("admin API: whether this node is declared lost could not be read; refused", "route", r.Pattern,
+			"error", pgsock.Sanitize(err.Error(), maxMessage))
+		return http.StatusServiceUnavailable, errorJSON{"ledger_unreadable", "whether this node is declared lost in its fleet could not be read: try again"}
 	case errors.Is(err, store.ErrBadRef):
 		return http.StatusBadRequest, errorJSON{"bad_ref", "a ref is 20 characters of a-z and 0-9"}
 	case errors.Is(err, store.ErrDestroyed):
@@ -629,7 +640,7 @@ func (a *api) create(r *http.Request) (any, error) {
 	if err := uploadSettings(req.UploadMB, req.UploadObj); err != nil {
 		return nil, err
 	}
-	if !nameRE.MatchString(req.Name) {
+	if !store.ValidProjectName(req.Name) {
 		return nil, badRequest("name must be 1 to 64 characters of letters, digits, space, '.', '_' or '-', starting with a letter or digit")
 	}
 	keys, err := issuerKeySet("issuer_jwks", req.IssuerJWKS)
@@ -650,6 +661,9 @@ func (a *api) create(r *http.Request) (any, error) {
 		case slices.Contains(req.UserRoles[:i], role):
 			return nil, badRequest("user role %q is listed twice", role)
 		}
+	}
+	if err := store.ValidUserRoles(req.UserRoles); err != nil { // the store's rule, whoever writes the row
+		return nil, err
 	}
 	quota, err := diskQuota(req.DiskQuotaMB)
 	if err != nil {
@@ -735,7 +749,8 @@ func (a *api) create(r *http.Request) (any, error) {
 	return nil, errors.New("no free ref after repeated draws")
 }
 
-var projectStates = []string{"provisioning", "active", "restarting", "restoring", "deleting", "deleted", "purged", "aborted"}
+var projectStates = []string{"provisioning", "active", "restarting", "restoring", "deleting", "deleted", "purged", "aborted",
+	"parked", "moved", "importing", "fenced"} // a fleet's
 
 // refExists is the refusal for a ref that is, or once was, a project's.
 func refExists(ref string) error {
@@ -1125,6 +1140,11 @@ func (a *api) retry(r *http.Request) (any, error) {
 	o, err := a.st.GetOperation(r.Context(), id)
 	if err != nil {
 		return nil, err
+	}
+	if !saga.RunsOnLostNode(o.Kind) {
+		if _, err := a.notLost(func(*http.Request) (any, error) { return nil, nil })(r); err != nil {
+			return nil, err
+		}
 	}
 	if err := a.underEgress(r.Context(), o.Ref, retryTurnsOutboundOn(o), func() error {
 		return a.st.RetryOperation(r.Context(), id)

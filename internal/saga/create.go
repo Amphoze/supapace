@@ -28,7 +28,8 @@ import (
 )
 
 // Create steps. Step 1 (the project row and this operation) is the admin
-// API's; step 10 does not exist in this phase. 5a-5d, 12a and 12b are
+// API's. 10f is the fleet claim (a no-op on a node in no fleet): the project
+// is not routed before its claim is read back valid. 5a-5d, 12a and 12b are
 // steps of a layout-2 project only. 7a and 8 are in every create: on a node
 // without a wire proxy, or without a pooler label, the agent does nothing
 // and the step completes at once.
@@ -46,6 +47,7 @@ var createSteps = []step{
 	{id: "7a", do: (*job).attachProxy},
 	{id: "8", do: (*job).registerTenant},
 	{id: "9", do: (*job).postgrest},
+	{id: "10f", do: (*job).fleetClaim},
 	{id: "11", do: (*job).publish},
 	{id: "12a", do: (*job).switchCP},
 	{id: "12b", do: (*job).waitCP},
@@ -301,6 +303,29 @@ func (r *Runner) SpecFor(ctx context.Context, ref string) (agent.Spec, error) {
 		return agent.Spec{}, err
 	}
 	return r.spec(ctx, p, epoch, p.Generation, p.Config)
+}
+
+// DrainSpec is the spec ref's route is written draining from, at any time
+// and outside any operation: SpecFor, and when that cannot be built (the keys
+// gone, a secret that does not open) the spec without secrets, which a
+// draining route does not need.
+func (r *Runner) DrainSpec(ctx context.Context, ref string) (agent.Spec, error) {
+	s, err := r.SpecFor(ctx, ref)
+	if err == nil {
+		return s, nil
+	}
+	p, perr := r.st.GetProject(ctx, ref)
+	if perr != nil {
+		return agent.Spec{}, errors.Join(err, perr)
+	}
+	epoch, perr := r.st.Epoch(ctx)
+	if perr != nil {
+		return agent.Spec{}, errors.Join(err, perr)
+	}
+	if s, perr = bareSpec(r.cfg, p, epoch, p.Generation, p.Config); perr != nil {
+		return agent.Spec{}, errors.Join(err, perr)
+	}
+	return s, nil
 }
 
 // current is the spec of the operation's project at its desired generation.

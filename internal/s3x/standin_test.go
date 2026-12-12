@@ -8,7 +8,6 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
-	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -16,21 +15,17 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
-	"os/exec"
-	"path/filepath"
-	"strconv"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
 	"github.com/Amphoze/supapace/internal/dockerx"
+	"github.com/Amphoze/supapace/internal/teststore"
 )
 
-// The stand-in object store, started by digest with a certificate made here.
-// Its tests run only when SUPAPACE_STANDIN_TEST=1.
-const standinImage = "chrislusf/seaweedfs@sha256:4b42c212543a0acd4c0e675215ecdcaf62a186ef98def76c7e12701871222d15"
-
+// The stand-in object store (or the second implementation, SUPAPACE_STANDIN_S3=second),
+// started by digest with a certificate made for testName. Its tests run only
+// when SUPAPACE_STANDIN_TEST=1.
 type standinT struct {
 	cfg  Config
 	hc   *http.Client
@@ -58,7 +53,7 @@ func needStandin(t *testing.T) *standinT {
 		t.Skip("stand-in tests run only with SUPAPACE_STANDIN_TEST=1")
 	}
 	if standin.err != nil {
-		t.Fatalf("stand-in: %v", standin.err)
+		t.Fatalf("stand-in (%s): %v", teststore.Impl(), standin.err)
 	}
 	return standin
 }
@@ -66,58 +61,20 @@ func needStandin(t *testing.T) *standinT {
 func startStandin() *standinT {
 	s := &standinT{}
 	fail := func(err error) *standinT { s.err = err; return s }
-	dir, err := os.MkdirTemp("", "sp-test-s3x-")
-	if err != nil {
-		return fail(err)
+	st, err := teststore.Start("sp-test-s3x-standin", testName, []teststore.Identity{{Name: "admin", Admin: true}})
+	if st != nil {
+		s.name = st.Container
 	}
-	defer os.RemoveAll(dir)
-	ca, err := writeTLS(dir, testName)
 	if err != nil {
-		return fail(err)
-	}
-	s.cfg = Config{Endpoint: "https://" + testName + ":9443", Region: "us-east-1", Bucket: "sp-standin", PathStyle: true,
-		AccessKey: hex.EncodeToString(randBytes(8)), SecretKey: hex.EncodeToString(randBytes(18)), CAPEM: ca, Timeout: 30 * time.Second}
-	conf := fmt.Sprintf(`{"identities":[{"name":"admin","credentials":[{"accessKey":%q,"secretKey":%q}],"actions":["Admin","Read","List","Tagging","Write"]}]}`,
-		s.cfg.AccessKey, s.cfg.SecretKey)
-	if err := os.WriteFile(filepath.Join(dir, "s3.json"), []byte(conf), 0o644); err != nil {
 		return fail(err)
 	}
 	ctx := context.Background()
-	name := "sp-test-s3x-standin-" + hex.EncodeToString(randBytes(4))
-	// A detached watchdog removes the container once this process is gone, whatever
-	// ends it (a panic, the test timeout, a kill); the second removal covers a
-	// create still in flight at that moment.
-	w := exec.Command("sh", "-c", `while kill -0 "$1" 2>/dev/null; do sleep 1; done
-		docker rm -f -v "$2" >/dev/null 2>&1; sleep 5; docker rm -f -v "$2" >/dev/null 2>&1`,
-		"sh", strconv.Itoa(os.Getpid()), name)
-	w.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	if err := w.Start(); err != nil {
-		return fail(err)
-	}
-	w.Process.Release()
-	// The container is created from a copy of the TLS directory (docker cp), so nothing depends on the host path.
-	if _, err := dockerx.Run(ctx, "create", "--label", "supapace.test=1", "--name", name, "-p", "127.0.0.1:0:9443",
-		"--tmpfs", "/data:size=512m", "--entrypoint", "weed", standinImage, "mini", "-dir=/data", "-ip=127.0.0.1",
-		"-ip.bind=0.0.0.0", "-s3.port.https=9443", "-s3.cert.file=/tls/cert.pem", "-s3.key.file=/tls/key.pem",
-		"-s3.config=/tls/s3.json"); err != nil {
-		return fail(err)
-	}
-	s.name = name
-	if _, err := dockerx.Run(ctx, "cp", dir+"/.", name+":/tls"); err != nil {
-		return fail(err)
-	}
-	if _, err := dockerx.Run(ctx, "start", name); err != nil {
-		return fail(err)
-	}
-	out, err := dockerx.Run(ctx, "port", name, "9443/tcp")
-	if err != nil {
-		return fail(err)
-	}
-	ap, err := netip.ParseAddrPort(strings.TrimSpace(strings.Split(out, "\n")[0]))
-	if err != nil {
-		return fail(fmt.Errorf("docker port: %q", out))
-	}
-	s.cfg.Addrs = []netip.AddrPort{ap}
+	ap := st.Addr
+	s.cfg = Config{Endpoint: "https://" + testName + ":9443", Region: "us-east-1", Bucket: "sp-standin", PathStyle: true,
+		AccessKey: st.Keys["admin"][0], SecretKey: st.Keys["admin"][1], CAPEM: st.CA, Timeout: 30 * time.Second,
+		Addrs: []netip.AddrPort{ap}}
+	ca := st.CA
+	name := st.Container
 	pool := x509.NewCertPool()
 	pool.AppendCertsFromPEM([]byte(ca))
 	s.hc = &http.Client{Timeout: 30 * time.Second, Transport: &http.Transport{
@@ -190,29 +147,6 @@ func randBytes(n int) []byte {
 	b := make([]byte, n)
 	rand.Read(b)
 	return b
-}
-
-func writeTLS(dir, name string) (string, error) {
-	ca, err := makeCA([]string{name}, nil)
-	if err != nil {
-		return "", err
-	}
-	leaf := ca.cert
-	var certPEM []byte
-	for _, der := range leaf.Certificate {
-		certPEM = append(certPEM, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})...)
-	}
-	kb, err := x509.MarshalPKCS8PrivateKey(leaf.PrivateKey)
-	if err != nil {
-		return "", err
-	}
-	if err := os.WriteFile(filepath.Join(dir, "cert.pem"), certPEM, 0o644); err != nil {
-		return "", err
-	}
-	if err := os.WriteFile(filepath.Join(dir, "key.pem"), pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: kb}), 0o644); err != nil {
-		return "", err
-	}
-	return ca.pem, nil
 }
 
 func versionsOf(t *testing.T, c *Client, prefix string) []Object {
@@ -351,11 +285,22 @@ func TestStandin_RefusedCompletionThenAbort(t *testing.T) {
 		}
 		return strings.Count(doc, "<UploadId>"+id+"</UploadId>")
 	}
-	if n := uploads(); n != 1 {
-		t.Fatalf("refused upload listed %d times, want 1 (still open)", n)
-	}
-	if err := c.AbortMultipart(bg, p+"m", id); err != nil {
-		t.Fatal(err)
+	// The stand-in keeps a refused upload open, to be aborted; the second
+	// implementation discards it with the refusal, and answers its abort with success.
+	if teststore.Impl() == "second" {
+		if n := uploads(); n != 0 {
+			t.Fatalf("refused upload listed %d times, want 0 (discarded)", n)
+		}
+		if err := c.AbortMultipart(bg, p+"m", id); err != nil {
+			t.Fatalf("abort of a discarded upload: %v", err)
+		}
+	} else {
+		if n := uploads(); n != 1 {
+			t.Fatalf("refused upload listed %d times, want 1 (still open)", n)
+		}
+		if err := c.AbortMultipart(bg, p+"m", id); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if n := uploads(); n != 0 {
 		t.Errorf("upload listed %d times after the abort", n)

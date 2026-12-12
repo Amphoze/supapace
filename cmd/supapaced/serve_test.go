@@ -490,6 +490,7 @@ type fakeRunner struct {
 	// ones and those an enable in flight has admitted), and its error.
 	svcs    map[string]agent.SvcSpec
 	svcsErr error
+	specErr error // SpecFor's: the full spec cannot be built
 }
 
 func (r *fakeRunner) LiveServices(context.Context) ([]agent.Spec, error) {
@@ -511,9 +512,21 @@ func (r *fakeRunner) Run(ctx context.Context) {
 	<-ctx.Done()
 }
 func (r *fakeRunner) SpecFor(ctx context.Context, ref string) (agent.Spec, error) {
+	if r.specErr != nil {
+		return agent.Spec{}, r.specErr
+	}
 	p, err := r.st.GetProject(ctx, ref)
 	if err != nil {
 		return agent.Spec{}, err
+	}
+	return agent.Spec{Ref: ref, Generation: p.Generation, UID: *p.UID, GID: *p.UID}, nil
+}
+
+// DrainSpec needs no secret: it is built whatever SpecFor answers.
+func (r *fakeRunner) DrainSpec(ctx context.Context, ref string) (agent.Spec, error) {
+	p, err := r.st.GetProject(ctx, ref)
+	if err != nil || p.UID == nil {
+		return agent.Spec{}, errors.Join(err, errors.New("not placed"))
 	}
 	return agent.Spec{Ref: ref, Generation: p.Generation, UID: *p.UID, GID: *p.UID}, nil
 }
@@ -533,6 +546,11 @@ func (r *fakeRunner) Abort(_ context.Context, ref string) (int64, error) {
 func (r *fakeRunner) SetJobs(j saga.Jobs) { r.c.add(fmt.Sprintf("SetJobs:%v", j != nil)) }
 func (r *fakeRunner) SetRecoverer(rc saga.Recoverer) {
 	r.c.add(fmt.Sprintf("SetRecoverer:%v", rc != nil))
+}
+func (r *fakeRunner) SetFleet(f saga.Fleet)   { r.c.add(fmt.Sprintf("SetFleet:%v", f != nil)) }
+func (r *fakeRunner) SetSealer(s saga.Sealer) { r.c.add(fmt.Sprintf("SetSealer:%v", s != nil)) }
+func (r *fakeRunner) SetRecords(s saga.Records) {
+	r.c.add(fmt.Sprintf("SetRecords:%v", s != nil))
 }
 
 // fakeJobs stands for the job runner: it records its calls and what the

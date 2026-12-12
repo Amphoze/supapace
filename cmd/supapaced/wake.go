@@ -172,6 +172,11 @@ func (w *waker) wake(ctx context.Context, ref string, kind func(context.Context,
 	if w.d.ag.ContainmentFailed() {
 		return errors.New("containment failed: no wake")
 	}
+	if lost, err := w.d.nodeLost(ctx); err != nil {
+		return fmt.Errorf("no wake: %w", err)
+	} else if lost {
+		return errors.New("this node is declared lost: no wake")
+	}
 	select {
 	case w.slots <- struct{}{}:
 		defer func() { <-w.slots }()

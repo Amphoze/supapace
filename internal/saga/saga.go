@@ -26,13 +26,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"sync"
 	"time"
 
 	"github.com/Amphoze/supapace/internal/agent"
 	"github.com/Amphoze/supapace/internal/bootstrap"
+	"github.com/Amphoze/supapace/internal/fleet"
 	"github.com/Amphoze/supapace/internal/nodecfg"
+	"github.com/Amphoze/supapace/internal/offsite"
 	"github.com/Amphoze/supapace/internal/pgsock"
 	"github.com/Amphoze/supapace/internal/routes"
 	"github.com/Amphoze/supapace/internal/secrets"
@@ -41,26 +44,28 @@ import (
 
 // Agent is every node-agent method the steps call; *agent.Agent satisfies it.
 type Agent interface {
-	EnsureDir(context.Context, agent.Spec) error                      // create 3
-	SetQuota(context.Context, agent.Spec) error                       // restart R3 (cluster stopped)
-	DiskUsage(context.Context, agent.Spec) (int64, error)             // restart R1
-	QuotaUse(context.Context, int) (agent.QuotaUse, error)            // restart R1 (layout 2)
-	EnsureNetwork(context.Context, agent.Spec) error                  // create 3
-	RemoveNetwork(context.Context, string) error                      // delete D4, abort C6
-	EnsureCluster(context.Context, agent.Spec) error                  // create 4a, 4 (one phase per call; FirstBoot only there); restart R3, R4
-	VerifyCluster(context.Context, agent.Spec) error                  // restart R4
-	StopCluster(context.Context, string) error                        // restart R3, delete D3, purge P1, abort C3
-	Prevalidate(context.Context, agent.Spec) error                    // restart R1
-	PromoteCandidate(context.Context, string) error                   // restart R3
-	EnsurePostgREST(context.Context, agent.Spec) error                // create 9, restart R5
-	StopPostgREST(context.Context, string) error                      // restart R2, delete D2, purge P1, abort C2
-	RouteFor(agent.Spec, string) routes.Project                       // create 11, restart R2, R5
-	SetRoute(context.Context, string, *routes.Project) (int64, error) // create 11, restart R2, R5, delete D1, abort C1
-	GatewayGeneration(context.Context) (int64, error)                 // create 11, restart R5, delete D1
-	ProbeREST(context.Context, string, string) error                  // create 11, restart R5
-	RemoveRender(context.Context, string) error                       // purge P3, abort C5
-	PurgeDir(context.Context, agent.Spec) error                       // purge P4, abort C6
-	ContainmentFailed() bool                                          // Run takes no operation while true
+	ControlData(ctx context.Context, ref string) (agent.ControlData, error) // move-out: a stopped cluster's final LSN
+	CheckpointPrev(context.Context, string, int, string) (string, error)    // move-out: the record before the shutdown checkpoint at (timeline, lsn)
+	EnsureDir(context.Context, agent.Spec) error                            // create 3
+	SetQuota(context.Context, agent.Spec) error                             // restart R3 (cluster stopped)
+	DiskUsage(context.Context, agent.Spec) (int64, error)                   // restart R1
+	QuotaUse(context.Context, int) (agent.QuotaUse, error)                  // restart R1 (layout 2)
+	EnsureNetwork(context.Context, agent.Spec) error                        // create 3
+	RemoveNetwork(context.Context, string) error                            // delete D4, abort C6
+	EnsureCluster(context.Context, agent.Spec) error                        // create 4a, 4 (one phase per call; FirstBoot only there); restart R3, R4
+	VerifyCluster(context.Context, agent.Spec) error                        // restart R4
+	StopCluster(context.Context, string) error                              // restart R3, delete D3, purge P1, abort C3
+	Prevalidate(context.Context, agent.Spec) error                          // restart R1
+	PromoteCandidate(context.Context, string) error                         // restart R3
+	EnsurePostgREST(context.Context, agent.Spec) error                      // create 9, restart R5
+	StopPostgREST(context.Context, string) error                            // restart R2, delete D2, purge P1, abort C2
+	RouteFor(agent.Spec, string) routes.Project                             // create 11, restart R2, R5
+	SetRoute(context.Context, string, *routes.Project) (int64, error)       // create 11, restart R2, R5, delete D1, abort C1
+	GatewayGeneration(context.Context) (int64, error)                       // create 11, restart R5, delete D1
+	ProbeREST(context.Context, string, string) error                        // create 11, restart R5
+	RemoveRender(context.Context, string) error                             // purge P3, abort C5
+	PurgeDir(context.Context, agent.Spec) error                             // purge P4, abort C6
+	ContainmentFailed() bool                                                // Run takes no operation while true
 
 	EnsureRepoDir(context.Context, agent.Spec) error                // create 3, restart S1, restore T1
 	EnsureSpoolDirs(context.Context, agent.Spec) error              // restart S1
@@ -113,6 +118,45 @@ type Jobs interface {
 	Offsite() string                                                                             // "undeclared", "partial" or "declared"
 }
 
+// Fleet is the node's membership as the steps use it. Runner.fleet() returns
+// nil when unset or when !Member().
+type Fleet interface {
+	Member() bool
+	Self() string
+	// Sign signs a claim, release or tomb only; it fills Fleet, Signer and SignerEnrol.
+	Sign(ctx context.Context, o fleet.Object) ([]byte, error)
+	// Gate answers whether the node may take the project into service at epoch.
+	Gate(ctx context.Context, ref string, epoch uint64) (fleet.GateResult, error)
+	// Judge reads exact keys and all they depend on.
+	Judge(ctx context.Context, keys ...string) (map[string]fleet.Verdict, error)
+}
+
+// Sealer is the import key and the bundle's seal.
+type Sealer interface {
+	// Offer makes and seals the import key; it wipes an earlier one.
+	Offer(ctx context.Context, ref string, epoch uint64, src offsite.ImportSecrets) ([]byte, error)
+	Seal(ctx context.Context, h fleet.BundleHeader, body, offer []byte) ([]byte, error)
+	// Open verifies the source's signature by its valid enrolment.
+	Open(ctx context.Context, bundle []byte) (fleet.BundleHeader, []byte, error)
+	// Forget destroys the import key and the transfer credential.
+	Forget(ctx context.Context, ref string) error
+}
+
+// Records is a project's record between two stores.
+type Records interface {
+	// ExportBody is what a move carries of the project, the DEK in clear: seal
+	// it at once, then clear it.
+	ExportBody(ctx context.Context, ref string) ([]byte, error)
+	// ImportBody refuses a body whose ref is not ref (the bundle header's),
+	// before any write.
+	ImportBody(ctx context.Context, ref string, body []byte, o store.ImportOptions) error
+	WriteRecord(ctx context.Context, ref, set string, w io.Writer) (fleet.Hash, int, error)
+	// CheckRecord answers whether WriteRecord would write a record of the set,
+	// without writing one: store.ErrRecordUnhashed when a row cannot be fetched.
+	CheckRecord(ctx context.Context, ref, set string) error
+	LoadRecord(ctx context.Context, ref, loc string, r io.Reader, want fleet.Hash) (rows int, err error)
+}
+
 // Recoverer re-keys a restored cluster and returns its timeline (restore T8);
 // LastReplayed is the commit time of the last transaction its recovery
 // replayed (nil: none).
@@ -152,6 +196,10 @@ type Runner struct {
 
 	jobs Jobs      // nil: a step that needs a job fails with code internal
 	rc   Recoverer // nil: restore T8 fails with code internal
+
+	fl  Fleet   // nil: the node is in no fleet
+	sl  Sealer  // nil: no import or move
+	rec Records // nil: no import or move
 }
 
 func New(st *store.Store, ag Agent, kek secrets.KEK, c nodecfg.Config, p nodecfg.Paths) *Runner {
@@ -168,9 +216,67 @@ func (r *Runner) SetJobs(j Jobs) { r.jobs = j }
 // SetRecoverer gives the runner the restore's re-key; call it before Run.
 func (r *Runner) SetRecoverer(rc Recoverer) { r.rc = rc }
 
+// SetFleet, SetSealer and SetRecords give the runner the node's fleet
+// membership, the bundle's seal and the record's store; call them before Run.
+func (r *Runner) SetFleet(f Fleet)      { r.fl = f }
+func (r *Runner) SetSealer(s Sealer)    { r.sl = s }
+func (r *Runner) SetRecords(rc Records) { r.rec = rc }
+
+// fleet is the node's membership, nil when unset or when the node is in no fleet.
+func (r *Runner) fleet() Fleet {
+	if r.fl == nil || !r.fl.Member() {
+		return nil
+	}
+	return r.fl
+}
+
+// runsOnLostNode are the operations a node declared lost still runs: each
+// only stops or removes what is here, and none signs anything for the ledger.
+// Any other one (a create, a restart, a restore, a settings change, a
+// service, an import, a promotion, a resume, a delete) ends before a step: a
+// create through its compensation, which gives its admission back.
+var runsOnLostNode = map[string]bool{"purge": true, "fence": true, "move-out": true, "move-cleanup": true, "import-wipe": true}
+
+// RunsOnLostNode reports whether an operation of kind still runs on a node
+// declared lost; the admin API refuses a retry of any other kind there.
+func RunsOnLostNode(kind string) bool { return runsOnLostNode[kind] }
+
+// errNodeLost ends an operation that would start a project on a node declared lost.
+func errNodeLost() error {
+	return final("node_lost", fleet.ErrNodeLost)
+}
+
+// nodeLost reports whether this node, a member of a fleet, stores its own
+// valid loss declaration; false on a node in no fleet. A declaration that
+// cannot be read (the store fails, a membership there does not load) is
+// fleet.ErrLostUnknown, never "not lost": the caller starts nothing and the
+// operation is taken again later, not counted against its attempts.
+func (r *Runner) nodeLost(ctx context.Context) (bool, error) {
+	l, ok := r.fl.(interface {
+		Lost(context.Context) (bool, error)
+	})
+	if !ok || r.fleet() == nil {
+		return false, nil
+	}
+	lost, err := l.Lost(ctx)
+	if err != nil {
+		return false, fmt.Errorf("%w: %w", fleet.ErrLostUnknown, err)
+	}
+	return lost, nil
+}
+
 func (r *Runner) backoffAfter(n int) time.Duration {
 	return r.backoff[max(min(n, len(r.backoff)), 1)-1]
 }
+
+// The fence operation's steps (fence.go registers its table): X1 the route
+// draining, X2 the registries and services as a delete's D1p, Ds and D2, X3
+// the cluster stopped; retried until done, the row stays fenced.
+const (
+	stepFenceRoute    = "X1"
+	stepFenceServices = "X2"
+	stepFenceStop     = "X3"
+)
 
 // step is one row of a step table. Its id is what operation.step records.
 type step struct {
@@ -261,6 +367,33 @@ func (r *Runner) attempt(ctx context.Context, op store.Operation) {
 		return
 	}
 	x.op.State, x.op.Attempts = "running", cur.Attempts+1
+	if cur.Kind != "fence" {
+		// A fenced project is another node's: only its fence runs. An
+		// operation queued before the fence ends here, under the lock, before
+		// any step of it could write the route or start the cluster again.
+		p, err := r.st.GetProject(ctx, cur.Ref)
+		if err != nil {
+			x.afterError(ctx, err)
+			return
+		}
+		if p.State == "fenced" {
+			x.finishFailed(ctx, final("fenced", errors.New("the project was fenced while this operation was queued: this node no longer serves it")))
+			return
+		}
+	}
+	if !runsOnLostNode[cur.Kind] {
+		// A node that stores its own valid loss declaration starts nothing,
+		// whatever the row's state or epoch: the operation ends before a step.
+		// One where that could not be read starts nothing either: the
+		// operation goes back to the queue.
+		if lost, err := r.nodeLost(ctx); err != nil {
+			x.afterError(ctx, err)
+			return
+		} else if lost {
+			x.afterError(ctx, errNodeLost())
+			return
+		}
+	}
 	// Attempts are counted when started, so a step that ends the process
 	// every time cannot be resumed forever.
 	// The fifth counted failure of a job is ended here, with its own code and
@@ -323,6 +456,14 @@ func (x *job) steps(ctx, actx context.Context) error {
 	i, err := x.start(ctx, table)
 	if err != nil {
 		return err
+	}
+	if x.op.Kind == "restart" || x.op.Kind == "settings" || x.op.Kind == "service" {
+		var lt *later
+		if err := x.restartGate(actx); errors.As(err, &lt) {
+			return x.requeue(ctx, lt)
+		} else if err != nil {
+			return err
+		}
 	}
 	if x.op.Kind == "create" || x.op.Kind == "delete" {
 		p, err := x.r.st.GetProject(ctx, x.op.Ref)
@@ -514,6 +655,9 @@ func (x *job) afterError(ctx context.Context, err error) {
 	if cur.State != "running" {
 		return
 	}
+	if errors.Is(err, fleet.ErrNodeLost) && !runsOnLostNode[op.Kind] {
+		err = errNodeLost() // the signer's refusal: the operation's end, as the check before its steps
+	}
 	msg := r.lastError(err)
 	// logRetry logs a failure that is not the operation's end; a final one
 	// is logged as final once it is recorded.
@@ -525,7 +669,7 @@ func (x *job) afterError(ctx context.Context, err error) {
 	var werr error
 	requeued := requeues(cur.Params)
 	switch {
-	case errors.Is(err, store.ErrNodeFull) && op.Kind == "create":
+	case (errors.Is(err, store.ErrNodeFull) || code(err) == codeRefTaken || code(err) == "node_lost") && op.Kind == "create":
 		// Nothing to resume: straight to the compensation list.
 		r.log.Warn("step failed", "op", op.ID, "ref", op.Ref, "kind", op.Kind, "after", cur.Step,
 			"attempt", cur.Attempts, "final", true, "compensating", true, "err", msg)
@@ -537,7 +681,7 @@ func (x *job) afterError(ctx context.Context, err error) {
 			x.compensate(ctx, msg)
 			return
 		}
-	case errors.Is(err, agent.ErrContainment) && r.ag.ContainmentFailed():
+	case errors.Is(err, agent.ErrContainment) && r.ag.ContainmentFailed(), errors.Is(err, fleet.ErrLostUnknown):
 		// The node's fault, not the project's: back in the queue, not
 		// counted against the attempts, taken again once the flag clears.
 		logRetry(r.containmentRetry)

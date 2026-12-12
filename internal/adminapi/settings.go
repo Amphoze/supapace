@@ -37,9 +37,9 @@ const defaultMaxConnections = 120
 
 func (a *api) settingsRoutes(m *http.ServeMux) {
 	m.HandleFunc("GET /v1/projects/{ref}/settings", read(a.getSettings))
-	m.HandleFunc("PATCH /v1/projects/{ref}/settings", a.mutation(a.patchSettings))
-	m.HandleFunc("POST /v1/projects/{ref}/stop", a.mutation(a.setStopped(true)))
-	m.HandleFunc("POST /v1/projects/{ref}/start", a.mutation(a.setStopped(false)))
+	m.HandleFunc("PATCH /v1/projects/{ref}/settings", a.mutation(a.notLost(a.patchSettings)))
+	m.HandleFunc("POST /v1/projects/{ref}/stop", a.mutation(a.notLost(a.setStopped(true))))
+	m.HandleFunc("POST /v1/projects/{ref}/start", a.mutation(a.notLost(a.setStopped(false))))
 }
 
 func (a *api) getSettings(r *http.Request) (any, error) {

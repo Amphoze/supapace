@@ -233,7 +233,7 @@ const (
 // killed too. Each kill has its own short bound, so a kill still runs when the
 // disconnect failed on the call's bound. The whole call takes at most
 // stopAllMax plus killMax. The stopped containers are left for the next
-// ensure. Used on containment failure only.
+// ensure. Used on containment failure, and on a node that is declared lost.
 func (a *Agent) StopAllTenants(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, stopAllMax)
 	defer cancel()

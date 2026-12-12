@@ -39,10 +39,11 @@ func logOut(t *testing.T, s *Store, sub, browser string, nb time.Time) bool {
 	return folded
 }
 
-// The migration adds the table and is the version this build migrates to.
+// The migration adds the table and takes the store to version 10, the version
+// released nodes run; the versions after it come later.
 func TestMigrate_BrowserLogOut(t *testing.T) {
-	if schemaVersion != 10 || migrations[len(migrations)-1] != "migration_10.sql" {
-		t.Fatalf("schemaVersion %d, newest %s", schemaVersion, migrations[len(migrations)-1])
+	if schemaVersion < 10 || migrations[8] != "migration_10.sql" {
+		t.Fatalf("schemaVersion %d, version 10 by %s", schemaVersion, migrations[8])
 	}
 	b, err := migrationFiles.ReadFile("migration_10.sql")
 	must(t, err)
@@ -59,7 +60,7 @@ create table browser_logout (
 		t.Fatalf("migration_10.sql:\n%s", b)
 	}
 	s := newStore(t, testConfig())
-	if v := schemaVer(t, s); v != 10 {
+	if v := schemaVer(t, s); v != schemaVersion {
 		t.Fatalf("schema version %d", v)
 	}
 	for _, bad := range []string{"short", logOutBid(1) + "x", "+" + logOutBid(1)[1:]} {

@@ -11,8 +11,8 @@
 #                         lifecycle, identities, addresses, reachability
 #   standin-not-in-node   no stand-in archive in the image cache, no stand-in
 #                         image in the node
-#   standin-digest        every test file that pins the stand-in names the
-#                         digest of images.lock
+#   standin-digest        every Go file that pins the stand-in or the second
+#                         implementation names the digest of images.lock
 #   worker-image          the worker image built from source, its contents
 #   hold                  /run/sp-hold keeps the supervisor from starting the daemon
 #   offsite-declared      a full node declares the stand-in
@@ -22,7 +22,8 @@
 #   lab-slots             two lab slots give disjoint subnets (computed by make lab)
 #
 # Environment (make harness-test sets it): NODE, NODE_IMAGE, IMAGE_CACHE,
-# BIN, LOCK. The stand-in's addresses are read from the node (/var/lib/sp/s3/addrs).
+# BIN, LOCK, FLEET_S3 (the stand-in's implementation, as make node-up was given
+# it). The stand-in's addresses are read from the node (/var/lib/sp/s3/addrs).
 set -uo pipefail
 shopt -s extglob
 
@@ -138,6 +139,10 @@ standin_up() {
 		*) fail $n "$1: got '$2'"; return 1 ;;
 		esac
 	}
+	# The second implementation keeps no rule that aborts incomplete uploads (setup.sh),
+	# and refuses the removal of a locked version with 400 InvalidRequest, not 403.
+	local abort=1 refused="denied exit 1"
+	[ "${FLEET_S3:-standin}" = standin ] || abort=0 refused="error HTTP 400 InvalidRequest exit 3"
 	for b in sp-projects sp-cp; do
 		expect "head $b" "$(s3 admin $b head)" "bucket ok exit 0" || return
 		got=$(nx "$NODE_BIN/sp-probe" s3 head --endpoint "https://$S3_NAME:$S3_PORT" --keys $S3/admin.keys \
@@ -145,7 +150,7 @@ standin_up() {
 		expect "head $b without the harness CA" "$got exit $?" "error *exit 3" || return
 		expect "versioning $b" "$(s3 admin $b versioning)" "versioning Enabled exit 0" || return
 		expect "lock $b" "$(s3 admin $b lock)" "lock COMPLIANCE 1 exit 0" || return
-		expect "lifecycle $b" "$(s3 admin $b lifecycle)" "lifecycle sp 1 1 exit 0" || return
+		expect "lifecycle $b" "$(s3 admin $b lifecycle)" "lifecycle sp $abort 1 exit 0" || return
 	done
 	# A fresh version cannot be removed before its retain date, even by the
 	# admin keys; control: the same keys can place a delete marker.
@@ -153,7 +158,7 @@ standin_up() {
 	got=$(put admin sp-projects "$key")
 	expect "put $key" "$got" "version * exit 0" || return
 	v=$(set -- $got; echo "$2")
-	expect "rm of a locked version" "$(s3 admin sp-projects rm "$key" --version "$v")" "denied exit 1" || return
+	expect "rm of a locked version" "$(s3 admin sp-projects rm "$key" --version "$v")" "$refused" || return
 	expect "the locked version after rm" "$(s3 admin sp-projects head "$key" --version "$v")" "object 8 $v * exit 0" || return
 	expect "delete marker (control)" "$(s3 admin sp-projects rm "$key")" "removed * marker=true exit 0" || return
 	# The projects' identities reach nothing in sp-cp; controls: the same keys
@@ -208,14 +213,17 @@ standin_not_in_node() {
 }
 
 standin_digest() {
-	local n=standin-digest want files f got
-	want=$(lock_field s3_standin 2)
-	[ -n "$want" ] || { fail $n "no s3_standin entry in $LOCK"; return; }
-	files=$(grep -rl --include='*_test.go' 'seaweedfs@sha256:' .)
-	[ -n "$files" ] || { fail $n "no test file pins the stand-in"; return; }
-	for f in $files; do
-		for got in $(grep -o 'seaweedfs@sha256:[0-9a-f]*' "$f"); do
-			[ "${got#seaweedfs@}" = "$want" ] || { fail $n "$f pins $got, images.lock $want"; return; }
+	local n=standin-digest key repo want files f got
+	for key in s3_standin:seaweedfs s3_second:minio; do
+		repo=${key#*:} key=${key%%:*}
+		want=$(lock_field "$key" 2)
+		[ -n "$want" ] || { fail $n "no $key entry in $LOCK"; return; }
+		files=$(grep -rl --include='*.go' "$repo@sha256:" .)
+		[ -n "$files" ] || { fail $n "no Go file pins $key"; return; }
+		for f in $files; do
+			for got in $(grep -o "$repo@sha256:[0-9a-f]*" "$f"); do
+				[ "${got#"$repo"@}" = "$want" ] || { fail $n "$f pins $got, images.lock $want"; return; }
+			done
 		done
 	done
 	pass $n

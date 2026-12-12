@@ -67,12 +67,12 @@ func TestMigrate_V3ToV4(t *testing.T) {
 	s := v3Store(t)
 	ctx := context.Background()
 	r := newActive(t, s, 1)
-	before := migrationSchemaText(t, s, append(slices.Clone(migration4Tables), "function", "mcp_project", "mcp_token", "dashboard_issuer", "browser_logout")...) // and the tables migrations 5, 8 and 10 add and 9 changes
+	before := migrationSchemaText(t, s, append(slices.Clone(migration4Tables), "function", "mcp_project", "mcp_token", "dashboard_issuer", "browser_logout", "fleet_token", "foreign_object")...) // and the tables migrations 5, 8, 10, 11 and 12 add and 9 changes
 	must(t, s.Migrate(ctx))
 	if v := schemaVer(t, s); v != schemaVersion {
 		t.Fatalf("schema version %d, want %d", v, schemaVersion)
 	}
-	if after := migrationSchemaText(t, s, append(slices.Clone(migration4Tables), "function", "mcp_project", "mcp_token", "dashboard_issuer", "browser_logout")...); after != before {
+	if after := migrationSchemaText(t, s, append(slices.Clone(migration4Tables), "function", "mcp_project", "mcp_token", "dashboard_issuer", "browser_logout", "fleet_token", "foreign_object")...); after != before {
 		t.Fatalf("tables migration 4 does not name changed:\nbefore\n%s\nafter\n%s", before, after)
 	}
 	for _, tbl := range migration4Tables[9:] {

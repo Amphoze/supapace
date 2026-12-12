@@ -847,6 +847,21 @@ func TestRecover_StepOrder(t *testing.T) {
 	}
 }
 
+// A control-plane copy written at schema 10 (the browser log-out's, before
+// the fleet's tables) is older than this build's: it is recovered and the
+// restored database is migrated, as for any older version.
+func TestRecover_ACopyOfSchema10IsMigrated(t *testing.T) {
+	if store.SchemaVersion() <= 10 {
+		t.Fatalf("schema version %d", store.SchemaVersion())
+	}
+	r := newRecNode(t)
+	r.writeEscrow(func(cp *offsite.EscrowControlPlane, _ *offsite.EscrowWorkerImage) { cp.SchemaVersion = 10 })
+	r.mustRecover()
+	if !slices.Contains(r.ag.calls, "store-migrate") {
+		t.Fatalf("calls %v", r.ag.calls)
+	}
+}
+
 func TestRecover_FetchBoundedAtTheRepoQuota(t *testing.T) {
 	for _, dev := range []bool{false, true} {
 		r := newRecNode(t)

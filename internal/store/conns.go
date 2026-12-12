@@ -59,7 +59,7 @@ func connTerm(ctx context.Context, tx pgx.Tx, node, ref string, unplaced bool, c
 	var n, usedConns, usedMem, connAlloc, descAlloc int64
 	if err := tx.QueryRow(ctx, `select count(p.ref), coalesce(sum(p.conns), 0), coalesce(sum(p.mem_mb), 0), n.conn_alloc, n.desc_alloc
 		from node n left join project p on p.node_id = n.id and p.ref <> $2 and (p.uid is not null or $3)
-			and p.state in ('provisioning', 'active', 'restarting', 'restoring', 'deleting')
+			and `+counted+`
 		where n.id = $1 group by n.conn_alloc, n.desc_alloc`, node, ref, unplaced).
 		Scan(&n, &usedConns, &usedMem, &connAlloc, &descAlloc); err != nil {
 		return err

@@ -244,7 +244,7 @@ func (x *job) svcRoute(ctx context.Context, p store.ServiceParams) (err error) {
 	if err != nil {
 		return err
 	}
-	state, err := x.r.routeState(x.op.Ref)
+	state, err := x.r.routeState(ctx, x.op.Ref)
 	if err != nil {
 		return err
 	}
@@ -295,7 +295,7 @@ func (x *job) svcUnroute(ctx context.Context, p store.ServiceParams) {
 	s, err := x.svcSpecWith(uctx, p.Base.Services)
 	var state string
 	if err == nil {
-		state, err = x.r.routeState(x.op.Ref)
+		state, err = x.r.routeState(uctx, x.op.Ref)
 	}
 	if err == nil {
 		rt := x.r.ag.RouteFor(s, state)
@@ -324,7 +324,7 @@ func (x *job) svcStore(ctx context.Context, p store.ServiceParams) (err error) {
 	if err != nil {
 		return err
 	}
-	state, err := x.r.routeState(x.op.Ref)
+	state, err := x.r.routeState(ctx, x.op.Ref)
 	if err != nil {
 		return err
 	}
@@ -392,12 +392,18 @@ func (x *job) svcSpecWith(ctx context.Context, set store.ServiceSettings) (agent
 
 // LiveServices is the services' list of live projects for the daemon's
 // round (EnsureServices): liveSpecs with no project of an operation's own.
+// On a node declared lost no project is live: none of its services is kept;
+// where that could not be read the list is an error and the round waits.
 func (r *Runner) LiveServices(ctx context.Context) ([]agent.Spec, error) {
+	if lost, err := r.nodeLost(ctx); err != nil || lost {
+		return nil, err // unknown: the round waits, nothing is started
+	}
 	return r.liveSpecs(ctx, agent.Spec{})
 }
 
 // liveSpecs is the services' list of live projects — each placed project
-// that is provisioning, active, restarting or restoring, with its placement
+// that is provisioning, active, restarting or restoring, and not a claimed
+// one held back from the fleet's gate (heldBack), with its placement
 // the services its stored settings enable and whether they stop it (a round
 // keeps no runtime of a stopped project), no secret read — with own
 // (the operation's target, secrets included) in place of its project's: a
@@ -424,6 +430,11 @@ func (r *Runner) liveSpecs(ctx context.Context, own agent.Spec) ([]agent.Spec, e
 		case p.State != "provisioning" && p.State != "active" && p.State != "restarting" && p.State != "restoring":
 			continue
 		}
+		if held, err := r.heldBack(ctx, p); err != nil {
+			return nil, err
+		} else if held {
+			continue // claimed, not admitted by the fleet's gate in this epoch and not served: nothing of it is kept
+		}
 		set, err := r.st.GetSettings(ctx, p.Ref)
 		if err != nil {
 			return nil, err
@@ -446,6 +457,26 @@ func (r *Runner) liveSpecs(ctx context.Context, own agent.Spec) ([]agent.Spec, e
 		out = append(out, s)
 	}
 	return out, nil
+}
+
+// heldBack reports whether the services' list leaves p out: a claimed project
+// the fleet's gate has not admitted in this epoch (store.NotAdmitted) whose
+// route no gated path has written (it drains, or there is none). Two such
+// projects stay listed, because a step of their own needs the shared
+// containers and the proxy allowance the list keeps: one being restored,
+// whose restore enables its services (T9s) before its own gate (T10g), the
+// only step that can admit it; and one served on the operator's word with
+// the ledger unread (a gate passed on the recheck mark, which records no
+// admission), whose route that path wrote.
+func (r *Runner) heldBack(ctx context.Context, p store.Project) (bool, error) {
+	if p.State == "restoring" {
+		return false, nil
+	}
+	if held, err := store.NotAdmitted(ctx, r.st, p); err != nil || !held {
+		return false, err
+	}
+	st, err := r.ag.RouteState(p.Ref)
+	return st == "draining" || st == "", err
 }
 
 // svcSpec is the services part of ref's spec as set has them: the defaults
@@ -549,7 +580,7 @@ func (r *Runner) RewriteRoute(ctx context.Context, ref string) (written bool, er
 	if err := held(ctx); err != nil { // the lock's connection died: an operation may own the project now
 		return false, err
 	}
-	state, err := r.routeState(ref)
+	state, err := r.routeState(ctx, ref)
 	if err != nil {
 		return false, err
 	}
@@ -569,15 +600,27 @@ func (r *Runner) storedSvcSpec(ctx context.Context, dek []byte, ref string) (age
 // routeState is the state a service step or a route writer writes ref's
 // entry in: the entry's own state while it is asleep (its REST stopped for
 // idleness; the wake makes it active again) or stopped (the operator's stop;
-// a start makes it active again), else "active" (RouteFor makes that
-// "stopped" for a project whose settings stop it).
-func (r *Runner) routeState(ref string) (string, error) {
+// a start makes it active again), and while it is draining for a claimed
+// project the fleet's gate has not admitted in this control-plane epoch
+// (store.NotAdmitted: the paths that pass the gate write it active
+// themselves); else "active" (RouteFor makes that "stopped" for a project
+// whose settings stop it).
+func (r *Runner) routeState(ctx context.Context, ref string) (string, error) {
 	st, err := r.ag.RouteState(ref)
 	if err != nil {
 		return "", err
 	}
 	if st == "asleep" || st == "stopped" {
 		return st, nil
+	}
+	if st == "draining" {
+		p, err := r.st.GetProject(ctx, ref)
+		if err != nil {
+			return "", err
+		}
+		if held, err := store.NotAdmitted(ctx, r.st, p); err != nil || held {
+			return st, err
+		}
 	}
 	return "active", nil
 }

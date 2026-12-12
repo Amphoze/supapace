@@ -61,6 +61,8 @@ func jobTable(e *jobEnv, subject string) map[string]kindArgs {
 			cmd: []string{"replicate", "fetch"}},
 		"probe": {user: "65530:65530", networked: true, mounts: work(p.JobsDir() + "/probe-projects.cred:/cred:ro"), mem: "256m", pids: "64", tmpfs: "64m",
 			cmd: []string{"replicate", "probe"}},
+		"ledger": {user: "65530:65530", networked: true, mounts: work(p.JobsDir() + "/ledger.cred:/cred:ro"), mem: "256m", pids: "64", tmpfs: "64m",
+			cmd: []string{"replicate", "ledger"}},
 		"expire": {user: ug, mounts: work(rd + "/repo:/repo"), mem: "512m", pids: "256", tmpfs: "128m", cmd: []string{"job", "expire"}},
 		"verify": {user: ug, mounts: work(rd + "/repo:/repo:ro"), mem: "512m", pids: "256", tmpfs: "128m", cmd: []string{"job", "verify"}},
 		"drop-spool": {user: ug, mounts: work(pd + "/spool:/spool"), mem: "128m", pids: "64", tmpfs: "16m", cmd: []string{"job", "drop-spool"},
@@ -85,6 +87,9 @@ func wantArgv(e *jobEnv, kind, subject string) []string {
 	base, ref, name := "9", subject, "job-"+subject+"-"+kind
 	if kind == "probe" {
 		base, ref, name = "probe-projects", "probe-projects", "job-probe-projects"
+	}
+	if kind == "ledger" {
+		base, ref, name = "ledger", "ledger", "job-ledger"
 	}
 	args := []string{"run", "-d", "--name", name, "--user", k.user}
 	if k.group != "" {
@@ -163,6 +168,21 @@ func TestRunJob_Replicate(t *testing.T) {
 }
 func TestRunJob_Fetch(t *testing.T) { runKind(t, "fetch", testRef) }
 func TestRunJob_Probe(t *testing.T) { runKind(t, "probe", "projects") }
+
+// A ledger job: subject ledger only, one key pair, the program's ledger mode.
+func TestRunJob_Ledger(t *testing.T) {
+	runKind(t, "ledger", "ledger")
+	e := newJobEnv(t)
+	j := e.spec(t, "ledger", "projects", 9)
+	if _, err := e.a.RunJob(context.Background(), j); err == nil || !strings.Contains(err.Error(), "subject is ledger") {
+		t.Errorf("a ledger job of another subject: %v", err)
+	}
+	j = e.spec(t, "ledger", "ledger", 9)
+	j.Cred = append(j.Cred, "\nAKIDEXAMPLEREAD1\nread-secret-material-0123456789"...)
+	if _, err := e.a.RunJob(context.Background(), j); err == nil {
+		t.Error("a ledger job with two key pairs ran")
+	}
+}
 
 // The rebuild mode follows the input; the replication memory follows MemMB.
 func TestRunJob_ReplicateModeAndMemoryFromTheSpec(t *testing.T) {

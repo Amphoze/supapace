@@ -612,6 +612,11 @@ func (d *daemon) adoptOne(ctx context.Context, ref string, repair bool) {
 			return
 		}
 	}
+	// The fleet's gate, before anything of the project is started: a project
+	// it holds back keeps its place (retried each round) and its route as it is.
+	if !d.fleetAdmit(actx, p) {
+		return
+	}
 	s, err := d.rn.SpecFor(actx, ref)
 	if err != nil {
 		fail("desired state", err)
@@ -643,6 +648,15 @@ func (d *daemon) adoptOne(ctx context.Context, ref string, repair bool) {
 	// lock and an operation may hold it now): no activation beside it.
 	if err := held(actx); err != nil {
 		fail("ref lock lost", err)
+		return
+	}
+	// The periodic check takes no lock: a project it fenced since the gate
+	// above is not made active here.
+	if cur, err := d.st.GetProject(actx, ref); err != nil {
+		fail("reading the project", err)
+		return
+	} else if cur.State != "active" {
+		slog.Info("adoption: project no longer active", "ref", ref, "state", cur.State)
 		return
 	}
 	if !repair || drained {

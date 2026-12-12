@@ -306,3 +306,28 @@ func TestCacheScript_AVersionedPostgresRowIsCachedAndPulled(t *testing.T) {
 		t.Error("the Makefile reads lock keys by a pattern")
 	}
 }
+
+// The test stores (the stand-in and its second implementation) are never
+// pulled or saved for a node or a release, in either mode, whatever the
+// options; control: an upstream row is.
+func TestCacheScript_TestStoresNeverInABundle(t *testing.T) {
+	var lock map[string]lockEntry
+	if err := json.Unmarshal(imagesLock, &lock); err != nil {
+		t.Fatal(err)
+	}
+	all := []string{"SP_POOLER=1", "SP_DASH=1", "SP_SVC=1"}
+	for _, args := range [][]string{{t.TempDir()}, {"--pull-only"}} {
+		code, out, calls := cacheRun(t, all, args...)
+		if code != 0 {
+			t.Fatalf("%q: exit %d\n%s", args, code, out)
+		}
+		for _, k := range []string{"s3_standin", "s3_second"} {
+			if d := lock[k].Digest; d == "" || strings.Contains(calls, d) {
+				t.Errorf("%q: %s pulled or saved (or missing from the lock):\n%s", args, k, calls)
+			}
+		}
+		if !strings.Contains(calls, lock["postgrest"].Digest) {
+			t.Errorf("%q: control: postgrest not handled:\n%s", args, calls)
+		}
+	}
+}

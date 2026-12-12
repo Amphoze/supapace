@@ -350,7 +350,7 @@ func TestRestart_R7_AHelperWithAForeignGrantFailsTheStepAndNothingElse(t *testin
 	x.putManager()
 	x.ag.locked(func() { x.ag.loginErr = errForeignGrant })
 	rop := x.run("latest", 0, "")
-	if rop.State != "failed" || rop.Step != "T10s" {
+	if rop.State != "failed" || rop.Step != "T10g" {
 		t.Fatalf("%+v", rop)
 	}
 	if x.e.ag.route[x.ref].State == "active" || len(x.ag.callsOf(x.ref, "RegisterPoolerTenant")) != 0 {

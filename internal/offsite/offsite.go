@@ -184,7 +184,7 @@ func EnsureControlPlanePass(p nodecfg.Paths, k secrets.KEK) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		err = createOnce(path, sealed)
+		err = createOnce(path, sealed, 0o600)
 		if err == nil {
 			return pass, nil
 		}
@@ -195,10 +195,10 @@ func EnsureControlPlanePass(p nodecfg.Paths, k secrets.KEK) (string, error) {
 	return "", fmt.Errorf("offsite: %s appeared and vanished", path)
 }
 
-// createOnce writes data to a temporary file of mode 0600 beside path and
+// createOnce writes data to a temporary file of mode mode beside path and
 // links it to path: the link fails (fs.ErrExist) when path exists, so an
 // existing file is never changed, and path never holds a partial file.
-func createOnce(path string, data []byte) error {
+func createOnce(path string, data []byte, mode os.FileMode) error {
 	dir := filepath.Dir(path)
 	if fi, err := os.Lstat(dir); err != nil || !fi.IsDir() || owner(fi) != os.Geteuid() || fi.Mode().Perm()&0o022 != 0 {
 		return fmt.Errorf("offsite: %s is not a directory owned by uid %d and writable only by it", dir, os.Geteuid())
@@ -213,7 +213,7 @@ func createOnce(path string, data []byte) error {
 		return fmt.Errorf("offsite: create %s: %w", tmp, err)
 	}
 	defer os.Remove(tmp)
-	err = f.Chmod(0o600) // exact, whatever the umask
+	err = f.Chmod(mode) // exact, whatever the umask
 	if err == nil {
 		_, err = f.Write(data)
 	}

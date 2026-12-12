@@ -73,7 +73,13 @@ func kernelInterfaces() ([]iface, error) {
 // endpoint's port, sorted, at most 16. The whole answer is refused when any
 // address fails CheckAddrs.
 func Resolve(ctx context.Context, d Declaration, c nodecfg.Config) ([]netip.AddrPort, error) {
-	host, port, err := hostPort(d.Endpoint)
+	return ResolveEndpoint(ctx, d.Endpoint, c)
+}
+
+// ResolveEndpoint is Resolve for any endpoint https://host[:port]: the
+// ledger's, or another node's location.
+func ResolveEndpoint(ctx context.Context, endpoint string, c nodecfg.Config) ([]netip.AddrPort, error) {
+	host, port, err := hostPort(endpoint)
 	if err != nil {
 		return nil, err
 	}

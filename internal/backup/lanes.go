@@ -75,6 +75,7 @@ func (r *Runner) run(ctx context.Context, j store.Job) {
 		r.mu.Lock()
 		delete(r.active, j.ID)
 		r.mu.Unlock()
+		r.dropRelease(j.ID) // after the record: a fetch's foreign addresses
 		close(a.done)
 	}()
 	var out outcome
@@ -159,10 +160,18 @@ func (r *Runner) execute(ctx context.Context, j store.Job) outcome {
 	return r.record(ctx, j, s, res, err)
 }
 
+// movingStates are the states in which a project's repository and location
+// belong to a move or an import, or to no one (fenced): no push,
+// replication, expire, check or verify of no operation runs for it — on a
+// source after parking it would write a location the target now reads.
+// Named here, not only left out of the states admitted below, so that a
+// widened list never takes them in.
+var movingStates = []string{"parked", "moved", "importing", "fenced"}
+
 // admit is the pick-time check, one function of the job row: a job no
 // operation owns runs only for an active or restarting project adopted on
-// this node (the control plane is exempt); an operation's job only while
-// that operation waits for it.
+// this node (the control plane is exempt), never one in movingStates; an
+// operation's job only while that operation waits for it.
 func (r *Runner) admit(ctx context.Context, j store.Job) (bool, error) {
 	if j.OpID != 0 {
 		op, err := r.st.GetOperation(ctx, j.OpID)
@@ -185,6 +194,9 @@ func (r *Runner) admit(ctx context.Context, j store.Job) (bool, error) {
 	}
 	if err != nil {
 		return false, err
+	}
+	if slices.Contains(movingStates, p.State) {
+		return false, nil
 	}
 	if slices.Contains(scheduledKinds, j.Kind) || j.Kind == "drop-spool" {
 		// A backup, expire, check, verify or spool drop of no operation: only

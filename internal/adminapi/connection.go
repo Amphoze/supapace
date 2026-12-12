@@ -160,7 +160,7 @@ func (a *api) credentialRoutes(m *http.ServeMux) {
 	// An explicit reset is a mutation: refused while the node's containment is
 	// not verified. The re-key a member's removal or demotion submits is not:
 	// a revocation never waits for containment (members.go).
-	m.HandleFunc("POST /v1/projects/{ref}/password", a.mutation(a.resetPassword))
+	m.HandleFunc("POST /v1/projects/{ref}/password", a.mutation(a.notLost(a.resetPassword)))
 	m.HandleFunc("POST /v1/projects/{ref}/pooler-unban", serve(http.StatusNoContent, a.poolerUnban))
 }
 
@@ -190,7 +190,28 @@ func (a *api) resetPassword(r *http.Request) (any, error) {
 	if _, err := a.credentials(); err != nil {
 		return nil, err
 	}
+	// Asked here, not in submitRekey: the re-key a member's removal or
+	// demotion submits is a revocation, which does not wait for the adoption.
+	if err := a.adopted(r.Context(), ref); err != nil {
+		return nil, err
+	}
 	return a.submitRekey(r.Context(), ref, req.Login)
+}
+
+// adopted is, for a project claimed in a fleet, the daemon's refusal of a
+// change while it has not adopted the project yet (Ops.Submit's for a
+// restart, settings or delete). A project with no claim is taken as before;
+// none where the daemon does not say.
+func (a *api) adopted(ctx context.Context, ref string) error {
+	o, ok := a.ops.(interface{ NotAdopted(string) error })
+	if !ok {
+		return nil
+	}
+	p, err := a.st.GetProject(ctx, ref)
+	if err != nil || p.OwnerEpoch == 0 {
+		return err
+	}
+	return o.NotAdopted(ref)
 }
 
 // rekeyJSON is a submitted re-key: its operation, or queued; or, at a member

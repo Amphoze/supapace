@@ -150,6 +150,24 @@ type fakeOps struct {
 	usedHang     bool  // DiskUsage returns only when its context ends
 	repoFree     int64 // MiB free RepoSpace reports
 	repoErr      error
+	lost         bool  // the node stores its own valid loss declaration
+	lostErr      error // the declaration could not be read
+	pending      bool  // every project is not yet adopted
+}
+
+func (f *fakeOps) NotAdopted(string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.pending {
+		return fmt.Errorf("%w: not yet adopted", store.ErrConflict)
+	}
+	return nil
+}
+
+func (f *fakeOps) NodeLost(context.Context) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.lost, f.lostErr
 }
 
 func (f *fakeOps) record(s string) {

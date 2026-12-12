@@ -2,9 +2,9 @@
 # cache-images.sh DIR — pull every upstream image of internal/nodecfg/images.lock by
 # digest and docker-save it into DIR as <key>-<digest12>.tar; images already cached
 # are skipped. Never loaded into a node, so not cached: the harness base image
-# ("node", built from), the object-store stand-in ("s3_standin", run beside the
-# node) and the worker image's base and source ("worker_base", "worker_source",
-# built from).
+# ("node", built from), the object-store stand-in and its second implementation
+# ("s3_standin", "s3_second", run beside the node) and the worker image's base and
+# source ("worker_base", "worker_source", built from).
 #
 # SP_DASH=1 (make images DASH=1): also the images of the lock that only a node with
 # a studio domain runs ("pgmeta"), in both modes; saved under DIR/dash, which only
@@ -118,7 +118,7 @@ lock=$(dirname "$0")/../internal/nodecfg/images.lock
 # [a-z_]* or, for an admitted cluster image of another version, postgres@<version> with
 # the version as the Go reader admits it: two or more dot-separated numbers.
 entries=$(sed -n 's/^ *"\([a-z_]*\|postgres@[0-9]\+\(\.[0-9]\+\)\+\)": *{"tag": *"\([^"]*\)", *"digest": *"\(sha256:[0-9a-f]\{64\}\)".*/\1 \3 \4/p' "$lock" |
-	grep -Ev '^(node|s3_standin|worker_base|worker_source) ' || true)
+	grep -Ev '^(node|s3_standin|s3_second|worker_base|worker_source) ' || true)
 [[ ${SP_DASH:-} == 1 ]] || entries=$(grep -Ev '^pgmeta ' <<<"$entries" || true)
 [[ ${SP_POOLER:-} == 1 ]] || entries=$(grep -Ev '^supavisor ' <<<"$entries" || true)
 [[ ${SP_SVC:-} == 1 ]] || entries=$(grep -Ev '^(realtime|storage|edge_runtime) ' <<<"$entries" || true)

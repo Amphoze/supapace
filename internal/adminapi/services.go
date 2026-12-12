@@ -155,6 +155,9 @@ func (a *api) setService(r *http.Request) (any, error) {
 			target.Services.Functions = &s
 		}
 	}
+	if err := a.adopted(r.Context(), ref); err != nil {
+		return nil, err
+	}
 	id, err := a.st.SubmitService(r.Context(), ref, name, base, target)
 	if err != nil {
 		return nil, err

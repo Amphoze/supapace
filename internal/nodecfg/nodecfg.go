@@ -44,6 +44,9 @@ type Config struct {
 	// DevScheduleDay: on a development node, the backup schedule's day (a
 	// duration, at least 1m): a test sees its weeks in minutes. Ignored elsewhere.
 	DevScheduleDay string `json:"dev_schedule_day,omitempty"`
+	// FleetRecheck: on a development node, the period of the per-project
+	// ledger check (a duration, 1s to 24h). Ignored elsewhere: one hour.
+	FleetRecheck string `json:"fleet_recheck,omitempty"`
 	// RepoQuotaFactor: a layout-2 project's repository quota is this many
 	// times its disk quota, 1 to 8; 0 (absent): DefaultRepoQuotaFactor.
 	RepoQuotaFactor int      `json:"repo_quota_factor,omitempty"`
@@ -413,6 +416,9 @@ func (c Config) Validate() error {
 	}
 	if d, err := time.ParseDuration(c.DevScheduleDay); c.DevScheduleDay != "" && (err != nil || d < time.Minute || d > 24*time.Hour) {
 		bad("dev_schedule_day: %q, want a duration from 1m to 24h", c.DevScheduleDay)
+	}
+	if d, err := time.ParseDuration(c.FleetRecheck); c.FleetRecheck != "" && (err != nil || d < time.Second || d > 24*time.Hour) {
+		bad("fleet_recheck: %q, want a duration from 1s to 24h", c.FleetRecheck)
 	}
 	if c.RepoQuotaFactor < 0 || c.RepoQuotaFactor > MaxRepoQuotaFactor {
 		bad("repo_quota_factor: %d, want 1 to %d, or 0 (the default, %d)", c.RepoQuotaFactor, MaxRepoQuotaFactor, DefaultRepoQuotaFactor)

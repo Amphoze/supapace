@@ -100,11 +100,16 @@ func PinnedNames(layout int) []string {
 // end of its own WAL), or — none set — at the end of the archive. Timeline is
 // "latest" or a decimal timeline id for the end of the archive (the end of
 // that timeline's archive), "current" or a decimal timeline id otherwise.
+// Hold, with a position only, shuts the server down once replay reaches the
+// target instead of promoting it. Where its data directory stops is not the
+// target: the shutdown restartpoint may lie before it and the minimum
+// recovery location after it; the caller reads the control data.
 type RecoveryTarget struct {
 	Time      time.Time
 	LSN       string
 	Immediate bool
 	Timeline  string
+	Hold      bool
 }
 
 // RecoveryPins returns the -c flags of a recovery start. The order is
@@ -134,6 +139,12 @@ func RecoveryPins(t RecoveryTarget) ([]string, error) {
 		return bad("want timeline current or a decimal id 1–4294967295")
 	case hasLSN && !lsn(t.LSN):
 		return bad("want a position hex/hex, at most 8 digits each")
+	case t.Hold && !hasLSN:
+		return bad("a hold needs a position")
+	}
+	action := "promote"
+	if t.Hold {
+		action = "shutdown"
 	}
 	out := []string{"-c", "recovery_target_name=", "-c", "recovery_target_xid="}
 	if !t.Immediate {
@@ -147,7 +158,7 @@ func RecoveryPins(t RecoveryTarget) ([]string, error) {
 	}
 	out = append(out,
 		"-c", "recovery_target_inclusive=on",
-		"-c", "recovery_target_action=promote",
+		"-c", "recovery_target_action="+action,
 		"-c", "recovery_target_timeline="+t.Timeline,
 		"-c", "recovery_min_apply_delay=0",
 		"-c", "recovery_end_command=",

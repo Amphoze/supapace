@@ -229,10 +229,10 @@ func TestContainment_StopsThePoolerBesideTheTenantsAndTheRoundDoesNotStartIt(t *
 	tick := make(chan time.Time)
 	w.d.ticks = tick
 	w.start()
-	eventually(t, 5*time.Second, "the containment stop", func() bool { return w.c.count("StopPooler") >= 1 })
-	if w.c.count("StopAllTenants") < 1 {
-		t.Errorf("the tenants were not stopped: %q", w.c.all())
-	}
+	// The two stops run side by side: either may be recorded first.
+	eventually(t, 5*time.Second, "the containment stop", func() bool {
+		return w.c.count("StopPooler") >= 1 && w.c.count("StopAllTenants") >= 1
+	})
 	// Every drift tick while the flag is set stops both again.
 	for n := 2; n <= 3; n++ {
 		tick <- time.Now()

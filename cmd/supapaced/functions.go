@@ -103,6 +103,10 @@ type fnSpecRunner interface {
 // view), and the other projects' runtimes are kept as usual: one unreadable
 // project does not stop their upkeep.
 // A runtime restarted three times in a row raises one alert.
+// On a node declared lost no runtime is kept: every one is removed. A claimed
+// project not yet adopted, or not admitted by the fleet's gate in this
+// control-plane epoch (store.NotAdmitted, whatever its state), is held as it
+// is.
 func (d *daemon) roundFunctions(ctx context.Context) {
 	ra, ok := d.ag.(fnRoundAgent)
 	rn, ok2 := d.rn.(fnSpecRunner)
@@ -116,6 +120,12 @@ func (d *daemon) roundFunctions(ctx context.Context) {
 		slog.Warn("functions round: listing projects; skipped", "err", clean(err))
 		return
 	}
+	if lost, err := d.nodeLost(ctx); err != nil {
+		slog.Warn("functions round: whether this node is declared lost could not be read; skipped", "err", clean(err))
+		return
+	} else if lost {
+		ps = nil
+	}
 	var specs []agent.Spec
 	for _, p := range ps {
 		if p.UID == nil || p.SubnetIndex == nil || !slices.Contains([]string{"provisioning", "active", "restarting", "restoring"}, p.State) {
@@ -128,7 +138,7 @@ func (d *daemon) roundFunctions(ctx context.Context) {
 		ops, err := d.st.ListOperations(ctx, p.Ref)
 		open := slices.ContainsFunc(ops, func(o store.Operation) bool {
 			return slices.Contains([]string{"pending", "running", "waiting_job", "aborting"}, o.State)
-		})
+		}) || p.OwnerEpoch > 0 && (d.isPending(p.Ref) || d.notAdmitted(ctx, p))
 		var s agent.Spec
 		if err == nil && !open {
 			s, err = rn.FunctionsSpecFor(ctx, p.Ref)

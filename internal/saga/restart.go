@@ -166,6 +166,32 @@ func (x *job) restartStart(ctx context.Context, table []step) (int, error) {
 	return i, nil
 }
 
+// restartGate runs before the first step of every attempt of a restart, a
+// settings change (which starts PostgREST and writes the route active) or a
+// service change (an enable starts the service's part of the project, and
+// either direction passes the project's own spec to the node side),
+// wherever it resumes, also after a retry: a project claimed in a fleet that has not passed the
+// gate in the store's control-plane epoch (store.NotAdmitted: its row is from
+// before a recovery of the store) is started by no step until the gate
+// passes. Fence fences it and fails the restart, a wait puts the restart back
+// in the queue, a pass records the admission. Every other restart asks
+// nothing: one of a row of this epoch, or admitted in it, works with the
+// ledger unread, and a node in no fleet reads nothing.
+func (x *job) restartGate(ctx context.Context) error {
+	p, err := x.r.st.GetProject(ctx, x.op.Ref)
+	if err != nil {
+		return err
+	}
+	if held, err := store.NotAdmitted(ctx, x.r.st, p); err != nil || !held {
+		return err
+	}
+	fl := x.r.fleet()
+	if fl == nil {
+		return fmt.Errorf("project %s is owned at epoch %d in a fleet, and this node's fleet membership is not loaded", p.Ref, p.OwnerEpoch)
+	}
+	return x.gateEnd(ctx, fl, p.OwnerEpoch, false)
+}
+
 // sameConfig compares every field of two configurations; a nil and an empty
 // GUC map are the same.
 func sameConfig(a, b store.ProjectConfig) bool {

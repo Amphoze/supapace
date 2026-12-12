@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Amphoze/supapace/internal/adminapi"
 	"github.com/Amphoze/supapace/internal/agent"
 	"github.com/Amphoze/supapace/internal/backup"
 	"github.com/Amphoze/supapace/internal/bklimit"
@@ -34,11 +35,15 @@ type ops struct{ d *daemon }
 // those two are the ways forward.
 func (o ops) Submit(ctx context.Context, kind, ref string, params json.RawMessage) (int64, error) {
 	o.d.takeUpDeclaration(ctx) // the worker judges by the store's declaration: by the one on disk now
-	if o.d.isPending(ref) && kind != "restore" {
-		p, err := o.d.st.GetProject(ctx, ref)
-		if kind != "delete" || err != nil || p.State != "restoring" {
-			o.d.signalEnsure() // a round now: the caller's next try need not wait for the timer
-			return 0, fmt.Errorf("%w: not yet adopted", store.ErrConflict)
+	if lost, err := o.d.nodeLost(ctx); err != nil {
+		return 0, err
+	} else if lost {
+		return 0, adminapi.ErrNodeLost
+	}
+	if err := o.NotAdopted(ref); err != nil && kind != "restore" {
+		p, gerr := o.d.st.GetProject(ctx, ref)
+		if kind != "delete" || gerr != nil || p.State != "restoring" {
+			return 0, err
 		}
 	}
 	id, err := o.d.rn.Submit(ctx, kind, ref, params)
@@ -51,6 +56,22 @@ func (o ops) Submit(ctx context.Context, kind, ref string, params json.RawMessag
 	}
 	return id, err
 }
+
+// NotAdopted refuses a change of a project not yet adopted since boot (or
+// since the last containment failure) with store.ErrConflict, and asks for
+// a round now: the caller's next try need not wait for the timer. Submit
+// and the admin API's service and password changes ask it.
+func (o ops) NotAdopted(ref string) error {
+	if !o.d.isPending(ref) {
+		return nil
+	}
+	o.d.signalEnsure()
+	return fmt.Errorf("%w: not yet adopted", store.ErrConflict)
+}
+
+// NodeLost reports whether this node stores its own valid loss declaration;
+// an error (fleet.ErrLostUnknown) when that could not be read.
+func (o ops) NodeLost(ctx context.Context) (bool, error) { return o.d.nodeLost(ctx) }
 
 // StudioDomain is the node's studio domain; "" on a node without one.
 func (o ops) StudioDomain() string { return o.d.cfg.StudioDomain }
@@ -651,3 +672,9 @@ func (d *daemon) cpQuotaRow(ctx context.Context) nodecfg.CheckResult {
 	r.Detail = part("data", u.DiskUsedKB, u.DiskHardKB) + ", " + part("repository", u.RepoUsedKB, u.RepoHardKB)
 	return r
 }
+
+// The admin API's lost check is asked through this method's shape: a change
+// to it must not leave the check silently unasked.
+var _ interface {
+	NodeLost(context.Context) (bool, error)
+} = ops{}

@@ -71,6 +71,7 @@ var (
 	ErrNotFound = errors.New("s3x: not found")                           // 404
 	ErrDenied   = errors.New("s3x: access denied")                       // 403
 	ErrChecksum = errors.New("s3x: body digest refused")                 // 400 BadDigest or XAmzContentSHA256Mismatch
+	ErrConflict = errors.New("s3x: conflict")                            // 409: a concurrent write of the key, among others
 )
 
 // dialMax bounds one connection attempt to one address, so that an address
@@ -232,6 +233,8 @@ func statusErr(method, key string, status int, code string) error {
 		base = ErrNotFound
 	case status == http.StatusForbidden:
 		base = ErrDenied
+	case status == http.StatusConflict:
+		base = ErrConflict
 	case status == http.StatusBadRequest && (code == "BadDigest" || code == "XAmzContentSHA256Mismatch"):
 		base = ErrChecksum
 	default:

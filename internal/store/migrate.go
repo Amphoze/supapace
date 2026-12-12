@@ -22,7 +22,7 @@ var migrationFiles embed.FS
 // file a released build has run is never edited (its content is pinned by a
 // test).
 var migrations = [...]string{"migration_2.sql", "migration_3.sql", "migration_4.sql", "migration_5.sql", "migration_6.sql", "migration_7.sql", "migration_8.sql", "migration_9.sql",
-	"migration_10.sql"}
+	"migration_10.sql", "migration_11.sql", "migration_12.sql"}
 
 // schemaVersion is the version this build migrates to.
 const schemaVersion = 1 + len(migrations)

@@ -70,6 +70,26 @@ func TestMemberRemove_SubmitsTheRekeyOfThatRolesLogin(t *testing.T) {
 	}
 }
 
+// A member's removal on a project claimed in a fleet that the daemon has not
+// adopted yet is taken, its re-key submitted: a revocation waits for the
+// adoption no more than for containment. Control: the explicit reset of the
+// same project's password is refused until then.
+func TestMemberRemove_DoesNotWaitForTheAdoptionOfAClaimedProject(t *testing.T) {
+	e := newEnv(t)
+	e.withDashCreds(t)
+	e.active(t, demoRef)
+	e.setIssuer(t)
+	must(t, e.st.SetOwnerEpoch(context.Background(), demoRef, 1))
+	e.memberOf(t, "a", "developer")
+	e.ops.mu.Lock()
+	e.ops.pending = true
+	e.ops.mu.Unlock()
+	e.wantCode(t, "POST", "/v1/projects/"+demoRef+"/password", `{"login":"postgres"}`, 409, "conflict")
+	if rk := e.change(t, "/members/remove", `{"subject":"a","service_key":"keep"}`); rk == nil || rk.OperationID == 0 {
+		t.Fatalf("removal: %+v", rk)
+	}
+}
+
 func TestMemberDemote_SubmitsTheRekeyOfTheFormerRolesLogin(t *testing.T) {
 	e := newEnv(t)
 	e.withDashCreds(t)

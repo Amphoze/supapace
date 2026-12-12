@@ -69,7 +69,7 @@ func Deadline(kind string, diskMB, repoMB int) (time.Duration, error) {
 	qd, qr := int64(diskMB), int64(repoMB)
 	var s int64
 	switch kind {
-	case "push", "probe":
+	case "push", "probe", "ledger":
 		s = 120
 	case "replicate":
 		s = 300

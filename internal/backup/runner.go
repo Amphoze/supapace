@@ -41,6 +41,7 @@ type Agent interface {
 	EnsureRecovery(context.Context, agent.Spec, pgconf.RecoveryTarget) error
 	RecoveryState(context.Context, agent.Spec) (promoted, exited bool, err error)
 	RecoveryEnd(context.Context, string) (string, error)
+	ControlData(context.Context, string) (agent.ControlData, error)
 	QuotaUse(context.Context, int) (agent.QuotaUse, error)
 	RepoSpace(context.Context) (sizeMB, freeMB int64, err error)
 	RemoveFetch(context.Context, agent.Spec) error
@@ -89,6 +90,43 @@ type Runner struct {
 	emptySeen   map[string]time.Time // likewise: when each subject's spool was last recorded empty
 	cad         Cadence              // a test's; zero: the node's (CadenceOf)
 	started     time.Time            // when Run started: a missed slot waits its stagger after it
+	foreign     Resolve              // SetForeign's; nil: no fetch from another node's location
+	releases    map[int64]func()     // per job, the foreign addresses it holds until its end is recorded
+}
+
+// Resolve hands out the addresses of endpoint for one job, and the function
+// that ends that hold.
+type Resolve func(ctx context.Context, endpoint string) ([]netip.AddrPort, func(), error)
+
+// SetForeign is called by the daemon with its resolver: a fetch from another
+// node's location takes its addresses from it, and gives them back once its
+// end is recorded.
+func (r *Runner) SetForeign(f Resolve) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.foreign = f
+}
+
+// holdRelease keeps release for job until its end is recorded (dropRelease).
+func (r *Runner) holdRelease(job int64, release func()) {
+	r.mu.Lock()
+	old := r.releases[job]
+	r.releases[job] = release
+	r.mu.Unlock()
+	if old != nil {
+		old() // outside the lock: a release waits for the resolver's round
+	}
+}
+
+// dropRelease ends job's hold on foreign addresses, if it has one.
+func (r *Runner) dropRelease(job int64) {
+	r.mu.Lock()
+	release := r.releases[job]
+	delete(r.releases, job)
+	r.mu.Unlock()
+	if release != nil {
+		release()
+	}
 }
 
 // activeJob is a running job: cancel stops it, code is why it was stopped
@@ -101,7 +139,7 @@ type activeJob struct {
 }
 
 func New(st *store.Store, ag Agent, pr Projects, kek secrets.KEK, c nodecfg.Config, p nodecfg.Paths) *Runner {
-	return &Runner{st: st, ts: st, ss: st, ag: ag, pr: pr, kek: kek, cfg: c, p: p, log: slog.Default(), emptySeen: map[string]time.Time{},
+	return &Runner{st: st, ts: st, ss: st, ag: ag, pr: pr, kek: kek, cfg: c, p: p, log: slog.Default(), emptySeen: map[string]time.Time{}, releases: map[int64]func(){},
 		now: time.Now, idle: time.Second, tick: bklimit.SchedulerTick, recoverPoll: 2 * time.Second, pushWait: func(ctx context.Context) { sleep(ctx, time.Second) },
 		pickDelay: func() time.Duration { return rand.N(2*time.Second + 1) },
 		retry:     time.Second, stopPoll: time.Second,
@@ -380,7 +418,7 @@ func (r *Runner) recoverJob(ctx context.Context, j store.Job, s subject) outcome
 		served <- nil
 	} else {
 		go func() { served <- serveResult(r.ag.RunJob(sctx, spec)) }()
-		code, msg = r.awaitRecovery(ctx, s, deadline)
+		code, msg = r.awaitRecovery(ctx, s, deadline, target.Hold)
 	}
 	stopServe()
 	sv := <-served
@@ -397,7 +435,16 @@ func (r *Runner) recoverJob(ctx context.Context, j store.Job, s subject) outcome
 	// read-ahead may have asked past the archive's end long before the replay
 	// got there).
 	// The server's own last word is kept in the message of every exit.
-	short := false
+	//
+	// Under a hold the server shuts down once replay reaches its target: an
+	// exit is the end asked for when the server's log holds no FATAL or PANIC
+	// line, the container was removed and the stopped data directory's
+	// control data says "shut down in recovery" — a server killed mid-replay
+	// (a memory limit, a crashed startup process) logs no FATAL and is left
+	// "in archive recovery". Where replay stopped is not judged here: the
+	// caller compares the control data's minimum recovery location and
+	// timelines with what the source signed.
+	short, held := false, false
 	if code == "recovery_failed" && msg == exitedMsg {
 		line, err := r.ag.RecoveryEnd(context.WithoutCancel(ctx), s.name)
 		if err != nil {
@@ -406,9 +453,29 @@ func (r *Runner) recoverJob(ctx context.Context, j store.Job, s subject) outcome
 			msg += "; the server: " + line
 		}
 		short = sv != nil && sv.LastNone && strings.Contains(line, agent.RecoveryShortLine)
+		held = target.Hold && err == nil && line == ""
 	}
 	if err := r.ag.StopCluster(context.WithoutCancel(ctx), s.name); err != nil {
 		r.log.Error("removing a recovery cluster", "subject", s.name, "job", j.ID, "err", clean(err.Error()))
+		held = false // a container left behind is no clean stop
+	}
+	if held {
+		cd, err := r.ag.ControlData(context.WithoutCancel(ctx), s.name)
+		if err != nil || cd.State != heldState {
+			held = false
+			if err != nil {
+				msg += "; control data: " + err.Error()
+			} else {
+				msg += "; control data: " + cd.State
+			}
+		}
+	}
+	if held {
+		res, err := jobio.MarshalResult(jobio.RecoverResult{OK: true, Serve: sv})
+		if err != nil {
+			return failed("internal", err.Error())
+		}
+		return outcome{state: "done", result: res}
 	}
 	if short {
 		// The serve job's figures go with it: the restore reads from them
@@ -423,9 +490,14 @@ func (r *Runner) recoverJob(ctx context.Context, j store.Job, s subject) outcome
 // exitedMsg is the failure of a recovery start that exited before it promoted.
 const exitedMsg = "the recovery cluster exited before it promoted"
 
+// heldState is pg_controldata's cluster state after a shutdown in recovery,
+// as recovery_target_action=shutdown leaves it.
+const heldState = "shut down in recovery"
+
 // awaitRecovery polls until promotion (code ""), exit, an error, the deadline
-// or the end of ctx.
-func (r *Runner) awaitRecovery(ctx context.Context, s subject, deadline time.Time) (code, msg string) {
+// or the end of ctx. Under a hold a promotion is a failure: the server was
+// to stop at its target.
+func (r *Runner) awaitRecovery(ctx context.Context, s subject, deadline time.Time, hold bool) (code, msg string) {
 	for {
 		promoted, exited, err := r.ag.RecoveryState(ctx, s.spec)
 		switch {
@@ -433,6 +505,8 @@ func (r *Runner) awaitRecovery(ctx context.Context, s subject, deadline time.Tim
 			return "interrupted", "the recover job was stopped"
 		case err != nil:
 			return "recovery_failed", "recovery state: " + err.Error()
+		case promoted && hold:
+			return "recovery_failed", "the recovery cluster promoted under a hold"
 		case promoted:
 			return "", ""
 		case exited:
