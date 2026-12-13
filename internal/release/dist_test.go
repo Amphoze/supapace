@@ -150,6 +150,7 @@ func TestDist_DeterministicAndChecked(t *testing.T) {
 		"docs/", "docs/node-install.md", "docs/operations.md",
 		"images/", "images/supapace-gateway.tar", "images/supapace-pgcap.tar", "images/supapace-studio.tar", "images/supapace-worker.tar",
 		"internal/", "internal/gateway/", "internal/gateway/fonts/", "internal/gateway/fonts/OFL-inter.txt",
+		"internal/gateway/fonts/OFL-manrope.txt", "internal/gateway/fonts/OFL-source-code-pro.txt",
 		"internal/nodecfg/", "internal/nodecfg/images.lock",
 		"scripts/", "scripts/cache-images.sh", "scripts/install-node.sh"}
 	if !slices.Equal(names, want) {

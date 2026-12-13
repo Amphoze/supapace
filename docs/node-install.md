@@ -306,7 +306,8 @@ architecture. It holds the node's binaries (`bin/supapaced`, `bin/supapace`,
 `bin/supapace-arch`), the install script and the image-cache script it calls, `images.lock`,
 the archives of the images built from this repository (`images/`: the gateway, the backup
 worker, and for a dashboard the wire proxy and Studio), this page, the operations page, the
-licence, the licence of the font the gateway serves (`internal/gateway/fonts/OFL-inter.txt`),
+licence, the licences of the fonts the gateway serves (`internal/gateway/fonts/OFL-inter.txt`,
+`OFL-manrope.txt`, `OFL-source-code-pro.txt`),
 and `SHA256SUMS`, sha256sum's list of every other file. The upstream images are not in
 it: the host pulls them by the digests of `images.lock`, as a source install does.
 
@@ -904,9 +905,11 @@ longest session, then goes. The gateway's sign-in line counts `log_out`, `log_ou
 (not recorded yet when the page answered), `log_out_folded` (a ninth browser of one person:
 the record then covers every browser of that person) and `log_out_full` (no room).
 
-**The project page** has the look of the dashboard the projects open in. Its body font is a
-file the sign-in host serves to anyone (`/-/font/inter.woff2`, a public file under the SIL Open
-Font License); the page loads nothing from any other origin. A grant takes no subject with a
+**The project page** has the look of the dashboard the projects open in. Its fonts are the
+dashboard's body, heading and code fonts (Inter, Manrope, Source Code Pro), files the sign-in
+host serves to anyone (`/-/font/inter.woff2`, `/-/font/manrope.woff2`,
+`/-/font/source-code-pro.woff2`, public files under the SIL Open Font License); the page loads
+nothing from any other origin. A grant takes no subject with a
 space at either end: such a paste would name a person who never signs in.
 
 **Dashboard admins.** An admin's change from the page is the change `supapace member add`,

@@ -38,4 +38,5 @@ supabase.co       # the endpoint's URL host in the pinned Realtime release's run
 Realtime.Repo.Replica.Local # an Elixir module name in the pinned Realtime release's runtime configuration (deploy/realtime/runtime.exs)
 1.1.1.1           # a default resolver of the function runtimes (nodecfg.DefaultFunctionsDNS), named in docs/node-install.md
 9.9.9.9           # a default resolver of the function runtimes (nodecfg.DefaultFunctionsDNS), named in docs/node-install.md
-scripts.sil.org   # licence URL in the project page font's licence (internal/gateway/fonts/OFL-inter.txt)
+scripts.sil.org   # licence URL in the project page fonts' licences (internal/gateway/fonts/OFL-*.txt)
+www.adobe.com     # copyright line of the project page code font's licence (internal/gateway/fonts/OFL-source-code-pro.txt)

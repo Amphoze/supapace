@@ -12150,3 +12150,35 @@ key set after its create.
 - The grant form's options name the project and its ref; a grant or role change with a space at
   an end of the subject or issuer is `invalid` (a removal is not); the gateway waits
   `wakesock.MemberWait`; the search's empty line counts every match; `inlineRE` reads any tag name.
+
+## 2026-12-13 — public gate: reviewed binary files
+- `scripts/public-binary.txt`: `<sha256 hex>  <path>` per line, `#` comment lines and blank
+  lines; read from the index for `--staged` and `--tree` and from the newest commit for
+  `--range`, as `scripts/public-allow.txt` is (`listFile`), never from the work tree. A
+  malformed line or a path listed twice fails the check, and so does a line naming no regular
+  file of that index or commit with the listed sha256 and a NUL byte (`loadBinary`; B17–B20):
+  what is left unscanned is always a file of that tree.
+- A blob's content is not scanned when its path is listed, the sha256 of its bytes is the
+  listed one, it holds a NUL byte and it does not start with a UTF-16 byte-order mark, which
+  is text the gate decodes (`checker.reviewed`; B21, B22); otherwise it is scanned as before.
+  Path names are judged by every rule always. In `--range` a listed path's blob is never
+  marked as scanned, so the same bytes at an unlisted path are still judged.
+- Each line states that the file is a third-party binary taken unmodified from a named public
+  source. Tests: `TestBinaryFile`, `TestReviewed`; `scripts/test-check-public.sh` B01–B16.
+- `listFile` takes the index or tree entry of the path itself: a file under a directory named
+  `scripts/public-binary.txt` or `scripts/public-allow.txt` is neither list (B11b–B11d).
+
+## 2026-12-13 — the project page's heading and code fonts
+- `internal/gateway/fonts/manrope.woff2` (latin, weights 200–800) and `source-code-pro.woff2`
+  (upright, weights 200–900): the dashboard's heading and code fonts as its source tree ships
+  them, unmodified, listed in `scripts/public-binary.txt`; licences `OFL-manrope.txt` and
+  `OFL-source-code-pro.txt` (SIL OFL 1.1, upstream texts). `www.adobe.com` in the allow file
+  (the latter's copyright line).
+- `dashfont.go`: `fonts` serves `inter.woff2`, `manrope.woff2`, `source-code-pro.woff2`; any
+  other name 404. `pickerStyle`: an `@font-face` for Manrope and for "Source Code Pro"; the
+  policy's style hash follows the style (`cspHash`).
+- Release archive (`scripts/dist.sh`, `internal/release/dist_test.go`) carries the two
+  licences; `docs/node-install.md` names them and the three font paths.
+- Tests: `TestFonts` (the three names, each served with its type and cache header, same-origin
+  and cross-site requests, faces in the style); `TestDash28_AdminAccess_Browser` checks the
+  three fonts load and that the heading and a project's ref use Manrope and Source Code Pro.

@@ -10,10 +10,11 @@ import "html/template"
 // dashboard file goes through the template's escaping.
 
 // The colours, sizes and shapes are those of the dashboard the projects open
-// in (its light and dark themes, resolved to plain values), and so is the
-// body font, which the sign-in host serves (dashfont.go); its heading and
-// code families are used where the browser has them.
+// in (its light and dark themes, resolved to plain values), and so are its
+// body, heading and code fonts, which the sign-in host serves (dashfont.go).
 const pickerStyle = `@font-face{font-family:Inter;src:url(/-/font/inter.woff2) format("woff2");font-weight:100 900;font-display:swap}
+@font-face{font-family:Manrope;src:url(/-/font/manrope.woff2) format("woff2");font-weight:200 800;font-display:swap}
+@font-face{font-family:"Source Code Pro";src:url(/-/font/source-code-pro.woff2) format("woff2");font-weight:200 900;font-display:swap}
 :root{color-scheme:light dark;--bg:#fdfdfd;--card:#fff;--fg:#030303;--fg2:#464646;--fg3:#696969;--muted:rgb(3 3 3/.027);--line:rgb(3 3 3/.081);--strong:rgb(3 3 3/.146);--hover:rgb(3 3 3/.298);--field:rgb(0 0 0/.015);--go:#0e7e4e;--go-hover:#007243;--go-fg:#fafcfb;--brand-ink:#097c4f;--brand-line:#16b674;--no:#ab413e;--no-hover:#9d3533;--no-fg:#fff9f8;--ring:rgb(48 186 121/.55);--drop:rgb(0 0 0/.04)}
 @media(prefers-color-scheme:dark){:root{--bg:#131413;--card:#181a19;--fg:#edefee;--fg2:#bcbdbc;--fg3:#989a99;--muted:rgb(237 239 238/.033);--line:rgb(237 239 238/.075);--strong:rgb(237 239 238/.135);--hover:rgb(237 239 238/.28);--field:rgb(0 0 0/.12);--go:#006338;--go-hover:#076e43;--go-fg:#edefee;--brand-ink:#85e0ba;--brand-line:#006239;--no:#b54a46;--no-hover:#c35651;--ring:rgb(74 205 139/.55);--drop:rgb(0 0 0/.2)}}
 *{box-sizing:border-box}

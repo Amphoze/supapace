@@ -1,6 +1,8 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"os"
 	"reflect"
 	"regexp"
@@ -175,6 +177,59 @@ func TestAllowFile(t *testing.T) {
 	for _, bad := range []string{j("a", "b", "org") + "\n", "a b # two tokens\n"} {
 		if _, err := parseAllow([]byte(bad)); err == nil {
 			t.Errorf("%q accepted", bad)
+		}
+	}
+}
+
+func sum256(b []byte) string { s := sha256.Sum256(b); return hex.EncodeToString(s[:]) }
+
+func TestBinaryFile(t *testing.T) {
+	h := strings.Repeat("ab", 32)
+	got, err := parseBinary([]byte("\ufeff# header\n\n" + h + "  a/b.woff2\r\n  # indented comment\n"))
+	if err != nil || !reflect.DeepEqual(got, map[string]string{"a/b.woff2": h}) {
+		t.Fatalf("binary = %v %v", got, err)
+	}
+	for _, bad := range []string{
+		h + " a/b.woff2\n",                // one space
+		h + "  \n",                        // no path
+		h[:63] + "  a\n",                  // short hash
+		strings.ToUpper(h) + "  a\n",      // upper-case hex
+		strings.Repeat("g", 64) + "  a\n", // not hex
+		h + "  a \n",                      // trailing blank
+		"a/b.woff2\n",                     // no hash
+		h + "  a\n" + strings.Repeat("cd", 32) + "  a\n", // listed twice
+	} {
+		if _, err := parseBinary([]byte(bad)); err == nil {
+			t.Errorf("%q accepted", bad)
+		}
+	}
+}
+
+// A listed blob's content is exempt only with the listed hash and a NUL byte.
+func TestReviewed(t *testing.T) {
+	bin := []byte("x\x00 zz" + "deny y\n")
+	text := []byte("x zz" + "deny y\n")
+	other := append([]byte{}, bin...)
+	other[0] = 'y'
+	c := testChecker(t, []string{"zz" + "deny"})
+	le, be := []byte("\xff\xfez\x00z\x00"), []byte("\xfe\xff\x00z\x00z") // UTF-16 text, each byte order
+	c.binary = map[string]string{"f.bin": sum256(bin), "t.txt": sum256(text), "o.bin": sum256(other), "le.txt": sum256(le), "be.txt": sum256(be)}
+	for _, tc := range []struct {
+		path string
+		b    []byte
+		want bool
+	}{
+		{"f.bin", bin, true},
+		{"f.bin", other, false}, // one byte changed
+		{"t.txt", text, false},  // a text file, hash matching
+		{"o.bin", bin, false},   // the hash of another file
+		{"g.bin", bin, false},   // not listed
+		{"f.bin", nil, false},   // no blob
+		{"le.txt", le, false},   // UTF-16 text holds NUL bytes and is still text
+		{"be.txt", be, false},
+	} {
+		if got := c.reviewed(tc.path, tc.b); got != tc.want {
+			t.Errorf("%s %q: reviewed = %v", tc.path, tc.b, got)
 		}
 	}
 }

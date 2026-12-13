@@ -33,6 +33,24 @@
 // rev-list prints, the newest since ordering options are refused; for --tag from
 // the commit the tag peels to), never from the work tree.
 //
+// A reviewed binary file is listed in scripts/public-binary.txt, read as
+// public-allow.txt is (--staged, --tree, --range; --tag scans no blob), one
+// "<sha256 hex>  <path>" per line, '#' comment lines and blank lines; a
+// malformed line or a path listed twice fails the check, and so does a line
+// that names no regular file of the index or commit the list is read from
+// with that sha256 and a NUL byte (a deleted or changed file, a text file, a
+// symlink): a blob left unscanned is always a file of that tree. A blob's
+// content is not scanned when its path is listed, the sha256 of its bytes is
+// the listed one, it holds a NUL byte and it does not start with a UTF-16
+// byte-order mark (that is text, decoded and scanned, never a reviewed
+// binary, and a line naming it fails the check); any other blob (the same
+// bytes at another path, other bytes at that path in an older commit) is
+// scanned as any blob, and its path name is judged by every rule always.
+// Each line is a reviewed statement that the file is a third-party binary
+// taken unmodified from a named public source: compressed bytes match short
+// deny-list patterns by chance, and the gate cannot tell such a match from a
+// real one.
+//
 // In a patch of upstream (studio/patches/*.patch, read as the blob itself in every
 // mode) the context and removed lines of its hunks (counted only after its first
 // "diff --git " line, never in the commit message) quote the upstream tree and are
@@ -65,6 +83,8 @@
 //     two-label names with a title-case final label not directly after "://" or
 //     '@' (skipped so Go identifiers such as big.Int pass);
 //   - the stored object of a Git LFS pointer;
+//   - the content of a file listed in scripts/public-binary.txt, taken on its
+//     line's word;
 //   - anything committed with hooks skipped (--no-verify) or by commands that run
 //     no hook (cherry-pick, rebase, fast-forward merges, tags) until the pre-push
 //     hook or CI runs --range over it; local hooks also run the gate source from
@@ -153,6 +173,9 @@ func run(args []string, stderr io.Writer) int {
 			c.message("", msg, report)
 			break
 		}
+		if c.binary, err = loadBinary(""); err != nil {
+			break
+		}
 		if args[0] == "--staged" { // the identities and zone the commit will carry
 			for _, k := range []string{"author", "committer"} {
 				var ident []byte
@@ -202,7 +225,9 @@ func (c *checker) entries(prefix string, entries []entry, report func(loc, rule 
 				report(loc+" (path name)", r)
 			}
 		}
-		c.blob(loc, e.path, blobs[i], report)
+		if !c.reviewed(e.path, blobs[i]) {
+			c.blob(loc, e.path, blobs[i], report)
+		}
 	}
 	return nil
 }
@@ -257,6 +282,9 @@ func scanRange(c *checker, args []string, report func(loc, rule string)) (int, e
 	if c.allow, err = loadAllow(shas[0]); err != nil {
 		return 0, err
 	}
+	if c.binary, err = loadBinary(shas[0]); err != nil {
+		return 0, err
+	}
 	commits := make([]entry, len(shas))
 	for i, s := range shas {
 		commits[i] = entry{sha: s}
@@ -283,6 +311,13 @@ func scanRange(c *checker, args []string, report func(loc, rule string)) (int, e
 		}
 		var todo []entry
 		for _, e := range all {
+			if _, listed := c.binary[e.path]; listed {
+				// Judged afresh each time, and never marking its blob as
+				// scanned: an exempt blob is not scanned, so the same bytes at
+				// another path must be.
+				todo = append(todo, e)
+				continue
+			}
 			if seen["p"+e.path] && seen["b"+e.sha] {
 				continue
 			}
@@ -312,23 +347,63 @@ func git(args ...string) ([]byte, error) {
 // loadAllow reads scripts/public-allow.txt from the index (rev "") or from a
 // commit. Absent there, nothing is allowed.
 func loadAllow(rev string) (map[string]bool, error) {
+	b, err := listFile(rev, allowPath)
+	if err != nil || b == nil {
+		return map[string]bool{}, err
+	}
+	return parseAllow(b)
+}
+
+// loadBinary reads scripts/public-binary.txt as loadAllow reads its file.
+// Absent there, no binary is reviewed. Every line must name a reviewed binary
+// of that index or commit (see reviewed), a regular file: a line left behind
+// by a deleted or changed file would exempt bytes that are in no tree at hand.
+func loadBinary(rev string) (map[string]string, error) {
+	b, err := listFile(rev, binaryPath)
+	if err != nil || b == nil {
+		return map[string]string{}, err
+	}
+	m, err := parseBinary(b)
+	if err != nil {
+		return nil, err
+	}
+	c := &checker{binary: m}
+	for path, sum := range m {
+		if f, err := listFile(rev, path); err != nil || !c.reviewed(path, f) {
+			return nil, fmt.Errorf("%s: the line of sha256 %s names no regular file with those bytes, a NUL byte and no UTF-16 byte-order mark", binaryPath, sum[:12])
+		}
+	}
+	return m, nil
+}
+
+// listFile returns the blob at path in the index (rev "") or in a commit, never
+// the work tree; nil when absent there.
+func listFile(rev, path string) ([]byte, error) {
 	var out []byte
 	var err error
 	if rev == "" {
-		out, err = git("ls-files", "-s", "-z", "--", allowPath)
+		out, err = git("ls-files", "-s", "-z", "--", path)
 	} else {
-		out, err = git("ls-tree", "-z", rev, "--", allowPath)
+		out, err = git("ls-tree", "-z", rev, "--", path)
 	}
 	if err != nil {
 		return nil, err
 	}
-	meta, _, _ := strings.Cut(string(out), "\t")
+	// The entry of path itself: git also answers with the files under a
+	// directory of that name, and none of those is the file.
+	var meta string
+	for _, rec := range strings.Split(string(out), "\x00") {
+		if m, p, _ := strings.Cut(rec, "\t"); p == path {
+			meta = m
+			break
+		}
+	}
 	f := strings.Fields(meta)
 	switch {
 	case len(f) == 0:
-		return map[string]bool{}, nil
+		return nil, nil
 	case f[0] != "100644" && f[0] != "100755":
-		return nil, fmt.Errorf("%s: not a regular file", allowPath)
+		return nil, fmt.Errorf("%s: not a regular file", path)
 	}
 	sha := f[1]
 	if rev != "" {
@@ -338,7 +413,10 @@ func loadAllow(rev string) (map[string]bool, error) {
 	if err != nil {
 		return nil, err
 	}
-	return parseAllow(b)
+	if b == nil {
+		b = []byte{} // present but empty
+	}
+	return b, nil
 }
 
 // list returns the index entries to scan. Gitlinks (submodules) carry no blob;

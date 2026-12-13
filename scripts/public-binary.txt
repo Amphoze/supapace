@@ -1,0 +1,14 @@
+# Reviewed binary files whose content the public-content gate (cmd/check-public) does not
+# scan: compressed bytes match short deny-list patterns by chance. One line per file,
+# "<sha256 hex>  <repository path>" (as sha256sum prints it). Each line is a reviewed
+# statement that the file is a third-party binary taken unmodified from a named public
+# source; name the source in the comment above its line. A line whose file is absent,
+# changed, a text file (UTF-16 text with a byte-order mark too) or no regular file fails
+# the check, and every path name is judged by every rule.
+
+# Manrope (latin, variable weight), the dashboard's heading font: Supabase Studio's source,
+# apps/studio/fonts/manrope/manrope-latin-wght-normal.woff2, unmodified.
+a30ddcd349703aff7464c34bef3fffdff405ee50c113440d7c8693c02d210972  internal/gateway/fonts/manrope.woff2
+# Source Code Pro (upright, variable weight), the dashboard's code font: Supabase Studio's source,
+# apps/studio/fonts/source-code-pro/SourceCodePro-Variable.woff2, unmodified.
+8b774aaa5137a38ef40f4ac9d36db9a5eee152b2f66589dfdc82ff007fc87135  internal/gateway/fonts/source-code-pro.woff2

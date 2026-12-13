@@ -486,6 +486,63 @@ chk U10 "patch: an IPv4 address on a context line" block q10
 q11() { mkdir -p studio/patches; printf 'From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001\nFrom: %s\nSubject: [PATCH] x\n\n@@ -1,1 +1,1 @@\n ask %s\n---\n' "$NR" "$UPM" >studio/patches/0001-x.patch; patch "$NR" " ctx" "+x" | sed 1,5d >>studio/patches/0001-x.patch; git add studio/patches; gate --staged; }
 chk U11 "patch: a hunk header forged in the commit message quotes nothing" block q11
 
+# ---- reviewed binaries (scripts/public-binary.txt) ----
+binf() { mkdir -p scripts; printf '%s\n' "$@" >scripts/public-binary.txt; git add scripts/public-binary.txt; }   # staged binary list
+binblob() { mkdir -p "$(dirname "$1")"; printf 'x\0 %s y\n' "$DW" >"$1"; git add -- "$1"; }   # a binary file with a deny word
+s256() { sha256sum "$1" | cut -c1-64; }
+k1() { binblob f/a.bin; binf "# fixture" "$(s256 f/a.bin)  f/a.bin"; gate --staged; }
+chk B01 "listed binary, hash matching: content not judged (--staged)" pass k1
+k2() { binblob f/a.bin; binf "$(s256 f/a.bin)  f/a.bin"; gate --tree; }
+chk B02 "listed binary, hash matching: content not judged (--tree)" pass k2
+k3() { binblob f/a.bin; binf "$(s256 f/a.bin)  f/a.bin"; printf 'y\0 %s y\n' "$DW" >f/a.bin; git add f/a.bin; gate --staged; }
+chk B03 "listed binary with one byte changed" block k3
+k4() { f t.txt "x $DW y\n"; binf "$(s256 t.txt)  t.txt"; gate --staged; }
+chk B04 "listed text file, hash matching" block k4
+k5() { binblob f/a.bin; f o.txt "other\n"; binf "$(s256 o.txt)  f/a.bin"; gate --staged; }
+chk B05 "listed path, the hash of another file" block k5
+k6() { binblob f/a.bin; binf "$(s256 f/a.bin)  f/a.bin"; mkdir -p g; cp f/a.bin g/a.bin; git add g/a.bin; gate --staged; }
+chk B06 "the same bytes at an unlisted path" block k6
+k7() { binblob "f/$DW.bin"; binf "$(s256 "f/$DW.bin")  f/$DW.bin"; gate --staged; }
+chk B07 "listed binary: its path name is still judged" block k7
+k8() { f a.txt "ok\n"; binf "$(s256 a.txt) a.txt"; gate --staged; }
+chk B08 "malformed line (one space), clean content" block k8
+k9() { f a.txt "ok\n"; binf "$(s256 a.txt)  a.txt" "$(s256 a.txt)  a.txt"; gate --staged; }
+chk B09 "a path listed twice, clean content" block k9
+k10() { binblob f/a.bin; binf "# none"; printf '%s  f/a.bin\n' "$(s256 f/a.bin)" >>scripts/public-binary.txt; gate --staged; }
+chk B10 "line only in the work tree is ignored" block k10
+k11() { binblob f/a.bin; binf "$(s256 f/a.bin)  f/a.bin"; : >scripts/public-binary.txt; gate --tree; }
+chk B11 "line in the index, emptied in the work tree" pass k11
+k11b() { binblob f/a.bin; mkdir -p scripts/public-binary.txt; printf '%s  f/a.bin\n' "$(s256 f/a.bin)" >scripts/public-binary.txt/x; git add scripts; gate --staged; }
+chk B11b "a file under a directory named as the list is no list (--staged)" block k11b
+k11c() { binblob f/a.bin; mkdir -p scripts/public-binary.txt; printf '%s  f/a.bin\n' "$(s256 f/a.bin)" >scripts/public-binary.txt/x; git add scripts; gate --tree; }
+chk B11c "a file under a directory named as the list is no list (--tree)" block k11c
+k11d() { f a.txt "$(host corp com)\n"; mkdir -p scripts/public-allow.txt; printf '%s # fixture\n' "$(host corp com)" >scripts/public-allow.txt/x; git add scripts; gate --staged; }
+chk B11d "a file under a directory named as the allow file allows nothing" block k11d
+k12() { binblob f/a.bin; binf "$(s256 f/a.bin)  f/a.bin"; git commit -qm a --no-verify; gate --range HEAD; }
+chk B12 "--range: a commit adding the file and its line" pass k12
+k13() { binblob f/a.bin; binf "$(s256 f/a.bin)  f/a.bin"; git commit -qm a --no-verify; printf 'y\0 %s y\n' "$DW" >f/a.bin; git add f/a.bin; git commit -qm b --no-verify; gate --range HEAD; }
+chk B13 "--range: a later commit changes the file, not its line" block k13
+k14() { binblob f/a.bin; binf "$(s256 f/a.bin)  f/a.bin"; mkdir -p g; cp f/a.bin g/a.bin; git add g/a.bin; git commit -qm a --no-verify; gate --range HEAD; }
+chk B14 "--range: the same bytes at an unlisted path, one commit" block k14
+k14b() { binblob g/a.bin; git commit -qm a --no-verify; mkdir -p f; cp g/a.bin f/a.bin; git add f/a.bin; binf "$(s256 f/a.bin)  f/a.bin"; git commit -qm b --no-verify; gate --range HEAD; }
+chk B14b "--range: the same bytes at an unlisted path, an older commit" block k14b
+k15() { binblob f/a.bin; binf "$(s256 f/a.bin)  f/a.bin"; git commit -qm a --no-verify; git rm -q --cached scripts/public-binary.txt; gate --range HEAD; }
+chk B15 "--range: list in the commit, removed from the index" pass k15
+k16() { f a.txt "ok\n"; binf "$(s256 a.txt)  a.txt" "$(s256 a.txt)  a.txt"; git commit -qm a --no-verify; gate --range HEAD; }
+chk B16 "--range: a path listed twice in the commit" block k16
+k17() { binblob f/a.bin; binf "$(s256 f/a.bin)  f/a.bin"; git commit -qm a --no-verify; git rm -q f/a.bin; git commit -qm b --no-verify; gate --range HEAD; }
+chk B17 "--range: the file deleted later, its line kept" block k17
+k18() { binblob f/a.bin; binf "$(s256 f/a.bin)  f/a.bin"; git commit -qm a --no-verify; f f/a.bin "plain\n"; git commit -qm b --no-verify; gate --range HEAD; }
+chk B18 "--range: the file made clean text later, its line kept" block k18
+k19() { f a.txt "ok\n"; binf "$(printf 'x\0' | sha256sum | cut -c1-64)  f/a.bin"; gate --tree; }
+chk B19 "a line naming no file of the index (--tree)" block k19
+k20() { f a.txt "ok\n"; git update-index --add --cacheinfo "120000,$(printf 'x\0' | git hash-object -w --stdin),f/a.bin"; binf "$(printf 'x\0' | sha256sum | cut -c1-64)  f/a.bin"; gate --staged; }
+chk B20 "a line naming a symlink whose target has the bytes" block k20
+k21() { mkdir -p f; u16 "x $DW y" >f/u.txt; git add f/u.txt; binf "$(s256 f/u.txt)  f/u.txt"; gate --staged; }
+chk B21 "listed UTF-16 text with a byte-order mark, hash matching" block k21
+k22() { mkdir -p f; u16 "x $DW y" >f/u.txt; git add f/u.txt; binf "$(s256 f/u.txt)  f/u.txt"; git commit -qm a --no-verify; gate --range HEAD; }
+chk B22 "--range: listed UTF-16 text with a byte-order mark" block k22
+
 # ---- run on this repository's own tree ----
 r1() { cd "$ROOT" && "$GATE" --tree >"$T/own.out" 2>"$T/own.err"; }
 chk R01 "own tree (--tree) clean against fixture deny-list" pass r1

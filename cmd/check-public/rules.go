@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -19,6 +21,8 @@ import (
 type checker struct {
 	deny  []*regexp.Regexp // operator deny-list, case-insensitive
 	allow map[string]bool  // exact tokens of scripts/public-allow.txt
+	// binary maps a path of scripts/public-binary.txt to its listed sha256.
+	binary map[string]string
 }
 
 // Rule names, in report order.
@@ -32,6 +36,8 @@ const (
 	ruleCode  = "short code"
 	ruleZone  = "time zone" // an author, committer or tagger zone other than +0000
 	allowPath = "scripts/public-allow.txt"
+	// binaryPath lists reviewed binary files, "<sha256>  <path>" per line.
+	binaryPath = "scripts/public-binary.txt"
 )
 
 var (
@@ -377,6 +383,43 @@ func parseAllow(b []byte) (map[string]bool, error) {
 		out[tok] = true
 	}
 	return out, nil
+}
+
+var sha256RE = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+// parseBinary reads scripts/public-binary.txt: "<sha256 hex>  <path>" per line
+// (two spaces, as sha256sum prints it), '#' comment lines and blank lines. A
+// malformed line or a path listed twice is an error.
+func parseBinary(b []byte) (map[string]string, error) {
+	out := map[string]string{}
+	for n, ln := range lines(strings.TrimPrefix(string(b), "\ufeff")) {
+		if t := strings.TrimSpace(ln); t == "" || strings.HasPrefix(t, "#") {
+			continue
+		}
+		sum, path, _ := strings.Cut(ln, "  ")
+		if !sha256RE.MatchString(sum) || path == "" || strings.TrimSpace(path) != path {
+			return nil, fmt.Errorf("%s:%d: want '<sha256>  <path>'", binaryPath, n+1)
+		}
+		if _, dup := out[path]; dup {
+			return nil, fmt.Errorf("%s:%d: path listed twice", binaryPath, n+1)
+		}
+		out[path] = sum
+	}
+	return out, nil
+}
+
+// reviewed reports whether the blob b at path is a reviewed binary: path is
+// listed in scripts/public-binary.txt, b's sha256 is the listed one, b holds a
+// NUL byte and b does not start with a UTF-16 byte-order mark: such a blob is
+// text, which texts decodes. Its content is then not scanned; its path name
+// still is.
+func (c *checker) reviewed(path string, b []byte) bool {
+	want, ok := c.binary[path]
+	if !ok || bytes.IndexByte(b, 0) < 0 || len(texts(b)) > 1 {
+		return false
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:]) == want
 }
 
 // messageLines splits a whole commit message into lines. Nothing is cut: git

@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -390,7 +391,7 @@ func TestDash28_AdminAccess(t *testing.T) {
 // TestDash28_AdminAccess_Browser: in each engine an admin who is a member of
 // no project grants, changes and removes a person's access with the page's
 // own forms, each answer's page showing the change without a reload; the
-// page's script, style and font load under its policy; the admin's log-out
+// page's script, style and fonts load under its policy; the admin's log-out
 // is recorded, and a copy of the old session cookie is refused.
 func TestDash28_AdminAccess_Browser(t *testing.T) {
 	e := dashBrowserEnv(t)
@@ -438,7 +439,12 @@ func dashAdminEngine(t *testing.T, e *dashEnv, ref, engine string) {
 	page := b.add(dashStep{"op": "eval", "expr": `JSON.stringify({access: (h => h ? h.textContent : "")(document.querySelector("section#access h2")),` +
 		` search: (q => !!q && !q.hidden && getComputedStyle(q).display !== "none")(document.getElementById("q")),` +
 		` margin: getComputedStyle(document.body).marginTop, logout: [...document.querySelectorAll('a[href="/-/auth/logout"]')].map(a => a.textContent).join("|")})`})
-	font := b.add(dashStep{"op": "eval", "expr": `document.fonts.load("14px Inter").then(l => l.length > 0 && l.every(f => f.status === "loaded"))`})
+	// The body, heading and code fonts load, and a heading and a project's ref use them
+	// (an engine may quote a family name with a space; WebKit does not).
+	font := b.add(dashStep{"op": "eval", "expr": `Promise.all(["14px Inter", "500 24px Manrope", '12px "Source Code Pro"'].map(f => document.fonts.load(f)))` +
+		`.then(ls => JSON.stringify({loaded: ls.map(l => l.length > 0 && l.every(f => f.status === "loaded")),` +
+		` heading: getComputedStyle(document.querySelector("h1")).fontFamily.split(",")[0],` +
+		` ref: (c => c ? getComputedStyle(c).fontFamily.split(",")[0].replace(/"/g, "") : "")(document.querySelector("#access summary code"))}))`})
 	// Grant: the project, the subject, the role, the button.
 	option := b.add(pick(`document.querySelector('#access select[name="ref"]')`, ref))
 	b.add(dashStep{"op": "fill", "selector": `#access input[name="subject"]`, "value": grantee})
@@ -479,8 +485,14 @@ func dashAdminEngine(t *testing.T, e *dashEnv, ref, engine string) {
 	if p.Logout != "Log out" {
 		t.Errorf("the page's log-out links: %q, want one Log out", p.Logout)
 	}
-	if v, _ := r.Steps[font]["value"].(bool); !v {
-		t.Errorf("the page's font did not load: %v", r.Steps[font])
+	var fl struct {
+		Loaded       []bool
+		Heading, Ref string
+	}
+	if err := json.Unmarshal([]byte(dashStr(r.Steps[font])), &fl); err != nil {
+		t.Errorf("the page's fonts: %v (%v)", err, r.Steps[font])
+	} else if !slices.Equal(fl.Loaded, []bool{true, true, true}) || fl.Heading != "Manrope" || fl.Ref != "Source Code Pro" {
+		t.Errorf("the page's fonts (Inter, Manrope, Source Code Pro loaded; heading; ref): %+v", fl)
 	}
 	if got := dashStr(r.Steps[option]); !strings.Contains(got, "("+ref+")") {
 		t.Errorf("the grant form's option for %s reads %q, want the name and (ref)", ref, got)

@@ -9,6 +9,7 @@ import (
 	"html"
 	"io"
 	"log"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -566,40 +567,51 @@ func TestMemberChange_SpaceAtAnEnd(t *testing.T) {
 	}
 }
 
-// The sign-in host serves the page's font to anyone, and nothing else
+// The sign-in host serves the page's fonts to anyone, and nothing else
 // under their path; a project host serves none.
 func TestFonts(t *testing.T) {
 	e, _ := adminEnv(t)
+	if got := slices.Sorted(maps.Keys(fonts)); !slices.Equal(got, []string{"inter.woff2", "manrope.woff2", "source-code-pro.woff2"}) {
+		t.Errorf("fonts = %q", got)
+	}
 	for name, b := range fonts {
 		if len(b) < 1000 || string(b[:4]) != "wOF2" {
 			t.Errorf("%s is no font file: %d bytes", name, len(b))
 		}
 		w := e.do(get(signInH, fontPath+name))
 		if w.Code != 200 || w.Header().Get("Content-Type") != "font/woff2" || !bytes.Equal(w.Body.Bytes(), b) ||
+			w.Header().Get("Cache-Control") != "public, max-age=86400" ||
 			w.Header().Get("X-Content-Type-Options") != "nosniff" || w.Header().Get("Set-Cookie") != "" {
 			t.Errorf("%s: %d %v", name, w.Code, w.Header())
 		}
 		if !strings.Contains(pickerStyle, "url("+fontPath+name+")") {
 			t.Errorf("the page's style names no %s", name)
 		}
+		// As a browser asks for a font of the page, and as another site's page would.
+		if w := e.do(get(signInH, fontPath+name, "Origin", "https://"+signInH, "Sec-Fetch-Site", "same-origin", "Sec-Fetch-Mode", "cors", "Sec-Fetch-Dest", "font")); w.Code != 200 {
+			t.Errorf("%s: the page's own request: %d", name, w.Code)
+		}
+		if w := e.do(get(signInH, fontPath+name, "Sec-Fetch-Site", "cross-site", "Sec-Fetch-Mode", "cors", "Sec-Fetch-Dest", "font")); w.Code != 403 {
+			t.Errorf("%s: another site's request: %d", name, w.Code)
+		}
+		if w := e.do(get(dhostA, fontPath+name)); w.Code == 200 && w.Header().Get("Content-Type") == "font/woff2" {
+			t.Errorf("a project host serves %s", name)
+		}
+		if w := e.do(post(signInH, fontPath+name, "")); w.Code == 200 {
+			t.Errorf("%s: a post is answered: %d", name, w.Code)
+		}
 	}
-	for _, p := range []string{fontPath, fontPath + "x.woff2", fontPath + "inter.woff2/", fontPath + "../fonts/inter.woff2", "/-/font", fontPath + "OFL-inter.txt"} {
+	// Each family the page's text uses has its face.
+	for _, f := range []string{"font-family:Inter;", "font-family:Manrope;", `font-family:"Source Code Pro";`} {
+		if !strings.Contains(pickerStyle, "@font-face{"+f) {
+			t.Errorf("the page's style has no face %s", f)
+		}
+	}
+	for _, p := range []string{fontPath, fontPath + "x.woff2", fontPath + "inter.woff2/", fontPath + "../fonts/inter.woff2", "/-/font", fontPath + "OFL-inter.txt",
+		fontPath + "manrope-latin-ext-wght-normal.woff2", fontPath + "Manrope.woff2", fontPath + "OFL-manrope.txt", fontPath + "OFL-source-code-pro.txt"} {
 		if w := e.do(get(signInH, p)); w.Code != 404 && w.Code != 400 {
 			t.Errorf("GET %s: %d", p, w.Code)
 		}
-	}
-	// As a browser asks for a font of the page, and as another site's page would.
-	if w := e.do(get(signInH, fontPath+"inter.woff2", "Origin", "https://"+signInH, "Sec-Fetch-Site", "same-origin", "Sec-Fetch-Mode", "cors", "Sec-Fetch-Dest", "font")); w.Code != 200 {
-		t.Errorf("the page's own request: %d", w.Code)
-	}
-	if w := e.do(get(signInH, fontPath+"inter.woff2", "Sec-Fetch-Site", "cross-site", "Sec-Fetch-Mode", "cors", "Sec-Fetch-Dest", "font")); w.Code != 403 {
-		t.Errorf("another site's request: %d", w.Code)
-	}
-	if w := e.do(get(dhostA, fontPath+"inter.woff2")); w.Code == 200 && w.Header().Get("Content-Type") == "font/woff2" {
-		t.Errorf("a project host serves a font")
-	}
-	if w := e.do(post(signInH, fontPath+"inter.woff2", "")); w.Code == 200 {
-		t.Errorf("a post is answered: %d", w.Code)
 	}
 }
 
