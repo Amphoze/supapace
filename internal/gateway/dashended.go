@@ -72,15 +72,16 @@ const (
 )
 
 // endLogOut ends the sessions of p's browser bid issued up to now. A
-// principal with no project in dt gets nothing recorded and nothing counted:
-// refused. Otherwise the entry is kept in memory (folded into p's "" entry
-// past maxEndedPerPrincipal browsers; not kept when the memory is full of
-// entries it cannot drop) and sent to the daemon within logOutWait:
+// principal with no project in dt that is no admin of dt either gets nothing
+// recorded and nothing counted: refused. Otherwise the entry is kept in
+// memory (folded into p's "" entry past maxEndedPerPrincipal browsers; not
+// kept when the memory is full of entries it cannot drop) and sent to the
+// daemon within logOutWait:
 // recorded when the daemon acknowledged it, pending when it is kept to be
 // sent again, refused when the daemon answered full or not a member, or the
 // entry was not kept.
 func (d *Dashboard) endLogOut(ctx context.Context, dt *dashTable, p principal, bid string, now int64) string {
-	if !memberOfAny(dt, p) {
+	if _, admin := dt.admins[p]; !admin && !memberOfAny(dt, p) {
 		return logOutRefused
 	}
 	nb := now + 1

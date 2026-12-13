@@ -1,9 +1,9 @@
 // Package dashfile is the gateway's dashboard file: the node's sign-in issuer,
-// the revocations and browser log-outs still in force and every live project's
-// members. One writer renders it whole; the gateway reads it with Parse, which
-// is strict — every member exactly once and in its exact spelling, nothing
-// unknown, nothing trailing — and enforces every cap while it reads, before it
-// builds the value.
+// the revocations and browser log-outs still in force, every live project's
+// members and the node's dashboard admins. One writer renders it whole; the
+// gateway reads it with Parse, which is strict — every member exactly once and
+// in its exact spelling, nothing unknown, nothing trailing — and enforces
+// every cap while it reads, before it builds the value.
 package dashfile
 
 import (
@@ -32,6 +32,15 @@ type File struct {
 	// LoggedOut is absent when empty, so a node without log-outs writes the
 	// file it always did.
 	LoggedOut []LogOut `json:"logged_out,omitempty"`
+	// Admins are the node's dashboard admins, absent when there are none.
+	Admins []Admin `json:"admins,omitempty"`
+}
+
+// Admin is a dashboard admin: a principal that may change any live project's
+// members from the dashboard.
+type Admin struct {
+	Iss string `json:"iss"`
+	Sub string `json:"sub"`
 }
 
 type Issuer struct {
@@ -115,6 +124,7 @@ type Member struct {
 // of Parse's input, of Marshal's output and of the gateway's read.
 const MaxProjects, MaxMembers, MaxRevocations, MaxKeys = 4096, 256, 4096, 16
 const MaxLogOuts = 4096
+const MaxAdmins = 64
 const MaxMemberRows = 16384                                              // the whole file
 const MaxMCPTokens, MaxMCPTokensPerMember, MaxMCPTokenRows = 32, 4, 4096 // per project, per member of it, the whole file
 const MaxBytes = 80 << 20
@@ -276,6 +286,16 @@ func (f File) validate() error {
 			bad("log-out of %q: bad principal, browser or not_before", l.Sub)
 		}
 	}
+	if len(f.Admins) > MaxAdmins {
+		bad("%d admins, more than %d", len(f.Admins), MaxAdmins)
+	}
+	admins := make(map[Admin]bool, len(f.Admins))
+	for _, a := range f.Admins {
+		if !principal(a.Iss) || !principal(a.Sub) || admins[a] {
+			bad("admin %q: bad or repeated principal", a.Sub)
+		}
+		admins[a] = true
+	}
 	if len(f.Projects) > MaxProjects {
 		bad("%d projects, more than %d", len(f.Projects), MaxProjects)
 	}
@@ -357,10 +377,11 @@ var (
 	mcpShape  = &shape{kind: 'o', fields: []string{"tokens"}, sub: []*shape{{kind: 'a', max: MaxMCPTokens, sub: []*shape{tokShape}}}}
 	projShape = &shape{kind: 'o', fields: []string{"name", "members", "mcp"}, optional: 1,
 		sub: []*shape{str, {kind: 'a', max: MaxMembers, sub: []*shape{memShape}}, mcpShape}}
-	outShape  = &shape{kind: 'o', fields: []string{"iss", "sub", "browser", "not_before"}, sub: []*shape{str, str, str, num}}
-	fileShape = &shape{kind: 'o', fields: []string{"generation", "node", "studio_domain", "studio", "issuer", "revoked", "projects", "logged_out"}, optional: 1,
+	outShape   = &shape{kind: 'o', fields: []string{"iss", "sub", "browser", "not_before"}, sub: []*shape{str, str, str, num}}
+	adminShape = &shape{kind: 'o', fields: []string{"iss", "sub"}, sub: []*shape{str, str}}
+	fileShape  = &shape{kind: 'o', fields: []string{"generation", "node", "studio_domain", "studio", "issuer", "revoked", "projects", "logged_out", "admins"}, optional: 2,
 		sub: []*shape{num, str, str, str, issShape, {kind: 'a', max: MaxRevocations, sub: []*shape{revShape}}, {kind: 'm', max: MaxProjects, sub: []*shape{projShape}},
-			{kind: 'a', max: MaxLogOuts, sub: []*shape{outShape}}}}
+			{kind: 'a', max: MaxLogOuts, sub: []*shape{outShape}}, {kind: 'a', max: MaxAdmins, sub: []*shape{adminShape}}}}
 )
 
 // walk reads one value of shape s from dec: exact member names, each once and

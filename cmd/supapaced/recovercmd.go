@@ -297,7 +297,8 @@ func recoverNode(ctx context.Context, escrow []string, archive string, accept, n
 	// The dashboard's authorisation is the recovered point's too. The run knows that
 	// point by its set and the segment replay reached, not by a time.
 	r.say("dashboard: memberships, session revocations and service keys are as of the recovered point (set %s, reached segment %s); "+
-		"a member removed or a key rotated after it is in force again: review 'supapace member list' for each project and rotate where needed",
+		"a member or a dashboard admin removed, or a key rotated, after it is in force again: review 'supapace member list' for each project "+
+		"and 'supapace dashboard admin list', and rotate where needed",
 		fetched.NewestSet, r.segWords(reached))
 	for _, ref := range undone {
 		// The document carries the control-plane bucket's location only: the

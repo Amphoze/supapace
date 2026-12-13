@@ -8,6 +8,7 @@
 #
 #   SHA256SUMS                       sha256sum's lines over every other file
 #   LICENSE  docs/node-install.md  docs/operations.md
+#   internal/gateway/fonts/OFL-inter.txt   the licence of the font the gateway serves
 #   bin/supapaced  bin/supapace  bin/supapace-arch
 #   images/supapace-gateway.tar  images/supapace-worker.tar
 #   images/supapace-pgcap.tar        with SP_DASH=1 or SP_POOLER=1
@@ -49,6 +50,7 @@ elif [[ ${SP_POOLER:-} == 1 ]]; then
 	hint='make build images POOLER=1'
 fi
 files+=(LICENSE LICENSE docs/node-install.md docs/node-install.md docs/operations.md docs/operations.md
+	internal/gateway/fonts/OFL-inter.txt internal/gateway/fonts/OFL-inter.txt
 	internal/nodecfg/images.lock internal/nodecfg/images.lock
 	scripts/cache-images.sh scripts/cache-images.sh scripts/install-node.sh scripts/install-node.sh)
 missing=()

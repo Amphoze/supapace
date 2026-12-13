@@ -149,7 +149,8 @@ func TestDist_DeterministicAndChecked(t *testing.T) {
 	want := []string{"LICENSE", "SHA256SUMS", "bin/", "bin/supapace", "bin/supapace-arch", "bin/supapaced",
 		"docs/", "docs/node-install.md", "docs/operations.md",
 		"images/", "images/supapace-gateway.tar", "images/supapace-pgcap.tar", "images/supapace-studio.tar", "images/supapace-worker.tar",
-		"internal/", "internal/nodecfg/", "internal/nodecfg/images.lock",
+		"internal/", "internal/gateway/", "internal/gateway/fonts/", "internal/gateway/fonts/OFL-inter.txt",
+		"internal/nodecfg/", "internal/nodecfg/images.lock",
 		"scripts/", "scripts/cache-images.sh", "scripts/install-node.sh"}
 	if !slices.Equal(names, want) {
 		t.Errorf("members:\n%q\nwant:\n%q", names, want)

@@ -54,7 +54,6 @@ var pages = template.Must(template.New("").Parse(`
 {{define "refusal"}}{{template "head" "Dashboard"}}<p>{{.Text}}</p>{{if .Link}}<p><a href="{{.Link}}">{{or .LinkText "Start again"}}</a></p>{{end}}{{if .LogOut}}<p><a href="/-/auth/logout">Log out</a></p>{{end}}{{end}}
 {{define "signedout"}}{{template "head" "Signed out"}}<h1>Signed out</h1>{{if eq .Result "recorded" "pending"}}
 <p>` + textSignedOut + `</p>{{if .More}}<p>` + textMore + `</p>{{end}}{{if eq .Result "pending"}}<p>` + textNotRecorded + `</p>{{end}}{{else if eq .Result "refused"}}<p>` + textRefused + `</p>{{else}}<p>` + textEnded + `</p>{{end}}<p><a href="/">Sign in again</a></p>{{if .EndSession}}<p><a href="{{.EndSession}}">Sign out at the identity provider</a></p>{{end}}{{end}}
-{{define "picker"}}{{template "head" "Your projects"}}<h1>Your projects</h1>{{if .Name}}<p>Signed in as <bdi>{{.Name}}</bdi>.</p>{{end}}{{if .Projects}}<ul>{{range .Projects}}<li><a href="{{.URL}}">{{.Name}}</a> <small>{{.Ref}}, {{.Role}}</small></li>{{end}}</ul>{{else}}<p>` + textNoProject + `</p>{{template "subject" .Subject}}{{end}}<p><a href="/-/auth/logout">Log out</a></p>{{end}}
 {{define "subject"}}<p>` + textSubject + `</p><p><code>{{.}}</code></p>{{end}}
 {{define "refused"}}{{template "head" "Dashboard"}}<p>{{.Text}}</p>{{if .Subject}}{{template "subject" .Subject}}{{end}}<p><a href="{{.Projects}}">Your projects</a></p><p><a href="{{.LogOut}}">Log out</a></p>{{end}}
 `))
@@ -74,17 +73,21 @@ var relayHash, nextHash, styleHash = cspHash(relayScript), cspHash(nextScript), 
 // formAction. Every answer of the sign-in host asks for an origin-keyed
 // agent cluster: the relay page and a project origin's script may be
 // same-site.
-func (s *signIn) headers(script, formAction string) {
+func (s *signIn) headers(script, formAction string) { s.policyHeaders(pagesPolicy(script, formAction)) }
+
+// policyHeaders is headers with the policy given whole.
+func (s *signIn) policyHeaders(policy string) {
 	h := s.w.Header()
 	dashHeaders(h)
-	h.Set("Content-Security-Policy", pagesPolicy(script, formAction))
+	h.Set("Content-Security-Policy", policy)
 	h.Set("Cache-Control", "no-store")
 	if s.ref == "_" {
 		h.Set("Origin-Agent-Cluster", "?1")
 	}
 }
 
-// pagesPolicy is the content policy of the gateway's own pages.
+// pagesPolicy is the content policy of the gateway's own pages (the project
+// page has its own: pickerPolicy).
 func pagesPolicy(script, formAction string) string {
 	return "default-src 'none'; script-src " + script + "; style-src " + styleHash +
 		"; frame-ancestors 'none'; base-uri 'none'; form-action " + formAction

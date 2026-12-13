@@ -54,6 +54,8 @@ type Dashboard struct {
 	ended    map[browserKey]*endedRec         // browser log-outs, a bounded cache of the daemon's records (dashended.go)
 
 	logOut      logOutSink    // who records log-outs with the daemon (nil: nobody, every record stays pending)
+	changer     memberChanger // who makes an admin's member change (nil: nobody, every change unavailable)
+	changing    sync.Mutex    // held by the one member change in flight
 	logOutSends chan struct{} // log-out sends in flight, node-wide
 
 	mcp mcpLimits // the MCP endpoint's own limits
@@ -353,13 +355,16 @@ const (
 	causeLogOutPending                          // a log-out recorded, not acknowledged when answered
 	causeLogOutFolded                           // a log-out folded into its principal's every-browser record
 	causeLogOutFull                             // a log-out the daemon or the memory had no room for
+	causeAdminToken                             // an access form whose token is not its session's
+	causeAdminNotAdmin                          // an access form of a session that is not an admin's
+	causeAdminChange                            // an admin's member change, whatever its outcome
 	nSignInCauses
 )
 
 var signInCauseNames = [nSignInCauses]string{"ok", "state", "binding", "token_key", "token_signature", "token_claim",
 	"token_time", "token_form", "issuer_error", "ticket", "cross_origin", "not_presented", "token_auth_time",
 	"exchange_refused", "exchange_unavailable", "code_replayed",
-	"log_out", "log_out_pending", "log_out_folded", "log_out_full"}
+	"log_out", "log_out_pending", "log_out_folded", "log_out_full", "admin_token", "admin_not_admin", "admin_change"}
 
 // countSignIn records an answer of the sign-in seam for ref by its cause.
 func (d *Dashboard) countSignIn(ref string, c signInCause) {

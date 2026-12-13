@@ -377,17 +377,18 @@ func TestCaps_WorstCaseFromTheConstantsFitsMaxBytes(t *testing.T) {
 		SHA256: strings.Repeat("f", 64), Iat: maxInt64, Exp: maxInt64}) + 1
 	// A browser id is base64url: not escaped.
 	logOut := marshalLen(t, LogOut{Browser: strings.Repeat("A", 22), NotBefore: maxInt64}) + 1 - 2*2 + 2*worstString(255)
+	admin := marshalLen(t, Admin{}) + 1 - 2*2 + 2*worstString(255)
 	key := marshalLen(t, IssuerKey{}) + 1 - 4*2 + worstString(MaxKidBytes) + worstString(3) + worstString(MaxNBytes) + worstString(MaxEBytes)
 	head := marshalLen(t, File{Generation: maxInt64, Issuer: &Issuer{SessionSeconds: maxInt64, Keys: []IssuerKey{}},
 		Revoked: []Revocation{}, Projects: map[string]Project{}}) -
 		7*2 + worstString(MaxNodeBytes) + worstString(253) + worstString(len("http://255.255.255.255:3000")) +
-		worstString(255) + worstString(MaxClientIDBytes) + 2*worstString(MaxURLBytes) + len(`,"logged_out":[]`)
+		worstString(255) + worstString(MaxClientIDBytes) + 2*worstString(MaxURLBytes) + len(`,"logged_out":[]`) + len(`,"admins":[]`)
 	// The arithmetic the caps were chosen by: a member row of 3,099 bytes and a
 	// revocation of 3,113.
 	if member != 3099 || revocation != 3113 {
 		t.Fatalf("member row %d, revocation row %d; want 3099 and 3113", member, revocation)
 	}
-	total := head + MaxKeys*key + MaxMemberRows*member + MaxRevocations*revocation + MaxProjects*project + MaxMCPTokenRows*token + MaxLogOuts*logOut
+	total := head + MaxKeys*key + MaxMemberRows*member + MaxRevocations*revocation + MaxProjects*project + MaxMCPTokenRows*token + MaxLogOuts*logOut + MaxAdmins*admin
 	t.Logf("worst case %d bytes (%.1f MB) of %d", total, float64(total)/1e6, MaxBytes)
 	if total > MaxBytes {
 		t.Fatalf("the caps allow a file of %d bytes, above MaxBytes %d", total, MaxBytes)
@@ -395,9 +396,10 @@ func TestCaps_WorstCaseFromTheConstantsFitsMaxBytes(t *testing.T) {
 	// Every cap is part of the sum: 16,384 member rows and 4,096 revocations
 	// (63.5 MB), 4,096 projects of 454 bytes with their MCP member (1.9 MB),
 	// 4,096 MCP tokens of 204 bytes (0.7 MB), 4,096 log-outs of 3,148 bytes
-	// (12.9 MB), the head and sixteen keys (0.2 MB): 79.3 MB.
+	// (12.9 MB), 64 admins of 3,080 bytes (0.2 MB), the head and sixteen keys
+	// (0.2 MB): 79.5 MB.
 	// A cap changed without the bound being checked again fails here.
-	if want := 16384*3099 + 4096*3113 + 4096*454 + 4096*204 + 4096*3148 + 192_335; total != want {
+	if want := 16384*3099 + 4096*3113 + 4096*454 + 4096*204 + 4096*3148 + 64*3080 + 192_347; total != want {
 		t.Fatalf("worst case %d bytes, want %d", total, want)
 	}
 }

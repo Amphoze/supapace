@@ -41,8 +41,8 @@ func logOut(t *testing.T, s *Store, sub, browser string, nb time.Time) bool {
 
 // The migration adds the table and is the version this build migrates to.
 func TestMigrate_BrowserLogOut(t *testing.T) {
-	if schemaVersion != 10 || migrations[len(migrations)-1] != "migration_10.sql" {
-		t.Fatalf("schemaVersion %d, newest %s", schemaVersion, migrations[len(migrations)-1])
+	if migrations[8] != "migration_10.sql" {
+		t.Fatalf("migration 10 is %s", migrations[8])
 	}
 	b, err := migrationFiles.ReadFile("migration_10.sql")
 	must(t, err)
@@ -59,7 +59,7 @@ create table browser_logout (
 		t.Fatalf("migration_10.sql:\n%s", b)
 	}
 	s := newStore(t, testConfig())
-	if v := schemaVer(t, s); v != 10 {
+	if v := schemaVer(t, s); v != schemaVersion {
 		t.Fatalf("schema version %d", v)
 	}
 	for _, bad := range []string{"short", logOutBid(1) + "x", "+" + logOutBid(1)[1:]} {
@@ -263,5 +263,31 @@ func TestLogOut_NotFarAhead(t *testing.T) {
 	logOut(t, s, "u", logOutBid(1), near)
 	if got := logOutRows(t, s, "u"); len(got) != 1 || !got[logOutBid(1)].Equal(near) {
 		t.Fatalf("control, within the bound: %v", got)
+	}
+}
+
+// A dashboard admin's log-out is recorded though the admin is a member of no
+// project; once no admin either, nothing more is.
+func TestLogOut_AdminWithoutMembership(t *testing.T) {
+	s := newStore(t, testConfig())
+	ctx := context.Background()
+	t1 := time.Now().Truncate(time.Second)
+	must(t, s.AddAdmin(ctx, memberIss, "adm"))
+	if folded, err := s.LogOut(ctx, memberIss, "adm", logOutBid(1), t1); err != nil || folded {
+		t.Fatalf("an admin who is no member: %v %v", folded, err)
+	}
+	if got := logOutRows(t, s, "adm"); len(got) != 1 || !got[logOutBid(1)].Equal(t1) {
+		t.Fatalf("rows %v", got)
+	}
+	// Another issuer's principal of the same subject is no admin.
+	if _, err := s.LogOut(ctx, "https://other.test", "adm", logOutBid(1), t1); !errors.Is(err, ErrNotMember) {
+		t.Fatalf("the subject under another issuer: %v", err)
+	}
+	must(t, s.RemoveAdmin(ctx, memberIss, "adm"))
+	if _, err := s.LogOut(ctx, memberIss, "adm", logOutBid(2), t1); !errors.Is(err, ErrNotMember) {
+		t.Fatalf("a removed admin: %v", err)
+	}
+	if got := logOutRows(t, s, "adm"); len(got) != 1 {
+		t.Fatalf("rows %v", got)
 	}
 }

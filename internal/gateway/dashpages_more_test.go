@@ -232,11 +232,11 @@ func TestPicker_WhoAndRoles(t *testing.T) {
 	e.setTable(t, func(f *dashfile.File) { member(f, subOwnerA, refB) })
 	w := e.ask(t, get(signInH, "/", append(navTo("same-origin"), "Cookie", e.sessionOf(t, "_", subOwnerA))...))
 	body := w.Body.String()
-	if w.Code != 200 || !strings.Contains(body, "<small>"+refA+", owner</small>") || !strings.Contains(body, `href="/-/auth/logout"`) ||
+	if w.Code != 200 || !strings.Contains(body, "<code>"+refA+`</code><span class="role owner">Owner</span>`) || !strings.Contains(body, `href="/-/auth/logout"`) ||
 		strings.Contains(body, textNoProject) {
 		t.Errorf("the picker of a member: %d %s", w.Code, body)
 	}
-	if !strings.Contains(body, "<small>"+refB+", ") {
+	if !strings.Contains(body, "<code>"+refB+"</code>") {
 		t.Errorf("the picker lacks B: %s", body)
 	}
 	w = e.ask(t, get(signInH, "/", append(navTo("same-origin"), "Cookie", e.sessionOf(t, "_", "nobody"))...))
@@ -247,7 +247,7 @@ func TestPicker_WhoAndRoles(t *testing.T) {
 	// A role of read_only reads as words.
 	e.setTable(t, nil)
 	w = e.ask(t, get(signInH, "/", append(navTo("same-origin"), "Cookie", e.sessionOf(t, "_", subROA))...))
-	if !strings.Contains(w.Body.String(), ", read-only</small>") {
+	if !strings.Contains(w.Body.String(), `<span class="role read-only">Read-only</span>`) {
 		t.Errorf("the picker of a read_only member: %s", w.Body)
 	}
 }

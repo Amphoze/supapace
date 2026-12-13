@@ -196,8 +196,9 @@ var (
 	nextRE   = regexp.MustCompile(`<a id="next" href="([^"]*)">`)
 	metaRE   = regexp.MustCompile(`<meta http-equiv="refresh" content="([^"]*)">`)
 	linkRE   = regexp.MustCompile(`<a href="([^"]*)">`)
-	// an attribute that would run or style something from inside a tag
-	inlineRE = regexp.MustCompile(`(?i)<[^>]*\s(on[a-z]+|style)\s*=|(href|action|content)="[^"]*javascript:`)
+	// an attribute that would run or style something from inside a tag: read
+	// attribute by attribute, so that text inside a quoted value is no name
+	inlineRE = regexp.MustCompile(`(?i)<[a-z][^\s/>]*(?:\s+[^\s"'>=/]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'>]+))?)*?\s+(on[a-z]+|style)\s*=|(href|action|content)="[^"]*javascript:`)
 )
 
 func hashOf(s string) string {
@@ -242,6 +243,9 @@ func policyWrong(host string, w *httptest.ResponseRecorder, formAction string) s
 	}
 	want := "default-src 'none'; script-src " + script + "; style-src " + style +
 		"; frame-ancestors 'none'; base-uri 'none'; form-action " + formAction
+	if style == hashOf(pickerStyle) {
+		want = strings.Replace(want, "; frame-ancestors", "; font-src 'self'; frame-ancestors", 1) // the project page alone loads fonts, its own origin's
+	}
 	if vs := h.Values("Content-Security-Policy"); len(vs) != 1 || vs[0] != want {
 		return "Content-Security-Policy: " + strings.Join(vs, " | ") + "\nwant " + want
 	}
@@ -1392,16 +1396,17 @@ func TestPicker_OnlyThePrincipalsProjects_NamesEscaped(t *testing.T) {
 		}
 		return e.ask(t, get(signInH, "/", append(navTo("none"), "Cookie", sessionCookie+"="+tok)...))
 	}
+	cardRE := regexp.MustCompile(`<a (?:class="card" )?href="([^"]*)">`)
 	links := func(w *httptest.ResponseRecorder) []string {
 		var out []string
-		for _, m := range linkRE.FindAllStringSubmatch(w.Body.String(), -1) {
+		for _, m := range cardRE.FindAllStringSubmatch(w.Body.String(), -1) {
 			out = append(out, html.UnescapeString(m[1]))
 		}
 		return out
 	}
 	w := picker(subOwnerA, `<i>Ada</i> & "co"`)
 	body := w.Body.String()
-	want := []string{"https://" + dhostA + "/", "https://" + refC + "." + studioDom + "/", "/-/auth/logout"}
+	want := []string{"/-/auth/logout", "https://" + refC + "." + studioDom + "/", "https://" + dhostA + "/"} // by name: "<img…" before "A"
 	if w.Code != 200 || !isPage(w) || !slices.Equal(links(w), want) {
 		t.Fatalf("picker: %d, links %q, want %q\n%s", w.Code, links(w), want, body)
 	}
@@ -1409,14 +1414,14 @@ func TestPicker_OnlyThePrincipalsProjects_NamesEscaped(t *testing.T) {
 		t.Errorf("another principal's project is on the page: %s", body)
 	}
 	if strings.Contains(body, "<img") || strings.Contains(body, "<i>") || !strings.Contains(body, html.EscapeString(markup)) ||
-		!strings.Contains(body, html.EscapeString(`<i>Ada</i> & "co"`)) || strings.Contains(body, "<script") {
+		!strings.Contains(body, html.EscapeString(`<i>Ada</i> & "co"`)) || strings.Count(body, "<script") != 1 {
 		t.Errorf("names are not escaped: %s", body)
 	}
 	if len(cookies(w)) != 0 {
 		t.Errorf("Set-Cookie %q", cookies(w))
 	}
 	// A member of one project sees one; a principal of none sees none.
-	if got := links(picker(subOwnerB, "")); !slices.Equal(got, []string{"https://" + dhostB + "/", "/-/auth/logout"}) {
+	if got := links(picker(subOwnerB, "")); !slices.Equal(got, []string{"/-/auth/logout", "https://" + dhostB + "/"}) {
 		t.Errorf("the owner of B: %q", got)
 	}
 	if got := links(picker("nobody", "")); !slices.Equal(got, []string{"/-/auth/logout"}) {
@@ -1424,7 +1429,7 @@ func TestPicker_OnlyThePrincipalsProjects_NamesEscaped(t *testing.T) {
 	}
 	// The table is read on every request.
 	e.setTable(t, func(f *dashfile.File) { member(f, "nobody", refB) })
-	if got := links(picker("nobody", "")); !slices.Equal(got, []string{"https://" + dhostB + "/", "/-/auth/logout"}) {
+	if got := links(picker("nobody", "")); !slices.Equal(got, []string{"/-/auth/logout", "https://" + dhostB + "/"}) {
 		t.Errorf("after the table changed: %q", got)
 	}
 }
@@ -1685,6 +1690,8 @@ func TestSignInHost_UnknownPath_404(t *testing.T) {
 		{signInH, "/-/auth/unknown"}, {signInH, "/-/auth/login/x"}, {signInH, "/-/auth/Login"}, {signInH, "/-/auth/log%69n"},
 		{signInH, "/-/auth/signed-out/x"}, {signInH, "/-/Auth/login"}, {signInH, "/%2d/auth/login"}, {signInH, "/favicon.ico"},
 		{signInH, "/index.html"}, {signInH, "/-/auth/session/x"}, {signInH, "/-/auth/callback/x"},
+		{signInH, "/-/admin"}, {signInH, "/-/admin/member/x"}, {signInH, "/-/admin/members"}, {signInH, "/-/Admin/member"},
+		{signInH, "/-/admin/Member"}, {signInH, "/-/admin/memb%65r"},
 		{dhostA, "/-/auth/unknown"}, {dhostA, "/-/auth/signed-out"}, {dhostA, "/-/auth/signed-out?more=1"}, {dhostA, "/-/auth/Login"},
 		{dhostA, "/-/auth/login/x"}, {dhostA, "/-/auth/logout/" + refB}, {dhostA, "/-/auth/log%6fut"},
 	} {
@@ -1959,7 +1966,8 @@ func countsOf(n map[string]int) string {
 	var b strings.Builder
 	for _, c := range []string{"ok", "state", "binding", "token_key", "token_signature", "token_claim", "token_time",
 		"token_form", "issuer_error", "ticket", "cross_origin", "not_presented", "token_auth_time",
-		"exchange_refused", "exchange_unavailable", "code_replayed", "log_out", "log_out_pending", "log_out_folded", "log_out_full"} {
+		"exchange_refused", "exchange_unavailable", "code_replayed", "log_out", "log_out_pending", "log_out_folded", "log_out_full",
+		"admin_token", "admin_not_admin", "admin_change"} {
 		fmt.Fprintf(&b, " %s %d", c, n[c])
 	}
 	return b.String()
@@ -2478,6 +2486,22 @@ func TestSignedOutPage_NotRecorded(t *testing.T) {
 		}
 		if pending && !strings.Contains(body, "<p>"+textMore+"</p><p>"+textNotRecorded+"</p>") {
 			t.Errorf("the sentence is not after the more paragraph: %s", body)
+		}
+	}
+}
+
+// TestInlineRE: the page check finds a handler or style attribute in any
+// tag, and none in a quoted value.
+func TestInlineRE(t *testing.T) {
+	for _, c := range []struct {
+		tag  string
+		want bool
+	}{
+		{`<img src=x onerror=a>`, true}, {`<x-y onclick=a>`, true}, {`<svg:a onload=a>`, true}, {`<p STYLE="a">`, true},
+		{`<a href="javascript:a">`, true}, {`<li data-find="x onerror=a">`, false}, {`<p class="a">b style=c</p>`, false},
+	} {
+		if got := inlineRE.MatchString(c.tag); got != c.want {
+			t.Errorf("%q: %v, want %v", c.tag, got, c.want)
 		}
 	}
 }

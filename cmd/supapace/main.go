@@ -367,6 +367,18 @@ Dashboard (a node with a studio domain):
                            end every session of the principal on every
                            project of this node; it can sign in again
                            where it is still a member
+  dashboard admin add --subject SUB [--issuer ISS]
+                           make the principal a dashboard admin: signed in
+                           on the dashboard, it sees every project of this
+                           node with its members and can add a member,
+                           change a member's role or remove a member, each
+                           as 'member add', 'member set-role' and 'member
+                           remove' do without their flags. Refused while
+                           the node's containment is not verified
+  dashboard admin remove --subject SUB [--issuer ISS]
+                           the principal is no longer a dashboard admin;
+                           its next change from the dashboard is refused
+  dashboard admin list     the dashboard admins, at most 64
   dashboard show           the studio domain, the number of members and
                            revocations, and in_force: whether the gateway
                            applies the latest member, issuer and
@@ -544,6 +556,7 @@ var arity = map[string][2]int{
 	"op show": {1, 1}, "op retry": {1, 1}, "node check": {0, 0}, "node lift-clock-hold": {0, 0},
 	"member add": {1, 1}, "member set-role": {1, 1}, "member remove": {1, 1}, "member list": {1, 1}, "member clean-jobs": {1, 1},
 	"dashboard issuer set": {0, 0}, "dashboard issuer show": {0, 0}, "dashboard revoke": {2, 2}, "dashboard show": {0, 0},
+	"dashboard admin add": {0, 0}, "dashboard admin remove": {0, 0}, "dashboard admin list": {0, 0},
 	"project rotate-key": {1, 1}, "project audit": {1, 1}, "project issuer set": {1, 1},
 	"project logs": {1, 1}, "node logs": {0, 0},
 	"service show": {1, 1}, "service enable": {2, 2}, "service disable": {2, 2},
@@ -557,13 +570,13 @@ var arity = map[string][2]int{
 func isHelp(s string) bool { return s == "help" || s == "-h" || s == "-help" || s == "--help" }
 
 // verbOf splits the command words from the arguments: two words, or three
-// for "dashboard issuer".
+// for "dashboard issuer" and "dashboard admin".
 func verbOf(args []string) (verb string, rest []string) {
 	if len(args) < 2 {
 		return "", nil
 	}
 	verb, rest = args[0]+" "+args[1], args[2:]
-	if (verb == "dashboard issuer" || verb == "project issuer" || verb == "functions env" || verb == "mcp token") && len(rest) > 0 && !strings.HasPrefix(rest[0], "-") && !isHelp(rest[0]) {
+	if (verb == "dashboard issuer" || verb == "dashboard admin" || verb == "project issuer" || verb == "functions env" || verb == "mcp token") && len(rest) > 0 && !strings.HasPrefix(rest[0], "-") && !isHelp(rest[0]) {
 		verb, rest = verb+" "+rest[0], rest[1:]
 	}
 	return verb, rest

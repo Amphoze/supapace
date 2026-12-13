@@ -95,7 +95,7 @@ func TestAuthAnswers_GatewayPagesPolicy_ScriptHashMatches_NoStore(t *testing.T) 
 	add("callback on a dashboard host", 404, "", "", func() *http.Request { return post(dhostA, "/-/auth/callback", "") })
 	add("signed-out page", 200, "", "", func() *http.Request { return get(signInH, "/-/auth/signed-out") })
 	add("signed-out page, both sentences", 200, "", "", func() *http.Request { return get(signInH, "/-/auth/signed-out?more=1&ended=0") })
-	add("picker", 200, "", "", func() *http.Request { return get(signInH, "/", "Cookie", e.sessionOf(t, "_", subOwnerA)) })
+	add("picker", 200, pickerScript, "", func() *http.Request { return get(signInH, "/", "Cookie", e.sessionOf(t, "_", subOwnerA)) })
 	add("picker, navigation without a session", 302, "", "", func() *http.Request { return get(signInH, "/", navTo("none")...) })
 	add("picker, a fetch without a session", 401, "", "", func() *http.Request { return get(signInH, "/") })
 	add("sign-in host, unknown path", 404, "", "", func() *http.Request { return get(signInH, "/x") })
@@ -130,8 +130,15 @@ func TestAuthAnswers_GatewayPagesPolicy_ScriptHashMatches_NoStore(t *testing.T) 
 		} else if strings.Contains(w.Body.String(), "<script") {
 			t.Errorf("%s: a script on a page that has none", name)
 		}
-		want := "default-src 'none'; script-src " + script + "; style-src " + hashOf(pageStyle) +
+		style := pageStyle
+		if a.script == pickerScript { // the picker's page has its own style
+			style = pickerStyle
+		}
+		want := "default-src 'none'; script-src " + script + "; style-src " + hashOf(style) +
 			"; frame-ancestors 'none'; base-uri 'none'; form-action " + action
+		if a.script == pickerScript {
+			want = strings.Replace(want, "; frame-ancestors", "; font-src 'self'; frame-ancestors", 1) // and its own fonts
+		}
 		if got := w.Header().Values("Content-Security-Policy"); len(got) != 1 || got[0] != want {
 			t.Errorf("%s: policy %q\nwant %q", name, got, want)
 		}
@@ -145,7 +152,7 @@ func TestAuthAnswers_GatewayPagesPolicy_ScriptHashMatches_NoStore(t *testing.T) 
 			t.Errorf("%s: Origin-Agent-Cluster %q", name, oac)
 		}
 		if isPage(w) {
-			if got := styleRE.FindStringSubmatch(w.Body.String()); got == nil || got[1] != pageStyle {
+			if got := styleRE.FindStringSubmatch(w.Body.String()); got == nil || got[1] != style {
 				t.Errorf("%s: the page's style is %q", name, got)
 			}
 		}

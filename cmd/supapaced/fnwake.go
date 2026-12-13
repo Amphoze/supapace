@@ -31,6 +31,11 @@ type fnWaker struct {
 	mu   sync.Mutex
 	due  map[string]time.Time // refs reported idle, not yet taken: when last named
 	kick chan struct{}
+	// memberSlot holds the one dashboard member change in flight
+	// (dashmember.go): a second is refused at once, never queued, so the
+	// gateway cannot hold the wake socket's connections with changes. The
+	// root socket's member routes do not take it.
+	memberSlot sync.Mutex
 }
 
 func newFnWaker(w *waker) *fnWaker {

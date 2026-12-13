@@ -306,7 +306,8 @@ architecture. It holds the node's binaries (`bin/supapaced`, `bin/supapace`,
 `bin/supapace-arch`), the install script and the image-cache script it calls, `images.lock`,
 the archives of the images built from this repository (`images/`: the gateway, the backup
 worker, and for a dashboard the wire proxy and Studio), this page, the operations page, the
-licence, and `SHA256SUMS`, sha256sum's list of every other file. The upstream images are not in
+licence, the licence of the font the gateway serves (`internal/gateway/fonts/OFL-inter.txt`),
+and `SHA256SUMS`, sha256sum's list of every other file. The upstream images are not in
 it: the host pulls them by the digests of `images.lock`, as a source install does.
 
 **On the build machine** (Linux, the architecture of the hosts, Docker with the containerd image
@@ -681,7 +682,9 @@ it. Point both `<studio-domain>` and `*.<studio-domain>` at the node's public IP
 (the gateway, ports 443 and 80). The hosts are:
 
 - `sign-in.<studio-domain>` — the sign-in host: the issuer's callback and the list of the
-  signed-in person's projects (`sign-in` is reserved: no ref can take it);
+  signed-in person's projects, with the person's subject at its foot; for a dashboard admin
+  the same page also lists every project of the node with its members and adds, changes and
+  removes members (`sign-in` is reserved: no ref can take it);
 - `<ref>.<studio-domain>` — one project's dashboard;
 - `<studio-domain>` itself — redirects `/` to the sign-in host and answers nothing else.
 
@@ -854,7 +857,8 @@ member of no project, or who opens a project they are not a member of, sees thei
 on that page, exactly as the verified token carried it, with a sentence asking them to give
 it to the operator: add it with `supapace member add REF --subject 'SUB' --role ROLE` (quote
 it for the shell: a `sub` is any printable ASCII, up to 255 bytes). No other page and no log line before the
-person is a member shows it. It can also be taken from the issuer: its record of the person,
+person is a member shows it (a dashboard admin's changes are logged with the admin's own `sub`,
+member or not). It can also be taken from the issuer: its record of the person,
 or the `sub` of an ID token it issues to the dashboard's client (an issuer may give one person
 a different `sub` for each client, and an opaque one). An e-mail address or a name is no member.
 
@@ -876,9 +880,11 @@ What a log-out does not end:
 - the same person's sessions in other browsers: they stay valid (a ninth browser within the life
   of a log-out ends every browser's sessions of that person);
 - the person's MCP tokens;
-- anything for a person removed from every project before logging out: nothing is recorded, and
-  if the person is added back within the session lifetime, a copied cookie works again. Pair a
-  removal with `supapace dashboard revoke` when a copy is feared.
+- anything for a person who, when logging out, is a member of no project and no dashboard admin
+  (removed from every project, or from the admin list, before logging out): nothing is recorded,
+  and if the person is added back within the session lifetime, a copied cookie works again. Pair
+  such a removal with `supapace dashboard revoke` when a copy is feared. A dashboard admin's
+  log-out is recorded whether or not the admin is a member of a project.
 
 The gateway refuses the copy at once and asks the daemon to record the log-out; the daemon
 stores it and writes it into the dashboard file, so it holds across a restart of the gateway.
@@ -897,6 +903,19 @@ force (`log_outs`; text: `browser log-outs in force: N`); a log-out lives as lon
 longest session, then goes. The gateway's sign-in line counts `log_out`, `log_out_pending`
 (not recorded yet when the page answered), `log_out_folded` (a ninth browser of one person:
 the record then covers every browser of that person) and `log_out_full` (no room).
+
+**The project page** has the look of the dashboard the projects open in. Its body font is a
+file the sign-in host serves to anyone (`/-/font/inter.woff2`, a public file under the SIL Open
+Font License); the page loads nothing from any other origin. A grant takes no subject with a
+space at either end: such a paste would name a person who never signs in.
+
+**Dashboard admins.** An admin's change from the page is the change `supapace member add`,
+`set-role` or `remove` makes with its defaults, made by the daemon, which checks again that the
+person is an admin.
+The gateway makes one change at a time and logs one line per change (`dashboard member change
+by ISS SUB: ref REF issuer ISS subject SUB role ROLE: OUTCOME`, role `""` for a removal); its
+sign-in line counts `admin_change`, and the refused posts `admin_token` (a form that is not of
+the session's page) and `admin_not_admin`.
 
 **Trying it without a real issuer.** The repository's stand-in, `cmd/sp-dashstub issuer`, has
 no discovery document: register it with `--flow code`, `--authorize-url https://HOST/authorize`
@@ -1126,7 +1145,8 @@ Not supported. No downgrade is tested, and two things refuse one outright:
 - the node file: an older build refuses a key it does not know, before any containment step.
 
 Never put an older gateway back alone while browser log-outs are in force
-(`supapace dashboard show`, `log_outs`): it refuses the dashboard file that carries them and
+(`supapace dashboard show`, `log_outs`) or, for a gateway from before dashboard admins, while an
+admin is listed (`supapace dashboard admin list`): it refuses the dashboard file that carries them and
 keeps serving its last good table, so no later change of members or revocation reaches it.
 
 The one move this release documents both ways is the control-plane database's

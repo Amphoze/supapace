@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -148,6 +149,8 @@ func serveSignIn(w http.ResponseWriter, r *http.Request, dr *dashRequest) {
 	}
 	get := r.Method == http.MethodGet
 	switch {
+	case path == adminMemberPath && s.ref == "_":
+		s.adminMember()
 	case posts && path == "/-/auth/callback":
 		s.callback()
 	case posts:
@@ -163,7 +166,9 @@ func serveSignIn(w http.ResponseWriter, r *http.Request, dr *dashRequest) {
 	case get && path == "/-/auth/signed-out" && s.ref == "_":
 		s.signedOut(query)
 	case get && path == "/" && s.ref == "_":
-		s.picker()
+		s.picker(query)
+	case get && s.ref == "_" && strings.HasPrefix(path, fontPath):
+		s.font(path[len(fontPath):])
 	default:
 		s.refuse(http.StatusNotFound, "not_found")
 	}
@@ -747,8 +752,9 @@ func (s *signIn) projects(p principal, except string) []string {
 }
 
 // picker is the sign-in host's page: the principal's projects, each a link
-// to its origin. Without a session it answers as a dashboard host does.
-func (s *signIn) picker() {
+// to its origin, and for a dashboard admin the access module (dashadmin.go).
+// Without a session it answers as a dashboard host does.
+func (s *signIn) picker(query string) {
 	sess, ok := s.d.session(s.r, s.dt, "_", s.now)
 	switch {
 	case ok:
@@ -762,14 +768,34 @@ func (s *signIn) picker() {
 		s.redirect("/-/auth/login")
 		return
 	}
-	type project struct{ URL, Name, Ref, Role string }
-	data := struct {
-		Name, Subject string
-		Projects      []project
-	}{Name: sess.Name, Subject: sess.Sub}
-	for _, ref := range s.projects(principal{sess.Iss, sess.Sub}, "") {
-		data.Projects = append(data.Projects, project{s.origin(ref) + "/", s.dt.file.Projects[ref].Name, ref,
-			strings.ReplaceAll(s.dt.roles[ref][principal{sess.Iss, sess.Sub}], "_", "-")})
+	data := s.pickerData(sess, query)
+	var b bytes.Buffer
+	if err := pickerPage.Execute(&b, data); err != nil {
+		s.refuse(http.StatusServiceUnavailable, "unavailable") // never half a page
+		return
 	}
-	s.page(http.StatusOK, "picker", data, "'none'", "'none'")
+	action := "'none'"
+	if data.Admin != nil {
+		action = "'self'" // the module's forms post to this origin
+	}
+	s.w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	s.policyHeaders(pickerPolicy(action))
+	s.w.WriteHeader(http.StatusOK)
+	s.w.Write(b.Bytes())
+}
+
+// pickerData is the page's data for sess: its projects by name, then ref,
+// and the admin module when sess's principal is an admin of the table.
+func (s *signIn) pickerData(sess dashtok.Session, query string) pickerData {
+	me := principal{sess.Iss, sess.Sub}
+	data := pickerData{Name: sess.Name, Subject: sess.Sub, Node: s.dt.file.Node}
+	for _, ref := range s.projects(me, "") {
+		data.Projects = append(data.Projects, pickerProject{s.origin(ref) + "/", s.dt.file.Projects[ref].Name, ref,
+			strings.ReplaceAll(s.dt.roles[ref][me], "_", "-")})
+	}
+	slices.SortStableFunc(data.Projects, func(a, b pickerProject) int { return strings.Compare(a.Name, b.Name) }) // refs already in order
+	if _, ok := s.dt.admins[me]; ok {
+		data.Admin = s.adminData(me, query)
+	}
+	return data
 }

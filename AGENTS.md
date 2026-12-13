@@ -12098,3 +12098,55 @@ key set after its create.
 - Review fix: the port is read from the whole Docker message (Docker 28+ wording exceeds the
   300-byte cap; the userland proxy's names the port before `bind`); lines join with a space; the
   row's `sp-gateway absent` carries the error too.
+## 2026-12-13 — dashboard admins: store, file, wake-socket member change, CLI
+- Store v11, table `dashboard_admin` (issuer, subject, added_at; at most 64, `dashfile.MaxAdmins`):
+  `AddAdmin` (ErrConflict when present, at the cap or for a bad principal), `RemoveAdmin`
+  (ErrNotFound), `ListAdmins`, `IsAdmin`; `DashboardTable.Admins`. `migration_10.sql` pinned.
+- Dashboard file: optional last member `admins` ([{iss, sub}], absent when empty; strict, no
+  duplicate principal). `dashpush` renders it. `MaxBytes` still holds at every cap (79.5 MB).
+- Wake socket `POST /v1/member` (`MemberChange` of six string members, each once, exact
+  spelling; `MemberResult`; 403 not_admin, 404 no_project / not_member, 409 busy, 503 containment
+  / unavailable; `MemberBound` 45 s on both sides, the listener's write timeout raised to it).
+- Admin API: the member add and change lifted into `api.add` / `api.change`, which the HTTP
+  routes and `adminapi.MemberChanger` (the daemon's `MemberHandler`, wired as `backend.member`)
+  both call; HTTP answers unchanged; the log lines carry `by` (`operator`, or the admin's
+  `iss sub`); an add now logs `member added`. `MemberChanger` reads `IsAdmin` first at every
+  call, then the project (live, this node), then add / set-role / remove with the CLI's defaults;
+  not_in_force becomes `in_force:false`; a 409 is `busy` (a full project included).
+- Root socket: `GET /v1/dashboard/admins`, `POST /v1/dashboard/admins` (a widening: `grant()`),
+  `POST /v1/dashboard/admins/remove`; each pushes the file. CLI `supapace dashboard admin
+  add|remove|list`. Docs: operations "Dashboard admins".
+
+## 2026-12-13 — the sign-in host's project page and its access module (gateway)
+- `internal/gateway/dashpicker.go`: the new page (own style and script, admitted by hash).
+  `GET /` fills `pickerData`; a dashboard admin (`dashTable.admins`, from the file's `admins`)
+  gets the access module and `form-action 'self'`, anyone else `'none'`. `?done=<code>` shows
+  fixed words to an admin only.
+- `internal/gateway/dashadmin.go`: `POST /-/admin/member` on the sign-in host: method, form type,
+  4 KiB; Origin of the sign-in host and `Sec-Fetch-Site` same-origin when sent; session; form
+  token (SHA-256 of the session cookie's value, constant-time); admin; fields; one change in
+  flight; `ChangeMember` over the wake socket (`SetMemberChange`, wired in `cmd/gateway`); 303 to
+  `/?done=<code>#access`. One log line per change; causes `admin_change`, `admin_token`,
+  `admin_not_admin`. A project host forwards the path as any other `/-/` path.
+- Tests: `dashadmin_test.go`; old picker markup assertions updated; `inlineRE` reads tags
+  attribute by attribute (a quoted value is no attribute name).
+
+## 2026-12-13 — dashboard member change: one at a time, MemberWait, unclean-end log lines
+- `fnWaker.memberSlot`: one wake-socket member change at a time (TryLock; a second is `busy`
+  before the backend is called; held until the change returns). Root-socket routes untouched.
+- `wakesock.MemberWait` = MemberBound + 5 s: the client's wait. The listener answers at
+  MemberBound and may write until MemberBound + 2 s.
+- `MemberChanger.ChangeMember` logs a warning for a change committed but not in force (cause: the
+  not_in_force message) and for a failure other than the five refusals; actor and target as
+  `%q %q`; `by` in the member lines is quoted the same way.
+
+## 2026-12-13 — the project page in the dashboard's theme; its font; review fixes
+- `pickerStyle`: the dashboard's light and dark theme values resolved to plain colours (its
+  semantic tokens at the pinned commit), its control sizes, badges and cards. `pickerPolicy`
+  adds `font-src 'self'` (form-action stays last); `pagesPolicy` is the other pages' again.
+- `internal/gateway/dashfont.go`, `fonts/inter.woff2` (+ `OFL-inter.txt`): `GET /-/font/<name>`
+  on the sign-in host, no session, `font/woff2`, cached a day; any other name 404. The heading
+  and code families are not shipped (system fallbacks).
+- The grant form's options name the project and its ref; a grant or role change with a space at
+  an end of the subject or issuer is `invalid` (a removal is not); the gateway waits
+  `wakesock.MemberWait`; the search's empty line counts every match; `inlineRE` reads any tag name.

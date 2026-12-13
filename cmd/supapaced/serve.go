@@ -125,6 +125,8 @@ type backend struct {
 	// current state (nodeEscrow); nil only in tests that build none.
 	escrow func(context.Context) ([]byte, error)
 	api    func(adminapi.Ops) http.Handler
+	// member makes a dashboard admin's member change; nil only in tests.
+	member func(adminapi.Ops) wakesock.MemberHandler
 	close  func()
 	// dash writes the dashboard file; nil only in tests that write none.
 	dash dashPusher
@@ -301,7 +303,10 @@ func wire(d *daemon, st *store.Store, ag fullAgent, kek secrets.KEK, cfg nodecfg
 			clear(key)
 			return rest, err
 		},
-		api:  func(o adminapi.Ops) http.Handler { return adminapi.New(st, kek, o, cfg.Domain, p) },
+		api: func(o adminapi.Ops) http.Handler { return adminapi.New(st, kek, o, cfg.Domain, p) },
+		member: func(o adminapi.Ops) wakesock.MemberHandler {
+			return adminapi.NewMemberChanger(st, kek, o, cfg.Domain, p, cfg.NodeID)
+		},
 		dash: dashpush.New(st, cfg, p)}
 	wireAlerts(be, d, st, ag, kek, cfg, p)
 	if cfg.StudioDomain != "" {

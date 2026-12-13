@@ -57,6 +57,7 @@ type DashboardTable struct {
 	Revoked   []Revocation
 	Projects  []TableProject
 	LoggedOut []BrowserLogOut
+	Admins    []Admin
 }
 
 type Revocation struct {
@@ -452,6 +453,13 @@ func (s *Store) DashboardTable(ctx context.Context) (DashboardTable, error) {
 			return err
 		}
 		if t.LoggedOut, err = pgx.CollectRows(rows, pgx.RowToStructByPos[BrowserLogOut]); err != nil {
+			return err
+		}
+		rows, err = tx.Query(ctx, "select issuer, subject, added_at from dashboard_admin order by issuer, subject")
+		if err != nil {
+			return err
+		}
+		if t.Admins, err = pgx.CollectRows(rows, pgx.RowToStructByPos[Admin]); err != nil {
 			return err
 		}
 		rows, err = tx.Query(ctx, `select p.ref, p.name, m.issuer, m.subject, m.role, m.added_at

@@ -23,8 +23,9 @@ type logOutStore interface {
 
 // LogOut is the wake socket's log-out request (wakesock.LogOutHandler): nil
 // once the row is committed and the dashboard file written; ErrFull when the
-// store has no room; ErrNotMember when the principal holds no member row,
-// nothing written and nothing pushed; any other error is unavailable.
+// store has no room; ErrNotMember when the principal holds no member row and
+// is no dashboard admin, nothing written and nothing pushed; any other error
+// is unavailable.
 func (w *fnWaker) LogOut(ctx context.Context, l wakesock.LogOut) error {
 	d := w.d
 	if d == nil {

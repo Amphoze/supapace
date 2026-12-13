@@ -11,15 +11,26 @@
 //	POST /v1/code         {"code":…, "verifier":…}   200 {"id_token":…} | 502 refused | 504 no answer
 //	POST /v1/logout       {"iss":…, "sub":…, "browser":…, "not_before":…}
 //	                      204 recorded | 409 full | 409 not_member | 503 unavailable
+//	POST /v1/member       {"actor_iss":…, "actor_sub":…, "ref":…, "iss":…, "sub":…, "role":…}
+//	                      200 {"result":"granted"|"changed"|"removed"|"unchanged", "in_force":…}
+//	                      | 403 not_admin | 404 no_project | 404 not_member | 409 busy
+//	                      | 503 containment | 503 unavailable
 //
 // "refs" are projects whose REST service is idle, "fn" projects whose function
 // runtime is. A handler without the functions' calls (FnHandler) answers
 // wake-fn 404 and is not told of "fn"; one without the dashboard's code
 // exchange (CodeHandler) answers code 404; one without the dashboard's
-// log-out record (LogOutHandler) answers logout 404.
+// log-out record (LogOutHandler) answers logout 404; one without the
+// dashboard's member change (MemberHandler) answers member 404.
 //
 // The log-out request records that the principal's dashboard sessions made in
 // one browser ("" every browser) before not_before (unix seconds) are ended.
+//
+// The member request is a dashboard admin's change of one project's member:
+// the actor is the admin's principal, which the daemon checks against its own
+// list at every request. role is owner, developer, read_only, or "" for a
+// removal; iss "" names the node's current sign-in issuer. in_force is false
+// when the change is committed but not yet in force everywhere.
 //
 // The code request is the dashboard sign-in's: the gateway has no route out
 // of the node, so the daemon redeems an authorization code at the issuer's
@@ -69,7 +80,18 @@ const (
 	idlePath   = "/v1/idle"
 	codePath   = "/v1/code"
 	logOutPath = "/v1/logout"
+	memberPath = "/v1/member"
 )
+
+// MemberBound is the daemon's bound for one member change: a change may
+// re-key a project's database and restart its services. The listener answers
+// at it, and may write until MemberBound plus 2 s.
+const MemberBound = 45 * time.Second
+
+// MemberWait is how long a caller waits for the answer to a member change:
+// longer than the daemon works, so a change that ends just inside
+// MemberBound is not reported as no answer.
+const MemberWait = MemberBound + 5*time.Second
 
 // logOutAhead is how far ahead of now, in seconds, a log-out's not_before may
 // be: the longest dashboard session (8 h) and a minute.
@@ -109,6 +131,12 @@ var (
 	ErrNotMember = errors.New("wakesock: the principal is no member")
 )
 
+var (
+	ErrNotAdmin    = errors.New("wakesock: the actor is no dashboard admin")
+	ErrNoProject   = errors.New("wakesock: no such live project on this node")
+	ErrContainment = errors.New("wakesock: containment is not verified; no access is widened")
+)
+
 var refRE = regexp.MustCompile(`^[a-z0-9]{20}$`)
 
 // LogOut is a browser log-out: the principal, the browser id ("" every
@@ -127,6 +155,31 @@ type LogOut struct {
 // written; any other error is answered as unavailable.
 type LogOutHandler interface {
 	LogOut(ctx context.Context, l LogOut) error
+}
+
+// MemberChange is a dashboard admin's change of one project's member.
+type MemberChange struct {
+	ActorIss string `json:"actor_iss"`
+	ActorSub string `json:"actor_sub"`
+	Ref      string `json:"ref"`
+	Iss      string `json:"iss"`
+	Sub      string `json:"sub"`
+	Role     string `json:"role"`
+}
+
+// MemberResult is a committed change: Result is granted, changed, removed or
+// unchanged; InForce is false while a push, rotation or clean-up is owed.
+type MemberResult struct {
+	Result  string `json:"result"`
+	InForce bool   `json:"in_force"`
+}
+
+// MemberHandler is the daemon's half of the dashboard's member change: the
+// result once committed, or ErrNotAdmin, ErrNoProject, ErrNotMember, ErrBusy
+// or ErrContainment with nothing written; any other error, or a result outside
+// the four, is answered as unavailable. It must return within MemberBound.
+type MemberHandler interface {
+	ChangeMember(ctx context.Context, c MemberChange) (MemberResult, error)
 }
 
 // Handler is the daemon's half.
@@ -242,7 +295,7 @@ func (c *Client) Exchange(ctx context.Context, code, verifier string) (string, e
 	if err != nil {
 		return "", ErrUnavailable
 	}
-	status, answer, err := c.do(ctx, codePath, b)
+	status, answer, err := c.do(ctx, codePath, b, WakeBound)
 	switch {
 	case err != nil:
 		return "", err
@@ -269,7 +322,7 @@ func (c *Client) LogOut(ctx context.Context, l LogOut) error {
 	if err != nil {
 		return ErrUnavailable
 	}
-	status, answer, err := c.do(ctx, logOutPath, b)
+	status, answer, err := c.do(ctx, logOutPath, b, WakeBound)
 	switch {
 	case err != nil:
 		return err
@@ -291,18 +344,69 @@ func (c *Client) LogOut(ctx context.Context, l LogOut) error {
 	return ErrUnavailable
 }
 
+// ChangeMember asks the daemon to make m: its result once committed;
+// ErrNotAdmin, ErrNoProject, ErrNotMember, ErrBusy or ErrContainment as the
+// daemon answered; ErrUnavailable for everything else (no socket, a daemon
+// without the change, a refused body, no answer in time). It returns within
+// MemberWait.
+func (c *Client) ChangeMember(ctx context.Context, m MemberChange) (MemberResult, error) {
+	b, err := json.Marshal(m)
+	if err != nil {
+		return MemberResult{}, ErrUnavailable
+	}
+	status, answer, err := c.do(ctx, memberPath, b, MemberWait)
+	if err != nil {
+		return MemberResult{}, err
+	}
+	if status == http.StatusOK {
+		var r MemberResult
+		var raw map[string]json.RawMessage
+		if json.Unmarshal(answer, &raw) != nil || len(raw) != 2 || raw["result"] == nil || raw["in_force"] == nil ||
+			json.Unmarshal(answer, &r) != nil || !memberResults[r.Result] {
+			return MemberResult{}, ErrUnavailable
+		}
+		return r, nil
+	}
+	var a struct {
+		Code string `json:"code"`
+	}
+	if json.Unmarshal(answer, &a) == nil {
+		for _, e := range memberErrors {
+			if e.status == status && e.code == a.Code {
+				return MemberResult{}, e.err
+			}
+		}
+	}
+	return MemberResult{}, ErrUnavailable
+}
+
+var memberResults = map[string]bool{"granted": true, "changed": true, "removed": true, "unchanged": true}
+
+// memberErrors: each error of a member change, its status and code.
+var memberErrors = []struct {
+	err    error
+	status int
+	code   string
+}{
+	{ErrNotAdmin, http.StatusForbidden, "not_admin"},
+	{ErrNoProject, http.StatusNotFound, "no_project"},
+	{ErrNotMember, http.StatusNotFound, "not_member"},
+	{ErrBusy, http.StatusConflict, "busy"},
+	{ErrContainment, http.StatusServiceUnavailable, "containment"},
+}
+
 // post sends one request and reads at most maxBody of the answer. Without a
 // socket at the path nothing is dialled.
 func (c *Client) post(ctx context.Context, target string, body []byte) (int, error) {
-	status, _, err := c.do(ctx, target, body)
+	status, _, err := c.do(ctx, target, body, WakeBound)
 	return status, err
 }
 
-func (c *Client) do(ctx context.Context, target string, body []byte) (int, []byte, error) {
+func (c *Client) do(ctx context.Context, target string, body []byte, bound time.Duration) (int, []byte, error) {
 	if fi, err := os.Stat(c.path); err != nil || fi.Mode().Type() != fs.ModeSocket {
 		return 0, nil, ErrUnavailable
 	}
-	ctx, cancel := context.WithTimeout(ctx, WakeBound)
+	ctx, cancel := context.WithTimeout(ctx, bound)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://wake"+target, bytes.NewReader(body))
 	if err != nil {
@@ -336,8 +440,8 @@ func chown(path string, gid int) error {
 // ends; it then closes the listener and returns nil. A connection whose peer
 // is not of peerUID is closed unanswered. At most 16 connections are open; a
 // request header must arrive within 2 s and 8 KiB, a body within 2 s; each
-// handler call gets a context that ends at WakeBound and is answered then,
-// whether or not it has returned.
+// handler call gets a context that ends at WakeBound (a member change's at
+// MemberBound) and is answered then, whether or not it has returned.
 func Serve(ctx context.Context, path string, peerUID int, h Handler) error {
 	if fi, err := os.Lstat(path); err == nil {
 		if fi.Mode().Type() != fs.ModeSocket {
@@ -364,7 +468,7 @@ func Serve(ctx context.Context, path string, peerUID int, h Handler) error {
 		Handler:           server{h},
 		ReadHeaderTimeout: peerWindow,
 		ReadTimeout:       peerWindow,
-		WriteTimeout:      WakeBound + peerWindow,
+		WriteTimeout:      MemberBound + peerWindow,
 		IdleTimeout:       peerWindow,
 		MaxHeaderBytes:    maxHeader - 4096, // the server reads 4,096 bytes more
 	}
@@ -390,11 +494,13 @@ func (s server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	isCode := hasCode && r.RequestURI == codePath
 	lh, hasLogOut := s.h.(LogOutHandler)
 	isLogOut := hasLogOut && r.RequestURI == logOutPath
+	mh, hasMember := s.h.(MemberHandler)
+	isMember := hasMember && r.RequestURI == memberPath
 	switch {
 	case r.ProtoMajor != 1 || r.ProtoMinor != 1:
 		answer(w, http.StatusHTTPVersionNotSupported, "http_version_not_supported")
 		return
-	case isWake && !refRE.MatchString(ref), !isWake && !isCode && !isLogOut && r.RequestURI != idlePath:
+	case isWake && !refRE.MatchString(ref), !isWake && !isCode && !isLogOut && !isMember && r.RequestURI != idlePath:
 		answer(w, http.StatusNotFound, "not_found")
 		return
 	case r.Method != http.MethodPost:
@@ -407,6 +513,10 @@ func (s server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if isLogOut {
 		serveLogOut(w, r, lh)
+		return
+	}
+	if isMember {
+		serveMember(w, r, mh)
 		return
 	}
 	if isWake {
@@ -531,6 +641,67 @@ func serveLogOut(w http.ResponseWriter, r *http.Request, h LogOutHandler) {
 	}
 }
 
+// serveMember answers a member change: a body of exactly the six members, each
+// once, in their exact spelling and forms, then the handler's result (200) or
+// its error's status and code. The handler's error is never written.
+func serveMember(w http.ResponseWriter, r *http.Request, h MemberHandler) {
+	m, ok := readMember(http.MaxBytesReader(w, r.Body, maxBody))
+	if !ok || !printable(m.ActorIss) || !printable(m.ActorSub) || !refRE.MatchString(m.Ref) ||
+		(m.Iss != "" && !printable(m.Iss)) || !printable(m.Sub) || !memberRoles[m.Role] {
+		answer(w, http.StatusBadRequest, "bad_request")
+		return
+	}
+	var res MemberResult
+	err := boundedBy(r.Context(), MemberBound, func(ctx context.Context) (err error) {
+		res, err = h.ChangeMember(ctx, m)
+		return err
+	})
+	if err == nil && memberResults[res.Result] {
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(res)
+		return
+	}
+	for _, e := range memberErrors {
+		if err != nil && errors.Is(err, e.err) {
+			answer(w, e.status, e.code)
+			return
+		}
+	}
+	answer(w, http.StatusServiceUnavailable, "unavailable")
+}
+
+var memberRoles = map[string]bool{"owner": true, "developer": true, "read_only": true, "": true}
+
+// readMember reads one object of exactly the six string members of a
+// MemberChange, each once and in its exact spelling, and nothing after it.
+func readMember(body io.Reader) (MemberChange, bool) {
+	var m MemberChange
+	fields := map[string]*string{"actor_iss": &m.ActorIss, "actor_sub": &m.ActorSub, "ref": &m.Ref, "iss": &m.Iss, "sub": &m.Sub, "role": &m.Role}
+	dec := json.NewDecoder(body)
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return m, false
+	}
+	for dec.More() {
+		k, err := dec.Token()
+		if err != nil {
+			return m, false
+		}
+		p := fields[k.(string)] // an object's key is always a string
+		v, err := dec.Token()
+		s, isStr := v.(string)
+		if p == nil || err != nil || !isStr {
+			return m, false
+		}
+		*p = s
+		delete(fields, k.(string))
+	}
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('}') || len(fields) != 0 {
+		return m, false
+	}
+	_, err := dec.Token()
+	return m, err == io.EOF
+}
+
 // printable: 1 to 255 bytes of printable ASCII, as an issuer and a subject are.
 func printable(s string) bool {
 	return s != "" && len(s) <= 255 && !strings.ContainsFunc(s, func(r rune) bool { return r < 0x20 || r > 0x7e })
@@ -540,7 +711,11 @@ func printable(s string) bool {
 // result, or the context's error once that has ended: a handler that does
 // not return holds its own goroutine, never the answer.
 func bounded(parent context.Context, f func(context.Context) error) error {
-	ctx, cancel := context.WithTimeout(parent, WakeBound)
+	return boundedBy(parent, WakeBound, f)
+}
+
+func boundedBy(parent context.Context, bound time.Duration, f func(context.Context) error) error {
+	ctx, cancel := context.WithTimeout(parent, bound)
 	defer cancel()
 	done := make(chan error, 1)
 	go func() { done <- f(ctx) }()

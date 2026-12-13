@@ -139,6 +139,10 @@ func NewRef() (string, error) {
 	return string(ref), nil
 }
 
+func newAPI(st *store.Store, kek secrets.KEK, ops Ops, domain string, p nodecfg.Paths) *api {
+	return &api{st: st, kek: kek, ops: ops, domain: domain, paths: p, createSlot: make(chan struct{}, 1)}
+}
+
 // newRef is NewRef; tests replace it to force a collision.
 var newRef = NewRef
 
@@ -161,7 +165,7 @@ type api struct {
 // ops.Submit, aborts through ops.Abort. domain is the node's domain as the
 // daemon loaded it; p locates the node CA and the gateway's certificate.
 func New(st *store.Store, kek secrets.KEK, ops Ops, domain string, p nodecfg.Paths) http.Handler {
-	a := &api{st: st, kek: kek, ops: ops, domain: domain, paths: p, createSlot: make(chan struct{}, 1)}
+	a := newAPI(st, kek, ops, domain, p)
 	m := http.NewServeMux()
 	m.HandleFunc("POST /v1/projects", a.mutation(a.create))
 	m.HandleFunc("GET /v1/projects", read(a.listProjects))
@@ -203,6 +207,9 @@ func New(st *store.Store, kek secrets.KEK, ops Ops, domain string, p nodecfg.Pat
 	m.HandleFunc("GET /v1/dashboard/issuer", read(a.showIssuer))
 	m.HandleFunc("PUT /v1/dashboard/issuer", read(a.setIssuer))
 	m.HandleFunc("POST /v1/dashboard/revocations", read(a.revoke))
+	m.HandleFunc("GET /v1/dashboard/admins", read(a.listAdmins))
+	m.HandleFunc("POST /v1/dashboard/admins", read(a.addAdmin))
+	m.HandleFunc("POST /v1/dashboard/admins/remove", read(a.removeAdmin))
 	a.routeFunctions(m)
 	noRoute := read(func(*http.Request) (any, error) { return nil, notFound("no such route") })
 	m.HandleFunc("/", noRoute)

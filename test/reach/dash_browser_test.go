@@ -717,7 +717,9 @@ func dashSignInEngine(t *testing.T, e *dashEnv, engine string) {
 		if !strings.Contains(dashStr(r.Steps[text]), e.A) || strings.Contains(dashStr(r.Steps[text]), e.B) {
 			t.Errorf("the picker shows %q: want A and not B", dashStr(r.Steps[text]))
 		}
-		if !strings.Contains(dashStr(r.Steps[text]), e.A+", owner") {
+		// The card's role, A's: the only project shown. innerText follows the
+		// page's text-transform, so the case is the stylesheet's.
+		if !strings.Contains(strings.ToLower(dashStr(r.Steps[text])), "owner") {
 			t.Errorf("the picker does not show the role: %q", dashStr(r.Steps[text]))
 		}
 		if dashClaims(dashStr(r.Steps[out])) != dashTextSignedOut {
@@ -1272,7 +1274,7 @@ func dashLogOutThree(t *testing.T, e *dashEnv, engine, C string) {
 
 	for h, is := range served {
 		for _, i := range is {
-			if st, _ := r.Steps[i]["status"].(float64); st != http.StatusOK && dashStr(r.Steps[i]) != "Your projects" {
+			if st, _ := r.Steps[i]["status"].(float64); st != http.StatusOK && dashStr(r.Steps[i]) != "Projects" {
 				t.Errorf("control: the browser's own request on %s before a log-out: %v, want 200 (the picker: its title)", h, r.Steps[i])
 			}
 		}

@@ -21,7 +21,7 @@ const MaxLogOutsPerPrincipal = 8
 const logOutKeep = MaxSessionSeconds + 60
 
 // ErrNotMember is LogOut's answer for a principal that is a member of no
-// project. Only LogOut's membership check returns it.
+// project and no dashboard admin. Only LogOut's membership check returns it.
 var ErrNotMember = errors.New("store: the principal is a member of no project")
 
 var browserRE = regexp.MustCompile(`^[A-Za-z0-9_-]{22}$`)
@@ -34,7 +34,9 @@ type BrowserLogOut struct {
 }
 
 // LogOut records a browser log-out, under an exclusive lock of the table. A
-// principal without a member row is ErrNotMember, nothing written. Rows older
+// principal without a member row that is no dashboard admin either is
+// ErrNotMember, nothing written: an admin's session changes members whether
+// or not the admin is one. Rows older
 // than logOutKeep are deleted first. An existing (issuer, subject, browser)
 // row keeps the later time; browser "" creates or updates the principal's ""
 // row and never folds. A new browser row when the principal already has
@@ -59,7 +61,8 @@ func (s *Store) LogOut(ctx context.Context, issuer, subject, browser string, not
 			return err
 		}
 		var member bool
-		if err := tx.QueryRow(ctx, "select exists (select 1 from member where issuer = $1 and subject = $2)", issuer, subject).Scan(&member); err != nil {
+		if err := tx.QueryRow(ctx, `select exists (select 1 from member where issuer = $1 and subject = $2)
+			or exists (select 1 from dashboard_admin where issuer = $1 and subject = $2)`, issuer, subject).Scan(&member); err != nil {
 			return err
 		}
 		if !member {

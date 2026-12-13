@@ -1227,8 +1227,8 @@ restart to raise its quota: delete it, or restore another point).
    interrupted run is run again as it was: it removes what the stopped run left. Until it
    finishes, the daemon refuses to start and says `run supapaced recover again`.
 3. The report gives the recovered point (set, reached segment, new epoch). Memberships,
-   session revocations and service keys are as of that point: review `supapace member list`
-   per project and rotate where needed. Creates in progress were undone. Its last line is
+   dashboard admins, session revocations and service keys are as of that point: review
+   `supapace member list` per project and `supapace dashboard admin list`, and rotate where needed. Creates in progress were undone. Its last line is
    the next step: `supapaced init` (with `--flow-limits off` when recover had it), start the
    daemon, `supapaced offsite set` with all four credentials.
 4. Before `offsite set`, creates answer `off-site store partly declared`; operations open at
@@ -1325,7 +1325,7 @@ The guide for developers is `docs/functions.md`. For the operator:
 
 ## Dashboard log-out and revoke
 
-- A member's Log out ends, on the server, the dashboard sessions of the browser it ran in, on every
+- A member's or a dashboard admin's Log out ends, on the server, the dashboard sessions of the browser it ran in, on every
   dashboard host of the node, at once: a copied session cookie is refused. It does not end the member's
   sessions in other browsers, nor the member's MCP tokens
   ([dashboard sign-in](node-install.md#dashboard-sign-in)).
@@ -1339,6 +1339,37 @@ The guide for developers is `docs/functions.md`. For the operator:
   person is removed from every project and should lose any session at once, run
   `supapace dashboard revoke ISSUER SUBJECT`: every session of that person in every browser, and the
   person's MCP tokens made before it, end; it survives every restart.
+
+## Dashboard admins
+
+- `supapace dashboard admin add --subject SUB [--issuer ISS]` makes a person a dashboard admin of this
+  node; `--issuer` defaults to the dashboard issuer. `dashboard admin remove` with the same flags undoes
+  it, and `dashboard admin list` shows them. At most 64. Adding one is refused while the node's
+  containment is not verified; removing one never is.
+- Signed in on the dashboard's project page, an admin sees every live project of the node with its
+  members, and can add a member, change a member's role or remove a member. Each is the same change as
+  `member add`, `member set-role` and `member remove` without their flags: the same refusal of an add
+  or a raised role while containment is not verified, the same service-key rotation when an owner stops
+  being one, and the same change of the database password the former role used. An admin cannot
+  create or delete projects or manage admins, and the page shows no key.
+- An admin can make anyone an owner of any project, itself included, and an owner can reveal
+  that project's service_role key; an admin can also remove or lower an owner, which rotates that
+  key. Name as admins only people trusted with every project of the node.
+- The daemon takes the gateway's word for who is signed in. While at least one admin is listed,
+  whoever controls the gateway can make these changes in a listed admin's name, on every live
+  project of the node; with no admin listed the daemon takes no member change from the gateway.
+- An admin is listed under the issuer it was added with. After `dashboard issuer set` names another
+  issuer nobody signs in as an admin of the old one, but the row stays listed and counted: remove it.
+- The node checks, at every change, that the person is an admin at that moment: an admin removed with
+  `dashboard admin remove` is refused from the next change on.
+- The node makes one dashboard change at a time: a second, sent while one runs, is refused as busy
+  and can be sent again. The command line is not held by it.
+- Each change is logged by the daemon's `member added` or `member changed` line, whose `by` is
+  `operator` for the command line and the admin's issuer and subject, each quoted, for the dashboard.
+  A dashboard change that is saved but not yet in force logs a warning `dashboard member change:
+  committed, not yet in force` with what is still owed; one that fails for another reason than a
+  refusal logs `dashboard member change failed` with its cause. Both name the admin, the project and
+  the person changed.
 
 ## The dashboard's temporary token
 

@@ -7,7 +7,7 @@ import (
 	"testing"
 )
 
-var subjectRE = regexp.MustCompile(`(?s)<code>(.*?)</code>`)
+var subjectRE = regexp.MustCompile(`(?s)<code(?: id="subject")?>(.*?)</code>`)
 
 // shownSubject is the subject a page shows, unescaped, and whether it shows one.
 func shownSubject(body string) (string, bool) {
@@ -20,8 +20,8 @@ func shownSubject(body string) (string, bool) {
 
 // TestSubject_ShownToASignedInNonMember: the picker of a principal of no
 // project, and the not-a-member refusal of a dashboard host, show the
-// subject of the verified session, escaped and whole, with no-store; a
-// member's picker and another refusal show none.
+// subject of the verified session, escaped and whole, with no-store;
+// another refusal shows none.
 func TestSubject_ShownToASignedInNonMember(t *testing.T) {
 	e := newAuthEnv(t)
 	// The longest subject a session can hold (dashtok: 255 bytes of
@@ -45,16 +45,14 @@ func TestSubject_ShownToASignedInNonMember(t *testing.T) {
 			if !ok || got != sub {
 				t.Errorf("%s of %.20q: subject %q shown %v: %d %s", name, sub, got, ok, code, body)
 			}
-			if strings.Contains(body, "<script>") || strings.Contains(body, "fromquery") || cache != "no-store" {
+			if strings.Contains(body, "<script>alert") || strings.Contains(body, "fromquery") || cache != "no-store" {
 				t.Errorf("%s of %.20q: unescaped, the query, or cached (%q): %s", name, sub, cache, body)
 			}
 		}
 	}
-	// A member's picker, and a refusal that is not about membership, show none.
+	// A refusal that is not about membership shows none. (The picker shows
+	// every viewer's subject at its foot.)
 	for name, r := range map[string]func() string{
-		"member's picker": func() string {
-			return e.ask(t, get(signInH, "/", append(nav, "Cookie", e.sessionOf(t, "_", subOwnerA))...)).Body.String()
-		},
 		"not found": func() string {
 			return e.ask(t, get(dhostA, "/project/"+refB, append(nav, "Cookie", e.sessionOf(t, refA, subOwnerA))...)).Body.String()
 		},

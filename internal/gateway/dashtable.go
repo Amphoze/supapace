@@ -32,6 +32,7 @@ type dashTable struct {
 	loggedOut map[browserKey]int64             // browser log-outs: sessions of the browser issued before are refused
 	roles     map[string]map[principal]string  // ref → principal → role
 	mcp       map[string]map[[32]byte]mcpToken // ref → token hash → token; only projects whose MCP endpoint is on
+	admins    map[principal]struct{}           // the node's dashboard admins
 }
 
 // DashTable holds the dashboard table read from the dashboard file, as Table
@@ -123,7 +124,11 @@ func buildDash(f dashfile.File, domain string) (*dashTable, error) {
 		return nil, fmt.Errorf("dashboard file: studio_domain %q is not %q", f.StudioDomain, domain)
 	}
 	dt := &dashTable{file: f, notBefore: make(map[principal]int64, len(f.Revoked)),
-		roles: make(map[string]map[principal]string, len(f.Projects)), mcp: map[string]map[[32]byte]mcpToken{}}
+		roles: make(map[string]map[principal]string, len(f.Projects)), mcp: map[string]map[[32]byte]mcpToken{},
+		admins: make(map[principal]struct{}, len(f.Admins))}
+	for _, a := range f.Admins {
+		dt.admins[principal{a.Iss, a.Sub}] = struct{}{}
+	}
 	if f.Issuer != nil {
 		for _, k := range f.Issuer.Keys {
 			if k.Kty != "RSA" {

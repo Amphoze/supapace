@@ -54,7 +54,8 @@ func FuzzReturnPath(f *testing.F) {
 	for _, s := range []string{"/", "/project/x?a=b#c", "//evil.test/", `/\evil.test`, "/-/auth/logout", "/api/x", "/API", "/%61pi/x",
 		"/%2D/auth/logout", "/a/../-/auth/logout", "/a/%2e%2e/api", "/api%20/x", "/-%20/auth/login", "/x?u=//evil.test", "/x#//evil.test",
 		"/\t/evil.test", "/x y", "/x\x7f", "https://evil.test/", "/%zz", "/a%2fb", "/a%5cb", "/K", "/x?\xff", "", "/?", "/#", "/-", "/-?x",
-		"/.", "/..", "/x/", "/x//y", "/;/evil", "/@evil.test", "/:evil", strings.Repeat("/a", 512), strings.Repeat("/a", 513)} {
+		"/.", "/..", "/x/", "/x//y", "/;/evil", "/@evil.test", "/:evil", strings.Repeat("/a", 512), strings.Repeat("/a", 513),
+		"/-/admin/member", "/?done=granted#access"} {
 		f.Add(s)
 	}
 	f.Fuzz(func(t *testing.T, in string) { checkReturn(t, in, returnPath(in)) })

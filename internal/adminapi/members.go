@@ -328,10 +328,21 @@ func (a *api) addMember(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := a.st.AddMember(ctx, store.Member{Ref: ref, Issuer: iss, Subject: req.Subject, Role: req.Role}); err != nil {
+	return a.add(ctx, p, ref, iss, req.Subject, req.Role, byOperator)
+}
+
+// byOperator is the log lines' "by" of a change asked on the root socket; a
+// dashboard admin's is the admin's issuer and subject.
+const byOperator = "operator"
+
+// add adds a member and brings the change into force: the one add, of the
+// admin API and of a dashboard admin alike. The caller has checked grant().
+func (a *api) add(ctx context.Context, p dashboardPusher, ref, iss, subject, role, by string) (any, error) {
+	if err := a.st.AddMember(ctx, store.Member{Ref: ref, Issuer: iss, Subject: subject, Role: role}); err != nil {
 		return nil, err
 	}
-	doc := memberDocJSON{Ref: ref, Issuer: iss, Subject: req.Subject, Role: &req.Role, ServiceKey: "unchanged"}
+	slog.Info("admin API: member added", "ref", ref, "issuer", iss, "subject", subject, "role", role, "by", by)
+	doc := memberDocJSON{Ref: ref, Issuer: iss, Subject: subject, Role: &role, ServiceKey: "unchanged"}
 	return a.inForce(ctx, p, &doc, nil, false)
 }
 
@@ -392,7 +403,14 @@ func (a *api) changeMember(r *http.Request, req any, issuer **string, subject, t
 	if err != nil {
 		return nil, err
 	}
-	from, err := a.st.MemberRole(ctx, ref, iss, *subject)
+	return a.change(ctx, p, ref, iss, *subject, toRole, sk, *keepDB, byOperator)
+}
+
+// change changes a member's role, toRole "" removes it, and brings the change
+// into force: the one change, of the admin API and of a dashboard admin
+// alike. sk is default, keep or rotate.
+func (a *api) change(ctx context.Context, p dashboardPusher, ref, iss, subject, toRole, sk string, keepDB bool, by string) (any, error) {
+	from, err := a.st.MemberRole(ctx, ref, iss, subject)
 	if errors.Is(err, store.ErrNotFound) {
 		return nil, a.notMember(ctx, ref)
 	}
@@ -419,8 +437,8 @@ func (a *api) changeMember(r *http.Request, req any, issuer **string, subject, t
 	if _, ok := a.ops.(jobsDropper); jobs && !ok {
 		return nil, conflict(jobsNotHere)
 	}
-	doc := memberDocJSON{Ref: ref, Issuer: iss, Subject: *subject, PreviousRole: &from, ServiceKey: "unchanged"}
-	if to != nil {
+	doc := memberDocJSON{Ref: ref, Issuer: iss, Subject: subject, PreviousRole: &from, ServiceKey: "unchanged"}
+	if toRole != "" {
 		doc.Role = &toRole
 	}
 	// A removal or a lowered role re-keys the login the former role used,
@@ -433,7 +451,7 @@ func (a *api) changeMember(r *http.Request, req any, issuer **string, subject, t
 	if _, ok := a.ops.(credentialOps); ok && rank[toRole] < rank[from] && a.issues() {
 		rk := rekeyJSON{Ref: ref, Login: roleLogin[from], Kept: true}
 		dbPassword = "kept"
-		if !*keepDB {
+		if !keepDB {
 			if rk, err = a.submitRekey(ctx, ref, roleLogin[from]); err != nil {
 				return nil, err
 			}
@@ -445,7 +463,7 @@ func (a *api) changeMember(r *http.Request, req any, issuer **string, subject, t
 	}
 	var outcome *RotationOutcome
 	if rotate {
-		o, err := rot.ChangeMemberRotating(ctx, ref, iss, *subject, from, toRole)
+		o, err := rot.ChangeMemberRotating(ctx, ref, iss, subject, from, toRole)
 		if errors.Is(err, store.ErrNotFound) {
 			return nil, a.notMember(ctx, ref)
 		}
@@ -454,7 +472,7 @@ func (a *api) changeMember(r *http.Request, req any, issuer **string, subject, t
 		}
 		outcome, doc.ServiceKey = &o, "rotated"
 	} else {
-		err := a.st.ChangeMember(ctx, ref, iss, *subject, from, toRole)
+		err := a.st.ChangeMember(ctx, ref, iss, subject, from, toRole)
 		if errors.Is(err, store.ErrNotFound) {
 			return nil, a.notMember(ctx, ref)
 		}
@@ -468,8 +486,8 @@ func (a *api) changeMember(r *http.Request, req any, issuer **string, subject, t
 	}
 	// The one record of who changed whose role, and of a service key or a
 	// database password kept.
-	slog.Info("admin API: member changed", "ref", ref, "issuer", iss, "subject", *subject,
-		"from", from, "to", toRole, "service_key", doc.ServiceKey, "db_password", dbPassword)
+	slog.Info("admin API: member changed", "ref", ref, "issuer", iss, "subject", subject,
+		"from", from, "to", toRole, "service_key", doc.ServiceKey, "db_password", dbPassword, "by", by)
 	return a.inForce(ctx, p, &doc, outcome, jobs)
 }
 

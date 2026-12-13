@@ -441,6 +441,9 @@ func TestPush_AtTheCapsStillParses(t *testing.T) {
 	for i := range dashfile.MaxRevocations {
 		tbl.Revoked = append(tbl.Revoked, store.Revocation{Issuer: long(255, ""), Subject: long(255, fmt.Sprint(i)), NotBefore: time.Now()})
 	}
+	for i := range dashfile.MaxAdmins {
+		tbl.Admins = append(tbl.Admins, store.Admin{Issuer: long(255, ""), Subject: long(255, fmt.Sprint(i))})
+	}
 	for i := range dashfile.MaxLogOuts {
 		tbl.LoggedOut = append(tbl.LoggedOut, store.BrowserLogOut{Issuer: long(255, ""), Subject: long(255, fmt.Sprint(i)), Browser: strings.Repeat("A", 22), NotBefore: time.Now()})
 	}
@@ -468,7 +471,7 @@ func TestPush_AtTheCapsStillParses(t *testing.T) {
 	for _, p := range f.Projects {
 		rows += len(p.Members)
 	}
-	if len(f.Projects) != dashfile.MaxProjects || rows != dashfile.MaxMemberRows || len(f.Revoked) != dashfile.MaxRevocations || len(f.LoggedOut) != dashfile.MaxLogOuts || len(f.Issuer.Keys) != dashfile.MaxKeys {
+	if len(f.Projects) != dashfile.MaxProjects || rows != dashfile.MaxMemberRows || len(f.Revoked) != dashfile.MaxRevocations || len(f.LoggedOut) != dashfile.MaxLogOuts || len(f.Admins) != dashfile.MaxAdmins || len(f.Issuer.Keys) != dashfile.MaxKeys {
 		t.Fatalf("%d projects, %d rows, %d revocations, %d log-outs", len(f.Projects), rows, len(f.Revoked), len(f.LoggedOut))
 	}
 }
@@ -499,5 +502,27 @@ func TestPush_NoLogOuts_NoMember(t *testing.T) {
 	}
 	if bytes.Contains(b, []byte("logged_out")) || pushRead(t, path).LoggedOut != nil {
 		t.Fatalf("file carries logged_out: %s", b)
+	}
+}
+
+// The dashboard admins are rendered in the table's order; without any the
+// file carries no admins member.
+func TestPush_Admins(t *testing.T) {
+	p, path := pushEnv(t, &fakeSource{tbl: pushTable()})
+	pushOK(t, p)
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(b, []byte(`"admins"`)) || pushRead(t, path).Admins != nil {
+		t.Fatalf("file carries admins: %s", b)
+	}
+	tbl := pushTable()
+	tbl.Admins = []store.Admin{{Issuer: "https://issuer.test", Subject: "a"}, {Issuer: "https://issuer.test", Subject: "b"}}
+	p, path = pushEnv(t, &fakeSource{tbl: tbl})
+	pushOK(t, p)
+	want := []dashfile.Admin{{Iss: "https://issuer.test", Sub: "a"}, {Iss: "https://issuer.test", Sub: "b"}}
+	if got := pushRead(t, path).Admins; !reflect.DeepEqual(got, want) {
+		t.Fatalf("admins %+v, want %+v", got, want)
 	}
 }

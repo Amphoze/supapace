@@ -264,6 +264,21 @@ func dashCall(verb string, fs *flag.FlagSet) func(pos []string, project string) 
 			return call{method: "POST", path: "/v1/dashboard/revocations", body: body, look: "'supapace dashboard show'",
 				notes: revokeNotes}, nil
 		}
+	case "dashboard admin add", "dashboard admin remove":
+		principal()
+		return func([]string, string) (call, error) {
+			if subject == "" {
+				return call{}, usagef("%s: --subject is required", verb)
+			}
+			path := "/v1/dashboard/admins"
+			if verb == "dashboard admin remove" {
+				path += "/remove"
+			}
+			return call{method: "POST", path: path, body: memberBody{Issuer: issuer, Subject: subject},
+				look: "'supapace dashboard admin list'", notes: adminNotes}, nil
+		}
+	case "dashboard admin list":
+		return func([]string, string) (call, error) { return call{method: "GET", path: "/v1/dashboard/admins"}, nil }
 	case "dashboard show":
 		return func([]string, string) (call, error) {
 			return call{method: "GET", path: "/v1/dashboard", notes: showNotes}, nil
@@ -457,6 +472,21 @@ func revokeNotes(w io.Writer, status int, body []byte) int {
 	if status == http.StatusOK {
 		say(w, "every session of this principal issued before %s is refused on every project of this node; it can sign in "+
 			"again where it is still a member ('supapace member remove' ends that)", d.NotBefore)
+	}
+	if d.Code == "not_in_force" {
+		nif(w, d.Message, nil)
+	}
+	return exit(status)
+}
+
+// adminNotes: a dashboard admin change not yet in force says why.
+func adminNotes(w io.Writer, status int, body []byte) int {
+	var d struct {
+		Code    string `json:"code"`
+		Message string `json:"message"`
+	}
+	if json.Unmarshal(body, &d) != nil {
+		return 1
 	}
 	if d.Code == "not_in_force" {
 		nif(w, d.Message, nil)

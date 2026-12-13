@@ -93,6 +93,7 @@ func start(ctx context.Context, dir string) (*gateway.Gateway, tls.Certificate, 
 		d.SetLogOutSink(wake) // the daemon records log-outs; set before Watch, which sends pending ones again
 		go d.Watch(ctx, time.Second)
 		d.SetCodeExchange(wake) // the code flow's token endpoint is the daemon's to call
+		d.SetMemberChange(wake) // an admin's member change is the daemon's to make
 		g.SetDashboard(d)
 	}
 	return g, c, nil
