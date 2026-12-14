@@ -156,12 +156,21 @@ b75() { ip4 "$(Q 'FE80~~1')"; };                    chk V16 "link-local upper-ca
 b76() { ip4 "$(Q 'icmpv6 daddr { ff02~~1, ff02~~1~ff00~0/104 }')"; }; chk V17 "multicast (neighbour discovery rules)" pass b76
 
 # ---- e-mail ----
+msg() { printf '%b' "$1" >m; gate --message m; }
 b80() { ip4 "contact $(mail alice example com)"; }; chk E01 "e-mail in file" block b80
-b81() { ip4 "$(mail a b test)"; };           chk E02 "e-mail on .test domain" block b81
+b81() { ip4 "$(mail a b test) $(mail c d example) $(mail e f invalid)"; }; chk E02 "e-mail at a reserved TLD in a file" pass b81
+b81b() { ip4 "$(mail A B TEST) $(mail c d Example) $(mail e f INVALID)"; }; chk E02b "e-mail at a reserved TLD, upper case, in a file" pass b81b
+b81c() { ip4 "$(mail a x.test.evil com)"; }; chk E02c "e-mail whose domain only contains .test" block b81c
+b81d() { ip4 "$(mail a b test) $(mail c corp com)"; }; chk E02d "reserved and real e-mail on one line" block b81d
+b81e() { ip4 "$(mail a b testing)"; };       chk E02e "e-mail at a TLD that starts with test" block b81e
+b81f() { ip4 "$(mail a "$DW" test)"; };      chk E02f "e-mail at a reserved TLD with a deny word" block b81f
+b81g() { f "$(mail a b test).txt" "ok\n"; gate --staged; }; chk E02g "e-mail at a reserved TLD in a file name" block b81g
+b81h() { msg "feat: x\n\n$(mail a b test)\n"; }; chk E02h "message: e-mail at a reserved TLD" block b81h
+b81i() { git -c user.email="a$AT$(host b test)" commit -q --allow-empty --no-verify -m "feat: x"; gate --range HEAD; }
+chk E02i "--range: committer e-mail at a reserved TLD" block b81i
 b82() { ip4 "$(mail first.last+tag x co uk)"; }; chk E03 "e-mail with plus and subdomain" block b82
 b83() { ip4 "git$AT""host.test:repo.git"; }; chk E04 "scp-style scp-style address" note b83
 b84() { ip4 "$(mail noreply anthropic com)"; }; chk E05 "noreply address in a file (not a message trailer)" block b84
-msg() { printf '%b' "$1" >m; gate --message m; }
 m1() { msg "feat: x\n\nCo-Authored-By: Claude Fable 5.2 <$(mail noreply anthropic com)>\n"; }
 chk E10 "message: Claude Co-Authored-By trailer" pass m1
 m2() { msg "feat: x\n\nCo-authored-by: Claude Fable 5.2 <$(mail noreply anthropic com)>\n"; }

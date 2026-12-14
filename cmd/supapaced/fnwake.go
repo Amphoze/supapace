@@ -33,13 +33,25 @@ type fnWaker struct {
 	kick chan struct{}
 	// memberSlot holds the one dashboard member change in flight
 	// (dashmember.go): a second is refused at once, never queued, so the
-	// gateway cannot hold the wake socket's connections with changes. The
-	// root socket's member routes do not take it.
-	memberSlot sync.Mutex
+	// gateway cannot hold the wake socket's connections with changes. An
+	// invitation's application (dashseen.go) waits for it instead. The root
+	// socket's member routes do not take it.
+	memberSlot chan struct{}
+	// The sign-in reports' applying runs (dashseen.go): the daemon's
+	// lifetime (nil: the background's), its wait group (nil: none), and the
+	// run in flight per issuer and e-mail.
+	life  context.Context
+	bg    *sync.WaitGroup
+	runMu sync.Mutex
+	runs  map[[2]string]*seenRun
+	// labelQ holds the one label push waiting for labelMu (dashseen.go).
+	labelQ  chan struct{}
+	labelMu sync.Mutex
 }
 
 func newFnWaker(w *waker) *fnWaker {
-	return &fnWaker{waker: w, due: map[string]time.Time{}, kick: make(chan struct{}, 1)}
+	return &fnWaker{waker: w, due: map[string]time.Time{}, kick: make(chan struct{}, 1), memberSlot: make(chan struct{}, 1),
+		runs: map[[2]string]*seenRun{}, labelQ: make(chan struct{}, 1)}
 }
 
 // fnParts are the runner's and the agent's parts, or an error on a daemon

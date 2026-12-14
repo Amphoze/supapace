@@ -12,11 +12,11 @@ import (
 
 // The migration adds the table and is the version this build migrates to.
 func TestMigrate_DashboardAdmin(t *testing.T) {
-	if schemaVersion != 11 || migrations[len(migrations)-1] != "migration_11.sql" {
-		t.Fatalf("schemaVersion %d, newest %s", schemaVersion, migrations[len(migrations)-1])
+	if migrations[9] != "migration_11.sql" {
+		t.Fatalf("migration 11 is %s", migrations[9])
 	}
 	s := newStore(t, testConfig())
-	if v := schemaVer(t, s); v != 11 {
+	if v := schemaVer(t, s); v != schemaVersion {
 		t.Fatalf("schema version %d", v)
 	}
 	for _, bad := range [][2]string{{"", "s"}, {"i", ""}, {strings.Repeat("i", 256), "s"}, {"i", strings.Repeat("s", 256)}} {

@@ -1780,7 +1780,7 @@ func TestRecover_ReportLines(t *testing.T) {
 	}
 	want := []string{
 		"supapaced recover: recovered point: set " + recSet + ", reached segment " + segName(1, 9) + ", new epoch 5",
-		"supapaced recover: dashboard: memberships, session revocations and service keys are as of the recovered point (set " + recSet + ", reached segment " + segName(1, 9) + "); a member or a dashboard admin removed, or a key rotated, after it is in force again: review 'supapace member list' for each project and 'supapace dashboard admin list', and rotate where needed",
+		"supapaced recover: dashboard: memberships, invitations, session revocations and service keys are as of the recovered point (set " + recSet + ", reached segment " + segName(1, 9) + "); a member, an invitation or a dashboard admin removed, or a key rotated, after it is in force again: review 'supapace member list' and 'supapace member invites' for each project and 'supapace dashboard admin list', and rotate where needed",
 		"supapaced recover: project bbbbbbbbbbbbbbbbbbbb: its create was undone; the off-site purge will destroy what is under bbbbbbbbbbbbbbbbbbbb/ below the projects bucket's prefix",
 		"supapaced recover: project cccccccccccccccccccc: its create was undone; the off-site purge will destroy what is under cccccccccccccccccccc/ below the projects bucket's prefix",
 	}
@@ -2097,9 +2097,9 @@ func TestRecoverReport_DashboardLine(t *testing.T) {
 	r := newRecNode(t)
 	r.db.projects = []store.Project{layout2("aaaaaaaaaaaaaaaaaaaa", "active")}
 	out := r.mustRecover()
-	want := "supapaced recover: dashboard: memberships, session revocations and service keys are as of the recovered point" +
-		" (set " + recSet + ", reached segment " + segName(1, 9) + "); a member or a dashboard admin removed, or a key rotated, after it is in force" +
-		" again: review 'supapace member list' for each project and 'supapace dashboard admin list', and rotate where needed"
+	want := "supapaced recover: dashboard: memberships, invitations, session revocations and service keys are as of the recovered point" +
+		" (set " + recSet + ", reached segment " + segName(1, 9) + "); a member, an invitation or a dashboard admin removed, or a key rotated, after it is in force" +
+		" again: review 'supapace member list' and 'supapace member invites' for each project and 'supapace dashboard admin list', and rotate where needed"
 	n := 0
 	for _, l := range strings.Split(out, "\n") {
 		if strings.Contains(l, "memberships") {

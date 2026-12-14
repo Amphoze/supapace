@@ -107,13 +107,17 @@ func init() {
 
 // line returns the names of the rules that line breaks, in report order. The
 // deny-list sees the line as written; the two noreply addresses are exempt from
-// the e-mail and host rules only.
-func (c *checker) line(s string) []string { return c.rules(s, false) }
+// the e-mail and host rules only. Path names, commit messages and header lines
+// are judged by line.
+func (c *checker) line(s string) []string { return c.judge(s, false, false) }
 
-// rules is line; a line that quotes an upstream tree (see quoted) is not
-// judged by the generic e-mail and host-name rules, and by every other rule as
-// any line is.
-func (c *checker) rules(s string, quote bool) []string {
+// rules judges a line of a blob's content: as line, except that an address at a
+// reserved top-level domain is no e-mail finding (reservedMail), and a line that
+// quotes an upstream tree (see quoted) is not judged by the generic e-mail and
+// host-name rules, and by every other rule as any line is.
+func (c *checker) rules(s string, quote bool) []string { return c.judge(s, quote, true) }
+
+func (c *checker) judge(s string, quote, content bool) []string {
 	ex := exemptMailRE.ReplaceAllString(s, " ")
 	var hit []string
 	add := func(rule string, ok bool) {
@@ -121,14 +125,34 @@ func (c *checker) rules(s string, quote bool) []string {
 			hit = append(hit, rule)
 		}
 	}
+	mail := false
+	for _, m := range mailRE.FindAllStringIndex(ex, -1) {
+		// An address with another address glued to its end by an '@' is no
+		// reserved one: the text after it continues an address.
+		mail = mail || !content || !reservedMail(ex[m[0]:m[1]]) || strings.HasPrefix(ex[m[1]:], "@")
+	}
 	add(ruleDeny, c.denied(s))
-	add(ruleMail, !quote && mailRE.MatchString(ex))
+	add(ruleMail, !quote && mail)
 	add(ruleHome, c.home(s))
 	add(ruleIPv4, c.ipv4(s))
 	add(ruleIPv6, c.ipv6(s))
 	add(ruleHost, !quote && c.host(ex))
 	add(ruleCode, c.code(s))
 	return hit
+}
+
+// reservedMail reports whether the address a (a match of mailRE) is at a
+// reserved top-level domain: its whole domain, the text after '@', ends in .test,
+// .example or .invalid, case ignored (a domain with .test inside and another
+// final label does not). Such an address is no e-mail finding in a blob's
+// content; the line still goes through every other rule as written. The
+// host-name rule judges a name by its final label, and these three are in
+// neither TLD list, so it never refused such a domain and does not now; a
+// name under it (corp.com.test) is left to the deny-list, which sees the line
+// unchanged.
+func reservedMail(a string) bool {
+	d := strings.ToLower(a[strings.LastIndexByte(a, '@')+1:])
+	return strings.HasSuffix(d, ".test") || strings.HasSuffix(d, ".example") || strings.HasSuffix(d, ".invalid")
 }
 
 // identity checks an author, committer or tagger, "Name <e-mail>", with the

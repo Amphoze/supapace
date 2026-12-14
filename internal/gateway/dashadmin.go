@@ -13,15 +13,18 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
+	"time"
 
+	"github.com/Amphoze/supapace/internal/dashfile"
 	"github.com/Amphoze/supapace/internal/wakesock"
 )
 
-// The access module of the sign-in host's page. The gateway shows it by the
-// dashboard file's admins and posts an admin's change to the daemon over the
-// wake socket, naming the session's principal as the actor; the daemon
-// decides again from its store whether that principal is an admin.
+// The sign-in host's Team page (/team) and its post. The gateway shows the
+// page to the dashboard file's admins and posts an admin's change to the
+// daemon over the wake socket, naming the session's principal as the actor;
+// the daemon decides again from its store whether that principal is an admin.
 
 // memberChanger makes a dashboard admin's member change (wakesock.Client).
 type memberChanger interface {
@@ -57,18 +60,20 @@ var doneText = map[string]string{
 	"pending":     "The change is recorded. The node is still applying it to the running project: check the member list again in a minute.",
 	"not_admin":   "You are no longer an admin of this node.",
 	"no_project":  "That project is not on this node any more.",
-	"not_member":  "That person is not a member of that project.",
+	"invited":     "Invitation saved. It takes effect the next time they sign in.",
+	"cancelled":   "Invitation cancelled.",
+	"not_member":  "That person is not a member of that project, and has no invitation to it.",
 	"containment": "The node cannot verify its isolation right now, so it grants no new access. Removing access still works. Tell the platform's operator.",
 	"busy":        "Another change is in progress, or that project already has as many members as it can hold. Try again in a moment.",
-	"invalid":     "That request was not valid. Check the subject and try again.",
+	"invalid":     "That request was not valid. Check the e-mail address and try again.",
 	"unavailable": "The node did not answer. Nothing was changed, as far as this page knows; check the member list before trying again.",
 }
 
 // changeResults are the daemon's results of a committed change.
-var changeResults = map[string]bool{"granted": true, "changed": true, "removed": true, "unchanged": true}
+var changeResults = map[string]bool{"granted": true, "changed": true, "removed": true, "unchanged": true, "invited": true, "cancelled": true}
 
 // doneOK are the outcomes that are not a refusal or a failure.
-var doneOK = map[string]bool{"granted": true, "changed": true, "removed": true, "unchanged": true, "pending": true}
+var doneOK = map[string]bool{"granted": true, "changed": true, "removed": true, "unchanged": true, "invited": true, "cancelled": true, "pending": true}
 
 // formToken is the access forms' token of a session cookie's value: of the
 // cookie alone, so a page of another session, or another browser, has
@@ -84,31 +89,115 @@ func (s *signIn) sessionValue() string { return s.r.CookiesNamed(sessionCookie)[
 
 var roleRank = map[string]int{"owner": 0, "developer": 1, "read_only": 2}
 
-// adminData is the access module of admin me: every project of the table
-// by name, then ref, each with its members by role, then subject; and the
-// notice of the query's done, when it is there exactly once and known.
-func (s *signIn) adminData(me principal, query string) *pickerAdmin {
-	a := &pickerAdmin{Token: formToken(s.sessionValue())}
+// teamData is the Team page of admin me: every project of the table by name,
+// then ref; one row per person (issuer, subject) who is a member of one or an
+// admin, by e-mail, people without one last by subject; the unexpired
+// invitations by e-mail, then project; and the notice of the query's done,
+// when it is there exactly once and known.
+func (s *signIn) teamData(me principal, query string) *teamData {
+	t := &teamData{Token: formToken(s.sessionValue())}
 	if q, err := url.ParseQuery(query); err == nil && len(q["done"]) == 1 {
-		if t, ok := doneText[q["done"][0]]; ok {
-			a.Notice, a.Failed = t, !doneOK[q["done"][0]]
+		if text, ok := doneText[q["done"][0]]; ok {
+			t.Notice, t.Failed = text, !doneOK[q["done"][0]]
 		}
 	}
-	for ref, p := range s.dt.file.Projects {
-		ap := adminProject{Name: p.Name, Ref: ref}
-		for _, m := range p.Members {
-			ap.Members = append(ap.Members, adminMember{Iss: m.Iss, Sub: m.Sub, Role: m.Role,
-				Other: m.Iss != s.is.Iss, You: principal{m.Iss, m.Sub} == me})
-		}
-		slices.SortFunc(ap.Members, func(x, y adminMember) int {
-			return cmp.Or(cmp.Compare(roleRank[x.Role], roleRank[y.Role]), strings.Compare(x.Sub, y.Sub), strings.Compare(x.Iss, y.Iss))
-		})
-		a.Projects = append(a.Projects, ap)
+	f := s.dt.file
+	for ref, p := range f.Projects {
+		t.Projects = append(t.Projects, adminProject{Name: p.Name, Ref: ref})
 	}
-	slices.SortFunc(a.Projects, func(x, y adminProject) int {
+	slices.SortFunc(t.Projects, func(x, y adminProject) int {
 		return cmp.Or(strings.Compare(x.Name, y.Name), strings.Compare(x.Ref, y.Ref))
 	})
-	return a
+	people := map[principal]*teamPerson{}
+	person := func(iss, sub, email string) *teamPerson {
+		k := principal{iss, sub}
+		p := people[k]
+		if p == nil {
+			_, admin := s.dt.admins[k]
+			p = &teamPerson{Iss: iss, Sub: sub, You: k == me, Admin: admin, Other: iss != s.is.Iss, roles: map[string]string{}}
+			people[k] = p
+		}
+		if p.Email == "" {
+			p.Email = email
+		}
+		return p
+	}
+	for _, a := range f.Admins {
+		person(a.Iss, a.Sub, a.Email)
+	}
+	now := s.now.Unix()
+	for _, pr := range t.Projects {
+		p := f.Projects[pr.Ref]
+		for _, m := range p.Members {
+			x := person(m.Iss, m.Sub, m.Email)
+			x.Access = append(x.Access, teamAccess{pr.Name, pr.Ref, m.Role})
+			x.roles[pr.Ref] = m.Role
+		}
+		for _, in := range p.Invites {
+			if in.Exp > now && in.Iss == s.is.Iss { // another issuer's can no longer be taken up, nor cancelled from here
+				t.Invites = append(t.Invites, teamInvite{Email: in.Email, Initial: initial(in.Email), Role: in.Role, Name: pr.Name, Ref: pr.Ref,
+					Expires: time.Unix(in.Exp, 0).UTC().Format("2 Jan 2006"), Find: in.Email + " " + pr.Name})
+			}
+		}
+	}
+	for _, p := range people {
+		t.People = append(t.People, *p)
+	}
+	unlabelled := func(p teamPerson) int { // people without an e-mail last
+		if p.Email == "" {
+			return 1
+		}
+		return 0
+	}
+	slices.SortFunc(t.People, func(x, y teamPerson) int {
+		return cmp.Or(cmp.Compare(unlabelled(x), unlabelled(y)), strings.Compare(x.Email, y.Email), strings.Compare(x.Sub, y.Sub), strings.Compare(x.Iss, y.Iss))
+	})
+	// Each sheet offers every project while the forms of all of them stay
+	// within maxTeamForms; past it only the person's own projects, and access
+	// to another is given by Invite member.
+	all := len(t.People)*len(t.Projects) <= maxTeamForms
+	t.Partial = !all
+	for i := range t.People {
+		p := &t.People[i]
+		p.ID = "p-" + strconv.Itoa(i) // never anything of the file: the sheet's fragment
+		p.Initial = initial(cmp.Or(p.Email, p.Sub))
+		slices.SortStableFunc(p.Access, func(x, y teamAccess) int { return cmp.Compare(roleRank[x.Role], roleRank[y.Role]) }) // by name within a role
+		p.More = max(len(p.Access)-2, 0)
+		find := []string{p.Email, p.Sub}
+		for _, pr := range t.Projects {
+			if all || p.roles[pr.Ref] != "" {
+				p.Roles = append(p.Roles, teamAccess{pr.Name, pr.Ref, p.roles[pr.Ref]})
+			}
+			if p.roles[pr.Ref] != "" {
+				find = append(find, pr.Name)
+			}
+		}
+		p.Find = strings.Join(find, " ")
+	}
+	slices.SortFunc(t.Invites, func(x, y teamInvite) int {
+		return cmp.Or(strings.Compare(x.Email, y.Email), strings.Compare(x.Name, y.Name), strings.Compare(x.Ref, y.Ref))
+	})
+	return t
+}
+
+// maxTeamForms bounds the role forms of the Team page's sheets when each
+// offers every project (people × projects): about 700 bytes each.
+const maxTeamForms = 8192
+
+// initial is the avatar's letter of an e-mail or a subject: its first byte
+// when an ASCII letter (upper-cased) or digit, else "?".
+func initial(s string) string {
+	if s == "" {
+		return "?"
+	}
+	c := s[0]
+	if 'a' <= c && c <= 'z' {
+		c -= 'a' - 'A'
+	}
+	if 'A' <= c && c <= 'Z' || '0' <= c && c <= '9' {
+		return string(c)
+	}
+	return "?"
 }
 
 // adminRefusal is a refusal page of the module: fixed words, the projects
@@ -121,10 +210,11 @@ func (s *signIn) adminRefusal(status int, text string) {
 }
 
 // adminMember is POST /-/admin/member on the sign-in host: an admin's
-// change of one member of a project. Checked in order: the method, the
+// change of one member, or one invitation, of a project. Checked in order: the method, the
 // body's type and size; the origin; the session; the form token; that the
 // session's principal is an admin; the fields; one change in flight. The
-// change is the daemon's; the answer is a 303 to the page with its outcome.
+// change is the daemon's; the answer is a 303 to the Team page with its
+// outcome.
 func (s *signIn) adminMember() {
 	r := s.r
 	if r.Method != http.MethodPost {
@@ -179,26 +269,38 @@ func (s *signIn) adminMember() {
 	m, ok := memberChange(f)
 	if !ok {
 		log.Printf("gateway: dashboard member change by %q %q: invalid", actor.iss, actor.sub)
-		s.seeOther("/?done=invalid#access")
+		s.seeOther("/team?done=invalid")
 		return
 	}
 	m.ActorIss, m.ActorSub = actor.iss, actor.sub
 	done := s.d.changeMember(r.Context(), m)
-	log.Printf("gateway: dashboard member change by %q %q: ref %s issuer %q subject %q role %q: %s", m.ActorIss, m.ActorSub, m.Ref, m.Iss, m.Sub, m.Role, done)
-	s.seeOther("/?done=" + done + "#access")
+	if m.Email != "" {
+		log.Printf("gateway: dashboard member change by %q %q: ref %s e-mail %q role %q: %s", m.ActorIss, m.ActorSub, m.Ref, m.Email, m.Role, done)
+	} else {
+		log.Printf("gateway: dashboard member change by %q %q: ref %s issuer %q subject %q role %q: %s", m.ActorIss, m.ActorSub, m.Ref, m.Iss, m.Sub, m.Role, done)
+	}
+	s.seeOther("/team?done=" + done)
 }
 
-// memberChange reads the change of a form: ref, subject and role exactly
-// once, issuer at most once, token, and nothing else. The issuer, when not
-// empty, and the subject are principal strings; role none is a removal.
-// A grant or a role change takes no subject or issuer with a space at an end.
+// memberChange reads the change of a form: ref and role exactly once,
+// exactly one of subject and email, issuer at most once, token, and nothing
+// else. The issuer, when not empty, and the subject are principal strings;
+// role none is a removal, or with email the cancelling of an invitation. A
+// grant or a role change takes no subject or issuer with a space at an end.
+// An e-mail is kept in its form (dashfile.Email); with it the issuer is not
+// read: the change names the node's sign-in issuer (Iss "").
 func memberChange(f url.Values) (wakesock.MemberChange, bool) {
 	for k, v := range f {
-		if len(v) != 1 || !slices.Contains([]string{"token", "ref", "issuer", "subject", "role"}, k) {
+		if len(v) != 1 || !slices.Contains([]string{"token", "ref", "issuer", "subject", "email", "role"}, k) {
 			return wakesock.MemberChange{}, false
 		}
 	}
-	m := wakesock.MemberChange{Ref: f.Get("ref"), Iss: f.Get("issuer"), Sub: f.Get("subject"), Role: f.Get("role")}
+	_, bySub := f["subject"]
+	_, byEmail := f["email"]
+	if bySub == byEmail {
+		return wakesock.MemberChange{}, false
+	}
+	m := wakesock.MemberChange{Ref: f.Get("ref"), Role: f.Get("role")}
 	switch m.Role {
 	case "owner", "developer", "read_only":
 	case "none":
@@ -206,6 +308,12 @@ func memberChange(f url.Values) (wakesock.MemberChange, bool) {
 	default:
 		return m, false
 	}
+	if byEmail {
+		e, ok := dashfile.Email(f.Get("email"))
+		m.Email = e
+		return m, ok && refRE.MatchString(m.Ref)
+	}
+	m.Iss, m.Sub = f.Get("issuer"), f.Get("subject")
 	// A space at either end of a pasted subject would name a person who never
 	// signs in and reads as the intended one; such a member can still be removed.
 	if m.Role != "" && (strings.TrimSpace(m.Sub) != m.Sub || strings.TrimSpace(m.Iss) != m.Iss) {

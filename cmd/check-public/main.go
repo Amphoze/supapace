@@ -19,7 +19,9 @@
 // must be in UTC (+0000): make commits and tags with TZ=UTC.
 //
 // Refused: e-mail addresses (except the agent's noreply trailer and GitHub noreply
-// addresses), home-directory paths, IPv4 addresses outside the platform and
+// addresses and, in a blob's content only, an address whose whole domain ends in
+// the reserved top-level domain .test, .example or .invalid, case ignored; never
+// in a path name, a message or a header line), home-directory paths, IPv4 addresses outside the platform and
 // documentation ranges, IPv6 addresses other than unspecified, loopback,
 // link-local, multicast, the metadata endpoint and the documentation range, host names (see
 // the limits below for the TLDs that count), short codes (two letters of one case and

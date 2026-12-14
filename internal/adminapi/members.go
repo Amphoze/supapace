@@ -90,6 +90,7 @@ type memberJSON struct {
 	Subject string `json:"subject"`
 	Role    string `json:"role"`
 	AddedAt string `json:"added_at"`
+	Email   string `json:"email,omitempty"` // the directory's label, when it has one
 }
 
 type memberDocJSON struct {
@@ -107,6 +108,10 @@ type memberDocJSON struct {
 	// queued, or kept as the request asked; absent when the change owes none
 	// (a raised role, no capability).
 	DBPassword *rekeyJSON `json:"db_password,omitempty"`
+	// Email and Result are a change asked by e-mail's: the address and
+	// granted, changed or unchanged.
+	Email  string `json:"email,omitempty"`
+	Result string `json:"result,omitempty"`
 }
 
 type issuerJSON struct {
@@ -295,7 +300,7 @@ func (a *api) listMembers(r *http.Request) (any, error) {
 	}{ref, []memberJSON{}}
 	for _, m := range ms {
 		out.Members = append(out.Members, memberJSON{pgsock.Sanitize(m.Issuer, maxPrincipal), pgsock.Sanitize(m.Subject, maxPrincipal),
-			pgsock.Sanitize(m.Role, maxName), stamp(m.AddedAt)})
+			pgsock.Sanitize(m.Role, maxName), stamp(m.AddedAt), pgsock.Sanitize(m.Email, dashfile.MaxEmailBytes)})
 	}
 	return out, nil
 }
@@ -313,12 +318,16 @@ func (a *api) addMember(r *http.Request) (any, error) {
 		Issuer  *string `json:"issuer"`
 		Subject string  `json:"subject"`
 		Role    string  `json:"role"`
+		Email   string  `json:"email"`
 	}
 	if err := decode(r, &req); err != nil {
 		return nil, err
 	}
 	if !roleOK(req.Role) {
 		return nil, badRequest("role must be owner, developer or read_only")
+	}
+	if req.Email != "" {
+		return a.addByEmail(r.Context(), p, ref, req.Issuer, req.Subject, req.Email, req.Role)
 	}
 	if err := a.grant(); err != nil {
 		return nil, err
@@ -328,7 +337,7 @@ func (a *api) addMember(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return a.add(ctx, p, ref, iss, req.Subject, req.Role, byOperator)
+	return a.add(ctx, p, ref, iss, req.Subject, req.Role, byOperator, docTag{})
 }
 
 // byOperator is the log lines' "by" of a change asked on the root socket; a
@@ -337,12 +346,15 @@ const byOperator = "operator"
 
 // add adds a member and brings the change into force: the one add, of the
 // admin API and of a dashboard admin alike. The caller has checked grant().
-func (a *api) add(ctx context.Context, p dashboardPusher, ref, iss, subject, role, by string) (any, error) {
+func (a *api) add(ctx context.Context, p dashboardPusher, ref, iss, subject, role, by string, tag docTag) (any, error) {
 	if err := a.st.AddMember(ctx, store.Member{Ref: ref, Issuer: iss, Subject: subject, Role: role}); err != nil {
 		return nil, err
 	}
+	if !tag.invite {
+		a.dropInvite(ctx, ref, iss, subject)
+	}
 	slog.Info("admin API: member added", "ref", ref, "issuer", iss, "subject", subject, "role", role, "by", by)
-	doc := memberDocJSON{Ref: ref, Issuer: iss, Subject: subject, Role: &role, ServiceKey: "unchanged"}
+	doc := memberDocJSON{Ref: ref, Issuer: iss, Subject: subject, Role: &role, ServiceKey: "unchanged", Email: tag.Email, Result: tag.Result}
 	return a.inForce(ctx, p, &doc, nil, false)
 }
 
@@ -403,13 +415,13 @@ func (a *api) changeMember(r *http.Request, req any, issuer **string, subject, t
 	if err != nil {
 		return nil, err
 	}
-	return a.change(ctx, p, ref, iss, *subject, toRole, sk, *keepDB, byOperator)
+	return a.change(ctx, p, ref, iss, *subject, toRole, sk, *keepDB, byOperator, docTag{})
 }
 
 // change changes a member's role, toRole "" removes it, and brings the change
 // into force: the one change, of the admin API and of a dashboard admin
 // alike. sk is default, keep or rotate.
-func (a *api) change(ctx context.Context, p dashboardPusher, ref, iss, subject, toRole, sk string, keepDB bool, by string) (any, error) {
+func (a *api) change(ctx context.Context, p dashboardPusher, ref, iss, subject, toRole, sk string, keepDB bool, by string, tag docTag) (any, error) {
 	from, err := a.st.MemberRole(ctx, ref, iss, subject)
 	if errors.Is(err, store.ErrNotFound) {
 		return nil, a.notMember(ctx, ref)
@@ -437,7 +449,7 @@ func (a *api) change(ctx context.Context, p dashboardPusher, ref, iss, subject, 
 	if _, ok := a.ops.(jobsDropper); jobs && !ok {
 		return nil, conflict(jobsNotHere)
 	}
-	doc := memberDocJSON{Ref: ref, Issuer: iss, Subject: subject, PreviousRole: &from, ServiceKey: "unchanged"}
+	doc := memberDocJSON{Ref: ref, Issuer: iss, Subject: subject, PreviousRole: &from, ServiceKey: "unchanged", Email: tag.Email, Result: tag.Result}
 	if toRole != "" {
 		doc.Role = &toRole
 	}
@@ -483,6 +495,9 @@ func (a *api) change(ctx context.Context, p dashboardPusher, ref, iss, subject, 
 			sv := fmt.Sprintf(stillValidSentence, ref, ref)
 			doc.ServiceKey, doc.StillValid = "kept", &sv
 		}
+	}
+	if !tag.invite {
+		a.dropInvite(ctx, ref, iss, subject)
 	}
 	// The one record of who changed whose role, and of a service key or a
 	// database password kept.

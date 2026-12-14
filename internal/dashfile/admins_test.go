@@ -26,7 +26,7 @@ func TestDashfile_Admins(t *testing.T) {
 	if f, err = Parse([]byte(ok)); err != nil {
 		t.Fatal(err)
 	}
-	want := []Admin{{"https://issuer.test", "user-1"}, {"https://issuer.test", "user-2"}}
+	want := []Admin{{Iss: "https://issuer.test", Sub: "user-1"}, {Iss: "https://issuer.test", Sub: "user-2"}}
 	if len(f.Admins) != 2 || f.Admins[0] != want[0] || f.Admins[1] != want[1] {
 		t.Fatalf("%+v", f.Admins)
 	}

@@ -369,3 +369,61 @@ func TestVerifyID_AuthTime(t *testing.T) {
 		}
 	}
 }
+
+// TestVerifyID_Email: the email claim in its kept form, or "" when it is not a
+// string, not an address, or email_verified is present and not exactly true;
+// never an error.
+func TestVerifyID_Email(t *testing.T) {
+	for name, c := range map[string]struct {
+		email, verified any
+		want            string
+	}{
+		"absent":                {nil, nil, ""},
+		"an address":            {"asha@example.test", nil, "asha@example.test"},
+		"lowered":               {"Asha@Example.TEST", nil, "asha@example.test"},
+		"verified true":         {"asha@example.test", true, "asha@example.test"},
+		"verified string true":  {"asha@example.test", "true", "asha@example.test"},
+		"verified other string": {"asha@example.test", "no", ""},
+		"verified string True":  {"asha@example.test", "True", ""},
+		"verified string False": {"asha@example.test", "False", ""},
+		"verified 0":            {"asha@example.test", 0, ""},
+		"verified 1":            {"asha@example.test", 1, ""},
+		"verified string null":  {"asha@example.test", "null", ""},
+		"verified an object":    {"asha@example.test", map[string]any{"v": true}, ""},
+		"verified an array":     {"asha@example.test", []bool{true}, ""},
+		"verified false":        {"asha@example.test", false, ""},
+		"verified string false": {"asha@example.test", "false", ""},
+		"not an address":        {"asha", nil, ""},
+		"two at":                {"a@b@example.test", nil, ""},
+		"with a space":          {"a sha@example.test", nil, ""},
+		"too long":              {strings.Repeat("a", 250) + "@x.test", nil, ""},
+		"non-ASCII":             {"ásha@example.test", nil, ""},
+		"a number":              {12345, nil, ""},
+		"an array":              {[]string{"asha@example.test"}, nil, ""},
+		"an object":             {map[string]any{"a": "asha@example.test"}, nil, ""},
+		"a boolean":             {true, nil, ""},
+	} {
+		tok := idToken(t, func(m map[string]any) {
+			if c.email != nil {
+				m["email"] = c.email
+			}
+			if c.verified != nil {
+				m["email_verified"] = c.verified
+			}
+		})
+		got, err := VerifyID(tok, dashKeys(t), idWant, now)
+		if err != nil || got.Email != c.want || got.Sub != "user-1" {
+			t.Errorf("%s: %+v %v, want email %q", name, got, err, c.want)
+		}
+	}
+	// A null email claim, which Sign cannot write from the map above.
+	tok := idToken(t, func(m map[string]any) { m["email"] = nil })
+	if got, err := VerifyID(tok, dashKeys(t), idWant, now); err != nil || got.Email != "" {
+		t.Errorf("null: %+v %v", got, err)
+	}
+	// A null email_verified is present and not true.
+	tok = idToken(t, func(m map[string]any) { m["email"], m["email_verified"] = "asha@example.test", nil })
+	if got, err := VerifyID(tok, dashKeys(t), idWant, now); err != nil || got.Email != "" {
+		t.Errorf("email_verified null: %+v %v", got, err)
+	}
+}

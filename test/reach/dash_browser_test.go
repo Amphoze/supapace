@@ -1105,7 +1105,7 @@ func dashSignInEngine(t *testing.T, e *dashEnv, engine string) {
 		e.iss.SetSubject(t, dashNobody)
 		t.Cleanup(func() { e.iss.SetSubject(t, dashOwnerA) })
 		var b dashScript
-		b.add(dashGoto(e.picker()), dashStep{"op": "wait", "url": e.picker(), "text": "not a member of any project"}, dashSecure(0))
+		b.add(dashGoto(e.picker()), dashStep{"op": "wait", "url": e.picker(), "text": "No project is shared with"}, dashSecure(0))
 		jar := b.add(dashCookies())
 		b.add(dashClick(0, `a[href="/-/auth/logout"]`), dashWaitHas("https://"+e.signIn+"/-/auth/signed-out?o="))
 		out := b.add(dashText())
@@ -1909,7 +1909,9 @@ func TestDash15_CrossSite(t *testing.T) {
 	si := dash(t, "_")
 	name := "<b>reach-name</b>"
 	// One sign-in on the sign-in host in the run's flow, for a principal
-	// whose display name is markup.
+	// whose display name is markup and whose token states no e-mail (the
+	// page names a person by the e-mail first).
+	dashWithoutEmail(t, dashOwnerA)
 	relay, sess := dashDrive(t, "_", dashOwnerA, name)
 	exactlyOne("the relay page", relay)
 	if csp := relay.Header.Get("Content-Security-Policy"); !strings.Contains(csp, "form-action "+si.Origin) || relay.Header.Get("Origin-Agent-Cluster") != "?1" {

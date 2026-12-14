@@ -19,9 +19,11 @@ func (w *fnWaker) ChangeMember(ctx context.Context, m wakesock.MemberChange) (wa
 	if d == nil || d.be == nil || d.be.member == nil {
 		return wakesock.MemberResult{}, wakesock.ErrUnavailable
 	}
-	if !w.memberSlot.TryLock() {
+	select {
+	case w.memberSlot <- struct{}{}:
+	default:
 		return wakesock.MemberResult{}, wakesock.ErrBusy
 	}
-	defer w.memberSlot.Unlock()
+	defer func() { <-w.memberSlot }()
 	return d.be.member(d.adminOps()).ChangeMember(ctx, m)
 }

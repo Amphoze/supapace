@@ -98,6 +98,8 @@ func TestAuthAnswers_GatewayPagesPolicy_ScriptHashMatches_NoStore(t *testing.T) 
 	add("picker", 200, pickerScript, "", func() *http.Request { return get(signInH, "/", "Cookie", e.sessionOf(t, "_", subOwnerA)) })
 	add("picker, navigation without a session", 302, "", "", func() *http.Request { return get(signInH, "/", navTo("none")...) })
 	add("picker, a fetch without a session", 401, "", "", func() *http.Request { return get(signInH, "/") })
+	add("team page, a non-admin", 303, "", "", func() *http.Request { return get(signInH, "/team", "Cookie", e.sessionOf(t, "_", subOwnerB)) })
+	add("team page, navigation without a session", 302, "", "", func() *http.Request { return get(signInH, "/team", navTo("none")...) })
 	add("sign-in host, unknown path", 404, "", "", func() *http.Request { return get(signInH, "/x") })
 	add("a hop", 302, "", "", func() *http.Request { return get(dhostA, "/-/auth/logout?t="+tk) })
 

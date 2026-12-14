@@ -256,8 +256,9 @@ func TestDash11_WireCaps(t *testing.T) {
 			end loop; end $$`, tables)); err != nil {
 			t.Fatalf("the large schema: %v", err)
 		}
-		addMember(t, S.Ref, dashOwnerA, dashcfg.RoleOwner)
-		gatewayHasIssuer(t, S.Ref)
+		// Added and served: the gateway reads a new dashboard file within a
+		// second of the push that member add waits for.
+		dashMemberLive(t, S.Ref, dashOwnerA, dashcfg.RoleOwner)
 		cs := dash(t, S.Ref, signIn(t, S.Ref, dashOwnerA))
 		O := dashSameInstance(t, S)
 		owner := dashOwnerB
@@ -304,8 +305,9 @@ func TestDash11_WireCaps(t *testing.T) {
 
 	t.Run("hostile", func(t *testing.T) {
 		S := fixtureScratch(t)
-		addMember(t, S.Ref, dashOwnerA, dashcfg.RoleOwner)
-		gatewayHasIssuer(t, S.Ref)
+		// Added and served: the gateway reads a new dashboard file within a
+		// second of the push that member add waits for.
+		dashMemberLive(t, S.Ref, dashOwnerA, dashcfg.RoleOwner)
 		cs := dash(t, S.Ref, signIn(t, S.Ref, dashOwnerA))
 		O := dashSameInstance(t, S)
 		owner := dashOwnerB

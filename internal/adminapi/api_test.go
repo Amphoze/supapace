@@ -143,8 +143,9 @@ type fakeOps struct {
 	code, msg    string
 	drift        []nodecfg.CheckResult
 	checks       []nodecfg.CheckResult
-	failed       bool  // containment failed
-	used         int64 // bytes DiskUsage reports
+	failed       bool   // containment failed
+	onContain    func() // when set, runs once at the next ContainmentOK
+	used         int64  // bytes DiskUsage reports
 	usedErr      error
 	usedUIDs     []int // uids DiskUsage was asked for
 	usedHang     bool  // DiskUsage returns only when its context ends
@@ -214,7 +215,13 @@ func (f *fakeOps) NodeCheck(context.Context) []nodecfg.CheckResult {
 	return f.checks
 }
 
-func (f *fakeOps) ContainmentOK() bool { return !f.failed }
+func (f *fakeOps) ContainmentOK() bool {
+	if g := f.onContain; g != nil {
+		f.onContain = nil
+		g()
+	}
+	return !f.failed
+}
 
 func (f *fakeOps) RepoSpace(context.Context) (int64, int64, error) {
 	f.mu.Lock()

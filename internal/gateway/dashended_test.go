@@ -546,15 +546,17 @@ func TestLogOut_AdminWithoutMembership(t *testing.T) {
 	sink := &fakeSink{}
 	e.d.SetLogOutSink(sink)
 	copied := sessionCookie + "=" + e.sessionIn(t, "_", issuer, "only-admin", testBid, time.Now().Unix()-10, 3600)
-	if w := e.askAction(t, get(signInH, "/", append(navTo("none"), "Cookie", copied)...), "'self'"); w.Code != 200 || !strings.Contains(w.Body.String(), `id="access"`) {
+	if w := e.askAction(t, get(signInH, "/team", append(navTo("none"), "Cookie", copied)...), "'self'"); w.Code != 200 || !strings.Contains(w.Body.String(), `<h1>Team</h1>`) {
 		t.Fatalf("before the log-out: %d", w.Code)
 	}
 	hops, _ := e.chain(t, signInH, copied)
 	if got := e.outcomeFor(t, hops[len(hops)-1].loc); got != logOutRecorded || len(sink.got) != 1 {
 		t.Fatalf("the admin's log-out: %q, %d sent", got, len(sink.got))
 	}
-	if w := e.ask(t, get(signInH, "/", append(navTo("none"), "Cookie", copied)...)); w.Code == 200 {
-		t.Errorf("the copy still opens the page: %d", w.Code)
+	for _, p := range []string{"/", "/team"} {
+		if w := e.ask(t, get(signInH, p, append(navTo("none"), "Cookie", copied)...)); w.Code == 200 {
+			t.Errorf("the copy still opens %s: %d", p, w.Code)
+		}
 	}
 	w := e.ask(t, post(signInH, adminMemberPath, grantForm(tokenOf(copied)), sameOrigin(copied)...))
 	if w.Code != http.StatusUnauthorized || fc.n() != 0 {

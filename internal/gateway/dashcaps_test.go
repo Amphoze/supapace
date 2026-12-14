@@ -52,13 +52,23 @@ func capsWorstFile(t *testing.T, gen int64) []byte {
 		f.LoggedOut = append(f.LoggedOut, dashfile.LogOut{Iss: long(255, ""), Sub: long(255, fmt.Sprint(i)),
 			Browser: strings.Repeat("A", 22), NotBefore: time.Now().Unix()}) // the file allows none further ahead than MaxLogOutAhead
 	}
+	mail := func(i int) string { return long(dashfile.MaxEmailBytes, fmt.Sprintf("%d@x", i)) }
+	for i := range dashfile.MaxAdmins {
+		f.Admins = append(f.Admins, dashfile.Admin{Iss: long(255, ""), Sub: long(255, fmt.Sprint(i)), Email: mail(i)})
+	}
 	perProject := dashfile.MaxMemberRows / dashfile.MaxProjects
 	for p := range dashfile.MaxProjects {
 		ms := make([]dashfile.Member, perProject)
 		for i := range ms {
-			ms[i] = dashfile.Member{Iss: long(255, ""), Sub: long(255, fmt.Sprint(i)), Role: "read_only"}
+			ms[i] = dashfile.Member{Iss: long(255, ""), Sub: long(255, fmt.Sprint(i)), Role: "read_only", Email: mail(i)}
 		}
-		f.Projects[fmt.Sprintf("r%019d", p)] = dashfile.Project{Name: long(dashfile.MaxNameBytes, ""), Members: ms}
+		var in []dashfile.Invite
+		if p < dashfile.MaxInviteRows/dashfile.MaxInvites {
+			for i := range dashfile.MaxInvites {
+				in = append(in, dashfile.Invite{Iss: long(255, ""), Email: mail(i), Role: "read_only", Exp: 1 << 62})
+			}
+		}
+		f.Projects[fmt.Sprintf("r%019d", p)] = dashfile.Project{Name: long(dashfile.MaxNameBytes, ""), Members: ms, Invites: in}
 	}
 	b, err := f.Marshal()
 	if err != nil {
@@ -73,7 +83,9 @@ const capsHeapEnv = "SP_TEST_CAPS_HEAP_DIR"
 
 // TestDashTable_AtTheCaps_GatewayHeap: the loader holds a table at the caps
 // and reloads to a second one; the heap's growth across that one reload, the
-// old and the new table both held, stays under 128 MiB.
+// old and the new table both held, stays under 256 MiB. (128 MiB while the
+// file's bound was 80 MiB; members' e-mails and invitations raised the bound
+// to 120 MiB, and the read buffer alone is the file's size.)
 //
 // The reload runs in a child process whose heap holds nothing else, with the
 // collector run, stopping the world, at every 10 % of growth, so that the heap
@@ -96,8 +108,8 @@ func TestDashTable_AtTheCaps_GatewayHeap(t *testing.T) {
 	}
 	dir, _ := dashDir(t)
 	b := capsWorstFile(t, 1)
-	// The caps' worst case is under the bound by a margin (94 % of it with
-	// the log-outs); the fixture comes within a few per cent of it.
+	// The caps' worst case is under the bound by a margin (93 % of it with
+	// e-mails and invitations); the fixture comes within a few per cent of it.
 	if len(b) < dashfile.MaxBytes*92/100 {
 		t.Fatalf("the fixture is %d bytes, not near the worst case", len(b))
 	}
@@ -114,8 +126,8 @@ func TestDashTable_AtTheCaps_GatewayHeap(t *testing.T) {
 	growth := sys - live
 	t.Logf("file %d bytes; live before the reload %.1f MiB; heap's peak growth at most %.1f MiB; allocated during it %.1f MiB",
 		len(b), float64(live)/(1<<20), float64(growth)/(1<<20), float64(alloc)/(1<<20))
-	if growth >= 128<<20 {
-		t.Errorf("the heap grew by up to %.1f MiB across the reload, want under 128 MiB", float64(growth)/(1<<20))
+	if growth >= 256<<20 {
+		t.Errorf("the heap grew by up to %.1f MiB across the reload, want under 256 MiB", float64(growth)/(1<<20))
 	}
 }
 

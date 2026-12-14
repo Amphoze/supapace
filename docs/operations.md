@@ -1073,6 +1073,10 @@ container once, cleanly. In a test, `kill -TERM` of the daemon left the cluster'
 unchanged; the new daemon served after about 2 s and logged `adopted ref=… generation=4`.
 Operations in progress resume after the restart.
 
+The daemon and the gateway of a node are upgraded together when a release changes the dashboard
+file: an older gateway refuses a file with members it does not know and keeps the last one it
+read. The release that adds dashboard e-mail addresses and invitations (store schema 12) is one.
+
 ### A project without backups, after an upgrade
 
 A project created by a release without backups (or by this release's development node with
@@ -1227,8 +1231,10 @@ restart to raise its quota: delete it, or restore another point).
    interrupted run is run again as it was: it removes what the stopped run left. Until it
    finishes, the daemon refuses to start and says `run supapaced recover again`.
 3. The report gives the recovered point (set, reached segment, new epoch). Memberships,
-   dashboard admins, session revocations and service keys are as of that point: review
-   `supapace member list` per project and `supapace dashboard admin list`, and rotate where needed. Creates in progress were undone. Its last line is
+   invitations, dashboard admins, session revocations and service keys are as of that point: review
+   `supapace member list` and `supapace member invites` per project and `supapace dashboard admin
+   list`, and rotate where needed. The directory of e-mail addresses is as of that point as well:
+   until a person signs in again, `--email` names whoever held the address then. Creates in progress were undone. Its last line is
    the next step: `supapaced init` (with `--flow-limits off` when recover had it), start the
    daemon, `supapaced offsite set` with all four credentials.
 4. Before `offsite set`, creates answer `off-site store partly declared`; operations open at
@@ -1343,11 +1349,15 @@ The guide for developers is `docs/functions.md`. For the operator:
 ## Dashboard admins
 
 - `supapace dashboard admin add --subject SUB [--issuer ISS]` makes a person a dashboard admin of this
-  node; `--issuer` defaults to the dashboard issuer. `dashboard admin remove` with the same flags undoes
-  it, and `dashboard admin list` shows them. At most 64. Adding one is refused while the node's
-  containment is not verified; removing one never is.
-- Signed in on the dashboard's project page, an admin sees every live project of the node with its
-  members, and can add a member, change a member's role or remove a member. Each is the same change as
+  node; `--issuer` defaults to the dashboard issuer. `dashboard admin add --email E` names a person of
+  the dashboard issuer by the address of their sign-in, and only one who has signed in to the dashboard
+  before: anyone else is refused with "nobody has signed in to the dashboard with this e-mail address
+  yet". `dashboard admin remove --subject SUB [--issuer ISS]` undoes it, and `dashboard admin list`
+  shows them, with the address of each one's latest sign-in when known. At most 64. Adding one is
+  refused while the node's containment is not verified; removing one never is.
+- Signed in on the sign-in host, an admin has the Team page (`/team`): every person who is a member
+  of a live project of the node or an admin, with their access, and the pending invitations. There the
+  admin can add a member by e-mail address, change a member's role or remove a member. Each is the same change as
   `member add`, `member set-role` and `member remove` without their flags: the same refusal of an add
   or a raised role while containment is not verified, the same service-key rotation when an owner stops
   being one, and the same change of the database password the former role used. An admin cannot
@@ -1357,7 +1367,9 @@ The guide for developers is `docs/functions.md`. For the operator:
   key. Name as admins only people trusted with every project of the node.
 - The daemon takes the gateway's word for who is signed in. While at least one admin is listed,
   whoever controls the gateway can make these changes in a listed admin's name, on every live
-  project of the node; with no admin listed the daemon takes no member change from the gateway.
+  project of the node; with no admin listed the daemon takes no member change from the gateway,
+  except that it applies a pending invitation to the person the gateway reports as signed in with
+  its address (see [Dashboard e-mail addresses and invitations](#dashboard-e-mail-addresses-and-invitations)).
 - An admin is listed under the issuer it was added with. After `dashboard issuer set` names another
   issuer nobody signs in as an admin of the old one, but the row stays listed and counted: remove it.
 - The node checks, at every change, that the person is an admin at that moment: an admin removed with
@@ -1370,6 +1382,71 @@ The guide for developers is `docs/functions.md`. For the operator:
   committed, not yet in force` with what is still owed; one that fails for another reason than a
   refusal logs `dashboard member change failed` with its cause. Both name the admin, the project and
   the person changed.
+
+## Dashboard e-mail addresses and invitations
+
+- Each dashboard sign-in of the dashboard issuer is reported by the gateway to the daemon with the
+  `email` claim of the ID token (none when the token has none, or carries an `email_verified` that is
+  not true). The
+  daemon keeps a directory: each person (issuer and subject) with the address of their latest sign-in,
+  letters compared in lower case. An address belongs to one person of the issuer at a time: when
+  another person signs in with it, it moves to them. Access stays with the person (issuer and
+  subject); the address is a label and a way to name them. A person who never signs in again keeps
+  the address of their last sign-in. The directory keeps at most 16,384 people; when full, the one
+  seen longest ago who is neither a member nor a dashboard admin makes room, and with none such the
+  sign-in is not recorded (their invitations are still applied).
+- `supapace member add REF --email E --role ROLE` names a person of the dashboard issuer by address.
+  One in the directory is given the role at once, as `member set-role` with its defaults: stderr says
+  `granted`, `changed` or `unchanged`. Anyone else is **invited**: stderr says `invited`, and the
+  project's invitation of that address is in force for **7 days**. One invitation per address and
+  project; a new one replaces it (role and expiry). **No mail is sent**: tell the person to sign in to
+  the dashboard with that address. When they do, the daemon applies each of their invitations, oldest
+  first, one change at a time, through the same change as `member add` and `member set-role`
+  (containment included): a member at another role is given the invitation's role. An invitation is
+  deleted once applied, when the person already holds that role, or when its project is gone. One
+  that cannot be applied (containment not verified, another failure) is kept and tried again at the
+  person's next sign-in; the daemon logs `dashboard invitation not applied; kept for the person's next
+  sign-in` with the project, the person, the address and the cause. An applied one logs `dashboard
+  invitation applied`, and the change's own `member added` or `member changed` line has
+  `by="operator's invitation"` or `by="invitation of "ISS" "SUB""`.
+- `supapace member invites REF` lists a project's pending invitations (address, role, who wrote it,
+  expiry); `supapace member uninvite REF --email E` cancels one. A dashboard admin can invite and
+  cancel from the dashboard as well. Expired invitations are not shown or applied and are deleted at
+  the next change. `supapace dashboard issuer set` with another issuer deletes every pending
+  invitation, since an invitation names a person of the dashboard issuer; setting the same issuer
+  again, for new keys, keeps them. The directory's rows of the earlier issuer stay.
+- An invitation is checked when it is written: by a dashboard admin then, or the operator. An admin
+  removed later does not take back the invitations they wrote: those still apply until they expire
+  or are cancelled; review `member invites` after removing an admin.
+- At most 64 pending invitations a project and 4,096 a node, as the dashboard file carries; one more
+  is refused (busy on the dashboard, `conflict` on the command line). Writing one is refused while
+  containment is not verified; cancelling one never is.
+- What the address is worth: it is the issuer's statement in the ID token, passed on by the gateway,
+  and the daemon takes the gateway's word for it, as it does for who is signed in. Whoever controls
+  the gateway can therefore, whether or not an admin is listed:
+  - report a sign-in of a person of their choice with any address: a pending invitation of that
+    address, written by an admin or by the operator, is then applied to that person;
+  - move an address in the directory to a person of their choice, so that the next grant to that
+    address goes to that person: an admin's from the Team page, and the operator's `member add
+    --email` and `dashboard admin add --email`, which name whoever the directory holds for the
+    address (the latter makes that person a dashboard admin). `--subject` names a person
+    without the directory;
+  - show wrong addresses beside people, and read every address the dashboard file carries (those of
+    members, admins and pending invitations).
+
+  With no admin listed, no invitation pending and no `--email` command run, none of this gives
+  access: the directory only labels. It comes on top of the changes a controlled gateway can make
+  in an admin's name while an admin is listed (see Dashboard admins).
+- An issuer that gives an address to someone else moves only the pending invitations of that address
+  (at most 7 days old) and the directory's label: memberships stay with the person who holds them.
+  Invitations and the `--email` forms are only for an issuer whose users cannot set their own `email`
+  claim; an address is taken only when the token's `email_verified` is absent, `true` or `"true"`.
+- Where addresses are kept: in the control-plane database (the directory and the invitations, and
+  so in its backups and their off-site copies); in the dashboard file the gateway reads, which on
+  the host only root can reach; in the person's own session cookie (signed, not encrypted, and not
+  readable by a page's scripts); and in log lines, the daemon's for an invitation written, cancelled,
+  applied or not applied and for a failed change by e-mail, and the gateway's line of a change by
+  e-mail. A sign-in report logs nothing, and the gateway's counters carry no address.
 
 ## The dashboard's temporary token
 

@@ -95,7 +95,7 @@ func TestAdminsHostile_IdentityIsThePair(t *testing.T) {
 		t.Error("a duplicate 63 rows apart was accepted")
 	}
 	g := f
-	g.Admins = []Admin{{"i", "s"}, {"i", "t"}, {"i", "s"}}
+	g.Admins = []Admin{{Iss: "i", Sub: "s"}, {Iss: "i", Sub: "t"}, {Iss: "i", Sub: "s"}}
 	if _, err := g.Marshal(); err == nil {
 		t.Error("Marshal wrote a distant duplicate")
 	}

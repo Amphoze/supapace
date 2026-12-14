@@ -23,6 +23,8 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/Amphoze/supapace/internal/mailaddr"
 )
 
 const (
@@ -56,15 +58,19 @@ type Assertion struct {
 
 // Session is the session token's payload. Ref is "_" on the sign-in host.
 // Bid is the browser id the session was made in: every session one browser
-// holds carries the same one, so a log-out can end them all.
+// holds carries the same one, so a log-out can end them all. Email is the
+// signed-in person's address in its kept form (mailaddr.Form, which is
+// dashfile.Email), absent when the ID token had none: a session made before
+// e-mails were carried has none and verifies as before.
 type Session struct {
-	Iss  string `json:"iss"`
-	Sub  string `json:"sub"`
-	Name string `json:"name"`
-	Ref  string `json:"ref"`
-	Bid  string `json:"bid"`
-	Iat  int64  `json:"iat"`
-	Exp  int64  `json:"exp"`
+	Iss   string `json:"iss"`
+	Sub   string `json:"sub"`
+	Name  string `json:"name"`
+	Ref   string `json:"ref"`
+	Bid   string `json:"bid"`
+	Iat   int64  `json:"iat"`
+	Exp   int64  `json:"exp"`
+	Email string `json:"email,omitempty"`
 }
 
 // Ticket is the log-out ticket's payload: the refs still to visit, in order,
@@ -366,7 +372,13 @@ func MCPPurpose(p string) (id string, readOnly, ok bool) {
 func mcpPurpose(p string) bool { _, _, ok := MCPPurpose(p); return ok }
 
 func (s Session) valid() bool {
-	return principal(s.Iss, s.Sub, s.Name) && (s.Ref == "_" || isRef(s.Ref)) && ValidBrowser(s.Bid)
+	return principal(s.Iss, s.Sub, s.Name) && (s.Ref == "_" || isRef(s.Ref)) && ValidBrowser(s.Bid) && validEmail(s.Email)
+}
+
+// validEmail: absent, or an address in its kept form.
+func validEmail(s string) bool {
+	f, ok := mailaddr.Form(s)
+	return s == "" || ok && f == s
 }
 
 // ValidBrowser reports whether s is a browser id: exactly 22 characters of

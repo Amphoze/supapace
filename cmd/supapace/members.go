@@ -35,7 +35,7 @@ func say(w io.Writer, format string, args ...any) {
 // function that builds its call from the positional arguments; nil for any
 // other command.
 func dashCall(verb string, fs *flag.FlagSet) func(pos []string, project string) (call, error) {
-	var subject, role string
+	var subject, role, email string
 	var issuer *string
 	var keep, rotate, keepDB bool
 	nonEmpty := func(name string, p *string) {
@@ -76,7 +76,8 @@ func dashCall(verb string, fs *flag.FlagSet) func(pos []string, project string) 
 	}
 	type memberBody struct {
 		Issuer     *string `json:"issuer,omitempty"`
-		Subject    string  `json:"subject"`
+		Subject    string  `json:"subject,omitempty"`
+		Email      string  `json:"email,omitempty"`
 		Role       string  `json:"role,omitempty"`
 		ServiceKey string  `json:"service_key,omitempty"`
 		KeepDB     bool    `json:"keep_db_password,omitempty"`
@@ -84,12 +85,13 @@ func dashCall(verb string, fs *flag.FlagSet) func(pos []string, project string) 
 	switch verb {
 	case "member add":
 		principal()
+		nonEmpty("email", &email)
 		nonEmpty("role", &role)
 		return func(pos []string, project string) (call, error) {
-			if subject == "" || role == "" {
-				return call{}, usagef("member add: --subject and --role are required")
+			if (subject == "") == (email == "") || role == "" {
+				return call{}, usagef("member add: exactly one of --subject and --email, and --role, are required")
 			}
-			return call{method: "POST", path: project + "/members", body: memberBody{Issuer: issuer, Subject: subject, Role: role},
+			return call{method: "POST", path: project + "/members", body: memberBody{Issuer: issuer, Subject: subject, Email: email, Role: role},
 				look: "'supapace member list " + pos[0] + "' and 'supapace dashboard show'", notes: memberNotes(verb, pos[0])}, nil
 		}
 	case "member set-role", "member remove":
@@ -119,6 +121,26 @@ func dashCall(verb string, fs *flag.FlagSet) func(pos []string, project string) 
 	case "member list":
 		return func(pos []string, project string) (call, error) {
 			return call{method: "GET", path: project + "/members", notes: memberNotes(verb, pos[0])}, nil
+		}
+	case "member invites":
+		return func(pos []string, project string) (call, error) {
+			return call{method: "GET", path: project + "/invites", notes: inviteNotes(verb, pos[0])}, nil
+		}
+	case "member uninvite":
+		fs.Func("issuer", "", func(s string) error {
+			if s == "" {
+				return errors.New("empty issuer; leave the flag out to mean the dashboard issuer")
+			}
+			issuer = &s
+			return nil
+		})
+		nonEmpty("email", &email)
+		return func(pos []string, project string) (call, error) {
+			if email == "" {
+				return call{}, usagef("member uninvite: --email is required")
+			}
+			return call{method: "POST", path: project + "/invites/remove", body: memberBody{Issuer: issuer, Email: email},
+				look: "'supapace member invites " + pos[0] + "' and 'supapace dashboard show'", notes: inviteNotes(verb, pos[0])}, nil
 		}
 	case "member clean-jobs":
 		return func(pos []string, project string) (call, error) {
@@ -266,15 +288,21 @@ func dashCall(verb string, fs *flag.FlagSet) func(pos []string, project string) 
 		}
 	case "dashboard admin add", "dashboard admin remove":
 		principal()
+		if verb == "dashboard admin add" {
+			nonEmpty("email", &email)
+		}
 		return func([]string, string) (call, error) {
-			if subject == "" {
+			switch {
+			case verb == "dashboard admin add" && (subject == "") == (email == ""):
+				return call{}, usagef("%s: exactly one of --subject and --email is required", verb)
+			case subject == "" && email == "":
 				return call{}, usagef("%s: --subject is required", verb)
 			}
 			path := "/v1/dashboard/admins"
 			if verb == "dashboard admin remove" {
 				path += "/remove"
 			}
-			return call{method: "POST", path: path, body: memberBody{Issuer: issuer, Subject: subject},
+			return call{method: "POST", path: path, body: memberBody{Issuer: issuer, Subject: subject, Email: email},
 				look: "'supapace dashboard admin list'", notes: adminNotes}, nil
 		}
 	case "dashboard admin list":
@@ -359,11 +387,14 @@ func memberNotes(verb, ref string) func(io.Writer, int, []byte) int {
 				Rest      string `json:"rest"`
 				Functions string `json:"functions"`
 			} `json:"rotation"`
+			Result  string `json:"result"`
+			Email   string `json:"email"`
 			Members []struct {
 				Issuer  string `json:"issuer"`
 				Subject string `json:"subject"`
 				Role    string `json:"role"`
 				AddedAt string `json:"added_at"`
+				Email   string `json:"email"`
 			} `json:"members"`
 		}
 		if json.Unmarshal(body, &d) != nil {
@@ -375,7 +406,12 @@ func memberNotes(verb, ref string) func(io.Writer, int, []byte) int {
 		}
 		switch verb {
 		case "member add":
-			fmt.Fprintf(w, "note: %s\n", revokeHint)
+			if d.Result != "" {
+				say(w, "%s", resultLine(d.Result, d.Email, ref))
+			}
+			if d.Result != "invited" {
+				fmt.Fprintf(w, "note: %s\n", revokeHint)
+			}
 		case "member list":
 			if len(d.Members) == 0 {
 				say(w, "project %s has no members; add one with 'supapace member add %s --subject SUB --role ROLE'", ref, ref)
@@ -383,7 +419,11 @@ func memberNotes(verb, ref string) func(io.Writer, int, []byte) int {
 				say(w, "project %s has %d members:", ref, len(d.Members))
 			}
 			for _, m := range d.Members {
-				fmt.Fprintf(w, "  %-9s  %s  (%s) since %s\n", pgsock.Sanitize(m.Role, 16), pgsock.Sanitize(m.Subject, 255),
+				label := ""
+				if m.Email != "" {
+					label = " <" + pgsock.Sanitize(m.Email, 254) + ">"
+				}
+				fmt.Fprintf(w, "  %-9s  %s%s  (%s) since %s\n", pgsock.Sanitize(m.Role, 16), pgsock.Sanitize(m.Subject, 255), label,
 					pgsock.Sanitize(m.Issuer, 255), pgsock.Sanitize(m.AddedAt, 32))
 			}
 		case "member clean-jobs":
@@ -425,6 +465,64 @@ func memberNotes(verb, ref string) func(io.Writer, int, []byte) int {
 			default:
 				say(w, "run 'supapace member clean-jobs %s' again; a clean-up owed by a membership change is also retried by the daemon", ref)
 			}
+		}
+		return exit(status)
+	}
+}
+
+// resultLine says what a member add by e-mail did, by its result word.
+func resultLine(result, email, ref string) string {
+	email = pgsock.Sanitize(email, 254)
+	switch result {
+	case "invited":
+		return "invited: " + email + " has not signed in to the dashboard yet; the invitation is applied when they sign in " +
+			"with this address within 7 days. No mail is sent: tell them. 'supapace member invites " + ref + "' lists it, " +
+			"'supapace member uninvite " + ref + " --email " + email + "' cancels it"
+	case "granted":
+		return "granted: " + email + " signed in to the dashboard before and is a member now"
+	case "changed":
+		return "changed: " + email + " was a member with another role"
+	case "unchanged":
+		return "unchanged: " + email + " is a member with this role already"
+	}
+	return pgsock.Sanitize(result, 32)
+}
+
+// inviteNotes: the invitations of a project, readable on stderr; a
+// cancellation says so.
+func inviteNotes(verb, ref string) func(io.Writer, int, []byte) int {
+	return func(w io.Writer, status int, body []byte) int {
+		var d struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+			Result  string `json:"result"`
+			Email   string `json:"email"`
+			Invites []struct {
+				Email     string `json:"email"`
+				Role      string `json:"role"`
+				By        string `json:"by"`
+				ExpiresAt string `json:"expires_at"`
+			} `json:"invites"`
+		}
+		if json.Unmarshal(body, &d) != nil {
+			return 1
+		}
+		switch {
+		case status/100 == 2 && verb == "member invites":
+			if len(d.Invites) == 0 {
+				say(w, "project %s has no pending invitations; invite with 'supapace member add %s --email E --role ROLE'", ref, ref)
+			} else {
+				say(w, "project %s has %d pending invitations:", ref, len(d.Invites))
+			}
+			for _, in := range d.Invites {
+				fmt.Fprintf(w, "  %-9s  %s  until %s, by %s\n", pgsock.Sanitize(in.Role, 16), pgsock.Sanitize(in.Email, 254),
+					pgsock.Sanitize(in.ExpiresAt, 32), pgsock.Sanitize(in.By, 600))
+			}
+		case status/100 == 2 || d.Code == "not_in_force":
+			say(w, "cancelled: the invitation of %s to project %s", pgsock.Sanitize(d.Email, 254), ref)
+		}
+		if d.Code == "not_in_force" {
+			nif(w, d.Message, nil)
 		}
 		return exit(status)
 	}

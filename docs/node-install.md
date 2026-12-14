@@ -682,10 +682,10 @@ the ID token it returns. Until an issuer is set, every sign-in answers `503`.
 it. Point both `<studio-domain>` and `*.<studio-domain>` at the node's public IPv4 address
 (the gateway, ports 443 and 80). The hosts are:
 
-- `sign-in.<studio-domain>` — the sign-in host: the issuer's callback and the list of the
-  signed-in person's projects, with the person's subject at its foot; for a dashboard admin
-  the same page also lists every project of the node with its members and adds, changes and
-  removes members (`sign-in` is reserved: no ref can take it);
+- `sign-in.<studio-domain>` — the sign-in host: the issuer's callback; `/`, the signed-in
+  person's projects; and, for a dashboard admin, `/team`, the node's people and invitations,
+  where the admin invites an e-mail address and changes or removes anyone's access (`sign-in`
+  is reserved: no ref can take it);
 - `<ref>.<studio-domain>` — one project's dashboard;
 - `<studio-domain>` itself — redirects `/` to the sign-in host and answers nothing else.
 
@@ -720,8 +720,15 @@ the one the issuer offers and name it when you register the issuer on the node (
   `azp` equal to the client id when the array has more than one member; a present `azp` must
   equal it); `exp` and `iat`, with 60 s of leeway and `iat` at most 600 s old; `nbf`, when
   present, at most 60 s ahead; `nonce`; `sub` of 1 to 255 printable ASCII characters; at most
-  8 KiB. `name`, when present, is shown as the person's name. No other claim is read: no role,
-  group or e-mail claim maps to anything.
+  8 KiB. `name`, when present, is shown as the person's name. `email`, when present, is the
+  person's address: a label and a way to name them, never the key (see Members, below); it is
+  taken only when `email_verified` is absent, `true` or `"true"`. No other claim is read: no role
+  or group claim maps to anything.
+- The gateway asks for `scope=openid` and no other scope. For people to have an address, set the
+  issuer's client so that its ID token carries `email` (and `email_verified`, when the issuer
+  issues it) for that scope: a claim mapping or a default scope of the client, in the issuer's
+  terms. Without it everything works by `sub`: the pages show it, the `--email` forms find nobody
+  and an invitation is never taken up.
 
 **On the node**, register the issuer (stored in the control plane; the gateway applies it
 from its dashboard file):
@@ -841,7 +848,7 @@ daemon's log (`journalctl -u supapaced | grep 'code was not redeemed'`).
 | "Sign-in is not available at the moment. Try again shortly." | `exchange_unavailable` | the daemon is down, the token endpoint unreachable from the host (resolver, outbound firewall, `--token-ca`), the bounds above, or row `wake-socket` |
 | "… the sign-in service did not confirm a new authentication …" | `token_auth_time` | after a log-out, an issuer that ignores `max_age` or sends no `auth_time` |
 | "This browser did not keep the sign-in cookie." (or "Sign-in could not be completed." when it sent another sign-in cookie) | `binding` | cookies blocked for the studio domain |
-| "You are signed in, but you are not a member of any project." | `ok` | sign-in works: add the person as a member (below) |
+| "No project is shared with … yet." (or "You are signed in, but you are not a member of any project.") | `ok` | sign-in works: invite the person (below) |
 
 **Members.** Access is per project and per person, kept on the node: a member is an issuer
 and a `sub` with a role, `owner`, `developer` or `read_only` (`supapace member add REF
@@ -853,15 +860,40 @@ taken all the same: revoke it or remove the member). A session lasts `--session-
 host it was made for; `supapace dashboard revoke ISSUER SUB` ends every session of a person
 on the node. What a removal or a lowered role rotates is in `supapace member remove --help`.
 
-The member is matched on the token's `iss` and `sub` alone. A person signed in who is a
-member of no project, or who opens a project they are not a member of, sees their own `sub`
-on that page, exactly as the verified token carried it, with a sentence asking them to give
-it to the operator: add it with `supapace member add REF --subject 'SUB' --role ROLE` (quote
-it for the shell: a `sub` is any printable ASCII, up to 255 bytes). No other page and no log line before the
-person is a member shows it (a dashboard admin's changes are logged with the admin's own `sub`,
-member or not). It can also be taken from the issuer: its record of the person,
-or the `sub` of an ID token it issues to the dashboard's client (an issuer may give one person
-a different `sub` for each client, and an opaque one). An e-mail address or a name is no member.
+The member is matched on the token's `iss` and `sub` alone; an e-mail address is a label and a
+way to name a person, never the key. The gateway takes the token's `email` claim, when it is
+printable ASCII and `email_verified` is absent, `true` or `"true"`, in one form (letters
+lowered), keeps it in the session and
+reports each such sign-in to the daemon, which records which `sub` last signed in with which
+address. The report is best effort: it delays a sign-in by four seconds at most and never fails
+it; a daemon that does not answer in that time is counted `seen_unavailable`, and a sign-in
+while four reports are in flight sends none and is counted `seen_skipped`. A sign-in not
+recorded takes up its invitations at the person's next sign-in, not at a reload.
+
+**The first admin.** The operator names one from the node once that person has signed in at
+the sign-in host (so the node knows their address): `supapace dashboard admin add --email E`
+(an address no one has signed in with yet is refused; if it is refused after the person signed
+in, their token carried no address the gateway takes, see the ID token above, or the sign-in
+was not recorded and they sign in again); `--subject 'SUB'` names one by `sub`. `--email` names
+whoever the gateway last reported with that address, `--subject` the person itself
+([what the address is worth](operations.md#dashboard-e-mail-addresses-and-invitations)).
+
+**Adding people.** A dashboard admin opens **Team** on the sign-in host, **Invite member**,
+and gives a role, a project and the person's e-mail address. An address someone has already
+signed in with is granted at once; any other becomes an invitation, valid seven days, that the
+daemon applies when a person signs in with that address. No mail is sent: tell the person to
+sign in. Until then the invitation is listed on the Team page, where it can be cancelled; the
+person's own page says that nothing is shared with their address yet, to reload a few
+seconds after being invited and, if nothing is shared then, to log out and sign in again. The operator can do the same from the node (`supapace member add
+REF --email E --role ROLE`, or `--subject 'SUB'` for a `sub` known otherwise; quote it for the
+shell: a `sub` is any printable ASCII, up to 255 bytes).
+
+A person whose token carries no e-mail still sees their own `sub` at the foot of the projects
+page and, when they open a project they are not a member of, on that refusal page,
+exactly as the verified token carried it; no other page and no log line before the person is a
+member shows it (a dashboard admin's changes are logged with the admin's own `sub`, member or
+not). On the Team page a member whose e-mail is not known is shown by `sub`, with a note that
+they have not signed in since e-mails are recorded.
 
 Removing a member does not end a session that is already open. A member added back within the
 session lifetime finds the old session valid again. `supapace dashboard revoke ISSUER SUB`
@@ -905,18 +937,25 @@ longest session, then goes. The gateway's sign-in line counts `log_out`, `log_ou
 (not recorded yet when the page answered), `log_out_folded` (a ninth browser of one person:
 the record then covers every browser of that person) and `log_out_full` (no room).
 
-**The project page** has the look of the dashboard the projects open in. Its fonts are the
-dashboard's body, heading and code fonts (Inter, Manrope, Source Code Pro), files the sign-in
-host serves to anyone (`/-/font/inter.woff2`, `/-/font/manrope.woff2`,
-`/-/font/source-code-pro.woff2`, public files under the SIL Open Font License); the page loads
-nothing from any other origin. A grant takes no subject with a
-space at either end: such a paste would name a person who never signs in.
+**The project page** (`/`) and **the Team page** (`/team`) have the look of the dashboard the
+projects open in: a top bar with the signed-in person's e-mail (else their name, else their
+`sub`) and Log out, and a sidebar, Projects and, for an admin, Team, that folds to its icons
+(the choice is kept in the browser). Their fonts are the dashboard's body, heading and code
+fonts (Inter, Manrope, Source Code Pro), files the sign-in host serves to anyone
+(`/-/font/inter.woff2`, `/-/font/manrope.woff2`, `/-/font/source-code-pro.woff2`, public files
+under the SIL Open Font License); the pages load nothing from any other origin, and work with
+scripting off. `/` has no form for anyone. The Team page lists one row per person over every
+project, with their access, and the pending invitations; **Manage access** opens a sheet with
+one role per project of the node, each saved on its own, and what lowering or removing a role
+replaces. A change by `sub` takes none with a space at either end: such a paste would name a
+person who never signs in.
 
 **Dashboard admins.** An admin's change from the page is the change `supapace member add`,
 `set-role` or `remove` makes with its defaults, made by the daemon, which checks again that the
 person is an admin.
 The gateway makes one change at a time and logs one line per change (`dashboard member change
-by ISS SUB: ref REF issuer ISS subject SUB role ROLE: OUTCOME`, role `""` for a removal); its
+by ISS SUB: ref REF issuer ISS subject SUB role ROLE: OUTCOME`, or `ref REF e-mail E role ROLE:
+OUTCOME` for a change by e-mail, role `""` for a removal or a cancelled invitation); its
 sign-in line counts `admin_change`, and the refused posts `admin_token` (a form that is not of
 the session's page) and `admin_not_admin`.
 
@@ -1151,6 +1190,8 @@ Never put an older gateway back alone while browser log-outs are in force
 (`supapace dashboard show`, `log_outs`) or, for a gateway from before dashboard admins, while an
 admin is listed (`supapace dashboard admin list`): it refuses the dashboard file that carries them and
 keeps serving its last good table, so no later change of members or revocation reaches it.
+The same holds for e-mails and invitations: a gateway from before them refuses a dashboard file
+that carries them, so a node's daemon and gateway are upgraded together, in one release.
 
 The one move this release documents both ways is the control-plane database's
 ([going back](operations.md#the-control-plane-databases-move-and-going-back-to-an-older-build)),

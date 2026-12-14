@@ -121,6 +121,16 @@ func TestIssuerStub_FormPost(t *testing.T) {
 	if c, err := jwtx.VerifyID(f2.Get("id_token"), keys, jwtx.IDCheck{Issuer: tIss, ClientID: tClient, Nonce: "n-3"}, time.Now()); err != nil || c.Sub != "user-2" {
 		t.Errorf("after the subject file changed: %+v %v", c, err)
 	}
+	// A third line is the email claim; an empty second line is no name.
+	write(t, s.subjectFile, "user-3\n\nuser3@reach.test\n")
+	_, f3 := tForm(t, tBody(t, tReq(s, "GET", tAuthorize(tRedirect, state, "n-4"), nil)))
+	if c, err := jwtx.VerifyID(f3.Get("id_token"), keys, jwtx.IDCheck{Issuer: tIss, ClientID: tClient, Nonce: "n-4"}, time.Now()); err != nil ||
+		c.Sub != "user-3" || c.Name != "" || c.Email != "user3@reach.test" {
+		t.Errorf("subject, empty name, e-mail: %+v %v", c, err)
+	}
+	if c, _ := jwtx.VerifyID(f2.Get("id_token"), keys, jwtx.IDCheck{Issuer: tIss, ClientID: tClient, Nonce: "n-3"}, time.Now()); c.Email != "" {
+		t.Errorf("a subject file of one line gave the e-mail %q", c.Email)
+	}
 }
 
 func TestIssuerStub_Refusals(t *testing.T) {

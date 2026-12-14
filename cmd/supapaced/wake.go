@@ -85,6 +85,7 @@ func (d *daemon) serveWake(ctx context.Context) {
 	}
 	w := newWaker(d, ag)
 	fw := newFnWaker(w)
+	fw.life, fw.bg = ctx, &d.bg
 	path := filepath.Join(dir, wakesock.SocketName)
 	done := make(chan struct{})
 	d.bg.Add(3)

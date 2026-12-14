@@ -28,6 +28,7 @@ import (
 	"github.com/Amphoze/supapace/internal/jwtx"
 	"github.com/Amphoze/supapace/internal/nodecfg"
 	"github.com/Amphoze/supapace/internal/routes"
+	"github.com/Amphoze/supapace/internal/wakesock"
 )
 
 // dashCSP is the policy of every answer on a dashboard host.
@@ -56,6 +57,8 @@ type Dashboard struct {
 	logOut      logOutSink    // who records log-outs with the daemon (nil: nobody, every record stays pending)
 	changer     memberChanger // who makes an admin's member change (nil: nobody, every change unavailable)
 	changing    sync.Mutex    // held by the one member change in flight
+	seen        seenReporter  // who records a sign-in's e-mail with the daemon (nil: nobody)
+	seenSends   chan struct{} // sign-in reports in flight, node-wide
 	logOutSends chan struct{} // log-out sends in flight, node-wide
 
 	mcp mcpLimits // the MCP endpoint's own limits
@@ -84,6 +87,7 @@ const (
 	// its turn, exchangeWait at most, and is then answered unavailable:
 	// several people signing in at one moment, or one browser's tabs, queue.
 	maxExchanges  = 4
+	maxSeenSends  = 4                // sign-in reports in flight: the wake socket's connections are few, and wakes must not wait behind reports
 	maxUsedCodes  = 4096             // digests kept of the codes sent
 	usedCodeSecs  = 2 * loginSeconds // for this long; an attempt lives loginSeconds
 	exchangeBound = 8 * time.Second  // one redemption, the daemon's call included
@@ -113,6 +117,46 @@ var exchangeSourceRate = &routes.Rate{RPS: 1, Burst: 10}
 func (d *Dashboard) SetCodeExchange(x codeExchanger) {
 	if d != nil {
 		d.exchange = x
+	}
+}
+
+// seenReporter reports a dashboard sign-in and its e-mail to the daemon
+// (wakesock.Client).
+type seenReporter interface {
+	Seen(ctx context.Context, s wakesock.Seen) error
+}
+
+// SetSeen gives d what reports each sign-in that carries an e-mail; call
+// before serving. nil: none is reported.
+func (d *Dashboard) SetSeen(x seenReporter) {
+	if d != nil {
+		d.seen = x
+	}
+}
+
+// seenWait bounds the report of one sign-in (wakesock.SeenWait); a variable
+// only so that a test can shorten it.
+var seenWait = wakesock.SeenWait
+
+// reportSeen tells the daemon of a sign-in, best effort: it waits seenWait at
+// most, and a failure is counted under ref, never shown to the person. With
+// maxSeenSends reports in flight it sends none and counts the skip: the
+// person's invitations then wait for their next sign-in.
+func (d *Dashboard) reportSeen(ctx context.Context, ref string, v wakesock.Seen) {
+	if d.seen == nil {
+		return
+	}
+	select {
+	case d.seenSends <- struct{}{}:
+		defer func() { <-d.seenSends }()
+	default:
+		d.countSignIn(ref, causeSeenSkipped)
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, seenWait)
+	defer cancel()
+	if err := d.seen.Seen(ctx, v); err != nil {
+		d.countSignIn(ref, causeSeenUnavailable)
 	}
 }
 
@@ -202,7 +246,7 @@ func LoadDashboard(dir string) *Dashboard {
 	l := dashcfg.Limits
 	d := &Dashboard{slots: make(chan struct{}, l.GatewayDashNode), byRef: map[string]int{},
 		refused: map[string]*[5]int64{}, signIns: map[string]*[nSignInCauses]int64{}, projects: l.GatewayDashProject,
-		exchanges: make(chan struct{}, maxExchanges), logOutSends: make(chan struct{}, maxLogOutSends), usedCodes: map[[sha256.Size]byte]int64{}}
+		exchanges: make(chan struct{}, maxExchanges), logOutSends: make(chan struct{}, maxLogOutSends), seenSends: make(chan struct{}, maxSeenSends), usedCodes: map[[sha256.Size]byte]int64{}}
 	if d.broken = d.load(dir, b, err); d.broken != nil {
 		log.Printf("gateway: dashboard unavailable until restarted, project API served: %v", d.broken)
 		return d
@@ -358,13 +402,15 @@ const (
 	causeAdminToken                             // an access form whose token is not its session's
 	causeAdminNotAdmin                          // an access form of a session that is not an admin's
 	causeAdminChange                            // an admin's member change, whatever its outcome
+	causeSeenUnavailable                        // a sign-in with an e-mail the daemon did not record in time
+	causeSeenSkipped                            // a sign-in with an e-mail not reported: maxSeenSends in flight
 	nSignInCauses
 )
 
 var signInCauseNames = [nSignInCauses]string{"ok", "state", "binding", "token_key", "token_signature", "token_claim",
 	"token_time", "token_form", "issuer_error", "ticket", "cross_origin", "not_presented", "token_auth_time",
 	"exchange_refused", "exchange_unavailable", "code_replayed",
-	"log_out", "log_out_pending", "log_out_folded", "log_out_full", "admin_token", "admin_not_admin", "admin_change"}
+	"log_out", "log_out_pending", "log_out_folded", "log_out_full", "admin_token", "admin_not_admin", "admin_change", "seen_unavailable", "seen_skipped"}
 
 // countSignIn records an answer of the sign-in seam for ref by its cause.
 func (d *Dashboard) countSignIn(ref string, c signInCause) {

@@ -251,6 +251,9 @@ func TestIssuerStub_LoginHint(t *testing.T) {
 	if c := redeem("login_hint", "user-9", "stub_name", "Nine", "max_age", "1"); c.Sub != "user-9" || c.Name != "Nine" || c.AuthTime != 5000 {
 		t.Errorf("hinted: %+v", c)
 	}
+	if c := redeem("login_hint", "user-9", "stub_email", "nine@reach.test"); c.Email != "nine@reach.test" || c.Name != "" {
+		t.Errorf("stub_email: %+v", c)
+	}
 	if c := redeem("login_hint", "user-9", "stub_auth_time", "4000"); c.AuthTime != 4000 {
 		t.Errorf("stub_auth_time: %+v", c)
 	}

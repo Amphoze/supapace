@@ -10,11 +10,17 @@ import (
 )
 
 // Admin is a dashboard admin: a principal that may change any live project's
-// members from the dashboard.
+// members from the dashboard. Email is the directory's label of the
+// principal, "" when it has none.
 type Admin struct {
 	Issuer, Subject string
 	AddedAt         time.Time
+	Email           string
 }
+
+// adminQuery reads the admins with their labels, by issuer and subject.
+const adminQuery = `select a.issuer, a.subject, a.added_at, coalesce(p.email, '')
+	from dashboard_admin a left join person p using (issuer, subject) order by a.issuer, a.subject`
 
 // AddAdmin adds a dashboard admin. A bad principal, an existing admin and a
 // node at dashfile.MaxAdmins admins are ErrConflict.
@@ -55,7 +61,7 @@ func (s *Store) RemoveAdmin(ctx context.Context, issuer, subject string) error {
 
 // ListAdmins returns the dashboard admins by issuer and subject.
 func (s *Store) ListAdmins(ctx context.Context) ([]Admin, error) {
-	rows, err := s.pool.Query(ctx, "select issuer, subject, added_at from dashboard_admin order by issuer, subject")
+	rows, err := s.pool.Query(ctx, adminQuery)
 	if err != nil {
 		return nil, err
 	}

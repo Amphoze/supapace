@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -166,7 +167,9 @@ func serveSignIn(w http.ResponseWriter, r *http.Request, dr *dashRequest) {
 	case get && path == "/-/auth/signed-out" && s.ref == "_":
 		s.signedOut(query)
 	case get && path == "/" && s.ref == "_":
-		s.picker(query)
+		s.picker(query, false)
+	case get && path == "/team" && s.ref == "_":
+		s.picker(query, true)
 	case get && s.ref == "_" && strings.HasPrefix(path, fontPath):
 		s.font(path[len(fontPath):])
 	default:
@@ -689,7 +692,8 @@ func tokenCause(err error) signInCause {
 	return causeTokenForm // ErrMalformed, ErrDuplicateMember
 }
 
-// signedIn sets this host's session cookie, of browser bid, and answers the
+// signedIn sets this host's session cookie, of browser bid, with the token's
+// e-mail, reports the sign-in to the daemon when there is one, and answers the
 // page that navigates to ret — a page, not a redirect, so that the request
 // which follows is the host's own and carries the cookie. A session made in
 // the second of a log-out of this browser is issued at the log-out's
@@ -698,7 +702,7 @@ func tokenCause(err error) signInCause {
 func (s *signIn) signedIn(c jwtx.IDClaims, ret, bid string) {
 	iat := max(s.now.Unix(), s.d.endedNotBefore(s.dt, principal{s.is.Iss, c.Sub}, bid))
 	tok, err := dashtok.SignSession(s.d.priv, dashtok.Session{Iss: s.is.Iss, Sub: c.Sub, Name: displayName(c.Name),
-		Ref: s.ref, Bid: bid, Iat: iat, Exp: iat + s.is.SessionSeconds})
+		Ref: s.ref, Bid: bid, Iat: iat, Exp: iat + s.is.SessionSeconds, Email: c.Email})
 	if err != nil {
 		s.refuse(http.StatusServiceUnavailable, "unavailable")
 		return
@@ -706,6 +710,12 @@ func (s *signIn) signedIn(c jwtx.IDClaims, ret, bid string) {
 	setCookie(s.w, sessionCookie, tok, int(s.is.SessionSeconds), http.SameSiteStrictMode)
 	if _, marked := s.reauthSince(); marked {
 		setCookie(s.w, reauthCookie, "", -1, http.SameSiteNoneMode) // authenticated again: the marker has done its work
+	}
+	if c.Email != "" {
+		// The daemon records who signed in with which e-mail, and applies the
+		// invitations of that address; the sign-in never waits on it longer
+		// than seenWait, nor fails by it.
+		s.d.reportSeen(s.r.Context(), s.ref, wakesock.Seen{Iss: s.is.Iss, Sub: c.Sub, Email: c.Email})
 	}
 	s.count(causeOK)
 	s.page(http.StatusOK, "next", ret, nextHash, "'none'")
@@ -751,10 +761,12 @@ func (s *signIn) projects(p principal, except string) []string {
 	return refs
 }
 
-// picker is the sign-in host's page: the principal's projects, each a link
-// to its origin, and for a dashboard admin the access module (dashadmin.go).
-// Without a session it answers as a dashboard host does.
-func (s *signIn) picker(query string) {
+// picker is a page of the sign-in host: / — the principal's projects, each
+// a link to its origin — or, team set, /team — the node's people and
+// invitations, for a dashboard admin only (dashadmin.go); a signed-in
+// non-admin is sent to /. Without a session it answers as a dashboard host
+// does; the sign-in it begins returns to the page asked for.
+func (s *signIn) picker(query string, team bool) {
 	sess, ok := s.d.session(s.r, s.dt, "_", s.now)
 	switch {
 	case ok:
@@ -764,19 +776,26 @@ func (s *signIn) picker(query string) {
 	case s.d.unpresented(s.r, dashcfg.SignInLabel, s.now):
 		s.unpresented()
 		return
+	case team:
+		s.redirect("/-/auth/login?return=" + url.QueryEscape(returnPath("/team")))
+		return
 	default:
 		s.redirect("/-/auth/login")
 		return
 	}
-	data := s.pickerData(sess, query)
+	data := s.pickerData(sess, query, team)
+	if team && !data.Admin {
+		s.seeOther("/")
+		return
+	}
 	var b bytes.Buffer
 	if err := pickerPage.Execute(&b, data); err != nil {
 		s.refuse(http.StatusServiceUnavailable, "unavailable") // never half a page
 		return
 	}
 	action := "'none'"
-	if data.Admin != nil {
-		action = "'self'" // the module's forms post to this origin
+	if team {
+		action = "'self'" // the Team page's forms post to this origin
 	}
 	s.w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	s.policyHeaders(pickerPolicy(action))
@@ -784,18 +803,22 @@ func (s *signIn) picker(query string) {
 	s.w.Write(b.Bytes())
 }
 
-// pickerData is the page's data for sess: its projects by name, then ref,
-// and the admin module when sess's principal is an admin of the table.
-func (s *signIn) pickerData(sess dashtok.Session, query string) pickerData {
+// pickerData is the page's data for sess: on /, its projects by name, then
+// ref; on /team, the Team page's.
+func (s *signIn) pickerData(sess dashtok.Session, query string, team bool) pickerData {
 	me := principal{sess.Iss, sess.Sub}
-	data := pickerData{Name: sess.Name, Subject: sess.Sub, Node: s.dt.file.Node}
+	_, admin := s.dt.admins[me]
+	data := pickerData{Who: cmp.Or(sess.Email, sess.Name, sess.Sub), Subject: sess.Sub, Email: sess.Email, Node: s.dt.file.Node, Admin: admin, Team: team}
+	if team {
+		if admin {
+			data.T = s.teamData(me, query)
+		}
+		return data
+	}
 	for _, ref := range s.projects(me, "") {
 		data.Projects = append(data.Projects, pickerProject{s.origin(ref) + "/", s.dt.file.Projects[ref].Name, ref,
 			strings.ReplaceAll(s.dt.roles[ref][me], "_", "-")})
 	}
 	slices.SortStableFunc(data.Projects, func(a, b pickerProject) int { return strings.Compare(a.Name, b.Name) }) // refs already in order
-	if _, ok := s.dt.admins[me]; ok {
-		data.Admin = s.adminData(me, query)
-	}
 	return data
 }

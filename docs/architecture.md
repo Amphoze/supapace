@@ -28,7 +28,7 @@ per-package detail (bounds, caller rules, known limits); this page is the overvi
   before the daemon is back; `dashboard revoke` is the operator's durable answer.
 - **Cost of a log-out.** Each log-out by a member costs the daemon one rewrite of the dashboard
   file: milliseconds at ordinary sizes; at the largest file the caps allow, about one CPU-second
-  and 80 MiB written. A member causes at most one such rewrite per sign-in, and sign-ins are
+  and 120 MiB written. A member causes at most one such rewrite per sign-in, and sign-ins are
   paced; the gateway sends one log-out at a time. A rewrite slower than the gateway's 2 s send is
   answered as not recorded yet; the row is stored all the same and the gateway's resend confirms it
   once a later rendering fits in 2 s (if none does, the entry stays pending for its life: refused all the same).

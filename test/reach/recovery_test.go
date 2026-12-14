@@ -66,7 +66,7 @@ const (
 	wipeEnv      = "SUPAPACE_WIPE_NODE" // set: the wiped-node drill may run (alone, last)
 	wnPauseTable = "reach_standin"      // inet table that keeps job traffic from the stand-in
 	recoverWait  = 40 * time.Minute
-	reportLine   = "memberships, session revocations and service keys are as of the recovered point"
+	reportLine   = "memberships, invitations, session revocations and service keys are as of the recovered point"
 	partlyRefuse = "partly declared"
 )
 

@@ -122,14 +122,17 @@ func (p *Pusher) render(ctx context.Context) (dashfile.File, error) {
 		f.LoggedOut = append(f.LoggedOut, dashfile.LogOut{Iss: l.Issuer, Sub: l.Subject, Browser: l.Browser, NotBefore: ceilSeconds(l.NotBefore)})
 	}
 	for _, a := range t.Admins {
-		f.Admins = append(f.Admins, dashfile.Admin{Iss: a.Issuer, Sub: a.Subject})
+		f.Admins = append(f.Admins, dashfile.Admin{Iss: a.Issuer, Sub: a.Subject, Email: a.Email})
 	}
 	for _, tp := range t.Projects {
 		ms := make([]dashfile.Member, 0, len(tp.Members))
 		for _, m := range tp.Members {
-			ms = append(ms, dashfile.Member{Iss: m.Issuer, Sub: m.Subject, Role: m.Role})
+			ms = append(ms, dashfile.Member{Iss: m.Issuer, Sub: m.Subject, Role: m.Role, Email: m.Email})
 		}
 		dp := dashfile.Project{Name: tp.Name, Members: ms}
+		for _, in := range tp.Invites {
+			dp.Invites = append(dp.Invites, dashfile.Invite{Iss: in.Issuer, Email: in.Email, Role: in.Role, Exp: in.ExpiresAt.Unix()})
+		}
 		if p.cfg.DashboardMCP && tp.MCP { // both switches, or the file carries no MCP endpoint
 			dp.MCP = mcpEntry(tp)
 		}

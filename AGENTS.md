@@ -12182,3 +12182,113 @@ key set after its create.
 - Tests: `TestFonts` (the three names, each served with its type and cache header, same-origin
   and cross-site requests, faces in the style); `TestDash28_AdminAccess_Browser` checks the
   three fonts load and that the heading and a project's ref use Manrope and Source Code Pro.
+
+## 2026-12-14 — public gate: addresses at reserved top-level domains in content
+- In a blob's content (`checker.rules`, the blob scan) an e-mail address whose whole domain
+  ends in `.test`, `.example` or `.invalid`, case ignored, is no e-mail finding
+  (`reservedMail`); every other match of the line still is one. Path names, messages, header
+  lines and author/committer/tagger identities keep the rule as before (`checker.line`,
+  `identity`). The host-name and deny-list rules see the line unchanged; the host rule never
+  refused names under these TLDs. Tests: `TestRules_ReservedMailInContent`; script E02–E02i.
+
+## 2026-12-14 — contracts for e-mail labels, sign-in reports and invitations
+- `internal/mailaddr` (standard library only): `Form(s) (string, bool)` — 3 to 254 bytes of
+  printable ASCII (0x21–0x7e), exactly one '@', not first or last; ASCII letters lowered —
+  and `MaxBytes` 254. `dashfile.Email` / `dashfile.MaxEmailBytes` are its exported names;
+  `jwtx`, `dashtok` and `wakesock` import `mailaddr` and stay free of the file's packages.
+- Dashboard file: `Member.Email`, `Admin.Email` (optional last members, absent when empty, in
+  `Email` form); `Project.Invites` ([{iss, email, role, exp}], optional after `mcp`; principal
+  iss, e-mail in its form, role owner|developer|read_only, exp > 0, no repeated (iss, email);
+  `MaxInvites` 64 a project, `MaxInviteRows` 4,096 the file). `MaxBytes` 80 → 120 MiB: the
+  file at every cap is 117.6 MB (`TestCaps_WorstCaseFromTheConstantsFitsMaxBytes`). An older
+  gateway refuses a file with these members: daemon and gateway are upgraded together.
+- `jwtx.IDClaims.Email`: the `email` claim in its form, "" when absent, not a string, not an
+  address or `email_verified` is false or "false"; never fails the token.
+- `dashtok.Session.Email` (`email`, last, absent when empty, in its form); old sessions verify.
+- Wake socket: `POST /v1/seen` (`Seen{iss, sub, email}`, exactly the three, at most 1 KiB;
+  204 | 503 unavailable; `SeenHandler`, absent → 404; `SeenBound` 3 s, `SeenWait` 4 s;
+  `Client.Seen`). `MemberChange.Email` (optional member): exactly one of sub and email, the
+  e-mail in its form, else 400. `MemberResult.Result` also `invited` and `cancelled` (both
+  sides, `memberResults`).
+- Caps fixtures: the gateway's `capsWorstFile` carries member and admin e-mails and 4,096
+  invitations (115.9 MB); `TestDashTable_AtTheCaps_GatewayHeap`'s bound 128 → 256 MiB (the
+  read buffer alone is the file's size; measured 150–234 MiB, the heap's mapped size moves in
+  large steps).
+
+### 2026-12-14 — directory of sign-ins, invitations, member changes by e-mail (store schema 12)
+- Store schema 12 (`migration_12.sql`; `migration_11.sql` pinned in `released_test.go`):
+  `person(issuer, subject, email, seen_at)`, pk (issuer, subject), unique (issuer, email);
+  `invite(ref → project on delete cascade, issuer, email, role, by_issuer, by_subject,
+  created_at, expires_at)`, pk (ref, issuer, email); by_* both null = the operator. Functions in
+  `internal/store/person.go`: `RecordPerson` (exclusive table lock; hand-over deletes the other
+  subject's row; at `MaxPersons` 16,384 the oldest-seen non-member non-admin row goes, none →
+  not stored), `PersonByEmail`, `PutInvite` (replace; `dashfile.MaxInvites` a project and
+  `MaxInviteRows` a node → ErrConflict; FK → ErrNotFound), `DeleteInvite` (role "" any; expired
+  rows deleted in the same committed transaction even when none matched), `PersonInvites`
+  (oldest first), `ListInvites`. `InviteTTL` 7 days; every read filters `expires_at > now()`.
+  `Member.Email`, `Admin.Email` (last fields, read by a left join on person) and
+  `TableProject.Invites`; `dashpush` renders them (`Exp` = expires_at, unix seconds, floor).
+  `TestPush_AtTheCapsStillParses` is back to ≥ 90 % of `MaxBytes` (115.9 MB measured).
+- `adminapi`: `MemberChanger.change` → admin check → `live` → writer → by e-mail: issuer must be
+  the dashboard's; role "" → `DeleteInvite` → cancelled / ErrNotMember; directory hit → `ensure`
+  (the one add/change path, results as before); miss → `grant()` → `PutInvite` → invited (ErrConflict
+  → ErrBusy via `memberError`). `ApplyInvite(ctx, inv, sub)`: project gone (not found, other node,
+  deleting/deleted/purged/aborted) → delete; else `ensure`, then delete (role-matched, so a
+  replacement survives an older run); membership is committed before the delete. Root socket:
+  `POST /members` takes `email` (exactly one of subject/email) → doc with `result` and `email`,
+  or `{ref, issuer, email, role, result:"invited", dashboard_generation}`; `GET
+  /v1/projects/{ref}/invites`; `POST /v1/projects/{ref}/invites/remove {email[, issuer]}`;
+  `POST /v1/dashboard/admins {email}` (directory only, else 404); lists carry `email`.
+- Daemon: `fnWaker.Seen` (`cmd/supapaced/dashseen.go`) validates, ignores another issuer, records,
+  starts one run per (issuer, e-mail) (a report during a run sets `again` with the latest
+  subject). The run pushes when the label changed, then applies invitations oldest first, each
+  waiting for `memberSlot` (now a 1-slot channel: `ChangeMember` still try-sends, busy at once)
+  within `MemberBound`, stopping when the directory gives the address to another subject; a
+  failure keeps it and logs one warning with %q-quoted strings. Runs use the wake socket's ctx and
+  `d.bg`. Expired invitations leave the file through the push converger's next round.
+- CLI: `member add REF --email E --role R` (result word on stderr), `member invites REF`,
+  `member uninvite REF --email E [--issuer]`, `dashboard admin add --email E`; list rows show the
+  address. Recovery report line names invitations (`test/reach/recovery_test.go`'s `reportLine`
+  follows). docs/operations.md: "Dashboard e-mail addresses and invitations", upgrade-together note.
+
+### 2026-12-14 — gateway: e-mail in the session, sign-in reports, the Team page
+- `signedIn` signs `dashtok.Session.Email` from `jwtx.IDClaims.Email` and, when it is not
+  empty, reports the sign-in (`wakesock.Seen{iss, sub, email}`) through `Dashboard.SetSeen`
+  (`cmd/gateway` passes the wake-socket client): best effort, bounded by `seenWait`
+  (`wakesock.SeenWait`, a variable for tests); an error is counted as the sign-in cause
+  `seen_unavailable` (appended last to the sign-in line), never shown.
+- Sign-in host routes: `GET /` the projects only, for everyone, `form-action 'none'`, no form;
+  `GET /team` (`signIn.picker(query, true)`) for a dashboard admin, `form-action 'self'`; a
+  signed-in non-admin gets `303 /`; without a session the answers of `/`, the login's return
+  being `/team`. Project hosts have no `/team`.
+- `POST /-/admin/member`: checks and their order unchanged; the form takes exactly one of
+  `subject` and `email` (`dashfile.Email` form, else `invalid`; with `email` the `issuer`
+  field is not read and `MemberChange.Iss` is "", the node's issuer); answers
+  `303 /team?done=<code>`; codes `invited` and `cancelled` (in force; `pending` otherwise).
+  The log line of a change by e-mail names `e-mail` in place of issuer and subject.
+- Pages (`dashpicker.go`): one template, style and script for both, admitted by hash; top bar
+  (node, "Signed in as" e-mail/name/subject, Log out), a sidebar of inline SVG icons that the
+  script folds (`localStorage` `sp-nav`; open without script), ≤ 640 px a strip. `/team`
+  (`teamData` in `dashadmin.go`): one row per (issuer, subject) over admins and members, by
+  e-mail, the unlabelled last by subject; access chips highest role first, two shown and
+  "+n more"; YOU/ADMIN/earlier-issuer tags; unexpired invitations with a cancel form. Sheets by
+  `:target` only: `#invite` (role cards, project, e-mail) and `#p-<n>` per person (one form a
+  project, the 0009 cost texts); ids are fixed or `p-<index>`, never file text. Without an
+  e-mail in the session `/` keeps the subject footer and the old empty text.
+- Tests: `dashteam_test.go` (session e-mail and reports, a failing or silent daemon, posts by
+  e-mail and their refusal order, `memberChange`), `TestTeamPage_*` and `TestPicker_Email` in
+  `dashadmin_test.go`; the pinned page and Location tests moved to `/team`.
+- Sign-in reports in flight are capped at `maxSeenSends` (4, node-wide): a sign-in over the cap
+  sends none and counts `seen_skipped` (appended last to the sign-in line), so wakes never wait
+  behind reports on the wake socket; its invitations wait for the person's next sign-in, which
+  the empty projects page says (reload, then log out and sign in again).
+- The sheets' forms and role selects are `autocomplete="off"`: a reload never puts back, by
+  position, a value of another row; each select shows the stored role.
+
+### 2026-12-14 — an invitation written while its person signs in
+- `api.invite` (`internal/adminapi/invites.go`) writes an invitation, then reads the directory
+  again: a person whose sign-in was recorded between the directory's miss and the write (their
+  run may have read the invitations before this one was there) is given the role at once
+  through `ensure` (granted, changed or unchanged; the add or the change drops the
+  invitation), by `MemberChanger.change` and by `addByEmail` alike. Test:
+  `TestByEmail_SignedInWhileInvited` (the sign-in arrives at the containment check).

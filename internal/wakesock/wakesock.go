@@ -11,17 +11,19 @@
 //	POST /v1/code         {"code":…, "verifier":…}   200 {"id_token":…} | 502 refused | 504 no answer
 //	POST /v1/logout       {"iss":…, "sub":…, "browser":…, "not_before":…}
 //	                      204 recorded | 409 full | 409 not_member | 503 unavailable
-//	POST /v1/member       {"actor_iss":…, "actor_sub":…, "ref":…, "iss":…, "sub":…, "role":…}
-//	                      200 {"result":"granted"|"changed"|"removed"|"unchanged", "in_force":…}
+//	POST /v1/member       {"actor_iss":…, "actor_sub":…, "ref":…, "iss":…, "sub":…, "role":…[, "email":…]}
+//	                      200 {"result":"granted"|"changed"|"removed"|"unchanged"|"invited"|"cancelled", "in_force":…}
 //	                      | 403 not_admin | 404 no_project | 404 not_member | 409 busy
 //	                      | 503 containment | 503 unavailable
+//	POST /v1/seen         {"iss":…, "sub":…, "email":…}, at most 1 KiB   204 | 400 bad_request | 503 unavailable
 //
 // "refs" are projects whose REST service is idle, "fn" projects whose function
 // runtime is. A handler without the functions' calls (FnHandler) answers
 // wake-fn 404 and is not told of "fn"; one without the dashboard's code
 // exchange (CodeHandler) answers code 404; one without the dashboard's
 // log-out record (LogOutHandler) answers logout 404; one without the
-// dashboard's member change (MemberHandler) answers member 404.
+// dashboard's member change (MemberHandler) answers member 404; one without
+// the sign-in report (SeenHandler) answers seen 404.
 //
 // The log-out request records that the principal's dashboard sessions made in
 // one browser ("" every browser) before not_before (unix seconds) are ended.
@@ -29,8 +31,14 @@
 // The member request is a dashboard admin's change of one project's member:
 // the actor is the admin's principal, which the daemon checks against its own
 // list at every request. role is owner, developer, read_only, or "" for a
-// removal; iss "" names the node's current sign-in issuer. in_force is false
-// when the change is committed but not yet in force everywhere.
+// removal; iss "" names the node's current sign-in issuer. Exactly one of sub
+// and email names the person: email, in dashfile.Email form, a person of the
+// dashboard issuer (iss "" or that issuer), who may not have signed in yet.
+// in_force is false when the change is committed but not yet in force
+// everywhere.
+//
+// The seen request reports a dashboard sign-in: the principal and the e-mail
+// its ID token carried (in dashfile.Email form).
 //
 // The code request is the dashboard sign-in's: the gateway has no route out
 // of the node, so the daemon redeems an authorization code at the issuer's
@@ -58,6 +66,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/Amphoze/supapace/internal/mailaddr"
 )
 
 const SocketName = "wake.sock"
@@ -81,6 +91,8 @@ const (
 	codePath   = "/v1/code"
 	logOutPath = "/v1/logout"
 	memberPath = "/v1/member"
+	seenPath   = "/v1/seen"
+	maxSeen    = 1 << 10 // a seen request's body
 )
 
 // MemberBound is the daemon's bound for one member change: a change may
@@ -92,6 +104,13 @@ const MemberBound = 45 * time.Second
 // longer than the daemon works, so a change that ends just inside
 // MemberBound is not reported as no answer.
 const MemberWait = MemberBound + 5*time.Second
+
+// SeenBound is the daemon's bound for one sign-in report; SeenWait the
+// caller's wait for its answer.
+const (
+	SeenBound = 3 * time.Second
+	SeenWait  = SeenBound + time.Second
+)
 
 // logOutAhead is how far ahead of now, in seconds, a log-out's not_before may
 // be: the longest dashboard session (8 h) and a minute.
@@ -157,7 +176,9 @@ type LogOutHandler interface {
 	LogOut(ctx context.Context, l LogOut) error
 }
 
-// MemberChange is a dashboard admin's change of one project's member.
+// MemberChange is a dashboard admin's change of one project's member. Exactly
+// one of Sub and Email is set; Email is in dashfile.Email form, and with it Iss
+// is the dashboard issuer.
 type MemberChange struct {
 	ActorIss string `json:"actor_iss"`
 	ActorSub string `json:"actor_sub"`
@@ -165,10 +186,13 @@ type MemberChange struct {
 	Iss      string `json:"iss"`
 	Sub      string `json:"sub"`
 	Role     string `json:"role"`
+	Email    string `json:"email,omitempty"`
 }
 
-// MemberResult is a committed change: Result is granted, changed, removed or
-// unchanged; InForce is false while a push, rotation or clean-up is owed.
+// MemberResult is a committed change: Result is granted, changed, removed,
+// unchanged, invited (an invitation written or replaced) or cancelled (an
+// invitation removed); InForce is false while a push, rotation or clean-up is
+// owed.
 type MemberResult struct {
 	Result  string `json:"result"`
 	InForce bool   `json:"in_force"`
@@ -177,9 +201,24 @@ type MemberResult struct {
 // MemberHandler is the daemon's half of the dashboard's member change: the
 // result once committed, or ErrNotAdmin, ErrNoProject, ErrNotMember, ErrBusy
 // or ErrContainment with nothing written; any other error, or a result outside
-// the four, is answered as unavailable. It must return within MemberBound.
+// the six, is answered as unavailable. It must return within MemberBound.
 type MemberHandler interface {
 	ChangeMember(ctx context.Context, c MemberChange) (MemberResult, error)
+}
+
+// Seen is a dashboard sign-in: the principal and the e-mail its ID token
+// carried, in dashfile.Email form.
+type Seen struct {
+	Iss   string `json:"iss"`
+	Sub   string `json:"sub"`
+	Email string `json:"email"`
+}
+
+// SeenHandler is the daemon's half of the sign-in report: it records the
+// person and returns; work that follows from it runs after it returns. Any
+// error is answered as unavailable. It must return within SeenBound.
+type SeenHandler interface {
+	Seen(ctx context.Context, s Seen) error
 }
 
 // Handler is the daemon's half.
@@ -380,7 +419,28 @@ func (c *Client) ChangeMember(ctx context.Context, m MemberChange) (MemberResult
 	return MemberResult{}, ErrUnavailable
 }
 
-var memberResults = map[string]bool{"granted": true, "changed": true, "removed": true, "unchanged": true}
+// memberResults are the results of a committed change, both sides.
+var memberResults = map[string]bool{"granted": true, "changed": true, "removed": true, "unchanged": true, "invited": true, "cancelled": true}
+
+// Seen reports a dashboard sign-in: nil once the daemon recorded it,
+// ErrUnavailable for everything else (no socket, a daemon without the report,
+// a refused body, no answer in time). A report whose body would pass 1 KiB (a
+// principal of many escaped characters) is refused by the daemon. It returns
+// within SeenWait; the caller never shows its error to the person.
+func (c *Client) Seen(ctx context.Context, s Seen) error {
+	b, err := json.Marshal(s)
+	if err != nil {
+		return ErrUnavailable
+	}
+	status, _, err := c.do(ctx, seenPath, b, SeenWait)
+	switch {
+	case err != nil:
+		return err
+	case status != http.StatusNoContent:
+		return ErrUnavailable
+	}
+	return nil
+}
 
 // memberErrors: each error of a member change, its status and code.
 var memberErrors = []struct {
@@ -496,11 +556,13 @@ func (s server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	isLogOut := hasLogOut && r.RequestURI == logOutPath
 	mh, hasMember := s.h.(MemberHandler)
 	isMember := hasMember && r.RequestURI == memberPath
+	sh, hasSeen := s.h.(SeenHandler)
+	isSeen := hasSeen && r.RequestURI == seenPath
 	switch {
 	case r.ProtoMajor != 1 || r.ProtoMinor != 1:
 		answer(w, http.StatusHTTPVersionNotSupported, "http_version_not_supported")
 		return
-	case isWake && !refRE.MatchString(ref), !isWake && !isCode && !isLogOut && !isMember && r.RequestURI != idlePath:
+	case isWake && !refRE.MatchString(ref), !isWake && !isCode && !isLogOut && !isMember && !isSeen && r.RequestURI != idlePath:
 		answer(w, http.StatusNotFound, "not_found")
 		return
 	case r.Method != http.MethodPost:
@@ -517,6 +579,10 @@ func (s server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if isMember {
 		serveMember(w, r, mh)
+		return
+	}
+	if isSeen {
+		serveSeen(w, r, sh)
 		return
 	}
 	if isWake {
@@ -641,13 +707,15 @@ func serveLogOut(w http.ResponseWriter, r *http.Request, h LogOutHandler) {
 	}
 }
 
-// serveMember answers a member change: a body of exactly the six members, each
-// once, in their exact spelling and forms, then the handler's result (200) or
-// its error's status and code. The handler's error is never written.
+// serveMember answers a member change: a body of exactly the six members and
+// an optional email, each once, in their exact spelling and forms, exactly one
+// of sub and email non-empty, then the handler's result (200) or its error's
+// status and code. The handler's error is never written.
 func serveMember(w http.ResponseWriter, r *http.Request, h MemberHandler) {
 	m, ok := readMember(http.MaxBytesReader(w, r.Body, maxBody))
+	person := printable(m.Sub) && m.Email == "" || m.Sub == "" && mailForm(m.Email)
 	if !ok || !printable(m.ActorIss) || !printable(m.ActorSub) || !refRE.MatchString(m.Ref) ||
-		(m.Iss != "" && !printable(m.Iss)) || !printable(m.Sub) || !memberRoles[m.Role] {
+		(m.Iss != "" && !printable(m.Iss)) || !person || !memberRoles[m.Role] {
 		answer(w, http.StatusBadRequest, "bad_request")
 		return
 	}
@@ -670,36 +738,70 @@ func serveMember(w http.ResponseWriter, r *http.Request, h MemberHandler) {
 	answer(w, http.StatusServiceUnavailable, "unavailable")
 }
 
+// serveSeen answers a sign-in report: a body of at most 1 KiB of exactly the
+// three members, each once, in their exact spelling and forms, then 204 once
+// the handler returned nil, else 503. The handler's error is never written.
+func serveSeen(w http.ResponseWriter, r *http.Request, h SeenHandler) {
+	var s Seen
+	ok := readStrings(http.MaxBytesReader(w, r.Body, maxSeen), map[string]*string{"iss": &s.Iss, "sub": &s.Sub, "email": &s.Email}, "")
+	if !ok || !printable(s.Iss) || !printable(s.Sub) || !mailForm(s.Email) {
+		answer(w, http.StatusBadRequest, "bad_request")
+		return
+	}
+	if err := boundedBy(r.Context(), SeenBound, func(ctx context.Context) error { return h.Seen(ctx, s) }); err != nil {
+		answer(w, http.StatusServiceUnavailable, "unavailable")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// mailForm: an e-mail address in its kept form (mailaddr.Form, which is
+// dashfile.Email).
+func mailForm(s string) bool {
+	f, ok := mailaddr.Form(s)
+	return ok && f == s
+}
+
 var memberRoles = map[string]bool{"owner": true, "developer": true, "read_only": true, "": true}
 
 // readMember reads one object of exactly the six string members of a
-// MemberChange, each once and in its exact spelling, and nothing after it.
+// MemberChange and its optional email, each once and in its exact spelling,
+// and nothing after it.
 func readMember(body io.Reader) (MemberChange, bool) {
 	var m MemberChange
-	fields := map[string]*string{"actor_iss": &m.ActorIss, "actor_sub": &m.ActorSub, "ref": &m.Ref, "iss": &m.Iss, "sub": &m.Sub, "role": &m.Role}
+	fields := map[string]*string{"actor_iss": &m.ActorIss, "actor_sub": &m.ActorSub, "ref": &m.Ref, "iss": &m.Iss, "sub": &m.Sub, "role": &m.Role, "email": &m.Email}
+	ok := readStrings(body, fields, "email")
+	return m, ok
+}
+
+// readStrings reads one object whose members are exactly the string members
+// of fields, each once and in its exact spelling (optional may be absent), and
+// nothing after it.
+func readStrings(body io.Reader, fields map[string]*string, optional string) bool {
 	dec := json.NewDecoder(body)
 	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
-		return m, false
+		return false
 	}
 	for dec.More() {
 		k, err := dec.Token()
 		if err != nil {
-			return m, false
+			return false
 		}
 		p := fields[k.(string)] // an object's key is always a string
 		v, err := dec.Token()
 		s, isStr := v.(string)
 		if p == nil || err != nil || !isStr {
-			return m, false
+			return false
 		}
 		*p = s
 		delete(fields, k.(string))
 	}
+	delete(fields, optional)
 	if tok, err := dec.Token(); err != nil || tok != json.Delim('}') || len(fields) != 0 {
-		return m, false
+		return false
 	}
 	_, err := dec.Token()
-	return m, err == io.EOF
+	return err == io.EOF
 }
 
 // printable: 1 to 255 bytes of printable ASCII, as an issuer and a subject are.

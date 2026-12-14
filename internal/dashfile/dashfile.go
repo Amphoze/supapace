@@ -1,9 +1,9 @@
 // Package dashfile is the gateway's dashboard file: the node's sign-in issuer,
 // the revocations and browser log-outs still in force, every live project's
-// members and the node's dashboard admins. One writer renders it whole; the
-// gateway reads it with Parse, which is strict — every member exactly once and
-// in its exact spelling, nothing unknown, nothing trailing — and enforces
-// every cap while it reads, before it builds the value.
+// members and invitations, and the node's dashboard admins. One writer renders
+// it whole; the gateway reads it with Parse, which is strict — every member
+// exactly once and in its exact spelling, nothing unknown, nothing trailing —
+// and enforces every cap while it reads, before it builds the value.
 package dashfile
 
 import (
@@ -18,6 +18,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/Amphoze/supapace/internal/dashcfg"
+	"github.com/Amphoze/supapace/internal/mailaddr"
 	"github.com/Amphoze/supapace/internal/nodecfg"
 )
 
@@ -37,10 +38,12 @@ type File struct {
 }
 
 // Admin is a dashboard admin: a principal that may change any live project's
-// members from the dashboard.
+// members from the dashboard. Email, absent when unknown, is a label in Email
+// form.
 type Admin struct {
-	Iss string `json:"iss"`
-	Sub string `json:"sub"`
+	Iss   string `json:"iss"`
+	Sub   string `json:"sub"`
+	Email string `json:"email,omitempty"`
 }
 
 type Issuer struct {
@@ -92,6 +95,31 @@ type Project struct {
 	// MCP is present only while the project's MCP endpoint is on, at the
 	// node and at the project; absent, the endpoint is not served.
 	MCP *MCP `json:"mcp,omitempty"`
+	// Invites are the project's unexpired invitations, absent when none.
+	Invites []Invite `json:"invites,omitempty"`
+}
+
+// Invite is an invitation: the person who signs in from Iss with Email (in
+// Email form) becomes a member with Role. Exp is when it lapses (unix seconds).
+type Invite struct {
+	Iss   string `json:"iss"`
+	Email string `json:"email"`
+	Role  string `json:"role"`
+	Exp   int64  `json:"exp"`
+}
+
+// Email gives the form an e-mail address is kept and compared in: ASCII letters
+// lowered. ok is false unless it is 3 to MaxEmailBytes bytes of printable ASCII
+// (0x21 to 0x7e) with exactly one '@', not first and not last.
+func Email(s string) (string, bool) { return mailaddr.Form(s) }
+
+// MaxEmailBytes is the longest e-mail address.
+const MaxEmailBytes = mailaddr.MaxBytes
+
+// email: absent, or in Email form.
+func email(s string, required bool) bool {
+	f, ok := Email(s)
+	return s == "" && !required || ok && f == s
 }
 
 // MCP is a project's MCP endpoint: its unexpired tokens.
@@ -112,10 +140,13 @@ type MCPToken struct {
 	Exp      int64  `json:"exp"`
 }
 
+// Member is a member of a project. Email, absent when unknown, is a label in
+// Email form.
 type Member struct {
-	Iss  string `json:"iss"`
-	Sub  string `json:"sub"`
-	Role string `json:"role"`
+	Iss   string `json:"iss"`
+	Sub   string `json:"sub"`
+	Role  string `json:"role"`
+	Email string `json:"email,omitempty"`
 }
 
 // The caps: rows, then string lengths in bytes before encoding (an issuer or
@@ -125,9 +156,10 @@ type Member struct {
 const MaxProjects, MaxMembers, MaxRevocations, MaxKeys = 4096, 256, 4096, 16
 const MaxLogOuts = 4096
 const MaxAdmins = 64
+const MaxInvites, MaxInviteRows = 64, 4096                               // per project, the whole file
 const MaxMemberRows = 16384                                              // the whole file
 const MaxMCPTokens, MaxMCPTokensPerMember, MaxMCPTokenRows = 32, 4, 4096 // per project, per member of it, the whole file
-const MaxBytes = 80 << 20
+const MaxBytes = 120 << 20
 const MaxClientIDBytes, MaxURLBytes, MaxKidBytes, MaxNBytes, MaxEBytes, MaxNameBytes, MaxNodeBytes = 255, 2048, 255, 1400, 16, 64, 255
 
 // maxSessionSeconds is the longest session an issuer row may set (8 h).
@@ -291,16 +323,29 @@ func (f File) validate() error {
 	}
 	admins := make(map[Admin]bool, len(f.Admins))
 	for _, a := range f.Admins {
-		if !principal(a.Iss) || !principal(a.Sub) || admins[a] {
-			bad("admin %q: bad or repeated principal", a.Sub)
+		k := Admin{Iss: a.Iss, Sub: a.Sub}
+		if !principal(a.Iss) || !principal(a.Sub) || admins[k] || !email(a.Email, false) {
+			bad("admin %q: bad or repeated principal, or bad e-mail", a.Sub)
 		}
-		admins[a] = true
+		admins[k] = true
 	}
 	if len(f.Projects) > MaxProjects {
 		bad("%d projects, more than %d", len(f.Projects), MaxProjects)
 	}
-	rows, tokens := 0, 0
+	rows, tokens, invites := 0, 0, 0
 	for ref, p := range f.Projects {
+		invites += len(p.Invites)
+		if len(p.Invites) > MaxInvites {
+			bad("project %s: %d invitations, more than %d", ref, len(p.Invites), MaxInvites)
+		}
+		inv := make(map[[2]string]bool, len(p.Invites))
+		for _, in := range p.Invites {
+			k := [2]string{in.Iss, in.Email}
+			if !principal(in.Iss) || !email(in.Email, true) || !validRole(in.Role) || in.Exp <= 0 || inv[k] {
+				bad("project %s: invitation of %q: bad or repeated issuer and e-mail, bad role or exp", ref, in.Email)
+			}
+			inv[k] = true
+		}
 		if p.MCP != nil {
 			tokens += len(p.MCP.Tokens)
 			if len(p.MCP.Tokens) > MaxMCPTokens {
@@ -342,12 +387,17 @@ func (f File) validate() error {
 				bad("project %s: role %q", ref, m.Role)
 			case seen[k]:
 				bad("project %s: duplicate principal %q", ref, m.Sub)
+			case !email(m.Email, false):
+				bad("project %s: member %q: e-mail %.64q not in its form", ref, m.Sub, m.Email)
 			}
 			seen[k] = true
 		}
 	}
 	if rows > MaxMemberRows {
 		bad("%d member rows, more than %d", rows, MaxMemberRows)
+	}
+	if invites > MaxInviteRows {
+		bad("%d invitations, more than %d", invites, MaxInviteRows)
 	}
 	if tokens > MaxMCPTokenRows {
 		bad("%d MCP tokens, more than %d", tokens, MaxMCPTokenRows)
@@ -372,13 +422,14 @@ var (
 	issShape = &shape{kind: 'o', nullable: true, fields: []string{"iss", "client_id", "authorize_url", "end_session_url", "session_seconds", "keys", "flow"}, optional: 1,
 		sub: []*shape{str, str, str, str, num, {kind: 'a', max: MaxKeys, sub: []*shape{keyShape}}, str}}
 	revShape  = &shape{kind: 'o', fields: []string{"iss", "sub", "not_before"}, sub: []*shape{str, str, num}}
-	memShape  = &shape{kind: 'o', fields: []string{"iss", "sub", "role"}, sub: []*shape{str, str, str}}
+	memShape  = &shape{kind: 'o', fields: []string{"iss", "sub", "role", "email"}, optional: 1, sub: []*shape{str, str, str, str}}
+	invShape  = &shape{kind: 'o', fields: []string{"iss", "email", "role", "exp"}, sub: []*shape{str, str, str, num}}
 	tokShape  = &shape{kind: 'o', fields: []string{"id", "member", "role", "sha256", "read_only", "iat", "exp"}, sub: []*shape{str, num, str, str, boolean, num, num}}
 	mcpShape  = &shape{kind: 'o', fields: []string{"tokens"}, sub: []*shape{{kind: 'a', max: MaxMCPTokens, sub: []*shape{tokShape}}}}
-	projShape = &shape{kind: 'o', fields: []string{"name", "members", "mcp"}, optional: 1,
-		sub: []*shape{str, {kind: 'a', max: MaxMembers, sub: []*shape{memShape}}, mcpShape}}
+	projShape = &shape{kind: 'o', fields: []string{"name", "members", "mcp", "invites"}, optional: 2,
+		sub: []*shape{str, {kind: 'a', max: MaxMembers, sub: []*shape{memShape}}, mcpShape, {kind: 'a', max: MaxInvites, sub: []*shape{invShape}}}}
 	outShape   = &shape{kind: 'o', fields: []string{"iss", "sub", "browser", "not_before"}, sub: []*shape{str, str, str, num}}
-	adminShape = &shape{kind: 'o', fields: []string{"iss", "sub"}, sub: []*shape{str, str}}
+	adminShape = &shape{kind: 'o', fields: []string{"iss", "sub", "email"}, optional: 1, sub: []*shape{str, str, str}}
 	fileShape  = &shape{kind: 'o', fields: []string{"generation", "node", "studio_domain", "studio", "issuer", "revoked", "projects", "logged_out", "admins"}, optional: 2,
 		sub: []*shape{num, str, str, str, issShape, {kind: 'a', max: MaxRevocations, sub: []*shape{revShape}}, {kind: 'm', max: MaxProjects, sub: []*shape{projShape}},
 			{kind: 'a', max: MaxLogOuts, sub: []*shape{outShape}}, {kind: 'a', max: MaxAdmins, sub: []*shape{adminShape}}}}

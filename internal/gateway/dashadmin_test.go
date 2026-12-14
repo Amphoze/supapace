@@ -2,10 +2,12 @@ package gateway
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"html"
 	"io"
 	"log"
@@ -97,62 +99,108 @@ func grantForm(token string) string {
 
 var noteRE = regexp.MustCompile(`<p class="note( bad)?" role="status">([^<]*)</p>`)
 
-// TestAdminPage_ModuleForAdminsOnly_Policy: an admin's page carries the
-// access module with its form token and form-action 'self'; any other
-// viewer's page has no module, no token and form-action 'none', whatever
-// the query says. The page's own style and script are admitted by hash.
-func TestAdminPage_ModuleForAdminsOnly_Policy(t *testing.T) {
+// pickerWant is the pages' policy with form-action action.
+func pickerWant(action string) string {
+	return "default-src 'none'; script-src " + hashOf(pickerScript) + "; style-src " + hashOf(pickerStyle) +
+		"; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action " + action
+}
+
+// teamOf is GET /team on the sign-in host as a navigation with cookie.
+func (e *authEnv) teamOf(t *testing.T, cookie, query string) *httptest.ResponseRecorder {
+	t.Helper()
+	return e.askAction(t, get(signInH, "/team"+query, append(navTo("none"), "Cookie", cookie)...), "'self'")
+}
+
+// TestTeamPage_AdminsOnly_Policy: /team is an admin's page with the form
+// token and form-action 'self'; / carries no form and form-action 'none' for
+// everyone, an admin included, whose sidebar alone names Team. A signed-in
+// non-admin is sent to /; without a session /team answers as / does and the
+// sign-in returns to /team; a project host has no /team.
+func TestTeamPage_AdminsOnly_Policy(t *testing.T) {
 	e, _ := adminEnv(t)
 	admin := e.sessionOf(t, "_", subOwnerA)
-	w := e.askAction(t, get(signInH, "/", append(navTo("none"), "Cookie", admin)...), "'self'")
+	w := e.teamOf(t, admin, "")
 	body := w.Body.String()
-	if w.Code != 200 || !isPage(w) || !strings.Contains(body, `<section id="access">`) ||
-		!strings.Contains(body, `<input type="hidden" name="token" value="`+tokenOf(admin)+`">`) {
-		t.Fatalf("the admin's page: %d %s", w.Code, body)
+	if w.Code != 200 || !isPage(w) || !strings.Contains(body, `<h1>Team</h1>`) ||
+		!strings.Contains(body, `<input type="hidden" name="token" value="`+tokenOf(admin)+`">`) ||
+		!strings.Contains(body, `<a class="nav" href="/team" aria-current="page">`) || !strings.Contains(body, `<a class="nav" href="/">`) ||
+		!strings.Contains(body, `<a href="/-/auth/logout">Log out</a>`) {
+		t.Fatalf("the admin's Team page: %d %s", w.Code, body)
 	}
-	want := "default-src 'none'; script-src " + hashOf(pickerScript) + "; style-src " + hashOf(pickerStyle) +
-		"; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
-	if got := w.Header().Get("Content-Security-Policy"); got != want {
-		t.Errorf("admin policy %q\nwant %q", got, want)
+	if got := w.Header().Get("Content-Security-Policy"); got != pickerWant("'self'") {
+		t.Errorf("Team policy %q", got)
 	}
 	if noteRE.MatchString(body) {
 		t.Errorf("a notice without ?done: %s", body)
 	}
+	// / for the admin: the projects only, no form, no token.
+	w = e.ask(t, get(signInH, "/", append(navTo("none"), "Cookie", admin)...))
+	body = w.Body.String()
+	if w.Code != 200 || strings.Contains(body, "<form") || strings.Contains(body, `name="token"`) || strings.Contains(body, tokenOf(admin)) ||
+		strings.Contains(body, `id="invite"`) || !strings.Contains(body, `<a class="nav" href="/team">`) ||
+		!strings.Contains(body, `<a class="nav" href="/" aria-current="page">`) || w.Header().Get("Content-Security-Policy") != pickerWant("'none'") {
+		t.Errorf("/ for an admin: %d %q %s", w.Code, w.Header().Get("Content-Security-Policy"), body)
+	}
 	for _, c := range []struct{ sub, query string }{{subOwnerB, ""}, {subOwnerB, "?done=granted"}, {"nobody", "?done=not_admin"}, {subDevA, "?done=unavailable"}} {
-		w := e.ask(t, get(signInH, "/"+c.query, append(navTo("none"), "Cookie", e.sessionOf(t, "_", c.sub))...))
+		cookie := e.sessionOf(t, "_", c.sub)
+		w := e.ask(t, get(signInH, "/team"+c.query, append(navTo("none"), "Cookie", cookie)...))
+		if w.Code != 303 || w.Header().Get("Location") != "/" || w.Body.Len() != 0 {
+			t.Errorf("%s /team%s: %d %q %s", c.sub, c.query, w.Code, w.Header().Get("Location"), w.Body)
+		}
+		w = e.ask(t, get(signInH, "/"+c.query, append(navTo("none"), "Cookie", cookie)...))
 		body := w.Body.String()
-		if w.Code != 200 || strings.Contains(body, `id="access"`) || strings.Contains(body, `name="token"`) || noteRE.MatchString(body) ||
-			strings.Contains(body, "<form") || strings.Contains(body, "Manage access") {
-			t.Errorf("%s%s: the module shown to a non-admin: %d %s", c.sub, c.query, w.Code, body)
+		if w.Code != 200 || strings.Contains(body, `name="token"`) || noteRE.MatchString(body) || strings.Contains(body, "<form") ||
+			strings.Contains(body, `href="/team"`) || w.Header().Get("Content-Security-Policy") != pickerWant("'none'") {
+			t.Errorf("%s /%s: %d %s", c.sub, c.query, w.Code, body)
 		}
-		want := "default-src 'none'; script-src " + hashOf(pickerScript) + "; style-src " + hashOf(pickerStyle) +
-			"; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
-		if got := w.Header().Get("Content-Security-Policy"); got != want {
-			t.Errorf("%s: policy %q", c.sub, got)
-		}
+	}
+	// No session: the answer / gives, and the sign-in returns to /team.
+	if w := e.ask(t, get(signInH, "/team", navTo("none")...)); w.Code != 302 || w.Header().Get("Location") != "/-/auth/login?return=%2Fteam" {
+		t.Errorf("/team without a session: %d %q", w.Code, w.Header().Get("Location"))
+	}
+	if w := e.ask(t, get(signInH, "/", navTo("none")...)); w.Code != 302 || w.Header().Get("Location") != "/-/auth/login" {
+		t.Errorf("/ without a session: %d %q", w.Code, w.Header().Get("Location"))
+	}
+	if w := e.ask(t, get(signInH, "/team")); w.Code != 401 || code(w) != "login_required" {
+		t.Errorf("/team, a fetch without a session: %d %s", w.Code, w.Body)
+	}
+	if at := e.login(t, signInH, "?return=%2Fteam"); statePath(t, at.state) != "/team" {
+		t.Errorf("the sign-in does not return to /team: %q", statePath(t, at.state))
+	}
+	// A project host has no /team: it is any path there.
+	pc := e.sessionOf(t, refA, subOwnerA)
+	if w := e.do(get(dhostA, "/team", append(navTo("none"), "Cookie", pc)...)); strings.Contains(w.Body.String(), "<h1>Team</h1>") || w.Header().Get("Content-Security-Policy") == pickerWant("'self'") {
+		t.Errorf("a project host serves the Team page: %d %s", w.Code, w.Body)
 	}
 	// An admin under another issuer is no admin of this one.
 	e.setTable(t, func(f *dashfile.File) { f.Admins = []dashfile.Admin{{Iss: "https://other.test", Sub: subOwnerA}} })
-	if body := e.ask(t, get(signInH, "/", append(navTo("none"), "Cookie", admin)...)).Body.String(); strings.Contains(body, `id="access"`) {
-		t.Errorf("an admin of another issuer sees the module: %s", body)
+	if w := e.ask(t, get(signInH, "/team", append(navTo("none"), "Cookie", admin)...)); w.Code != 303 || w.Header().Get("Location") != "/" {
+		t.Errorf("an admin of another issuer: %d %q", w.Code, w.Header().Get("Location"))
 	}
 }
 
-// TestAdminPage_Notices: each known code shows its fixed words, a failure
-// marked; an unknown, doubled or hostile code shows nothing, and nothing of
-// the query is ever on the page.
-func TestAdminPage_Notices(t *testing.T) {
+// TestTeamPage_Notices: each known code shows its fixed words at the top of
+// /team, a failure marked; an unknown, doubled or hostile code shows nothing,
+// and nothing of the query is ever on the page.
+func TestTeamPage_Notices(t *testing.T) {
 	e, _ := adminEnv(t)
 	admin := e.sessionOf(t, "_", subOwnerA)
-	page := func(q string) string {
-		return e.askAction(t, get(signInH, "/"+q, append(navTo("none"), "Cookie", admin)...), "'self'").Body.String()
-	}
+	page := func(q string) string { return e.teamOf(t, admin, q).Body.String() }
 	failed := map[string]bool{"not_admin": true, "no_project": true, "not_member": true, "containment": true, "busy": true, "invalid": true, "unavailable": true}
-	for _, c := range []string{"granted", "changed", "removed", "unchanged", "pending", "not_admin", "no_project", "not_member", "containment", "busy", "invalid", "unavailable"} {
-		m := noteRE.FindStringSubmatch(page("?done=" + c))
-		if m == nil || html.UnescapeString(m[2]) != doneText[c] || doneText[c] == "" || (m[1] != "") != failed[c] {
+	codes := []string{"granted", "changed", "removed", "unchanged", "invited", "cancelled", "pending", "not_admin", "no_project", "not_member", "containment", "busy", "invalid", "unavailable"}
+	if len(codes) != len(doneText) {
+		t.Errorf("%d codes tested, %d known", len(codes), len(doneText))
+	}
+	for _, c := range codes {
+		body := page("?done=" + c)
+		m := noteRE.FindStringSubmatch(body)
+		if m == nil || html.UnescapeString(m[2]) != doneText[c] || doneText[c] == "" || (m[1] != "") != failed[c] ||
+			strings.Index(body, `class="note`) > strings.Index(body, "<h1>Team</h1>") {
 			t.Errorf("%s: notice %q", c, m)
 		}
+	}
+	if doneText["invited"] != "Invitation saved. It takes effect the next time they sign in." {
+		t.Errorf("invited: %q", doneText["invited"])
 	}
 	const hostile = `<script>alert(1)</script>"'`
 	for _, q := range []string{"?done=x", "?done=GRANTED", "?done=granted&done=granted", "?done=" + url.QueryEscape(hostile), "?done", "?done=%zz", "?x=" + url.QueryEscape(hostile)} {
@@ -163,120 +211,229 @@ func TestAdminPage_Notices(t *testing.T) {
 	}
 }
 
-// TestAdminPage_EscapesEverything: a hostile project name, display name and
-// member subject are text on the page and whole values in its attributes;
-// the page holds no script but its own.
-func TestAdminPage_EscapesEverything(t *testing.T) {
+// TestTeamPage_EscapesEverything: hostile project names, display names,
+// subjects and e-mails are text on both pages and whole values in their
+// attributes; the pages hold no script but their own, and no element id is
+// made of them.
+func TestTeamPage_EscapesEverything(t *testing.T) {
 	e, _ := adminEnv(t)
 	const name = `</b><img src=x onerror=alert(1)>"'&`
 	const sub = `"><script>alert(2)</script>' onclick=x`
 	const display = `<i>Ada</i>" onmouseover="x`
+	mails := []string{`"><script>alert(3)</script>@x.test`, `javascript:alert(4)@x.test`, `a'onfocus='alert(5)'@x.test`, `<svg/onload=alert(6)>@x.test`}
 	e.setTable(t, func(f *dashfile.File) {
-		f.Admins = []dashfile.Admin{{Iss: issuer, Sub: subOwnerA}}
+		f.Admins = []dashfile.Admin{{Iss: issuer, Sub: subOwnerA, Email: "admin@x.test"}}
 		p := f.Projects[refB]
 		p.Name = name
 		p.Members = append(p.Members, dashfile.Member{Iss: issuer, Sub: sub, Role: "read_only"})
+		for i, m := range mails[:2] {
+			p.Members = append(p.Members, dashfile.Member{Iss: issuer, Sub: fmt.Sprint("m", i), Role: "developer", Email: m})
+		}
+		for _, m := range mails[2:] {
+			p.Invites = append(p.Invites, dashfile.Invite{Iss: issuer, Email: m, Role: "owner", Exp: time.Now().Unix() + 3600})
+		}
 		f.Projects[refB] = p
 		member(f, subOwnerA, refB)
 	})
-	cookie := sessionCookie + "=" + e.sessionNamed(t, subOwnerA, display)
-	w := e.askAction(t, get(signInH, "/", append(navTo("none"), "Cookie", cookie)...), "'self'")
-	body := w.Body.String()
-	if w.Code != 200 || strings.Contains(body, "<img") || strings.Contains(body, "<i>") || strings.Contains(body, "alert(2)</script>") ||
-		strings.Count(body, "<script") != 1 || strings.Contains(body, `" onclick`) || strings.Contains(body, `" onmouseover`) {
-		t.Fatalf("unescaped: %s", body)
-	}
-	if !strings.Contains(body, html.EscapeString(name)) || !strings.Contains(body, html.EscapeString(display)) {
-		t.Errorf("the name or the display name is not shown as text: %s", body)
-	}
-	// The member's forms carry the subject whole, as the value of a hidden
-	// field.
-	var subs []string
-	for _, m := range hiddenRE.FindAllStringSubmatch(body, -1) {
-		if m[1] == "subject" {
-			subs = append(subs, html.UnescapeString(m[2]))
+	for _, m := range mails {
+		if f, ok := dashfile.Email(m); !ok || f != m {
+			t.Fatalf("the fixture's %q is no e-mail in its form", m)
 		}
 	}
-	if !slices.Contains(subs, sub) {
-		t.Errorf("the subject's hidden fields %q", subs)
+	cookie := sessionCookie + "=" + e.sessionNamed(t, subOwnerA, display)
+	team, home := e.teamOf(t, cookie, ""), e.ask(t, get(signInH, "/", append(navTo("none"), "Cookie", cookie)...))
+	for which, w := range map[string]*httptest.ResponseRecorder{"/team": team, "/": home} {
+		body := w.Body.String()
+		if w.Code != 200 || strings.Contains(body, "<img") || strings.Contains(body, "<i>") || strings.Contains(body, "alert(2)</script>") ||
+			strings.Contains(body, "alert(3)</script>") || strings.Contains(body, "<svg/") || strings.Count(body, "<script") != 1 ||
+			strings.Contains(body, `" onclick`) || strings.Contains(body, `" onmouseover`) || strings.Contains(body, `'onfocus='`) {
+			t.Fatalf("%s unescaped: %s", which, body)
+		}
+		if m := inlineRE.FindString(body); m != "" {
+			t.Errorf("%s: an inline handler, style or script address: %s", which, m)
+		}
+		for _, m := range regexp.MustCompile(`\sid="([^"]*)"`).FindAllStringSubmatch(body, -1) {
+			if !regexp.MustCompile(`^(q|none|fold|copy|subject|invite|invite-t|role-t|p-[0-9]+|p-[0-9]+-t)$`).MatchString(m[1]) {
+				t.Errorf("%s: an element id %q", which, m[1])
+			}
+		}
+		if !strings.Contains(body, html.EscapeString(name)) || !strings.Contains(body, "Signed in as <bdi>"+html.EscapeString(display)+"</bdi>") {
+			t.Errorf("%s: the name or the display name is not shown as text: %s", which, body)
+		}
+	}
+	body := team.Body.String()
+	for _, m := range mails {
+		if !strings.Contains(body, "<bdi>"+html.EscapeString(m)+"</bdi>") {
+			t.Errorf("the e-mail %q is not shown as text", m)
+		}
+	}
+	// The forms carry the subject and the invitations' e-mails whole, as the
+	// values of hidden fields.
+	got := map[string][]string{}
+	for _, m := range hiddenRE.FindAllStringSubmatch(body, -1) {
+		got[m[1]] = append(got[m[1]], html.UnescapeString(m[2]))
+	}
+	if !slices.Contains(got["subject"], sub) || !slices.Contains(got["email"], mails[2]) || !slices.Contains(got["email"], mails[3]) {
+		t.Errorf("the hidden fields %q", got)
 	}
 }
 
 // sessionNamed is a sign-in host session of sub with a display name.
 func (e *authEnv) sessionNamed(t *testing.T, sub, name string) string {
 	t.Helper()
+	return e.sessionFull(t, dashtok.Session{Iss: issuer, Sub: sub, Name: name})
+}
+
+// sessionFull is a sign-in host session as s says, its times and browser
+// the tests'.
+func (e *authEnv) sessionFull(t *testing.T, s dashtok.Session) string {
+	t.Helper()
 	now := time.Now().Unix()
-	tok, err := dashtok.SignSession(e.priv, dashtok.Session{Iss: issuer, Sub: sub, Name: name, Ref: "_", Bid: testBid, Iat: now - 10, Exp: now + 3590})
+	s.Ref, s.Bid, s.Iat, s.Exp = "_", testBid, now-10, now+3590
+	tok, err := dashtok.SignSession(e.priv, s)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return tok
 }
 
-// TestAdminPage_Order: the viewer's projects and the admin's projects by
-// name, then ref; members by role (owners first), then subject; a member of
-// another issuer and the viewer are marked.
-func TestAdminPage_Order(t *testing.T) {
+// TestTeamPage_People: one row per person over every project, by e-mail,
+// people without one last by subject; their access chips, two shown and the
+// rest counted; the viewer and the admins marked; a member without an e-mail
+// shown by subject with the note; the invitations after the people; each
+// person's sheet with one form per project, the current role chosen.
+func TestTeamPage_People(t *testing.T) {
 	e, _ := adminEnv(t)
+	exp := time.Date(2030, 1, 2, 3, 4, 5, 0, time.UTC).Unix()
 	e.setTable(t, func(f *dashfile.File) {
-		f.Admins = []dashfile.Admin{{Iss: issuer, Sub: subOwnerA}}
-		f.Projects[refC] = dashfile.Project{Name: "A", Members: []dashfile.Member{
-			{Iss: issuer, Sub: "zed", Role: "read_only"}, {Iss: issuer, Sub: "yan", Role: "developer"},
-			{Iss: "https://earlier.test", Sub: "bob", Role: "developer"}, {Iss: issuer, Sub: "xia", Role: "owner"},
-			{Iss: issuer, Sub: subOwnerA, Role: "read_only"}}}
-		p := f.Projects[refB]
-		p.Name = "0 first"
-		f.Projects[refB] = p
+		f.Admins = []dashfile.Admin{{Iss: issuer, Sub: subOwnerA, Email: "zed@x.test"}, {Iss: issuer, Sub: "lone-admin"}}
+		f.Projects = map[string]dashfile.Project{
+			refA: {Name: "Alpha", Members: []dashfile.Member{{Iss: issuer, Sub: "s-many", Role: "owner", Email: "many@x.test"}, {Iss: issuer, Sub: subOwnerA, Role: "owner", Email: "zed@x.test"},
+				{Iss: issuer, Sub: "s-nomail", Role: "read_only"}},
+				Invites: []dashfile.Invite{{Iss: issuer, Email: "new@x.test", Role: "developer", Exp: exp}, {Iss: issuer, Email: "old@x.test", Role: "owner", Exp: 1}}},
+			refB: {Name: "Beta", Members: []dashfile.Member{{Iss: issuer, Sub: "s-many", Role: "developer", Email: "many@x.test"}, {Iss: issuer, Sub: "s-bea", Role: "developer", Email: "bea@x.test"}}},
+			refC: {Name: "Gamma", Members: []dashfile.Member{{Iss: issuer, Sub: "s-many", Role: "read_only", Email: "many@x.test"}, {Iss: "https://earlier.test", Sub: "s-old", Role: "developer"}}},
+		}
 	})
-	data := e.pickerDataOf(t, subOwnerA)
-	if data.Admin == nil {
-		t.Fatal("no admin module")
+	admin := e.sessionFull(t, dashtok.Session{Iss: issuer, Sub: subOwnerA, Name: "Zed", Email: "zed@x.test"})
+	data := e.pickerDataOf(t, sessionCookie+"="+admin, true)
+	if data.T == nil || data.Who != "zed@x.test" || data.Projects != nil {
+		t.Fatalf("data %+v", data)
 	}
-	var refs []string
-	for _, p := range data.Admin.Projects {
-		refs = append(refs, p.Ref)
-	}
-	if want := []string{refB, refA, refC}; !slices.Equal(refs, want) {
-		t.Errorf("admin projects %q, want %q", refs, want)
-	}
-	var mine []string
-	for _, p := range data.Projects {
-		mine = append(mine, p.Ref+" "+p.Role)
-	}
-	if want := []string{refA + " owner", refC + " read-only"}; !slices.Equal(mine, want) {
-		t.Errorf("own projects %q, want %q", mine, want)
-	}
-	var members []string
-	for _, m := range data.Admin.Projects[2].Members {
-		s := m.Role + " " + m.Sub
-		if m.Other {
-			s += " other"
+	var rows []string
+	for _, p := range data.T.People {
+		r := p.ID + " " + cmp.Or(p.Email, p.Sub)
+		for _, a := range p.Access {
+			r += " " + a.Ref[:1] + ":" + a.Role
 		}
-		if m.You {
-			s += " you"
+		if p.You {
+			r += " you"
 		}
-		members = append(members, s)
+		if p.Admin {
+			r += " admin"
+		}
+		if p.Other {
+			r += " other"
+		}
+		rows = append(rows, r)
 	}
-	if want := []string{"owner xia", "developer bob other", "developer yan", "read_only " + subOwnerA + " you", "read_only zed"}; !slices.Equal(members, want) {
-		t.Errorf("members %q, want %q", members, want)
+	want := []string{"p-0 bea@x.test b:developer", "p-1 many@x.test a:owner b:developer c:read_only", "p-2 zed@x.test a:owner you admin",
+		"p-3 lone-admin admin", "p-4 s-nomail a:read_only", "p-5 s-old c:developer other"}
+	if !slices.Equal(rows, want) {
+		t.Errorf("rows\n%q\nwant\n%q", rows, want)
 	}
-	if data.Node != "local" || data.Subject != subOwnerA || data.Admin.Token == "" {
-		t.Errorf("data %+v", data)
+	if len(data.T.Invites) != 1 || data.T.Invites[0] != (teamInvite{Email: "new@x.test", Initial: "N", Role: "developer", Name: "Alpha", Ref: refA, Expires: "2 Jan 2030", Find: "new@x.test Alpha"}) {
+		t.Errorf("invitations %+v", data.T.Invites)
+	}
+	body := e.teamOf(t, sessionCookie+"="+admin, "").Body.String()
+	if n := strings.Count(body, "<tr data-find="); n != 7 {
+		t.Errorf("%d rows, want 6 people and 1 invitation", n)
+	}
+	for _, s := range []string{
+		`<span class="chip owner">Owner · Alpha</span><span class="chip developer">Developer · Beta</span><span class="chip">+1 more</span>`, // the highest roles first,
+		`<bdi>zed@x.test</bdi><span class="tag">you</span><span class="tag">admin</span>`,
+		`<code>s-nomail</code><small>has not signed in since e-mails are recorded</small>`,
+		`<code>lone-admin</code><span class="tag">admin</span><small>`,
+		`<bdi>new@x.test</bdi><span class="tag">invited</span>`, `Developer · Alpha</span></div><small>Invitation expires 2 Jan 2030</small>`,
+		`<input type="hidden" name="email" value="new@x.test"><input type="hidden" name="role" value="none"><button>Cancel invitation`,
+		`<a class="btn" href="#p-1">Manage access<span class="vh"> of many@x.test</span></a>`,
+		`<h2 id="p-1-t">Manage access — many@x.test</h2>`, `<a class="btn go" href="#invite">`,
+		`<span class="av" aria-hidden="true">M</span>`,
+		`<p class="soft">If this address already has a role in the project, the role changes at once;`,       // the invite sheet says what it does to a member
+		`the invitation gives that member the role the next time they sign in with it, in the same way.</p>`, // and to a member whose address is not recorded
+	} {
+		if !strings.Contains(body, s) {
+			t.Errorf("the page lacks %s", s)
+		}
+	}
+	if strings.Contains(body, "old@x.test") || strings.Contains(body, ">s-many<") || strings.Contains(body, "zed-subject") {
+		t.Error("an expired invitation, or the subject of a person with an e-mail, is shown")
+	}
+	// The sheet of many@x.test: one form per project, its role chosen.
+	sheet := body[strings.Index(body, `<div class="sheet" id="p-1"`):]
+	sheet = sheet[:strings.Index(sheet[1:], `<div class="sheet"`)+1]
+	if strings.Count(sheet, `<form method="post" action="/-/admin/member" autocomplete="off">`) != 3 || strings.Count(sheet, " selected>") != 3 ||
+		!strings.Contains(sheet, `<option value="owner" selected>Owner</option>`) || !strings.Contains(sheet, `<option value="read_only" selected>Read-only</option>`) ||
+		!strings.Contains(sheet, `role="dialog" aria-labelledby="p-1-t"`) || !strings.Contains(sheet, textCostOwner) ||
+		!strings.Contains(sheet, textLowered) || strings.Count(sheet, `name="subject" value="s-many"`) != 3 {
+		t.Errorf("the sheet of many@x.test: %s", sheet)
+	}
+	// A person of no project: No access chosen everywhere.
+	sheet = body[strings.Index(body, `<div class="sheet" id="p-3"`):]
+	sheet = sheet[:strings.Index(sheet[1:], `<div class="sheet"`)+1]
+	if strings.Count(sheet, `<option value="none" selected>No access</option>`) != 3 {
+		t.Errorf("the sheet of lone-admin: %s", sheet)
+	}
+	// The ids are unique.
+	ids := map[string]int{}
+	for _, m := range regexp.MustCompile(`\sid="([^"]*)"`).FindAllStringSubmatch(body, -1) {
+		ids[m[1]]++
+	}
+	for id, n := range ids {
+		if n != 1 {
+			t.Errorf("id %q %d times", id, n)
+		}
 	}
 }
 
-// pickerDataOf is the page data the gateway builds for sub's session.
-func (e *authEnv) pickerDataOf(t *testing.T, sub string) pickerData {
+// pickerDataOf is the page data the gateway builds for a sign-in host
+// session cookie (name=value).
+func (e *authEnv) pickerDataOf(t *testing.T, cookie string, team bool) pickerData {
 	t.Helper()
-	cookie := e.sessionOf(t, "_", sub)
 	r := get(signInH, "/", append(navTo("none"), "Cookie", cookie)...)
-	s := &signIn{w: httptest.NewRecorder(), r: r, d: e.d, dt: e.d.table.cur.Load(), ref: "_"}
+	s := &signIn{w: httptest.NewRecorder(), r: r, d: e.d, dt: e.d.table.cur.Load(), ref: "_", now: time.Now()}
 	s.is = s.dt.file.Issuer
 	sess, ok := e.d.session(r, s.dt, "_", time.Now())
 	if !ok {
 		t.Fatal("no session")
 	}
-	return s.pickerData(sess, "")
+	return s.pickerData(sess, "", team)
+}
+
+// TestPicker_Email: the header names the e-mail, else the name, else the
+// subject; with an e-mail no subject is shown, and a person of no project is
+// told to ask for an invitation of that address.
+func TestPicker_Email(t *testing.T) {
+	e, _ := adminEnv(t)
+	nav := navTo("none")
+	for _, c := range []struct {
+		s       dashtok.Session
+		who     string
+		subject bool
+	}{
+		{dashtok.Session{Iss: issuer, Sub: "nobody", Name: "Ada", Email: "ada@x.test"}, "ada@x.test", false},
+		{dashtok.Session{Iss: issuer, Sub: "nobody", Name: "Ada"}, "Ada", true},
+		{dashtok.Session{Iss: issuer, Sub: "nobody"}, "nobody", true},
+	} {
+		body := e.ask(t, get(signInH, "/", append(nav, "Cookie", sessionCookie+"="+e.sessionFull(t, c.s))...)).Body.String()
+		if !strings.Contains(body, "Signed in as <bdi>"+c.who+"</bdi>") || strings.Contains(body, `id="subject"`) != c.subject {
+			t.Errorf("%+v: %s", c.s, body)
+		}
+		invite := "No project is shared with <bdi>ada@x.test</bdi> yet. Ask an admin of this node to invite this address; if you were just invited, reload in a few seconds, and if it is still not shared, log out and sign in again."
+		if strings.Contains(body, invite) != (c.s.Email != "") || strings.Contains(body, textNoProject) == (c.s.Email != "") {
+			t.Errorf("%+v: the empty text: %s", c.s, body)
+		}
+	}
 }
 
 // post of the admin form, as the page's own form sends it.
@@ -353,7 +510,7 @@ func TestAdminMember_Refusals(t *testing.T) {
 		}
 		loc := w.Header().Get("Location")
 		switch {
-		case c.done != "" && loc != "/?done="+c.done+"#access":
+		case c.done != "" && loc != "/team?done="+c.done:
 			t.Errorf("%s: Location %q", c.name, loc)
 		case c.done == "" && loc != "":
 			t.Errorf("%s: a redirect %q", c.name, loc)
@@ -366,7 +523,7 @@ func TestAdminMember_Refusals(t *testing.T) {
 		t.Errorf("the daemon was asked %d times on refusals", n)
 	}
 	// Controls: the same post with the page's headers and token is sent.
-	if w := e.adminPost(t, grantForm(tok), sameOrigin(admin)...); w.Code != 303 || w.Header().Get("Location") != "/?done=granted#access" || fc.n() != 1 {
+	if w := e.adminPost(t, grantForm(tok), sameOrigin(admin)...); w.Code != 303 || w.Header().Get("Location") != "/team?done=granted" || fc.n() != 1 {
 		t.Errorf("control: %d %q, %d calls", w.Code, w.Header().Get("Location"), fc.n())
 	}
 	// Without Sec-Fetch-Site (an older browser) the Origin alone does.
@@ -429,7 +586,7 @@ func TestAdminMember_Outcomes(t *testing.T) {
 	} {
 		fc.res, fc.err = c.res, c.err
 		w := e.adminPost(t, grantForm(tok), sameOrigin(admin)...)
-		if w.Code != 303 || w.Header().Get("Location") != "/?done="+c.done+"#access" || w.Body.Len() != 0 {
+		if w.Code != 303 || w.Header().Get("Location") != "/team?done="+c.done || w.Body.Len() != 0 {
 			t.Errorf("%+v %v: %d %q", c.res, c.err, w.Code, w.Header().Get("Location"))
 		}
 	}
@@ -447,7 +604,7 @@ func TestAdminMember_Outcomes(t *testing.T) {
 	}
 	// Nobody to ask: unavailable.
 	e.d.SetMemberChange(nil)
-	if w := e.adminPost(t, grantForm(tok), sameOrigin(admin)...); w.Header().Get("Location") != "/?done=unavailable#access" {
+	if w := e.adminPost(t, grantForm(tok), sameOrigin(admin)...); w.Header().Get("Location") != "/team?done=unavailable" {
 		t.Errorf("no daemon: %q", w.Header().Get("Location"))
 	}
 }
@@ -464,17 +621,17 @@ func TestAdminMember_OneInFlight(t *testing.T) {
 	fc.mu.Lock()
 	fc.entered = nil
 	fc.mu.Unlock()
-	if w := e.adminPost(t, grantForm(tokenOf(admin)), sameOrigin(admin)...); w.Header().Get("Location") != "/?done=busy#access" {
+	if w := e.adminPost(t, grantForm(tokenOf(admin)), sameOrigin(admin)...); w.Header().Get("Location") != "/team?done=busy" {
 		t.Errorf("the second: %d %q", w.Code, w.Header().Get("Location"))
 	}
 	close(fc.block)
-	if w := <-done; w.Header().Get("Location") != "/?done=granted#access" {
+	if w := <-done; w.Header().Get("Location") != "/team?done=granted" {
 		t.Errorf("the first: %d %q", w.Code, w.Header().Get("Location"))
 	}
 	if fc.n() != 1 {
 		t.Errorf("%d changes sent", fc.n())
 	}
-	if w := e.adminPost(t, grantForm(tokenOf(admin)), sameOrigin(admin)...); w.Header().Get("Location") != "/?done=granted#access" {
+	if w := e.adminPost(t, grantForm(tokenOf(admin)), sameOrigin(admin)...); w.Header().Get("Location") != "/team?done=granted" {
 		t.Errorf("after: %q", w.Header().Get("Location"))
 	}
 }
@@ -530,7 +687,7 @@ func TestAdminPage_GrantProjectNamedByRef(t *testing.T) {
 			f.Projects[ref] = p
 		}
 	})
-	body := e.askAction(t, get(signInH, "/", append(navTo("none"), "Cookie", e.sessionOf(t, "_", subOwnerA))...), "'self'").Body.String()
+	body := e.askAction(t, get(signInH, "/team", append(navTo("none"), "Cookie", e.sessionOf(t, "_", subOwnerA))...), "'self'").Body.String()
 	seen := map[string]bool{}
 	for _, m := range regexp.MustCompile(`<option value="[a-z0-9]{20}">([^<]*)</option>`).FindAllStringSubmatch(body, -1) {
 		if seen[m[1]] {
@@ -636,13 +793,13 @@ func TestAdminMember_ThePageThatFollowsShowsTheChange(t *testing.T) {
 		writeDashFile(t, e.path(), f)
 	}})
 	page := func() string {
-		return e.askAction(t, get(signInH, "/", append(navTo("none"), "Cookie", cookie)...), "'self'").Body.String()
+		return e.askAction(t, get(signInH, "/team", append(navTo("none"), "Cookie", cookie)...), "'self'").Body.String()
 	}
 	if strings.Contains(page(), "new-person") {
 		t.Fatal("the fixture already holds the member")
 	}
 	w := e.ask(t, post(signInH, adminMemberPath, grantForm(tokenOf(cookie)), sameOrigin(cookie)...))
-	if w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/?done=granted#access" {
+	if w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/team?done=granted" {
 		t.Fatalf("the grant: %d %q", w.Code, w.Header().Get("Location"))
 	}
 	if !strings.Contains(page(), "<code>new-person</code>") {

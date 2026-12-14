@@ -426,9 +426,10 @@ func TestPush_ReplacesWhatIsNotItsFile(t *testing.T) {
 	pushRead(t, path)
 }
 
-// The new caps: 16,384 member rows over 4,096 projects, 4,096 revocations,
-// every string at its cap in the byte the encoder writes longest. The file
-// marshals, is within MaxBytes and parses.
+// The caps: 16,384 member rows over 4,096 projects, 4,096 revocations, 4,096
+// invitations, every member and admin with an e-mail, every string at its cap
+// in the byte the encoder writes longest. The file marshals, is within
+// MaxBytes, comes to at least nine tenths of it, and parses.
 func TestPush_AtTheCapsStillParses(t *testing.T) {
 	long := func(n int, suffix string) string { return strings.Repeat("<", n-len(suffix)) + suffix }
 	var keys []string
@@ -442,7 +443,7 @@ func TestPush_AtTheCapsStillParses(t *testing.T) {
 		tbl.Revoked = append(tbl.Revoked, store.Revocation{Issuer: long(255, ""), Subject: long(255, fmt.Sprint(i)), NotBefore: time.Now()})
 	}
 	for i := range dashfile.MaxAdmins {
-		tbl.Admins = append(tbl.Admins, store.Admin{Issuer: long(255, ""), Subject: long(255, fmt.Sprint(i))})
+		tbl.Admins = append(tbl.Admins, store.Admin{Issuer: long(255, ""), Subject: long(255, fmt.Sprint(i)), Email: long(dashfile.MaxEmailBytes, fmt.Sprintf("@%d", i))})
 	}
 	for i := range dashfile.MaxLogOuts {
 		tbl.LoggedOut = append(tbl.LoggedOut, store.BrowserLogOut{Issuer: long(255, ""), Subject: long(255, fmt.Sprint(i)), Browser: strings.Repeat("A", 22), NotBefore: time.Now()})
@@ -452,7 +453,14 @@ func TestPush_AtTheCapsStillParses(t *testing.T) {
 		r := fmt.Sprintf("r%019d", p)
 		tp := store.TableProject{Ref: r, Name: long(dashfile.MaxNameBytes, "")}
 		for i := range per {
-			tp.Members = append(tp.Members, store.Member{Ref: r, Issuer: long(255, ""), Subject: long(255, fmt.Sprint(i)), Role: "read_only"})
+			tp.Members = append(tp.Members, store.Member{Ref: r, Issuer: long(255, ""), Subject: long(255, fmt.Sprint(i)), Role: "read_only",
+				Email: long(dashfile.MaxEmailBytes, fmt.Sprintf("@%d", i))})
+		}
+		if p < dashfile.MaxInviteRows/dashfile.MaxInvites {
+			for i := range dashfile.MaxInvites {
+				tp.Invites = append(tp.Invites, store.Invite{Ref: r, Issuer: long(255, ""), Email: long(dashfile.MaxEmailBytes, fmt.Sprintf("@%d", i)),
+					Role: "read_only", ExpiresAt: time.Unix(1<<40, 0)})
+			}
 		}
 		tbl.Projects = append(tbl.Projects, tp)
 	}
@@ -467,9 +475,23 @@ func TestPush_AtTheCapsStillParses(t *testing.T) {
 		t.Fatalf("%d bytes; MaxBytes %d", fi.Size(), dashfile.MaxBytes)
 	}
 	f := pushRead(t, path)
-	rows := 0
+	rows, invites, emails := 0, 0, 0
 	for _, p := range f.Projects {
 		rows += len(p.Members)
+		invites += len(p.Invites)
+		for _, m := range p.Members {
+			if len(m.Email) == dashfile.MaxEmailBytes {
+				emails++
+			}
+		}
+	}
+	for _, a := range f.Admins {
+		if len(a.Email) == dashfile.MaxEmailBytes {
+			emails++
+		}
+	}
+	if invites != dashfile.MaxInviteRows || emails != dashfile.MaxMemberRows+dashfile.MaxAdmins {
+		t.Fatalf("%d invitations, %d e-mails", invites, emails)
 	}
 	if len(f.Projects) != dashfile.MaxProjects || rows != dashfile.MaxMemberRows || len(f.Revoked) != dashfile.MaxRevocations || len(f.LoggedOut) != dashfile.MaxLogOuts || len(f.Admins) != dashfile.MaxAdmins || len(f.Issuer.Keys) != dashfile.MaxKeys {
 		t.Fatalf("%d projects, %d rows, %d revocations, %d log-outs", len(f.Projects), rows, len(f.Revoked), len(f.LoggedOut))
@@ -524,5 +546,36 @@ func TestPush_Admins(t *testing.T) {
 	want := []dashfile.Admin{{Iss: "https://issuer.test", Sub: "a"}, {Iss: "https://issuer.test", Sub: "b"}}
 	if got := pushRead(t, path).Admins; !reflect.DeepEqual(got, want) {
 		t.Fatalf("admins %+v, want %+v", got, want)
+	}
+}
+
+// Members and admins carry the table's e-mail labels, absent where it has
+// none; a project's invitations are rendered with their expiry in unix
+// seconds; a project without any carries no invites member.
+func TestPush_EmailsAndInvites(t *testing.T) {
+	tbl := pushTable()
+	tbl.Projects[0].Members[0].Email = "ana@example.test"
+	tbl.Admins = []store.Admin{{Issuer: "https://issuer.test", Subject: "user-1", Email: "ana@example.test"}, {Issuer: "https://issuer.test", Subject: "boss"}}
+	tbl.Projects[0].Invites = []store.Invite{{Ref: ref1, Issuer: "https://issuer.test", Email: "ben@example.test", Role: "developer",
+		ExpiresAt: time.Unix(1800000000, 900_000_000)}}
+	p, path := pushEnv(t, &fakeSource{tbl: tbl})
+	pushOK(t, p)
+	f := pushRead(t, path)
+	if m := f.Projects[ref1].Members; m[0].Email != "ana@example.test" || m[1].Email != "" {
+		t.Fatalf("members %+v", m)
+	}
+	if a := f.Admins; len(a) != 2 || a[0].Email != "ana@example.test" || a[1].Email != "" {
+		t.Fatalf("admins %+v", a)
+	}
+	want := []dashfile.Invite{{Iss: "https://issuer.test", Email: "ben@example.test", Role: "developer", Exp: 1800000000}}
+	if got := f.Projects[ref1].Invites; !reflect.DeepEqual(got, want) {
+		t.Fatalf("invites %+v", got)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Count(b, []byte(`"invites"`)) != 1 || bytes.Count(b, []byte(`"email"`)) != 3 {
+		t.Fatalf("file %s", b)
 	}
 }

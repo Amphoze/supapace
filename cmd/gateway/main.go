@@ -94,6 +94,7 @@ func start(ctx context.Context, dir string) (*gateway.Gateway, tls.Certificate, 
 		go d.Watch(ctx, time.Second)
 		d.SetCodeExchange(wake) // the code flow's token endpoint is the daemon's to call
 		d.SetMemberChange(wake) // an admin's member change is the daemon's to make
+		d.SetSeen(wake)         // each sign-in with an e-mail is reported to the daemon
 		g.SetDashboard(d)
 	}
 	return g, c, nil

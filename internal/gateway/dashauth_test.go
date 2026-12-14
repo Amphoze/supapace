@@ -1967,7 +1967,7 @@ func countsOf(n map[string]int) string {
 	for _, c := range []string{"ok", "state", "binding", "token_key", "token_signature", "token_claim", "token_time",
 		"token_form", "issuer_error", "ticket", "cross_origin", "not_presented", "token_auth_time",
 		"exchange_refused", "exchange_unavailable", "code_replayed", "log_out", "log_out_pending", "log_out_folded", "log_out_full",
-		"admin_token", "admin_not_admin", "admin_change"} {
+		"admin_token", "admin_not_admin", "admin_change", "seen_unavailable", "seen_skipped"} {
 		fmt.Fprintf(&b, " %s %d", c, n[c])
 	}
 	return b.String()

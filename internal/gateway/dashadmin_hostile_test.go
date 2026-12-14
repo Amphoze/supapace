@@ -164,7 +164,7 @@ func TestHostile_QueryDoesNotCount(t *testing.T) {
 	e, fc, cookie, tok := hostileEnv(t)
 	q := "?ref=" + refA + "&subject=victim&role=owner&issuer=https://evil.test&token=x&done=removed&actor_sub=" + subOwnerB
 	w := e.ask(t, post(signInH, adminMemberPath+q, grantForm(tok), sameOrigin(cookie)...))
-	if w.Code != 303 || w.Header().Get("Location") != "/?done=granted#access" || fc.n() != 1 {
+	if w.Code != 303 || w.Header().Get("Location") != "/team?done=granted" || fc.n() != 1 {
 		t.Fatalf("%d %q %d", w.Code, w.Header().Get("Location"), fc.n())
 	}
 	want := wakesock.MemberChange{ActorIss: issuer, ActorSub: subOwnerA, Ref: refB, Sub: "new-person", Role: "developer"}
@@ -173,7 +173,7 @@ func TestHostile_QueryDoesNotCount(t *testing.T) {
 	}
 	// A body without the fields is invalid whatever the query holds.
 	w = e.ask(t, post(signInH, adminMemberPath+q, "token="+tok, sameOrigin(cookie)...))
-	if w.Header().Get("Location") != "/?done=invalid#access" || fc.n() != 1 {
+	if w.Header().Get("Location") != "/team?done=invalid" || fc.n() != 1 {
 		t.Errorf("a query for a body: %q %d", w.Header().Get("Location"), fc.n())
 	}
 }
@@ -256,10 +256,10 @@ func TestHostile_Fields(t *testing.T) {
 		case w.Code == 400 && c.want == "" && fc.n() == before: // a body that does not parse
 		case w.Code != 303:
 			t.Errorf("%s: %d %.120s", c.name, w.Code, w.Body)
-		case c.want == "" && (loc != "/?done=invalid#access" || fc.n() != before):
+		case c.want == "" && (loc != "/team?done=invalid" || fc.n() != before):
 			t.Errorf("%s: %q, %d changes sent", c.name, loc, fc.n()-before)
 		case c.want != "":
-			if loc != "/?done="+c.want+"#access" || fc.n() != before+1 {
+			if loc != "/team?done="+c.want || fc.n() != before+1 {
 				t.Errorf("%s: %q, %d changes sent", c.name, loc, fc.n()-before)
 			} else if m := fc.calls[before]; m.Sub != c.sub || m.Iss != c.iss || m.ActorSub != subOwnerA {
 				t.Errorf("%s: sent %+v", c.name, m)
@@ -286,7 +286,7 @@ func TestHostile_Body(t *testing.T) {
 	good := grantForm(tok)
 	padTo := func(n int) string { return good + strings.Repeat("&", n-len(good)) }
 	loc := func(w *httptest.ResponseRecorder) string { return w.Header().Get("Location") }
-	if w := e.ask(t, post(signInH, adminMemberPath, padTo(4096), sameOrigin(cookie)...)); w.Code != 303 || loc(w) != "/?done=granted#access" {
+	if w := e.ask(t, post(signInH, adminMemberPath, padTo(4096), sameOrigin(cookie)...)); w.Code != 303 || loc(w) != "/team?done=granted" {
 		t.Errorf("4096 bytes: %d %q", w.Code, loc(w))
 	}
 	n := fc.n()
@@ -302,7 +302,7 @@ func TestHostile_Body(t *testing.T) {
 		r.ContentLength, r.TransferEncoding = -1, []string{"chunked"}
 		return r
 	}
-	if w := e.ask(t, chunked(padTo(4096))); w.Code != 303 || loc(w) != "/?done=granted#access" {
+	if w := e.ask(t, chunked(padTo(4096))); w.Code != 303 || loc(w) != "/team?done=granted" {
 		t.Errorf("chunked 4096: %d %q", w.Code, loc(w))
 	}
 	n = fc.n()
@@ -437,7 +437,7 @@ func TestHostile_Path(t *testing.T) {
 	for _, host := range []string{dhostA, dhostB, strings.ToUpper(signInH), signInH + ".", "x." + signInH, studioDom} {
 		n := fc.n()
 		w := e.do(post(host, adminMemberPath, grantForm(tok), "Origin", "https://"+host, "Sec-Fetch-Site", "same-origin", "Cookie", cookie))
-		if fc.n() != n || w.Header().Get("Location") == "/?done=granted#access" {
+		if fc.n() != n || w.Header().Get("Location") == "/team?done=granted" {
 			t.Errorf("host %q: %d %q", host, w.Code, w.Header().Get("Location"))
 		}
 	}
@@ -502,7 +502,7 @@ func TestHostile_NoLongerAdmin(t *testing.T) {
 		{"a longer subject", func(f *dashfile.File) { f.Admins = []dashfile.Admin{{Iss: issuer, Sub: subOwnerA + "x"}} }},
 	} {
 		e, fc, cookie, tok := hostileEnv(t)
-		page := e.askAction(t, get(signInH, "/", append(navTo("none"), "Cookie", cookie)...), "'self'")
+		page := e.askAction(t, get(signInH, "/team", append(navTo("none"), "Cookie", cookie)...), "'self'")
 		if !strings.Contains(page.Body.String(), tok) {
 			t.Fatalf("%s: no module to start from", c.name)
 		}
@@ -512,8 +512,11 @@ func TestHostile_NoLongerAdmin(t *testing.T) {
 		if strings.Contains(w.Body.String(), tok) {
 			t.Errorf("%s: the token is in the refusal", c.name)
 		}
-		if body := e.ask(t, get(signInH, "/", append(navTo("none"), "Cookie", cookie)...)).Body.String(); strings.Contains(body, tok) || strings.Contains(body, `id="access"`) {
-			t.Errorf("%s: the module is still shown", c.name)
+		if w := e.ask(t, get(signInH, "/team", append(navTo("none"), "Cookie", cookie)...)); w.Code != 303 || w.Header().Get("Location") != "/" || strings.Contains(w.Body.String(), tok) {
+			t.Errorf("%s: the Team page is still shown: %d", c.name, w.Code)
+		}
+		if body := e.ask(t, get(signInH, "/", append(navTo("none"), "Cookie", cookie)...)).Body.String(); strings.Contains(body, tok) || strings.Contains(body, `href="/team"`) {
+			t.Errorf("%s: the Team page is still offered", c.name)
 		}
 	}
 }
@@ -522,7 +525,7 @@ func TestHostile_NoLongerAdmin(t *testing.T) {
 // daemon answers, the redirect is one of the fixed ones and sets no header.
 func TestHostile_LocationIsFixed(t *testing.T) {
 	e, fc, cookie, tok := hostileEnv(t)
-	fixed := regexp.MustCompile(`^/\?done=(granted|changed|removed|unchanged|pending|not_admin|no_project|not_member|containment|busy|invalid|unavailable)#access$`)
+	fixed := regexp.MustCompile(`^/team\?done=(granted|changed|removed|unchanged|invited|cancelled|pending|not_admin|no_project|not_member|containment|busy|invalid|unavailable)$`)
 	hostile := []string{"x&done=removed#", "/../", "a#b", "a?b", "%0d%0aLocation:+/x", "\\", "//evil.test", "a%0d", "https://evil.test", "'\"<>"}
 	for _, s := range hostile {
 		for _, role := range []string{"developer", "none", "x"} {
@@ -564,7 +567,7 @@ func TestHostile_LocationIsFixed(t *testing.T) {
 	} {
 		fc.res, fc.err = c.res, c.err
 		w := e.ask(t, post(signInH, adminMemberPath, grantForm(tok), sameOrigin(cookie)...))
-		if l := w.Header().Values("Location"); w.Code != 303 || len(l) != 1 || l[0] != "/?done="+c.done+"#access" || len(w.Header().Values("Set-Cookie")) != 0 {
+		if l := w.Header().Values("Location"); w.Code != 303 || len(l) != 1 || l[0] != "/team?done="+c.done || len(w.Header().Values("Set-Cookie")) != 0 {
 			t.Errorf("%+v %v: %d %q", c.res, c.err, w.Code, l)
 		}
 	}
@@ -612,7 +615,7 @@ func TestHostile_ChangeOutlivesTheBrowser(t *testing.T) {
 	w := <-done
 	cc.mu.Lock()
 	defer cc.mu.Unlock()
-	if cc.errAtEnd != nil || w.Header().Get("Location") != "/?done=granted#access" {
+	if cc.errAtEnd != nil || w.Header().Get("Location") != "/team?done=granted" {
 		t.Errorf("the change was cut short: %v %q", cc.errAtEnd, w.Header().Get("Location"))
 	}
 	if !cc.has || time.Until(cc.deadline) > wakesock.MemberWait || time.Until(cc.deadline) < wakesock.MemberWait-time.Second {
@@ -649,13 +652,13 @@ func TestHostile_OneInFlight_Many(t *testing.T) {
 		case <-time.After(20 * time.Second):
 			t.Fatal("a post waits for the one in flight")
 		}
-		if w.Header().Get("Location") != "/?done=busy#access" {
+		if w.Header().Get("Location") != "/team?done=busy" {
 			t.Errorf("a waiting post: %d %q", w.Code, w.Header().Get("Location"))
 		}
 		busy++
 	}
 	close(fc.block)
-	if w := <-res; w.Header().Get("Location") != "/?done=granted#access" {
+	if w := <-res; w.Header().Get("Location") != "/team?done=granted" {
 		t.Errorf("the one: %q", w.Header().Get("Location"))
 	}
 	if fc.n() != 1 || busy != n-1 {
@@ -677,7 +680,7 @@ func TestHostile_OneInFlight_Many(t *testing.T) {
 	<-fc.entered
 	for _, body := range []string{"token=x", adminForm(tok, "ref", "x", "subject", "s", "role", "owner")} {
 		w := e.ask(t, post(signInH, adminMemberPath, body, sameOrigin(cookie)...))
-		if l := w.Header().Get("Location"); l == "/?done=busy#access" {
+		if l := w.Header().Get("Location"); l == "/team?done=busy" {
 			t.Errorf("a refusal answered busy: %d", w.Code)
 		}
 	}
@@ -727,7 +730,7 @@ func hostilePage(t *testing.T, names ...string) (e *authEnv, admin, dev *httptes
 		q.Members = append(q.Members, dashfile.Member{Iss: issuer, Sub: names[3], Role: "developer"})
 		f.Projects[refA] = q
 	})
-	admin = e.askAction(t, get(signInH, "/", append(navTo("none"), "Cookie", e.sessionNamed2(t, subOwnerA, names[4]))...), "'self'")
+	admin = e.askAction(t, get(signInH, "/team", append(navTo("none"), "Cookie", e.sessionNamed2(t, subOwnerA, names[4]))...), "'self'")
 	dev = e.ask(t, get(signInH, "/", append(navTo("none"), "Cookie", e.sessionNamed2(t, subDevA, names[4]))...))
 	return
 }
@@ -750,7 +753,7 @@ func TestHostile_PageEscaping(t *testing.T) {
 		if w.Code != 200 {
 			t.Fatalf("%s: %d", who, w.Code)
 		}
-		for _, bad := range []string{"<img", "<svg", "<b onclick", "alert(1)</script>", "alert(5)</script>", `onerror=alert(2)>`, `onload=alert(3)>`, "</title><script", "</style><b"} {
+		for _, bad := range []string{"<img", "<svg/", "<b onclick", "alert(1)</script>", "alert(5)</script>", `onerror=alert(2)>`, `onload=alert(3)>`, "</title><script", "</style><b"} {
 			if strings.Contains(body, bad) {
 				t.Errorf("%s: %q is in the page", who, bad)
 			}
@@ -758,8 +761,11 @@ func TestHostile_PageEscaping(t *testing.T) {
 		if strings.Count(body, "<script") != 1 || strings.Count(body, "</script>") != 1 || strings.Count(body, "<style") != 1 || strings.Count(body, "</style>") != 1 {
 			t.Errorf("%s: scripts or styles besides the page's own", who)
 		}
-		// Every attribute value of the page decodes to a whole name.
+		// Every attribute value of the projects page decodes to a whole name.
 		for _, m := range regexp.MustCompile(`data-find="([^"]*)"`).FindAllStringSubmatch(body, -1) {
+			if who == "admin" { // the Team page: e-mail, subject, project names
+				break
+			}
 			v := html.UnescapeString(m[1])
 			if i := strings.LastIndex(v, " "); i < 0 || (v[i+1:] != refA && v[i+1:] != refB) {
 				t.Errorf("%s: data-find %q", who, v)
@@ -839,7 +845,7 @@ func TestHostile_PagePolicyMatchesBody(t *testing.T) {
 	_, admin, dev := hostilePage(t, `</script>`, `"><`, `<style>`, `'`, `<b>`)
 	e, _ := adminEnv(t)
 	adm := e.sessionOf(t, "_", subOwnerA)
-	more := e.askAction(t, get(signInH, "/?done=granted", append(navTo("none"), "Cookie", adm)...), "'self'")
+	more := e.askAction(t, get(signInH, "/team?done=granted", append(navTo("none"), "Cookie", adm)...), "'self'")
 	attr := regexp.MustCompile(`(?i)<[a-z][^>]*\s(on[a-z]+|style)\s*=`)
 	for name, w := range map[string]*httptest.ResponseRecorder{"admin": admin, "developer": dev, "admin with notice": more} {
 		body := w.Body.String()
@@ -878,7 +884,7 @@ func TestHostile_PageWithoutProjects(t *testing.T) {
 		f.Projects = map[string]dashfile.Project{}
 	})
 	c := e.sessionOf(t, "_", "nobody-here")
-	w := e.askAction(t, get(signInH, "/", append(navTo("none"), "Cookie", c)...), "'self'")
+	w := e.askAction(t, get(signInH, "/team", append(navTo("none"), "Cookie", c)...), "'self'")
 	if w.Code != 200 || !strings.Contains(w.Body.String(), "no project yet") || strings.Contains(w.Body.String(), "<form") {
 		t.Errorf("%d %s", w.Code, w.Body)
 	}

@@ -36,7 +36,7 @@ func TestDashfile_RoundTrip(t *testing.T) {
 			SessionSeconds: 28800, Keys: []IssuerKey{{Kid: "k1", Kty: "RSA", N: "AQAB", E: "AQAB"}}},
 		Revoked: []Revocation{{Iss: "https://issuer.test", Sub: "user-9", NotBefore: 1800000000}},
 		Projects: map[string]Project{
-			ref1: {Name: "Shop", Members: []Member{{"https://issuer.test", "user-1", dashcfg.RoleOwner}, {"https://issuer.test", "user-2", dashcfg.RoleReadOnly}}},
+			ref1: {Name: "Shop", Members: []Member{{Iss: "https://issuer.test", Sub: "user-1", Role: dashcfg.RoleOwner}, {Iss: "https://issuer.test", Sub: "user-2", Role: dashcfg.RoleReadOnly}}},
 			ref2: {Name: "", Members: []Member{}},
 		},
 	}
@@ -369,37 +369,41 @@ func TestCaps_WorstCaseFromTheConstantsFitsMaxBytes(t *testing.T) {
 	const maxInt64 = int64(^uint64(0) >> 1)
 	// Each row with empty strings, the widest number, and its separating comma;
 	// then the strings at their caps.
-	member := marshalLen(t, Member{Role: dashcfg.RoleReadOnly}) + 1 - 2*2 + 2*worstString(255)
+	// An e-mail is printable ASCII: '<', '>' and '&' of it take six bytes too.
+	mail := worstString(MaxEmailBytes) - 2
+	member := marshalLen(t, Member{Role: dashcfg.RoleReadOnly, Email: "x"}) + 1 - 2*2 - 1 + 2*worstString(255) + mail
 	revocation := marshalLen(t, Revocation{NotBefore: maxInt64}) + 1 - 2*2 + 2*worstString(255)
-	project := len(`"`+ref1+`":`) + marshalLen(t, Project{Members: []Member{}, MCP: &MCP{}}) + 1 - 2 + worstString(MaxNameBytes)
+	project := len(`"`+ref1+`":`) + marshalLen(t, Project{Members: []Member{}, MCP: &MCP{}, Invites: []Invite{{}}}) - marshalLen(t, Invite{}) + 1 - 2 + worstString(MaxNameBytes)
+	invite := marshalLen(t, Invite{Role: dashcfg.RoleReadOnly, Exp: maxInt64}) + 1 - 2*2 + worstString(255) + worstString(MaxEmailBytes)
 	// A token's id and hash are hex and its role one of three: no string of it is escaped.
 	token := marshalLen(t, MCPToken{ID: strings.Repeat("f", 16), Member: MaxMembers - 1, Role: dashcfg.RoleReadOnly,
 		SHA256: strings.Repeat("f", 64), Iat: maxInt64, Exp: maxInt64}) + 1
 	// A browser id is base64url: not escaped.
 	logOut := marshalLen(t, LogOut{Browser: strings.Repeat("A", 22), NotBefore: maxInt64}) + 1 - 2*2 + 2*worstString(255)
-	admin := marshalLen(t, Admin{}) + 1 - 2*2 + 2*worstString(255)
+	admin := marshalLen(t, Admin{Email: "x"}) + 1 - 2*2 - 1 + 2*worstString(255) + mail
 	key := marshalLen(t, IssuerKey{}) + 1 - 4*2 + worstString(MaxKidBytes) + worstString(3) + worstString(MaxNBytes) + worstString(MaxEBytes)
 	head := marshalLen(t, File{Generation: maxInt64, Issuer: &Issuer{SessionSeconds: maxInt64, Keys: []IssuerKey{}},
 		Revoked: []Revocation{}, Projects: map[string]Project{}}) -
 		7*2 + worstString(MaxNodeBytes) + worstString(253) + worstString(len("http://255.255.255.255:3000")) +
 		worstString(255) + worstString(MaxClientIDBytes) + 2*worstString(MaxURLBytes) + len(`,"logged_out":[]`) + len(`,"admins":[]`)
-	// The arithmetic the caps were chosen by: a member row of 3,099 bytes and a
+	// The arithmetic the caps were chosen by: a member row of 4,634 bytes and a
 	// revocation of 3,113.
-	if member != 3099 || revocation != 3113 {
-		t.Fatalf("member row %d, revocation row %d; want 3099 and 3113", member, revocation)
+	if member != 4634 || revocation != 3113 {
+		t.Fatalf("member row %d, revocation row %d; want 4634 and 3113", member, revocation)
 	}
-	total := head + MaxKeys*key + MaxMemberRows*member + MaxRevocations*revocation + MaxProjects*project + MaxMCPTokenRows*token + MaxLogOuts*logOut + MaxAdmins*admin
+	total := head + MaxKeys*key + MaxMemberRows*member + MaxRevocations*revocation + MaxProjects*project + MaxMCPTokenRows*token + MaxLogOuts*logOut + MaxAdmins*admin + MaxInviteRows*invite
 	t.Logf("worst case %d bytes (%.1f MB) of %d", total, float64(total)/1e6, MaxBytes)
 	if total > MaxBytes {
 		t.Fatalf("the caps allow a file of %d bytes, above MaxBytes %d", total, MaxBytes)
 	}
-	// Every cap is part of the sum: 16,384 member rows and 4,096 revocations
-	// (63.5 MB), 4,096 projects of 454 bytes with their MCP member (1.9 MB),
-	// 4,096 MCP tokens of 204 bytes (0.7 MB), 4,096 log-outs of 3,148 bytes
-	// (12.9 MB), 64 admins of 3,080 bytes (0.2 MB), the head and sixteen keys
-	// (0.2 MB): 79.5 MB.
+	// Every cap is part of the sum: 16,384 member rows with their e-mails and
+	// 4,096 revocations (88.7 MB), 4,096 projects of 467 bytes with their MCP
+	// and invites members (1.9 MB), 4,096 MCP tokens of 204 bytes (0.8 MB),
+	// 4,096 log-outs of 3,148 bytes (12.9 MB), 64 admins of 4,615 bytes
+	// (0.3 MB), 4,096 invitations of 3,121 bytes (12.8 MB), the head and
+	// sixteen keys (0.2 MB): 117.6 MB.
 	// A cap changed without the bound being checked again fails here.
-	if want := 16384*3099 + 4096*3113 + 4096*454 + 4096*204 + 4096*3148 + 64*3080 + 192_347; total != want {
+	if want := 16384*4634 + 4096*3113 + 4096*467 + 4096*204 + 4096*3148 + 64*4615 + 4096*3121 + 192_347; total != want {
 		t.Fatalf("worst case %d bytes, want %d", total, want)
 	}
 }

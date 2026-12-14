@@ -69,10 +69,34 @@ type dashIssuer struct {
 
 var dashIss *dashIssuer
 
-// SetSubject makes the stand-in's next ID tokens ones for sub.
+// dashNoEmail holds the subjects whose ID tokens carry no email claim
+// (dashWithoutEmail).
+var dashNoEmail = map[string]bool{}
+
+// dashEmail is the email claim the test issuer gives sub, as an issuer that
+// states its users' addresses does: sub with its hyphens as dots, at
+// reach.test (so a page that shows a subject is told from one that shows the
+// e-mail); "" for a subject of dashNoEmail.
+func dashEmail(sub string) string {
+	if dashNoEmail[sub] {
+		return ""
+	}
+	return strings.ReplaceAll(sub, "-", ".") + "@reach.test"
+}
+
+// dashWithoutEmail makes sub's ID tokens carry no email claim until the test
+// ends: those of the suite's client at once, the stand-in's from its next
+// SetSubject.
+func dashWithoutEmail(t testing.TB, sub string) {
+	dashNoEmail[sub] = true
+	t.Cleanup(func() { delete(dashNoEmail, sub) })
+}
+
+// SetSubject makes the stand-in's next ID tokens ones for sub, with its
+// e-mail (dashEmail) and no name.
 func (i *dashIssuer) SetSubject(t testing.TB, sub string) {
 	t.Helper()
-	if err := os.WriteFile(i.subjectFile, []byte(sub), 0o600); err != nil {
+	if err := os.WriteFile(i.subjectFile, []byte(sub+"\n\n"+dashEmail(sub)), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	// The issuer's session for sub began an hour ago (the stand-in takes the
@@ -163,7 +187,7 @@ func dashSetup(t testing.TB) {
 	}
 	host := "issuer." + nodeConf(t).Domain
 	i := &dashIssuer{Iss: "https://" + host, Host: host, Priv: priv, KID: kid, subjectFile: filepath.Join(dir, "subject")}
-	for name, b := range map[string][]byte{"issuer.der": der, "jwks.json": set, "subject": []byte(dashOwnerA)} {
+	for name, b := range map[string][]byte{"issuer.der": der, "jwks.json": set, "subject": []byte(dashOwnerA + "\n\n" + dashEmail(dashOwnerA))} {
 		if err := os.WriteFile(filepath.Join(dir, name), b, 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -420,19 +444,22 @@ func dashBegin(t testing.TB, ref string, cookies ...*http.Cookie) dashAttempt {
 }
 
 // answer is what the issuer gives the browser for the attempt, for subject
-// with the display name given: under the implicit flow an ID token the test
+// with the display name given and its e-mail (dashEmail): under the implicit flow an ID token the test
 // signs for the attempt's nonce; under the code flow a code of the stand-in,
 // which the node's daemon will redeem (extra parameters go to the stand-in).
 func (a dashAttempt) answer(t testing.TB, subject, name string, extra ...string) (field, value string) {
 	t.Helper()
 	i := issuer(t)
 	if dashFlowCode() {
-		return "code", dashIssuerPage(t, a.Loc.String(), append([]string{"login_hint", subject, "stub_name", name}, extra...)...).Get("code")
+		return "code", dashIssuerPage(t, a.Loc.String(), append([]string{"login_hint", subject, "stub_name", name, "stub_email", dashEmail(subject)}, extra...)...).Get("code")
 	}
 	now := time.Now().Unix()
 	claims := map[string]any{"iss": i.Iss, "aud": dashClientID, "sub": subject, "nonce": a.Loc.Query().Get("nonce"), "iat": now, "exp": now + 300}
 	if name != "" {
 		claims["name"] = name
+	}
+	if e := dashEmail(subject); e != "" {
+		claims["email"] = e
 	}
 	tok, err := jwtx.Sign(i.Priv, i.KID, claims)
 	if err != nil {

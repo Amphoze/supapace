@@ -20,9 +20,12 @@ import (
 // the dashboard file: a value or a count the file refuses is refused here
 // with ErrConflict, so a row can never make the file fail to render.
 
+// Member is a member of a project. Email is the directory's label of the
+// principal, "" when it has none; it is read, never written, with the row.
 type Member struct {
 	Ref, Issuer, Subject, Role string
 	AddedAt                    time.Time
+	Email                      string
 }
 
 type DashboardIssuer struct {
@@ -70,6 +73,7 @@ type TableProject struct {
 	Members   []Member
 	MCP       bool       // the project's MCP switch
 	Tokens    []MCPToken // its unexpired MCP tokens, by id
+	Invites   []Invite   // its unexpired invitations, by issuer and e-mail
 }
 
 // ReadOnlyCleanup is the record of a clean-up owed after a read_only
@@ -261,7 +265,8 @@ func (s *Store) ListMembers(ctx context.Context, ref string) ([]Member, error) {
 		if err := tx.QueryRow(ctx, "select 1 from project where ref = $1", ref).Scan(&one); err != nil {
 			return err
 		}
-		rows, err := tx.Query(ctx, "select ref, issuer, subject, role, added_at from member where ref = $1 order by issuer, subject", ref)
+		rows, err := tx.Query(ctx, `select m.ref, m.issuer, m.subject, m.role, m.added_at, coalesce(p.email, '')
+			from member m left join person p using (issuer, subject) where m.ref = $1 order by m.issuer, m.subject`, ref)
 		if err != nil {
 			return err
 		}
@@ -330,7 +335,8 @@ func issuerKeys(jwks json.RawMessage) ([]dashfile.IssuerKey, error) {
 // SetDashboardIssuer stores the sign-in issuer, replacing any. A string
 // longer than the dashboard file's cap for it, a session outside 300 to
 // MaxSessionSeconds, more than dashfile.MaxKeys keys, or a key that is not an
-// RSA key the gateway would load is ErrConflict.
+// RSA key the gateway would load is ErrConflict. The invitations of any
+// other issuer are deleted.
 func (s *Store) SetDashboardIssuer(ctx context.Context, d DashboardIssuer) error {
 	var errs []error
 	if !principalOK(d.Issuer) {
@@ -396,6 +402,11 @@ func (s *Store) SetDashboardIssuer(ctx context.Context, d DashboardIssuer) error
 			d.Flow, d.TokenURL, d.ClientSecret, d.TokenCA, d.SharedWithProjects); err != nil {
 			return err
 		}
+		// An invitation names a person of the dashboard issuer: another
+		// issuer's can never be applied or cancelled again.
+		if _, err := tx.Exec(ctx, "delete from invite where issuer <> $1", d.Issuer); err != nil {
+			return err
+		}
 		// The database keeps one member of each name and re-orders them: the set
 		// that is rendered is the stored one, so it must read as the checked one.
 		var stored []byte
@@ -427,8 +438,10 @@ func (s *Store) GetDashboardIssuer(ctx context.Context) (DashboardIssuer, error)
 
 // DashboardTable reads, in one repeatable-read snapshot, the issuer, the
 // revocations younger than MaxSessionSeconds by the database's clock, the
-// browser log-outs younger than logOutKeep, and every project in state active, restarting or restoring with its members,
-// in ref order.
+// browser log-outs younger than logOutKeep, the dashboard admins, and every
+// project in state active, restarting or restoring with its members and its
+// unexpired invitations, in ref order. Members and admins carry the
+// directory's e-mail labels.
 func (s *Store) DashboardTable(ctx context.Context) (DashboardTable, error) {
 	var t DashboardTable
 	err := pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
@@ -455,25 +468,25 @@ func (s *Store) DashboardTable(ctx context.Context) (DashboardTable, error) {
 		if t.LoggedOut, err = pgx.CollectRows(rows, pgx.RowToStructByPos[BrowserLogOut]); err != nil {
 			return err
 		}
-		rows, err = tx.Query(ctx, "select issuer, subject, added_at from dashboard_admin order by issuer, subject")
+		rows, err = tx.Query(ctx, adminQuery)
 		if err != nil {
 			return err
 		}
 		if t.Admins, err = pgx.CollectRows(rows, pgx.RowToStructByPos[Admin]); err != nil {
 			return err
 		}
-		rows, err = tx.Query(ctx, `select p.ref, p.name, m.issuer, m.subject, m.role, m.added_at
-			from project p left join member m using (ref) where p.state in `+liveStates+`
-			order by p.ref, m.issuer, m.subject`)
+		rows, err = tx.Query(ctx, `select p.ref, p.name, m.issuer, m.subject, m.role, m.added_at, pe.email
+			from project p left join member m using (ref) left join person pe on pe.issuer = m.issuer and pe.subject = m.subject
+			where p.state in `+liveStates+` order by p.ref, m.issuer, m.subject`)
 		if err != nil {
 			return err
 		}
 		defer rows.Close()
 		for rows.Next() {
 			var ref, name string
-			var iss, sub, role *string
+			var iss, sub, role, email *string
 			var added *time.Time
-			if err := rows.Scan(&ref, &name, &iss, &sub, &role, &added); err != nil {
+			if err := rows.Scan(&ref, &name, &iss, &sub, &role, &added, &email); err != nil {
 				return err
 			}
 			if n := len(t.Projects); n == 0 || t.Projects[n-1].Ref != ref {
@@ -481,13 +494,20 @@ func (s *Store) DashboardTable(ctx context.Context) (DashboardTable, error) {
 			}
 			if iss != nil {
 				p := &t.Projects[len(t.Projects)-1]
-				p.Members = append(p.Members, Member{Ref: ref, Issuer: *iss, Subject: *sub, Role: *role, AddedAt: *added})
+				m := Member{Ref: ref, Issuer: *iss, Subject: *sub, Role: *role, AddedAt: *added}
+				if email != nil {
+					m.Email = *email
+				}
+				p.Members = append(p.Members, m)
 			}
 		}
 		if err := rows.Err(); err != nil {
 			return err
 		}
 		rows.Close()
+		if err := tableInvites(ctx, tx, t.Projects); err != nil {
+			return err
+		}
 		return mcpTable(ctx, tx, t.Projects)
 	})
 	return t, wrap(err)

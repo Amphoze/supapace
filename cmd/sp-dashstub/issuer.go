@@ -29,10 +29,11 @@ package main
 // authorization's nonce, subject and auth_time.
 //
 // The subject file's first line is the subject; a second line, when there is
-// one, is the token's name claim.
+// one and it is not empty, is the token's name claim, and a third its email
+// claim.
 //
 // A request with login_hint is a test's own client, not the browser: its
-// subject is the hint, its name stub_name, and it is an authentication of its
+// subject is the hint, its name stub_name, its email stub_email, and it is an authentication of its
 // own — auth_time now, or stub_auth_time when given (0: no auth_time claim) —
 // that neither reads nor renews the stand-in's session.
 
@@ -251,10 +252,11 @@ func (s *issuerStub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	b, _ := os.ReadFile(s.subjectFile)
-	sub, name, _ := strings.Cut(strings.TrimSpace(string(b)), "\n")
+	lines := append(strings.Split(strings.TrimSpace(string(b)), "\n"), "", "")
+	sub, name, email := lines[0], lines[1], lines[2]
 	hinted := q.Get("login_hint") != ""
 	if hinted {
-		sub, name = q.Get("login_hint"), q.Get("stub_name")
+		sub, name, email = q.Get("login_hint"), q.Get("stub_name"), q.Get("stub_email")
 	}
 	if sub == "" {
 		http.Error(w, "no subject set", http.StatusConflict)
@@ -290,6 +292,9 @@ func (s *issuerStub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if name != "" {
 		claims["name"] = name
+	}
+	if email != "" {
+		claims["email"] = email
 	}
 	script := template.JS(relayScript)
 	if hold || again {

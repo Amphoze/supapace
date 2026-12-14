@@ -454,3 +454,48 @@ func TestQuoted_HunkCounting(t *testing.T) {
 		}
 	}
 }
+
+func TestRules_ReservedMailInContent(t *testing.T) {
+	c := testChecker(t, []string{"zz" + "deny"})
+	at := q("!")
+	cases := []struct {
+		line string
+		want []string
+	}{
+		{"asha" + at + j("example", "test"), nil},
+		{"a" + at + j("x", "example") + " b" + at + j("y", "z", "invalid"), nil},
+		{"A" + at + j("X", "TEST") + " b" + at + j("y", "Example") + " c" + at + j("z", "InValid"), nil},
+		{"a" + at + j("x", "test", "evil", "com"), []string{"e-mail", "host name"}},
+		{"a" + at + j("x", "testing"), []string{"e-mail"}},
+		{"a" + at + j("x", "mytest"), []string{"e-mail"}},
+		{"a" + at + j("x", "test") + " b" + at + j("corp", "com"), []string{"e-mail", "host name"}},
+		{"a" + at + j("corp", "com", "test"), nil},
+		{"a" + at + j("b", "test") + at + j("corp", "com"), []string{"e-mail", "host name"}},
+		{"a" + at + j("b", "example") + at + "x" + at + j("corp", "com"), []string{"e-mail", "host name"}},
+		{"zz" + "deny" + at + j("x", "test"), []string{"deny-list"}},
+		{"a" + at + j("zz"+"deny", "test"), []string{"deny-list"}},
+	}
+	for _, tc := range cases {
+		if got := c.rules(tc.line, false); !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("rules(%q) = %v, want %v", tc.line, got, tc.want)
+		}
+		var got []string
+		c.blob("x", "a.txt", []byte(tc.line+"\n"), func(_, rule string) { got = append(got, rule) })
+		if !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("blob(%q) = %v, want %v", tc.line, got, tc.want)
+		}
+	}
+	// Path names, messages, header lines and identities keep the e-mail rule.
+	for _, s := range []string{"asha" + at + j("example", "test"), "a" + at + j("x", "INVALID")} {
+		if got := c.line(s); !reflect.DeepEqual(got, []string{"e-mail"}) {
+			t.Errorf("line(%q) = %v, want [e-mail]", s, got)
+		}
+		if got := c.identity("A <" + s + ">"); !reflect.DeepEqual(got, []string{"e-mail"}) {
+			t.Errorf("identity(%q) = %v, want [e-mail]", s, got)
+		}
+		var hdr []string
+		if _, err := c.header("x:", []byte("author A <"+s+"> 1 +0000\ncommitter A <1+a"+at+j("users", "noreply", "github", "com")+"> "+s+" 1 +0000\n\nm"), nil, func(_, r string) { hdr = append(hdr, r) }); err != nil || !reflect.DeepEqual(hdr, []string{"e-mail", "e-mail"}) {
+			t.Errorf("header with %q: %v %v, want [e-mail e-mail]", s, hdr, err)
+		}
+	}
+}

@@ -1134,3 +1134,62 @@ func TestOutcome(t *testing.T) {
 		t.Errorf("61 s: %v", err)
 	}
 }
+
+// TestSession_Email: a session may carry an e-mail in its kept form, last and
+// absent when empty; a session without it verifies as before.
+func TestSession_Email(t *testing.T) {
+	const old = `{"iss":"https://issuer.test","sub":"user-1","name":"Ada","ref":"abcdefghij0123456789","bid":"AAECAwQFBgcICQoLDA0ODw","iat":1800000000,"exp":1800028800}`
+	if got, err := VerifySession(vPub, signRaw(sessionLabel, old), 28800, at(t0)); err != nil || got.Email != "" {
+		t.Fatalf("without e-mail: %+v %v", got, err)
+	}
+	if got, err := VerifySession(vPub, wantSession, 28800, at(t0)); err != nil || got.Email != "" {
+		t.Fatalf("the vector: %+v %v", got, err)
+	}
+	s := baseSession()
+	if tok, _ := SignSession(vPriv, s); tok != wantSession {
+		t.Fatal("a session without e-mail signs differently")
+	}
+	s.Email = "asha.k+x@example.test"
+	tok, err := SignSession(vPriv, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := VerifySession(vPub, tok, 28800, at(t0)); err != nil || got != s {
+		t.Fatalf("round trip: %+v %v", got, err)
+	}
+	if got, err := OpenSession(vPub, tok); err != nil || got.Email != s.Email {
+		t.Fatalf("open: %+v %v", got, err)
+	}
+	p, _ := base64.RawURLEncoding.DecodeString(strings.Split(tok, ".")[1])
+	if !strings.HasSuffix(string(p), `,"exp":1800028800,"email":"asha.k+x@example.test"}`) {
+		t.Fatalf("payload %s", p)
+	}
+	// The longest e-mail of the longest session fits a token.
+	s.Iss, s.Sub, s.Name = strings.Repeat("\"", 255), strings.Repeat("\"", 255), strings.Repeat("\\", 128)
+	s.Email = strings.Repeat("a", 247) + "@x.test"
+	if tok, err := SignSession(vPriv, s); err != nil || len(tok) > maxToken {
+		t.Fatalf("largest session: %d bytes, %v", len(tok), err)
+	}
+	for _, e := range []string{"Asha@example.test", "asha", "a@b@c", "a b@c", "é@b", strings.Repeat("a", 248) + "@x.test"} {
+		s := baseSession()
+		s.Email = e
+		if _, err := SignSession(vPriv, s); !errors.Is(err, ErrField) {
+			t.Errorf("email %q: sign %v", e, err)
+		}
+		p, _ := canonical(s)
+		if _, err := VerifySession(vPub, signRaw(sessionLabel, string(p)), 28800, at(t0)); !errors.Is(err, ErrField) {
+			t.Errorf("email %q: verify %v", e, err)
+		}
+	}
+	for name, payload := range map[string]string{
+		"empty e-mail written": strings.TrimSuffix(old, "}") + `,"email":""}`,
+		"null e-mail":          strings.TrimSuffix(old, "}") + `,"email":null}`,
+		"e-mail not a string":  strings.TrimSuffix(old, "}") + `,"email":1}`,
+		"e-mail first":         `{"email":"a@b",` + old[1:],
+		"e-mail twice":         strings.TrimSuffix(old, "}") + `,"email":"a@b","email":"a@b"}`,
+	} {
+		if _, err := VerifySession(vPub, signRaw(sessionLabel, payload), 28800, at(t0)); !errors.Is(err, ErrField) {
+			t.Errorf("%s: got %v, want ErrField", name, err)
+		}
+	}
+}

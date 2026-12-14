@@ -249,12 +249,24 @@ Projects:
                            those that name the project
 ` + settingsUsage + `
 Dashboard members (a node with a studio domain):
-  member add REF --subject SUB --role ROLE [--issuer ISS]
+  member add REF (--subject SUB | --email E) --role ROLE [--issuer ISS]
       --subject SUB        the principal's sub claim at its issuer: 1 to
                            255 characters of printable ASCII
+      --email E            instead of --subject: a person of the dashboard
+                           issuer, by the e-mail address their sign-in
+                           carries (letters compared in lower case). One
+                           who signed in to the dashboard before is given
+                           the role at once (granted; changed or unchanged
+                           when already a member, as 'member set-role'
+                           with its defaults). Anyone else is invited: the
+                           project's invitation of the address (one per
+                           address, a new one replaces it) is applied when
+                           they sign in with it within 7 days. No mail is
+                           sent: tell them. The result word is on stderr
       --role ROLE          owner, developer or read_only
       --issuer ISS         the principal's issuer (default: the dashboard
-                           issuer of 'dashboard issuer set')
+                           issuer of 'dashboard issuer set'); with --email
+                           only the dashboard issuer
       A removal does not end a session: if the principal was removed
       within the session lifetime and kept its session cookie, the
       cookie is valid again once it is added back. 'supapace dashboard revoke
@@ -302,8 +314,15 @@ Dashboard members (a node with a studio domain):
       (--rotate-service-key does). A removal ends dashboard access only: a
       statement the member already started runs to its end, and what an
       owner or developer did in the database as postgres stays.
-  member list REF          the project's members: issuer, subject, role and
-                           when each was added (also listed on stderr)
+  member list REF          the project's members: issuer, subject, role,
+                           when each was added and the e-mail address of
+                           their latest dashboard sign-in when known (also
+                           listed on stderr)
+  member invites REF       the project's pending invitations: e-mail, role,
+                           who wrote each and when it expires
+  member uninvite REF --email E [--issuer ISS]
+                           cancel the project's invitation of the address;
+                           a member it made stays a member
   member clean-jobs REF    run the read-only role's clean-up now: its
                            sessions are ended and its scheduled jobs
                            deleted; no member changes. Refused while the
@@ -367,18 +386,23 @@ Dashboard (a node with a studio domain):
                            end every session of the principal on every
                            project of this node; it can sign in again
                            where it is still a member
-  dashboard admin add --subject SUB [--issuer ISS]
-                           make the principal a dashboard admin: signed in
+  dashboard admin add (--subject SUB | --email E) [--issuer ISS]
+                           make the principal a dashboard admin (--email:
+                           a person who signed in to the dashboard before
+                           with the address; refused otherwise): signed in
                            on the dashboard, it sees every project of this
                            node with its members and can add a member,
                            change a member's role or remove a member, each
                            as 'member add', 'member set-role' and 'member
-                           remove' do without their flags. Refused while
-                           the node's containment is not verified
+                           remove' do without their flags, and invite by
+                           e-mail. Refused while the node's containment is
+                           not verified
   dashboard admin remove --subject SUB [--issuer ISS]
                            the principal is no longer a dashboard admin;
                            its next change from the dashboard is refused
-  dashboard admin list     the dashboard admins, at most 64
+  dashboard admin list     the dashboard admins, at most 64, with the
+                           e-mail address of each one's latest dashboard
+                           sign-in when known
   dashboard show           the studio domain, the number of members and
                            revocations, and in_force: whether the gateway
                            applies the latest member, issuer and
@@ -555,6 +579,7 @@ var arity = map[string][2]int{
 	"project abort": {1, 1}, "project backups": {1, 1}, "project restore": {1, 1}, "op list": {0, 1},
 	"op show": {1, 1}, "op retry": {1, 1}, "node check": {0, 0}, "node lift-clock-hold": {0, 0},
 	"member add": {1, 1}, "member set-role": {1, 1}, "member remove": {1, 1}, "member list": {1, 1}, "member clean-jobs": {1, 1},
+	"member invites": {1, 1}, "member uninvite": {1, 1},
 	"dashboard issuer set": {0, 0}, "dashboard issuer show": {0, 0}, "dashboard revoke": {2, 2}, "dashboard show": {0, 0},
 	"dashboard admin add": {0, 0}, "dashboard admin remove": {0, 0}, "dashboard admin list": {0, 0},
 	"project rotate-key": {1, 1}, "project audit": {1, 1}, "project issuer set": {1, 1},

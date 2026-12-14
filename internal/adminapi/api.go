@@ -196,6 +196,8 @@ func New(st *store.Store, kek secrets.KEK, ops Ops, domain string, p nodecfg.Pat
 	m.HandleFunc("POST /v1/projects/{ref}/members/role", read(a.setRole))
 	m.HandleFunc("POST /v1/projects/{ref}/members/remove", read(a.removeMember))
 	m.HandleFunc("POST /v1/projects/{ref}/members/clean-jobs", read(a.cleanJobs))
+	m.HandleFunc("GET /v1/projects/{ref}/invites", read(a.listInvites))
+	m.HandleFunc("POST /v1/projects/{ref}/invites/remove", read(a.removeInvite))
 	m.HandleFunc("POST /v1/projects/{ref}/service-key/rotate", read(a.rotateKey))
 	m.HandleFunc("PUT /v1/projects/{ref}/issuer-keys", read(a.setIssuerKeys))
 	m.HandleFunc("GET /v1/projects/{ref}/audit", read(a.audit))

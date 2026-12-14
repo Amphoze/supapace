@@ -4,6 +4,8 @@ import (
 	"crypto/subtle"
 	"errors"
 	"time"
+
+	"github.com/Amphoze/supapace/internal/mailaddr"
 )
 
 const (
@@ -31,6 +33,11 @@ type IDClaims struct {
 	// 0 when the token has none. VerifyID checks only its form: whether it
 	// must be present and how recent is the caller's rule.
 	AuthTime int64
+	// Email is the email claim in its kept form (mailaddr.Form, which is
+	// dashfile.Email), or "" when the claim is absent, not a string or not an
+	// address, or when email_verified is present and is neither the boolean
+	// true nor the string "true". It never fails the token.
+	Email string
 }
 
 // VerifyID checks an OpenID Connect ID token for dashboard sign-in. It shares
@@ -40,7 +47,8 @@ type IDClaims struct {
 // equal to the client id); exp and iat
 // present, with 60 s of leeway, iat at most 600 s old; a present nbf no more
 // than 60 s ahead; nonce equal to want.Nonce; sub 1 to 255 bytes of printable
-// ASCII; name, when present, a string. It does not read role. A check with an
+// ASCII; name, when present, a string. It does not read role; email only as
+// IDClaims.Email says. A check with an
 // empty member accepts nothing.
 func VerifyID(token string, keys []Key, want IDCheck, now time.Time) (IDClaims, error) {
 	if want.Issuer == "" || want.ClientID == "" || want.Nonce == "" {
@@ -151,7 +159,17 @@ func VerifyID(token string, keys []Key, want IDCheck, now time.Time) (IDClaims, 
 	if subtle.ConstantTimeCompare([]byte(nonce), []byte(want.Nonce)) != 1 {
 		return IDClaims{}, ErrNonce
 	}
-	return IDClaims{Sub: sub, Name: name, Iat: iat, Exp: exp, AuthTime: authTime}, nil
+	return IDClaims{Sub: sub, Name: name, Iat: iat, Exp: exp, AuthTime: authTime, Email: idEmail(p)}, nil
+}
+
+// idEmail is IDClaims.Email of the claims p.
+func idEmail(p map[string]any) string {
+	if v, ok := p["email_verified"]; ok && v != true && v != "true" {
+		return "" // present and not exactly true: not a verified address
+	}
+	s, _ := p["email"].(string)
+	e, _ := mailaddr.Form(s)
+	return e
 }
 
 // printableASCII: 1 to max bytes of 0x20 to 0x7e.
