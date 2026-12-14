@@ -1221,3 +1221,33 @@ func TestSocket_ServedWhileTheDaemonRuns(t *testing.T) {
 		t.Fatal("the socket answers after the daemon stopped")
 	}
 }
+
+// TestDashSocket_CarriesTheNodesPoolerLabel: the socket server is given the
+// node's pooler label, so resolve can name the pooled host.
+func TestDashSocket_CarriesTheNodesPoolerLabel(t *testing.T) {
+	for _, label := range []string{"db", ""} {
+		x := newDashWorld(t)
+		x.d.cfg.PoolerLabel = label
+		dp := dashcfg.PathsFor(x.d.p)
+		if err := os.MkdirAll(dp.KeyDir(), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		_, pub, err := dashtok.GenerateKey()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dp.KeyDir(), "assert.pub"), pub, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		sock := filepath.Join(t.TempDir(), "dash.sock")
+		x.d.listenDash = func(dashcfg.Paths) (net.Listener, error) { return net.Listen("unix", sock) }
+		s, ln := x.d.dashSocket()
+		if s == nil {
+			t.Fatal("no socket server")
+		}
+		ln.Close()
+		if s.PoolerLabel != label {
+			t.Fatalf("PoolerLabel = %q, want %q", s.PoolerLabel, label)
+		}
+	}
+}

@@ -1,0 +1,310 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Amphoze <184834775+Amphoze@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 00:00:00 +0000
+Subject: [PATCH 81/81] connect: a failed databases answer, JDBC without
+ libpq's line, quoted names in the CLI export
+
+Direct's strings wait for the databases answer as well as the settings one: its failure shows the
+same line and retry instead of an endless loader. The root-certificate line is libpq's and is not
+shown for JDBC. The CLI export quotes the COPY statement, the table pattern and the output file
+for a POSIX shell, so a table name is never shell text. Tests for the non-URI Direct types and
+for held-back answers.
+---
+ .../components/header/ExportDialog.test.tsx   | 22 ++++++++++-
+ .../grid/components/header/ExportDialog.tsx   |  7 +++-
+ .../ConnectSheet/PoolerUnavailable.tsx        | 13 +++++++
+ .../ConnectSheet.selfhosted.test.tsx          | 36 ++++++++++++++++--
+ .../__tests__/SelfHostedTabs.test.tsx         | 38 +++++++++++++++++++
+ .../steps/direct-connection/content.tsx       | 12 +++---
+ .../content/steps/direct-files/content.tsx    |  8 ++--
+ 7 files changed, 121 insertions(+), 15 deletions(-)
+
+diff --git a/apps/studio/components/grid/components/header/ExportDialog.test.tsx b/apps/studio/components/grid/components/header/ExportDialog.test.tsx
+index 0f743e71..08f96dda 100644
+--- a/apps/studio/components/grid/components/header/ExportDialog.test.tsx
++++ b/apps/studio/components/grid/components/header/ExportDialog.test.tsx
+@@ -37,13 +37,31 @@ describe('the CLI export off the hosted platform', () => {
+   it('psql and pg_dump through the pooler, never the database host', async () => {
+     pooler = { host: 'default.pool.example.test', user: 'postgres.default', session_port: 5432, transaction_port: 6543 }
+     customRender(<ExportDialog table={table} open onOpenChange={() => {}} />)
+-    await waitFor(() => expect(document.body.textContent).toContain(`psql ${TARGET} -c "COPY (`))
++    await waitFor(() => expect(document.body.textContent).toContain(`psql ${TARGET} -c 'COPY (`))
+     await userEvent.click(screen.getByRole('tab', { name: 'As SQL' }))
+-    await waitFor(() => expect(document.body.textContent).toContain(`pg_dump -d ${TARGET} --table="public.items"`))
++    await waitFor(() => expect(document.body.textContent).toContain(`pg_dump -d ${TARGET} --table='public.items'`))
+     expect(document.body.textContent).not.toContain('-h default.example.test')
+     expect(screen.getByText('PGSSLROOTCERT=system')).toBeInTheDocument()
+   })
+ 
++  it('a table named as shell text stays one quoted word', async () => {
++    pooler = { host: 'default.pool.example.test', user: 'postgres.default', session_port: 5432, transaction_port: 6543 }
++    const evil = { name: "$(id)'x", schema: 'public', columns: [] } as any
++    customRender(<ExportDialog table={evil} open onOpenChange={() => {}} />)
++    await waitFor(() => expect(document.body.textContent).toContain(`> '$(id)'\\''x_rows.csv'`))
++    const csv = document.body.textContent ?? ''
++    // the COPY text is single-quoted: its own quotes close and reopen it
++    expect(csv).toContain(`-c 'COPY (`)
++    expect(csv).toContain(`DELIMITER '\\'','\\'';'`)
++    expect(csv).not.toContain('"COPY (')
++    await userEvent.click(screen.getByRole('tab', { name: 'As SQL' }))
++    await waitFor(() =>
++      expect(document.body.textContent).toContain(
++        `--table='public.$(id)'\\''x' --data-only --column-inserts > '$(id)'\\''x_rows.sql'`
++      )
++    )
++  })
++
+   it('a node without a pooler: the sentence, no command', async () => {
+     pooler = null
+     customRender(<ExportDialog table={table} open onOpenChange={() => {}} />)
+diff --git a/apps/studio/components/grid/components/header/ExportDialog.tsx b/apps/studio/components/grid/components/header/ExportDialog.tsx
+index 6ff1f199..ff7be698 100644
+--- a/apps/studio/components/grid/components/header/ExportDialog.tsx
++++ b/apps/studio/components/grid/components/header/ExportDialog.tsx
+@@ -32,6 +32,9 @@ import { pluckObjectFields } from '@/lib/helpers'
+ import { RoleImpersonationState, wrapWithRoleImpersonation } from '@/lib/role-impersonation'
+ import { useRoleImpersonationStateSnapshot } from '@/state/role-impersonation-state'
+ 
++/** supapace: one word for a POSIX shell, whatever the text (a table may be named `$(id)`) */
++const shellQuote = (text: string) => `'${text.replaceAll("'", `'\\''`)}'`
++
+ interface ExportDialogProps {
+   table?: SupaTable
+   filters?: Filter[]
+@@ -92,10 +95,10 @@ export const ExportDialog = ({
+   const query = queryWithSemicolon.replace(/;\s*$/, '')
+ 
+   const csvExportCommand = `
+-${poolerTarget ? `psql ${poolerTarget}` : connectionStrings.direct.psql} -c "COPY (${query}) TO STDOUT WITH CSV HEADER DELIMITER ',';" > ${outputName}.csv`.trim()
++${poolerTarget ? `psql ${poolerTarget}` : connectionStrings.direct.psql} -c ${shellQuote(`COPY (${query}) TO STDOUT WITH CSV HEADER DELIMITER ',';`)} > ${shellQuote(`${outputName}.csv`)}`.trim()
+ 
+   const sqlExportCommand = `
+-pg_dump ${poolerTarget ? `-d ${poolerTarget}` : `-h ${db_host} -p ${db_port} -d ${db_name} -U ${db_user}`} --table="${table?.schema}.${table?.name}" --data-only --column-inserts > ${outputName}.sql
++pg_dump ${poolerTarget ? `-d ${poolerTarget}` : `-h ${db_host} -p ${db_port} -d ${db_name} -U ${db_user}`} --table=${shellQuote(`${table?.schema}.${table?.name}`)} --data-only --column-inserts > ${shellQuote(`${outputName}.sql`)}
+   `.trim()
+ 
+   return (
+diff --git a/apps/studio/components/interfaces/ConnectSheet/PoolerUnavailable.tsx b/apps/studio/components/interfaces/ConnectSheet/PoolerUnavailable.tsx
+index d710e995..3717d111 100644
+--- a/apps/studio/components/interfaces/ConnectSheet/PoolerUnavailable.tsx
++++ b/apps/studio/components/interfaces/ConnectSheet/PoolerUnavailable.tsx
+@@ -1,12 +1,14 @@
+ // SPDX-License-Identifier: Apache-2.0
+ // What stands in place of a pooler's strings: a loader while the settings answer is asked, the
+ // answer's failure with a retry, or the sentence of a node without a pooler.
++import { useParams } from 'common'
+ import { Button } from 'ui'
+ import { GenericSkeletonLoader } from 'ui-patterns/ShimmeringLoader'
+ 
+ import { NO_CLIENT_ENDPOINT_TEXT } from './DatabaseSettings.utils'
+ import type { SelfHostedPoolerState } from './useSelfHostedPooler'
+ import { AlertError } from '@/components/ui/AlertError'
++import { useReadReplicasQuery } from '@/data/read-replicas/replicas-query'
+ 
+ export const POOLER_ERROR_TEXT = "Could not read this project's connection details"
+ 
+@@ -36,3 +38,14 @@ export const RootCertificateNote = () => (
+     <code>PGSSLROOTCERT=system</code> (libpq 16 or later) or the path of your CA bundle.
+   </p>
+ )
++
++/** Direct's strings wait for the databases answer too: its failure gets the same line and retry. */
++export const DatabasesPending = ({ isSelfHosted }: { isSelfHosted: boolean }) => {
++  const { ref: projectRef } = useParams()
++  const { isError, refetch } = useReadReplicasQuery({ projectRef })
++  return (
++    <PoolerUnavailable
++      state={{ pooler: undefined, isError: isSelfHosted && isError, retry: () => void refetch() }}
++    />
++  )
++}
+diff --git a/apps/studio/components/interfaces/ConnectSheet/__tests__/ConnectSheet.selfhosted.test.tsx b/apps/studio/components/interfaces/ConnectSheet/__tests__/ConnectSheet.selfhosted.test.tsx
+index b0a55c84..ff561ebf 100644
+--- a/apps/studio/components/interfaces/ConnectSheet/__tests__/ConnectSheet.selfhosted.test.tsx
++++ b/apps/studio/components/interfaces/ConnectSheet/__tests__/ConnectSheet.selfhosted.test.tsx
+@@ -35,6 +35,12 @@ const SESSION =
+ 
+ type Answer = () => Response | Promise<Response>
+ let settings: Answer
++let databases: Answer
++const DATABASES = [
++  { identifier: 'default', db_host: 'default.example.test', db_port: 5432, db_user: 'postgres', db_name: 'postgres' },
++]
++const WITH_POOLER = () =>
++  HttpResponse.json({ app_config: { endpoint: 'default.example.test' }, pooler: POOLER })
+ 
+ const openOnDirect = () =>
+   customRender(<ConnectSheet />, {
+@@ -67,12 +73,11 @@ describe('the sheet off the hosted platform, Direct', () => {
+       path: '/platform/projects/:ref/settings',
+       response: (() => settings()) as any,
+     })
++    databases = () => HttpResponse.json(DATABASES)
+     addAPIMock({
+       method: 'get',
+       path: '/platform/projects/:ref/databases',
+-      response: [
+-        { identifier: 'default', db_host: 'default.example.test', db_port: 5432, db_user: 'postgres', db_name: 'postgres' },
+-      ] as any,
++      response: (() => databases()) as any,
+     })
+     addAPIMock({
+       method: 'get',
+@@ -104,6 +109,31 @@ describe('the sheet off the hosted platform, Direct', () => {
+     expect(screen.queryByText('Direct connection')).toBeNull()
+   })
+ 
++  it('while the databases are asked: a loader, never a string', async () => {
++    settings = WITH_POOLER
++    databases = async () => {
++      await delay('infinite')
++      return HttpResponse.json(DATABASES)
++    }
++    openOnDirect()
++    expect(await screen.findByText('Connect to your project')).toBeInTheDocument()
++    await new Promise((r) => setTimeout(r, 300))
++    expect(document.body.textContent).not.toContain('postgresql://')
++    expect(screen.queryByText(POOLER_ERROR_TEXT)).toBeNull()
++  })
++
++  it('a failed databases answer: one line and a retry that asks again', async () => {
++    settings = WITH_POOLER
++    databases = () => HttpResponse.json({ message: 'unavailable' }, { status: 503 })
++    openOnDirect()
++    expect(await screen.findByText(POOLER_ERROR_TEXT)).toBeInTheDocument()
++    expect(document.body.textContent).not.toContain('postgresql://')
++
++    databases = () => HttpResponse.json(DATABASES)
++    await userEvent.click(screen.getByRole('button', { name: 'Try again' }))
++    await waitFor(() => expect(document.body.textContent).toContain(SESSION))
++  })
++
+   it('a node without a pooler: the sentence in place of every step', async () => {
+     settings = () => HttpResponse.json({ app_config: { endpoint: 'default.example.test' }, pooler: null })
+     openOnDirect()
+diff --git a/apps/studio/components/interfaces/ConnectSheet/__tests__/SelfHostedTabs.test.tsx b/apps/studio/components/interfaces/ConnectSheet/__tests__/SelfHostedTabs.test.tsx
+index 9d57cdb8..1e45cf4d 100644
+--- a/apps/studio/components/interfaces/ConnectSheet/__tests__/SelfHostedTabs.test.tsx
++++ b/apps/studio/components/interfaces/ConnectSheet/__tests__/SelfHostedTabs.test.tsx
+@@ -131,6 +131,44 @@ describe('Direct and ORM', () => {
+     expect(screen.getByText(DATABASE_PASSWORD_NOTE)).toBeInTheDocument()
+   })
+ 
++  it('Direct, JDBC: the pooler’s facts and the password’s note; no libpq root-certificate line', () => {
++    const { container } = customRender(
++      <DirectConnectionContent
++        state={{ mode: 'direct', connectionSource: REF, connectionMethod: 'transaction', connectionType: 'jdbc' }}
++        projectKeys={projectKeys}
++        connectionStringPooler={pooled}
++        deploymentMode={SELF_HOSTED}
++      />
++    )
++    expect(container.textContent).toContain(
++      `jdbc:postgresql://${HOST}:6543/postgres?user=postgres.${REF}&password=[YOUR-PASSWORD]&sslmode=verify-full`
++    )
++    expect(screen.getByText(DATABASE_PASSWORD_NOTE)).toBeInTheDocument()
++    expect(container.textContent).not.toContain('PGSSLROOTCERT')
++  })
++
++  it.each([
++    ['psql', DirectConnectionContent],
++    ['dotnet', DirectFilesContent],
++    ['python', DirectFilesContent],
++  ] as const)('Direct, %s: the parameters name the pooler, and the root-certificate line', (type, Step) => {
++    const { container } = customRender(
++      <Step
++        state={{ mode: 'direct', connectionSource: REF, connectionMethod: 'session', connectionType: type }}
++        projectKeys={projectKeys}
++        connectionStringPooler={pooled}
++        deploymentMode={SELF_HOSTED}
++      />
++    )
++    const text = container.textContent ?? ''
++    for (const param of [`host:${HOST}`, 'port:5432', 'database:postgres', `user:postgres.${REF}`, 'sslmode:verify-full']) {
++      expect(text).toContain(param)
++    }
++    expect(text).not.toContain(`${REF}.example.test`)
++    expect(text).toContain(ROOT_CERTIFICATE_LINE)
++    expect(screen.getByText(DATABASE_PASSWORD_NOTE)).toBeInTheDocument()
++  })
++
+   it('Prisma: the transaction string with pgbouncer, the session string for migrations', () => {
+     const { container } = customRender(
+       <PrismaContent
+diff --git a/apps/studio/components/interfaces/ConnectSheet/content/steps/direct-connection/content.tsx b/apps/studio/components/interfaces/ConnectSheet/content/steps/direct-connection/content.tsx
+index a5b38a1b..47e1a843 100644
+--- a/apps/studio/components/interfaces/ConnectSheet/content/steps/direct-connection/content.tsx
++++ b/apps/studio/components/interfaces/ConnectSheet/content/steps/direct-connection/content.tsx
+@@ -2,7 +2,6 @@ import { CheckIcon, KeyRoundIcon } from 'lucide-react'
+ import { useMemo, useState } from 'react'
+ import { cn } from 'ui'
+ import { CodeBlock } from 'ui-patterns/CodeBlock'
+-import { GenericSkeletonLoader } from 'ui-patterns/ShimmeringLoader'
+ 
+ import {
+   CONNECTION_SOURCE_LOAD_BALANCER,
+@@ -26,7 +25,10 @@ import {
+   resolveConnectionString,
+ } from '@/components/interfaces/ConnectSheet/ConnectionString.utils'
+ import { PasswordEncodingNote } from '@/components/interfaces/ConnectSheet/PasswordEncodingNote'
+-import { RootCertificateNote } from '@/components/interfaces/ConnectSheet/PoolerUnavailable'
++import {
++  DatabasesPending,
++  RootCertificateNote,
++} from '@/components/interfaces/ConnectSheet/PoolerUnavailable'
+ import { useConnectionStringDatabases } from '@/components/interfaces/ConnectSheet/useConnectionStringDatabases'
+ import { ResetDbPasswordDialog } from '@/components/interfaces/Settings/Database/DatabaseSettings/ResetDbPasswordDialog'
+ import { InlineLink } from '@/components/ui/InlineLink'
+@@ -123,7 +125,7 @@ function DirectConnectionContent({ state, deploymentMode }: StepContentProps) {
+   if (!resolvedConnectionString) {
+     return (
+       <div className="p-4">
+-        <GenericSkeletonLoader />
++        <DatabasesPending isSelfHosted={deploymentMode.isSelfHosted} />
+       </div>
+     )
+   }
+@@ -186,8 +188,8 @@ function DirectConnectionContent({ state, deploymentMode }: StepContentProps) {
+       </div>
+       {/* supapace: psql asks for the password instead of showing its placeholder: the note stays */}
+       {(showPasswordPlaceholder || deploymentMode.isSelfHosted) && <PasswordEncodingNote />}
+-      {/* supapace: verify-full needs a root certificate in libpq */}
+-      {deploymentMode.isSelfHosted && <RootCertificateNote />}
++      {/* supapace: verify-full needs a root certificate in libpq; JDBC's driver is not libpq */}
++      {deploymentMode.isSelfHosted && connectionType !== 'jdbc' && <RootCertificateNote />}
+       {/* Persistent live region so screen readers announce the read-only state
+           when the load balancer is selected */}
+       <p
+diff --git a/apps/studio/components/interfaces/ConnectSheet/content/steps/direct-files/content.tsx b/apps/studio/components/interfaces/ConnectSheet/content/steps/direct-files/content.tsx
+index 4b1ffffe..4b891d5c 100644
+--- a/apps/studio/components/interfaces/ConnectSheet/content/steps/direct-files/content.tsx
++++ b/apps/studio/components/interfaces/ConnectSheet/content/steps/direct-files/content.tsx
+@@ -1,7 +1,6 @@
+ import { useEffect, useMemo, useState } from 'react'
+ import { cn } from 'ui'
+ import { MultipleCodeBlock } from 'ui-patterns/MultipleCodeBlock'
+-import { GenericSkeletonLoader } from 'ui-patterns/ShimmeringLoader'
+ 
+ import {
+   CONNECTION_SOURCE_LOAD_BALANCER,
+@@ -20,7 +19,10 @@ import {
+   withRequiredSslmode,
+ } from '@/components/interfaces/ConnectSheet/ConnectionString.utils'
+ import { PasswordEncodingNote } from '@/components/interfaces/ConnectSheet/PasswordEncodingNote'
+-import { RootCertificateNote } from '@/components/interfaces/ConnectSheet/PoolerUnavailable'
++import {
++  DatabasesPending,
++  RootCertificateNote,
++} from '@/components/interfaces/ConnectSheet/PoolerUnavailable'
+ import { useConnectionStringDatabases } from '@/components/interfaces/ConnectSheet/useConnectionStringDatabases'
+ import { useIsHighAvailability } from '@/hooks/misc/useSelectedProject'
+ 
+@@ -242,7 +244,7 @@ except Exception as e:
+   if (!resolvedConnectionString) {
+     return (
+       <div className="p-4">
+-        <GenericSkeletonLoader />
++        <DatabasesPending isSelfHosted={deploymentMode.isSelfHosted} />
+       </div>
+     )
+   }

@@ -1,0 +1,248 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Amphoze <184834775+Amphoze@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 00:00:00 +0000
+Subject: [PATCH 74/81] context: the node's pooler in the resolve answer and
+ the settings
+
+The control plane's answer to resolve may name the node's pooler: pooler_host, pooler_user,
+pooler_session_port and pooler_transaction_port, all four or none (a node without a pooler, or
+an older control plane). The host must be the project's own, the user the login of the member's
+role class at the project, and the two ports distinct; any other answer is refused. The project
+settings answer carries them as `pooler` ({host, user, session_port, transaction_port}, or null):
+names and ports, never a password or a connection string.
+---
+ .../lib/api/self-hosted/dash-socket.test.ts   | 27 +++++++++
+ .../studio/lib/api/self-hosted/dash-socket.ts | 20 +++++++
+ .../lib/api/self-hosted/project-context.ts    |  6 ++
+ .../api/self-hosted/settings.pooler.test.ts   | 57 +++++++++++++++++++
+ apps/studio/lib/api/self-hosted/settings.ts   | 31 ++++++++++
+ 5 files changed, 141 insertions(+)
+ create mode 100644 apps/studio/lib/api/self-hosted/settings.pooler.test.ts
+
+diff --git a/apps/studio/lib/api/self-hosted/dash-socket.test.ts b/apps/studio/lib/api/self-hosted/dash-socket.test.ts
+index b92c7878..94af6817 100644
+--- a/apps/studio/lib/api/self-hosted/dash-socket.test.ts
++++ b/apps/studio/lib/api/self-hosted/dash-socket.test.ts
+@@ -715,6 +715,13 @@ describe('api/self-hosted/dash-socket', () => {
+       delete a[member]
+       return a
+     }
++    const pooled = () => ({
++      ...base(),
++      pooler_host: `${REF_A}.pool.example.test`,
++      pooler_user: `postgres.${REF_A}`,
++      pooler_session_port: 5432,
++      pooler_transaction_port: 6543,
++    })
+     const cases: [string, unknown][] = [
+       ['a list', [base()]],
+       ['null', null],
+@@ -777,6 +784,16 @@ describe('api/self-hosted/dash-socket', () => {
+       ['a service that is not a boolean', { ...base(), services: { ...base().services, realtime: 'yes' } }],
+       ['a service missing', { ...base(), services: { storage: true, realtime: true } }],
+       ['an MCP switch that is not a boolean', { ...base(), mcp: 'yes' }],
++      // the pooler: all four or none, the project's host, the login of the member's class
++      ['a pooler host alone', { ...base(), pooler_host: `${REF_A}.pool.example.test` }],
++      ['a pooler without its user', { ...pooled(), pooler_user: undefined }],
++      ['a pooler host of another project', { ...pooled(), pooler_host: `${REF_B}.pool.example.test` }],
++      ['a pooler user of another project', { ...pooled(), pooler_user: `postgres.${REF_B}` }],
++      ['the read-only login to a read-write member', { ...pooled(), pooler_user: `supabase_read_only_user.${REF_A}` }],
++      ['a pooler port as text', { ...pooled(), pooler_session_port: '5432' }],
++      ['a pooler port out of range', { ...pooled(), pooler_transaction_port: 65536 }],
++      ['one port for both modes', { ...pooled(), pooler_transaction_port: 5432 }],
++      ['a pooler host with a path', { ...pooled(), pooler_host: `${REF_A}.pool.example.test/x` }],
+     ]
+     it.each(cases)('refuses %s', async (_, body) => {
+       handler = json(200, body)
+@@ -802,6 +819,16 @@ describe('api/self-hosted/dash-socket', () => {
+       expect((await resolve(who(REF_A, 'u-ro', 'read_only'))).ref).toBe(REF_A)
+     })
+ 
++    it('accepts a pooler: all four members, the login of the member’s class', async () => {
++      handler = json(200, pooled())
++      const { resolve } = await load()
++      expect(await resolve(who(REF_A, 'u-x'))).toEqual(pooled())
++      const ro = { ...roAnswer(REF_A, 20001), ...pooled(), pooler_user: `supabase_read_only_user.${REF_A}` }
++      delete (ro as any).dsn_rw
++      handler = json(200, ro)
++      expect(await resolve(who(REF_A, 'u-ro', 'read_only'))).toEqual(ro)
++    })
++
+     it('accepts a project without a read-only login, and a row limit', async () => {
+       const a = without('dsn_ro')
+       a.data_api = { ...a.data_api, max_rows: 1000 }
+diff --git a/apps/studio/lib/api/self-hosted/dash-socket.ts b/apps/studio/lib/api/self-hosted/dash-socket.ts
+index b4f971e5..fbb64488 100644
+--- a/apps/studio/lib/api/self-hosted/dash-socket.ts
++++ b/apps/studio/lib/api/self-hosted/dash-socket.ts
+@@ -248,6 +248,12 @@ const resolveSchema = z.object({
+   }),
+   // an entry kept before the member existed has none: off
+   mcp: z.boolean().default(false),
++  // the node's pooler, for clients: all four or none (a node without one, or an older control
++  // plane); names and ports only
++  pooler_host: z.string().regex(/^[a-z0-9]{20}\.[a-z0-9.-]{1,232}$/).optional(),
++  pooler_user: z.string().max(128).optional(),
++  pooler_session_port: z.number().int().min(1).max(65535).optional(),
++  pooler_transaction_port: z.number().int().min(1).max(65535).optional(),
+   at: z.string().regex(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{1,9})?Z$/),
+ })
+ 
+@@ -311,6 +317,20 @@ function checkResolve(value: unknown, ref: string, cls: RoleClass): ResolveAnswe
+   if (rw && rw.login !== LOGIN_RW) invalid()
+   if (ro && ro.login !== LOGIN_RO) invalid()
+   if (rw && ro && rw.port !== ro.port) invalid()
++  // the pooler: all four members or none; its host is the project's own and its user is the
++  // login of the member's role class, at the project
++  const pooler = [
++    answer.pooler_host,
++    answer.pooler_user,
++    answer.pooler_session_port,
++    answer.pooler_transaction_port,
++  ]
++  if (pooler.some((m) => m === undefined) && pooler.some((m) => m !== undefined)) invalid()
++  if (answer.pooler_host !== undefined) {
++    if (!answer.pooler_host.startsWith(`${ref}.`)) invalid()
++    if (answer.pooler_user !== `${cls === 'rw' ? LOGIN_RW : LOGIN_RO}.${ref}`) invalid()
++    if (answer.pooler_session_port === answer.pooler_transaction_port) invalid()
++  }
+   Object.freeze(answer.data_api.schemas)
+   Object.freeze(answer.data_api.extra_search_path)
+   Object.freeze(answer.data_api)
+diff --git a/apps/studio/lib/api/self-hosted/project-context.ts b/apps/studio/lib/api/self-hosted/project-context.ts
+index 2cbd61ba..e3d578c8 100644
+--- a/apps/studio/lib/api/self-hosted/project-context.ts
++++ b/apps/studio/lib/api/self-hosted/project-context.ts
+@@ -63,6 +63,12 @@ export type ResolveAnswer = {
+   }>
+   /** the MCP endpoint is on, at the node and at the project */
+   mcp: boolean
++  /** the node's pooler, all four or none: its host for the project, the login of the member's
++   * role class at the project (`<login>.<ref>`), and its two ports */
++  pooler_host?: string
++  pooler_user?: string
++  pooler_session_port?: number
++  pooler_transaction_port?: number
+   at: string
+ }
+ 
+diff --git a/apps/studio/lib/api/self-hosted/settings.pooler.test.ts b/apps/studio/lib/api/self-hosted/settings.pooler.test.ts
+new file mode 100644
+index 00000000..026b7ff7
+--- /dev/null
++++ b/apps/studio/lib/api/self-hosted/settings.pooler.test.ts
+@@ -0,0 +1,57 @@
++// SPDX-License-Identifier: Apache-2.0
++// The settings answer carries the node's pooler as the control plane named it for the request:
++// names and ports, or null.
++import { describe, expect, it } from 'vitest'
++
++import { projectContext, runWithProject, type ResolveAnswer } from './project-context'
++import { getProjectSettings } from './settings'
++
++const REF = 'abcdefghij0123456789'
++const answer = (over: Partial<ResolveAnswer> = {}): ResolveAnswer => ({
++  ref: REF,
++  name: 'project',
++  state: 'active',
++  db_version: '17.6.1',
++  pg_meta: 0,
++  dsn_rw: 'postgresql://postgres:secret-pw@10.212.0.6:20001/postgres?sslmode=disable',
++  api_url: `https://${REF}.example.test`,
++  data_api: { schemas: ['public'], extra_search_path: [], max_rows: null },
++  generation: 1,
++  services: { storage: false, realtime: false, functions: false },
++  mcp: false,
++  at: '2026-12-14T00:00:00Z',
++  ...over,
++})
++const settingsOf = (a: ResolveAnswer) =>
++  runWithProject(
++    projectContext(
++      { text: 'v1.a.b', ref: REF, iss: 'https://issuer.test', sub: 'u', name: 'U', role: 'owner', purpose: '' },
++      a
++    ),
++    () => getProjectSettings()
++  )
++
++describe('the settings answer’s pooler', () => {
++  it('names the pooler, and nothing of the database’s own connection', () => {
++    const s = settingsOf(
++      answer({
++        pooler_host: `${REF}.pool.example.test`,
++        pooler_user: `postgres.${REF}`,
++        pooler_session_port: 5432,
++        pooler_transaction_port: 6543,
++      })
++    )
++    expect(s.pooler).toEqual({
++      host: `${REF}.pool.example.test`,
++      user: `postgres.${REF}`,
++      session_port: 5432,
++      transaction_port: 6543,
++    })
++    expect(JSON.stringify(s)).not.toContain('secret-pw')
++    expect(JSON.stringify(s)).not.toContain('10.212.0.6')
++  })
++
++  it('is null on a node without a pooler', () => {
++    expect(settingsOf(answer()).pooler).toBeNull()
++  })
++})
+diff --git a/apps/studio/lib/api/self-hosted/settings.ts b/apps/studio/lib/api/self-hosted/settings.ts
+index 642fa5d7..2d8b38ea 100644
+--- a/apps/studio/lib/api/self-hosted/settings.ts
++++ b/apps/studio/lib/api/self-hosted/settings.ts
+@@ -1,5 +1,6 @@
+ import { components } from 'api-types'
+ 
++import { getProjectContext } from './project-context'
+ import { contextProject, PROJECT_DB_PORT, projectUrls } from './project-values'
+ import { assertSelfHosted } from './util'
+ 
+@@ -7,8 +8,37 @@ type ProjectAppConfig = components['schemas']['ProjectSettingsResponse_Output'][
+   protocol?: string
+ }
+ 
++/** The node's pooler as the connect sheet shows it: names and ports, never a password. */
++export type ProjectPooler = {
++  host: string
++  user: string
++  session_port: number
++  transaction_port: number
++}
++
+ export type ProjectSettings = components['schemas']['ProjectSettingsResponse_Output'] & {
+   app_config?: ProjectAppConfig
++  /** null on a node without a pooler */
++  pooler?: ProjectPooler | null
++}
++
++/** The request's pooler, from the control plane's answer; null when it named none. */
++export function projectPooler(): ProjectPooler | null {
++  const { pooler_host, pooler_user, pooler_session_port, pooler_transaction_port } =
++    getProjectContext()
++  if (
++    pooler_host === undefined ||
++    pooler_user === undefined ||
++    pooler_session_port === undefined ||
++    pooler_transaction_port === undefined
++  )
++    return null
++  return {
++    host: pooler_host,
++    user: pooler_user,
++    session_port: pooler_session_port,
++    transaction_port: pooler_transaction_port,
++  }
+ }
+ 
+ /**
+@@ -48,6 +78,7 @@ export function getProjectSettings() {
+     ],
+     ssl_enforced: false,
+     status: project.status,
++    pooler: projectPooler(),
+   } satisfies ProjectSettings
+ 
+   return response

@@ -12314,3 +12314,127 @@ key set after its create.
 - The host job removes the hosted image's third-party package lists before `apt-get
   update` (the distribution's `ubuntu.sources` stays): one of them answering 403 failed the
   whole update.
+
+### 2026-12-14 — dashboard resolve: the project's pooled host, user and ports
+- `dashsock.ResolveAnswer` has four optional members, present together only when the server's
+  `PoolerLabel` is set (the node's pooler label; set before `Serve`, empty means none):
+  `pooler_host` (`poolcfg.Host(domain, label, ref)`, as `project connection` prints it),
+  `pooler_user` (`<login>.<ref>`), `pooler_session_port` (`poolcfg.SessionPort`) and
+  `pooler_transaction_port` (`poolcfg.TxnPort`). Every member role gets them, whatever the
+  purpose (names and ports only); without a label, and from an older daemon, none is present.
+- `dashsock.Login(role)` is the one role→login mapping: `postgres` for owner and developer,
+  the read-only login for read_only, "" otherwise. `adminapi`'s connection uses it and keeps
+  only the login→secret map. Test: `TestResolve_PoolerMembers_OnlyWithALabel`.
+
+### 2026-12-14 — the dashboard's connect sheet: Server, Direct and ORM
+Patches 0074–0081 (`0074-context-pooler-in-resolve-and-settings`, `0075-connect-server-direct-orm-tabs`,
+`0076-connect-password-note-by-login`, `0077-context-pooler-host-in-project-domain`,
+`0078-connect-prisma-tls-errors-cli-export`, `0079-connect-deployment-mode-unknown-not-cli`,
+`0080-connect-password-note-every-direct-type`, `0081-connect-databases-failure-jdbc-quoted-export`).
+This entry supersedes the connect-sheet sentence of "Studio: one project per origin, what is
+hidden" (2026-12-01): the sheet offers Framework, Server, Direct and ORM.
+
+Contract (control plane → Studio's server, the resolve answer). Optional members, all four or
+none: `pooler_host` (`<ref>.<label>.<domain>`, the domain being that of `api_url`), `pooler_user`
+(`<login>.<ref>`, the login of the member's role class: `postgres` for owner and developer,
+`supabase_read_only_user` for read_only), `pooler_session_port`, `pooler_transaction_port`
+(distinct integers 1–65535). `checkResolve` refuses a partial set, a host of another project or
+domain or a deeper name, a login of the other class and equal ports (503 `project_unavailable`, as
+any malformed answer). None = a node without a pooler, also an older control plane, and a cache
+entry written before them. `ResolveAnswer` and the context carry them.
+
+To the browser. One place: the project settings answer's `pooler`
+(`{host, user, session_port, transaction_port}` or `null`, `projectPooler()` in
+`lib/api/self-hosted/settings.ts`). Names and ports only. `db_host`, `db_port` and `db_user` of the
+settings and databases answers are unchanged (still the API host, 5432, `postgres`); no client
+string off the hosted platform is built from them.
+
+The sheet (`components/interfaces/ConnectSheet/`), when not on the hosted platform:
+- `useAvailableConnectModes` → `SELF_HOSTED_CONNECT_MODES` (framework, server, direct, orm);
+  the MCP command stays removed (0046). Description "Choose how you want to connect to this project".
+- `useDeploymentMode` reads a pending or failed deployment-mode answer as self-hosted (upstream
+  read it as the CLI, whose strings name the database's own host and login).
+- `useSelfHostedPooler({enabled})` → `{pooler, isError, retry}` from the settings answer
+  (`poolerOfSettings`): `pooler` undefined while loading or failed, null without a pooler; asked
+  only while the sheet is open. `PoolerUnavailable` renders a loader, `NO_CLIENT_ENDPOINT_TEXT`,
+  or `AlertError` with subject `POOLER_ERROR_TEXT` ("Could not read this project's connection
+  details") and a "Try again" button. Direct also waits for the databases answer:
+  `DatabasesPending` gives its failure the same line and retry (refetching the databases).
+- Direct and ORM with a pooler: `poolerUri` =
+  `postgresql://<user>:[YOUR-PASSWORD]@<host>:<port>/postgres?sslmode=verify-full`
+  (`PASSWORD_PLACEHOLDER` is `[YOUR-PASSWORD]` off-platform). Methods session and transaction only
+  (a restored `direct` reads as session). The parameter list adds `sslmode`; the .NET form says
+  `SSL Mode=VerifyFull`. Prisma (`forPrisma`) uses `sslmode=require&sslaccept=strict` instead
+  (its engine reads verify-full as prefer), the transaction URL with `pgbouncer=true`; Drizzle keeps
+  verify-full. Without a pooler both tabs show only `NO_CLIENT_ENDPOINT_TEXT`.
+- Notes: `PasswordEncodingNote` on every Direct type and on Prisma/Drizzle: `DATABASE_PASSWORD_NOTE`
+  for owners and developers, `READ_ONLY_PASSWORD_NOTE` for a read-only member. `RootCertificateNote`
+  ("psql and other libpq clients need a root certificate for verify-full: set
+  `PGSSLROOTCERT=system` (libpq 16 or later) or the path of your CA bundle.") under every Direct
+  type except JDBC, and in the CLI export. JDBC gets no line: the variable is libpq's.
+- The agent skills step is dropped from Direct and ORM off the hosted platform; Framework keeps it.
+- Server: steps `server/keys-install` (`npm install @supabase/supabase-js`), `server/keys-env`
+  (`SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`), `server/keys-client` (the
+  `createClient(…, { auth: { persistSession: false, autoRefreshToken: false } })` snippet and the
+  row-level-security sentence). The service_role row reuses `useRevealedSecret({id:'service_role'})`
+  and `useCanRevealKeys`: an owner's click asks `api-keys/service_role?reveal=true`, the value is
+  cleared after `AUTO_HIDE_MS` (10 s); others read `OWNER_ONLY_TEXT` (0060's wording), which wraps
+  (`KeyRow isNote`), and get no button. Values carry `data-connect-prompt-ignore`: a copied prompt
+  names the variables, never a value. Upstream's `@supabase/server` steps stay for the hosted
+  platform only.
+
+The table editor's CLI export (`components/grid/components/header/ExportDialog.tsx`) off the hosted
+platform: `psql "postgresql://<login>.<ref>@<pooler host>:<session port>/postgres?sslmode=verify-full"
+-c '<COPY …>' > '<table>_rows.csv'` and `pg_dump -d "<same>" --table='<schema>.<table>' … >
+'<table>_rows.sql'`; without a pooler `PoolerUnavailable` replaces both tabs. `shellQuote` single-quotes
+the statement, the table pattern and the output file (on every platform), so a table name is never
+shell text. Other renderers of `db_host`/`db_user`/5432 checked: the delete-project backup
+instructions and the pooling-modes modal render only on the hosted platform; the connection popover
+asks the databases only there; the DuckLake form's `host:5432` is a placeholder.
+
+Tests: `__tests__/SelfHostedConnect.test.ts`, `__tests__/SelfHostedTabs.test.tsx` (URI, PSQL,
+JDBC, .NET, Python, parameters, notes, Prisma and Drizzle exact strings, read-only login),
+`__tests__/ConnectSheet.selfhosted.test.tsx` (the sheet on Direct with MSW answers: pooler, none,
+loading, failure and retry of settings and of databases, a held-back deployment mode),
+`ExportDialog.test.tsx` (pooler, none, a table named as shell text), `content/server/keys-env/content.test.tsx`,
+`lib/api/self-hosted/settings.pooler.test.ts`, pooler cases in `dash-socket.test.ts`,
+`hooks/misc/__tests__/useDeploymentMode.test.ts`; upstream's tests of the self-hosted strings, the
+methods, the skills step and `lib/warehouse.test.ts` (the literal placeholder) are changed to match.
+Known limit: upstream's `WarehouseTab.test.tsx` still asserts `[YOUR-DATABASE-PASSWORD]` off-platform;
+the build does not run it (the warehouse tab is not offered), and its line names a host the public
+gate refuses in an added line.
+
+### 2026-12-14 — the connect sheet's end-to-end tests (TestDash30)
+- `test/reach/dash_connect_test.go`. `TestDash30_ConnectSheet` checks, over HTTP, the settings
+  answer's `pooler` for the owner, developer and read_only of A. The test wants exactly
+  `{host, user, session_port, transaction_port}` with the member's login on a node with a pooler
+  label, and null or absent otherwise. None of the sheet's six reads holds A's database password,
+  A's service key, the read-only login's issued password (pooler node), or a connection string
+  with a password.
+- `TestDash30_ConnectSheet_Browser`, in Chromium, opens the sheet by its query
+  (`?showConnect=true&connectTab=direct|orms|server&method=…&framework=prisma|drizzle`):
+  - **owner:** the four tabs; the Direct and ORM strings, or the no-endpoint sentence; Server's
+    reveal; the auto-hide, within 7–13 s; a Copy prompt holds no key (the clipboard is replaced in
+    the page). Each GET `/api/` answer the page read is fetched again and searched.
+  - **developer and read_only:** the refusal, with no reveal button; the member's login in Direct.
+  - **`the_string_connects`** (pooler node only, `needPooler`): the owner's two strings, with
+    `project connection --role owner`'s password in place of `[YOUR-PASSWORD]`, are parsed by pgx
+    and dialled at the pooler's ingress. TLS is verified under the string's host against the
+    node's CA. Each runs `select 1`; the password is masked in a failure.
+- Strings: the note is checked by login (the read-only login's own sentence for a
+  read_only member, on Direct and ORM). Prisma's strings must be exactly
+  `?sslmode=require&sslaccept=strict[&pgbouncer=true]`; Direct and Drizzle stay verify-full. The
+  root-certificate line must sit under Direct. A developer's owner-only sentence must not be cut:
+  no leaf element showing it has `scrollWidth > clientWidth`. Subtest `export_cli` (owner) opens
+  the table editor's "Export table via CLI" for a scratch table. It wants `psql "<pooler session
+  string without password>"` and `pg_dump -d "<same>"`, or the no-endpoint sentence, and never
+  `@<ref>.<domain>` or `-h <ref>.<domain>`. `the_string_connects` dials Direct's verify-full
+  strings only: pgx would send Prisma's `sslaccept` to the server as a runtime parameter.
+- Other types: the owner's Direct also opens the PSQL and JDBC types. Each wants the
+  pooler's host, the login and the password note, and never the API host as a database host. The
+  root-certificate line must show for PSQL and must be absent for JDBC. `export_cli` wants
+  single-quoted `-c 'COPY (…'`, `--table='public.<t>'` and output files.
+- `dashWalkRun` also returns a `requests` step's list.
+- CI: the `dash` job has a third configuration, `pooler` (`make_args: POOLER=1`, `NODE_MEM=8`).
+  It runs only `^TestDash30_` and fails unless both tests and `the_string_connects` passed. The
+  two other configurations run the tests in the no-pooler state.

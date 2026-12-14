@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Amphoze <184834775+Amphoze@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 00:00:00 +0000
+Subject: [PATCH 77/81] context: the pooler host one label below the project's
+ domain
+
+The resolve answer's pooler_host must be <ref>.<label>.<domain>, the domain being the one of the
+project's API address: the API host itself, a name under another domain or a deeper name is
+refused like any malformed answer.
+---
+ apps/studio/lib/api/self-hosted/dash-socket.test.ts | 3 +++
+ apps/studio/lib/api/self-hosted/dash-socket.ts      | 7 ++++++-
+ 2 files changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/apps/studio/lib/api/self-hosted/dash-socket.test.ts b/apps/studio/lib/api/self-hosted/dash-socket.test.ts
+index 94af6817..fd91b7b5 100644
+--- a/apps/studio/lib/api/self-hosted/dash-socket.test.ts
++++ b/apps/studio/lib/api/self-hosted/dash-socket.test.ts
+@@ -794,6 +794,9 @@ describe('api/self-hosted/dash-socket', () => {
+       ['a pooler port out of range', { ...pooled(), pooler_transaction_port: 65536 }],
+       ['one port for both modes', { ...pooled(), pooler_transaction_port: 5432 }],
+       ['a pooler host with a path', { ...pooled(), pooler_host: `${REF_A}.pool.example.test/x` }],
++      ['the API host as the pooler host', { ...pooled(), pooler_host: `${REF_A}.example.test` }],
++      ['a pooler host outside the node’s domain', { ...pooled(), pooler_host: `${REF_A}.pool.elsewhere.test` }],
++      ['a pooler host two labels below the domain', { ...pooled(), pooler_host: `${REF_A}.a.pool.example.test` }],
+     ]
+     it.each(cases)('refuses %s', async (_, body) => {
+       handler = json(200, body)
+diff --git a/apps/studio/lib/api/self-hosted/dash-socket.ts b/apps/studio/lib/api/self-hosted/dash-socket.ts
+index fbb64488..4cffbbf4 100644
+--- a/apps/studio/lib/api/self-hosted/dash-socket.ts
++++ b/apps/studio/lib/api/self-hosted/dash-socket.ts
+@@ -299,6 +299,9 @@ const functionsSchema = z.object({
+     .refine((names) => names.reduce((n, name) => n + name.length, 0) <= ENV_MAX_BYTES),
+ })
+ 
++/** a pooler host: the ref, one DNS label, then the rest of the name */
++const POOLER_HOST = /^([a-z0-9]{20})\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.(.+)$/
++
+ const invalid = (): never => {
+   throw new Error('invalid answer')
+ }
+@@ -327,7 +330,9 @@ function checkResolve(value: unknown, ref: string, cls: RoleClass): ResolveAnswe
+   ]
+   if (pooler.some((m) => m === undefined) && pooler.some((m) => m !== undefined)) invalid()
+   if (answer.pooler_host !== undefined) {
+-    if (!answer.pooler_host.startsWith(`${ref}.`)) invalid()
++    // <ref>.<label>.<domain>: one DNS label below the domain of the project's API address
++    const host = POOLER_HOST.exec(answer.pooler_host)
++    if (!host || host[1] !== ref || host[2] !== answer.api_url.slice(29)) invalid()
+     if (answer.pooler_user !== `${cls === 'rw' ? LOGIN_RW : LOGIN_RO}.${ref}`) invalid()
+     if (answer.pooler_session_port === answer.pooler_transaction_port) invalid()
+   }

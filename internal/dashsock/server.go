@@ -24,6 +24,7 @@ import (
 	"github.com/Amphoze/supapace/internal/jwtx"
 	"github.com/Amphoze/supapace/internal/nodecfg"
 	"github.com/Amphoze/supapace/internal/pgconf"
+	"github.com/Amphoze/supapace/internal/poolcfg"
 )
 
 // Members answers the role a principal holds in a project's own table. Any
@@ -98,6 +99,9 @@ var chown = os.Chown
 // Serve, receives the resolutions and key releases; nil logs to slog.Default.
 type Server struct {
 	Log *slog.Logger
+	// PoolerLabel, when set before Serve, is the node's pooler label: a
+	// resolve then carries the project's pooled host, user and ports.
+	PoolerLabel string
 
 	pub      ed25519.PublicKey
 	node     string
@@ -388,6 +392,12 @@ func (s *Server) resolve(ctx context.Context, w http.ResponseWriter, a dashtok.A
 			s.unavailable(w, a, "dsn_ro")
 			return
 		}
+	}
+	// Every member role, whatever the purpose: names and ports, nothing secret.
+	if login := Login(a.Role); s.PoolerLabel != "" && login != "" {
+		ans.PoolerHost = poolcfg.Host(s.base, s.PoolerLabel, a.Ref)
+		ans.PoolerUser = login + "." + a.Ref
+		ans.PoolerSessionPort, ans.PoolerTransactionPort = poolcfg.SessionPort, poolcfg.TxnPort
 	}
 	s.log().Info("dashboard resolve", "ref", a.Ref, "iss", a.Iss, "sub", a.Sub, "role", a.Role)
 	answer(w, http.StatusOK, ans)

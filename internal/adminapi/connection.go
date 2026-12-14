@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 
 	"github.com/Amphoze/supapace/internal/dashcfg"
+	"github.com/Amphoze/supapace/internal/dashsock"
 	"github.com/Amphoze/supapace/internal/nodecfg"
 	"github.com/Amphoze/supapace/internal/poolcfg"
 	"github.com/Amphoze/supapace/internal/pooler"
@@ -30,11 +31,10 @@ type connectionJSON struct {
 	CACert   *string `json:"ca_cert"`
 }
 
-// The roles a string is issued for, and the login and secret of each.
-var connLogins = map[string]struct{ login, secret string }{
-	"owner":     {"postgres", "pg.postgres.password"},
-	"developer": {"postgres", "pg.postgres.password"},
-	"read_only": {dashcfg.LoginRO, dashcfg.SecretROPassword},
+// The secret of each login a string is issued for (dashsock.Login of the role).
+var loginSecrets = map[string]string{
+	dashcfg.LoginRW: "pg.postgres.password",
+	dashcfg.LoginRO: dashcfg.SecretROPassword,
 }
 
 const (
@@ -64,7 +64,8 @@ func (a *api) connection(r *http.Request) (any, error) {
 		}
 	}
 	role, mode := q.Get("role"), q.Get("mode")
-	in, ok := connLogins[role]
+	login := dashsock.Login(role)
+	secret, ok := loginSecrets[login]
 	if !ok {
 		return nil, badRequest("role must be owner, developer or read_only")
 	}
@@ -96,9 +97,9 @@ func (a *api) connection(r *http.Request) (any, error) {
 			return nil, conflict(readOnlyDashOnly)
 		}
 	}
-	nonce, ct, err := a.st.GetSecret(ctx, ref, in.secret)
+	nonce, ct, err := a.st.GetSecret(ctx, ref, secret)
 	if errors.Is(err, store.ErrNotFound) {
-		return nil, conflict("this project has no password for %s yet: restart it once", in.login)
+		return nil, conflict("this project has no password for %s yet: restart it once", login)
 	} else if err != nil {
 		return nil, err
 	}
@@ -110,12 +111,12 @@ func (a *api) connection(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	pw, err := secrets.Open(dek, ref, in.secret, nonce, ct)
+	pw, err := secrets.Open(dek, ref, secret, nonce, ct)
 	clear(dek)
 	if err != nil {
 		return nil, err
 	}
-	if err := a.st.RecordIssuance(ctx, ref, in.login, role, "operator"); err != nil {
+	if err := a.st.RecordIssuance(ctx, ref, login, role, "operator"); err != nil {
 		return nil, err
 	}
 	var ca *string
@@ -124,7 +125,7 @@ func (a *api) connection(r *http.Request) (any, error) {
 		ca = &caPath
 	}
 	return connectionJSON{Host: poolcfg.Host(a.domain, c.PoolerLabel, ref), Port: port, Database: "postgres",
-		User: in.login + "." + ref, Password: string(pw), URI: poolcfg.ConnString(a.domain, c.PoolerLabel, ref, in.login, port),
+		User: login + "." + ref, Password: string(pw), URI: poolcfg.ConnString(a.domain, c.PoolerLabel, ref, login, port),
 		CACert: ca}, nil
 }
 

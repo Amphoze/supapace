@@ -25,6 +25,13 @@ type ResolveAnswer struct {
 	Services   Services `json:"services"`
 	MCP        bool     `json:"mcp"` // the MCP endpoint is on, at the node and at the project
 	At         string   `json:"at"`  // RFC 3339, UTC
+	// The project's pooled path for the member's login, all four together, on
+	// a node with a pooler label only: host <ref>.<label>.<domain>, user
+	// <login>.<ref>, and the pooler's two ports. Never a password.
+	PoolerHost            string `json:"pooler_host,omitempty"`
+	PoolerUser            string `json:"pooler_user,omitempty"`
+	PoolerSessionPort     int    `json:"pooler_session_port,omitempty"`
+	PoolerTransactionPort int    `json:"pooler_transaction_port,omitempty"`
 }
 
 // Services tells which of the project's services are on, and whether
@@ -95,6 +102,18 @@ func RoleClass(role string) string {
 		return "rw"
 	case dashcfg.RoleReadOnly:
 		return "ro"
+	}
+	return ""
+}
+
+// Login is the platform login a member role connects as: LoginRW for owner
+// and developer, LoginRO for read_only, "" for anything else.
+func Login(role string) string {
+	switch RoleClass(role) {
+	case "rw":
+		return dashcfg.LoginRW
+	case "ro":
+		return dashcfg.LoginRO
 	}
 	return ""
 }

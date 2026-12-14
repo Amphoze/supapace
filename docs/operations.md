@@ -1538,6 +1538,45 @@ The guide for developers is `docs/functions.md`. For the operator:
   - a function's console output: `supapace project logs REF --container functions` (the runtime logs no line per
     invocation).
 
+### The connect sheet
+
+The dashboard's Connect button opens "Connect to your project" with four tabs. It never shows a
+database password, a connection string with a password, or the service_role key without an owner's click.
+
+- Framework: the client libraries, with the project's API URL and its anon key.
+- Server: `npm install @supabase/supabase-js`; `SUPABASE_URL`, `SUPABASE_ANON_KEY` and
+  `SUPABASE_SERVICE_ROLE_KEY`; a `createClient` for a server. The service_role key is shown to an owner
+  who clicks its Reveal, and hidden again after ten seconds; a developer or a read-only member reads "Only
+  an owner of this project can reveal this key". A copied prompt holds none of the three values.
+- Direct and ORM (Prisma, Drizzle), on a node with a pooler label: the pooler's two modes,
+  `postgresql://<login>.<ref>:[YOUR-PASSWORD]@<ref>.<L>.<domain>:<port>/postgres?sslmode=verify-full`
+  with the session port 5432 and the transaction port 6543, the login of the member's role (`postgres`
+  for an owner or a developer, `supabase_read_only_user` for a read-only member). The database password
+  is issued by the platform's operator (`supapace project connection REF --role ROLE`); owners and
+  developers share the `postgres` login's, read-only members the read-only login's. Prisma's strings
+  carry `sslmode=require&sslaccept=strict` in place of `sslmode=verify-full` (its engine checks the
+  certificate only that way), the transaction one with `pgbouncer=true`. Except for the JDBC type, Direct
+  adds: psql and other libpq clients need a root certificate for `verify-full`: set
+  `PGSSLROOTCERT=system` (libpq 16 or later) or the path of your CA bundle.
+- Direct and ORM on a node without a pooler label: "This node has no database endpoint for clients.
+  Connections from outside the node are not available here." If the settings request (or, on Direct,
+  the databases request) fails, one line and a Try again button replace the strings.
+- The table editor's "Export table data via CLI" runs `psql` and `pg_dump` against
+  `"postgresql://<login>.<ref>@<pooler host>:5432/postgres?sslmode=verify-full"`, or shows the same
+  sentence on a node without a pooler label. The statement, the table and the output file are
+  single-quoted for a POSIX shell.
+
+The pooler's host, login and ports reach the dashboard from the control plane's answer for the
+member's request; a control plane that names no pooler is read as a node without one.
+
+A node given its pooler label after projects were made on it (`supapaced init --pooler-label`, see
+[node installation](node-install.md)): restart the daemon (`systemctl restart supapaced`), which
+names the pooler from its next start; a member's sheet shows the strings within about a minute
+of it. A project made before the label has no pooled path until it is restarted once (`supapace
+project restart REF`). Until then its sheet shows the strings all the same, and they cannot be
+used: `supapace project connection REF` answers `this project has no pooled path yet: restart
+it once`.
+
 ## The project MCP endpoint
 
 A project's dashboard host can serve one MCP endpoint, `POST https://<ref>.<studio_domain>/api/mcp`,

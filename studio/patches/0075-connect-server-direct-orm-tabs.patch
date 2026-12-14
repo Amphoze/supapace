@@ -1,0 +1,1125 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Amphoze <184834775+Amphoze@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 00:00:00 +0000
+Subject: [PATCH 75/81] connect: Server, Direct and ORM tabs where they are
+ true
+
+Self-hosted, the connect sheet offers Framework, Server, Direct and ORM; MCP and warehouse stay
+out. Direct and ORM show the node's pooler from the settings answer: its session and
+transaction modes, postgresql://<user>:[YOUR-PASSWORD]@<host>:<port>/postgres?sslmode=verify-full,
+with the parameters and the per-language forms keeping verify-full, and a note that the
+platform's operator issues the database password, which a project's owners and developers share.
+No direct connection, IPv4 option or password reset is offered; the database's own host and
+login are never rendered as a client's string. On a node without a pooler both tabs say that
+there is no database endpoint for clients, in place of every step.
+
+The Server tab installs supabase-js and lists SUPABASE_URL, SUPABASE_ANON_KEY and
+SUPABASE_SERVICE_ROLE_KEY: the service_role key only on its owner's click, hidden again after
+ten seconds; another member is told that only an owner can reveal it. A copied prompt holds no
+value of the three.
+---
+ .../interfaces/ConnectSheet/ConnectSheet.tsx  |  17 ++-
+ .../ConnectSheet/ConnectStepsSection.tsx      |   4 +
+ .../ConnectSheet/ConnectionString.utils.ts    |  27 ++--
+ .../ConnectSheet/DatabaseSettings.utils.ts    |  54 ++++++--
+ .../ConnectSheet/PasswordEncodingNote.tsx     |   9 +-
+ .../__tests__/DatabaseSettings.utils.test.ts  |  29 +++--
+ .../__tests__/SelfHostedConnect.test.ts       | 108 ++++++++++++++++
+ .../__tests__/SelfHostedTabs.test.tsx         | 119 ++++++++++++++++++
+ .../__tests__/useConnectState.test.ts         |  18 ++-
+ .../interfaces/ConnectSheet/connect.schema.ts |  29 ++++-
+ .../content/server/keys-client/content.tsx    |  29 +++++
+ .../content/server/keys-env/content.test.tsx  |  97 ++++++++++++++
+ .../content/server/keys-env/content.tsx       | 100 +++++++++++++++
+ .../content/server/keys-install/content.tsx   |  20 +++
+ .../ConnectSheet/useAvailableConnectModes.ts  |   9 +-
+ .../ConnectSheet/useConnectState.ts           |  16 +--
+ .../useConnectionStringDatabases.ts           |   4 +
+ .../ConnectSheet/useSelfHostedPooler.ts       |  18 +++
+ apps/studio/lib/warehouse.test.ts             |   3 +-
+ 19 files changed, 660 insertions(+), 50 deletions(-)
+ create mode 100644 apps/studio/components/interfaces/ConnectSheet/__tests__/SelfHostedConnect.test.ts
+ create mode 100644 apps/studio/components/interfaces/ConnectSheet/__tests__/SelfHostedTabs.test.tsx
+ create mode 100644 apps/studio/components/interfaces/ConnectSheet/content/server/keys-client/content.tsx
+ create mode 100644 apps/studio/components/interfaces/ConnectSheet/content/server/keys-env/content.test.tsx
+ create mode 100644 apps/studio/components/interfaces/ConnectSheet/content/server/keys-env/content.tsx
+ create mode 100644 apps/studio/components/interfaces/ConnectSheet/content/server/keys-install/content.tsx
+ create mode 100644 apps/studio/components/interfaces/ConnectSheet/useSelfHostedPooler.ts
+
+diff --git a/apps/studio/components/interfaces/ConnectSheet/ConnectSheet.tsx b/apps/studio/components/interfaces/ConnectSheet/ConnectSheet.tsx
+index 1b1890c3..eb9ef462 100644
+--- a/apps/studio/components/interfaces/ConnectSheet/ConnectSheet.tsx
++++ b/apps/studio/components/interfaces/ConnectSheet/ConnectSheet.tsx
+@@ -13,6 +13,7 @@ import {
+   SheetHeader,
+   SheetTitle,
+ } from 'ui'
++import { GenericSkeletonLoader } from 'ui-patterns/ShimmeringLoader'
+ 
+ import type { ConnectMode, ProjectKeys } from './Connect.types'
+ import { ConnectConfigSection, ModeSelector } from './ConnectConfigSection'
+@@ -21,10 +22,12 @@ import {
+   resolveConnectSheetHydration,
+ } from './ConnectSheet.utils'
+ import { ConnectStepsSection } from './ConnectStepsSection'
++import { NO_CLIENT_ENDPOINT_TEXT } from './DatabaseSettings.utils'
+ import { useAvailableConnectModes } from './useAvailableConnectModes'
+ import { useConnectSheetParams } from './useConnectSheetParams'
+ import { useConnectSheetShortcut } from './useConnectSheetShortcut'
+ import { useConnectState } from './useConnectState'
++import { useSelfHostedPooler } from './useSelfHostedPooler'
+ import { WarehouseTab } from './WarehouseTab'
+ import { ApiKeysAccessNote } from '@/components/ui/ApiKeysAccessNote'
+ import { apiKeysQueryOptions, getKeys } from '@/data/api-keys/api-keys-query'
+@@ -133,6 +136,10 @@ export const ConnectSheet = () => {
+     }
+   }, [endpoint, apiKeysData])
+ 
++  // supapace: Direct and ORM show the node's pooler; without one, a note in place of every step
++  const pooler = useSelfHostedPooler({ enabled: showConnect })
++  const needsPooler = !IS_PLATFORM && (state.mode === 'direct' || state.mode === 'orm')
++
+   const availableModes = useMemo(
+     () => schema.modes.filter((m) => availableModeIds.includes(m.id)),
+     [schema.modes, availableModeIds]
+@@ -180,7 +187,7 @@ export const ConnectSheet = () => {
+           <SheetDescription>
+             {IS_PLATFORM
+               ? 'Choose how you want to use Supabase'
+-              : "Database connections are issued by the platform's operator"}
++              : 'Choose how you want to connect to this project'}
+           </SheetDescription>
+         </SheetHeader>
+ 
+@@ -205,7 +212,13 @@ export const ConnectSheet = () => {
+                 />
+               )}
+ 
+-              {state.mode === 'warehouse' ? (
++              {needsPooler && pooler === undefined ? (
++                <div className="p-8">
++                  <GenericSkeletonLoader />
++                </div>
++              ) : needsPooler && pooler === null ? (
++                <p className="p-8 text-sm text-foreground-light">{NO_CLIENT_ENDPOINT_TEXT}</p>
++              ) : state.mode === 'warehouse' ? (
+                 <WarehouseTab />
+               ) : (
+                 <>
+diff --git a/apps/studio/components/interfaces/ConnectSheet/ConnectStepsSection.tsx b/apps/studio/components/interfaces/ConnectSheet/ConnectStepsSection.tsx
+index 0b326b6b..23861bb8 100644
+--- a/apps/studio/components/interfaces/ConnectSheet/ConnectStepsSection.tsx
++++ b/apps/studio/components/interfaces/ConnectSheet/ConnectStepsSection.tsx
+@@ -24,6 +24,7 @@ import {
+   shouldShowSessionPoolerNotice,
+ } from './ConnectStepsSection.utils'
+ import { CopyPromptButton } from './CopyPromptAdmonition'
++import { useSelfHostedPooler } from './useSelfHostedPooler'
+ import { buildConnectionStringPooler, getConnectionStrings } from './DatabaseSettings.utils'
+ import { getAddons } from '@/components/interfaces/Billing/Subscription/Subscription.utils'
+ import { DocsButton } from '@/components/ui/DocsButton'
+@@ -66,6 +67,7 @@ function useConnectionStringPooler(deploymentMode: DeploymentMode): ConnectionSt
+   )
+   const { data: addons } = useProjectAddonsQuery({ projectRef })
+   const { ipv4: ipv4Addon } = getAddons(addons?.selected_addons ?? [])
++  const pooler = useSelfHostedPooler()
+ 
+   // Each intermediate derived value is memoized so its reference stays stable
+   // across renders while the upstream query data is unchanged. Without this,
+@@ -124,6 +126,7 @@ function useConnectionStringPooler(deploymentMode: DeploymentMode): ConnectionSt
+         connectionStringsDedicated,
+         ipv4Addon: !!ipv4Addon,
+         isHighAvailability,
++        pooler,
+       }),
+     [
+       deploymentMode,
+@@ -132,6 +135,7 @@ function useConnectionStringPooler(deploymentMode: DeploymentMode): ConnectionSt
+       connectionStringsDedicated,
+       ipv4Addon,
+       isHighAvailability,
++      pooler,
+     ]
+   )
+ }
+diff --git a/apps/studio/components/interfaces/ConnectSheet/ConnectionString.utils.ts b/apps/studio/components/interfaces/ConnectSheet/ConnectionString.utils.ts
+index 32f7ea91..29a87a91 100644
+--- a/apps/studio/components/interfaces/ConnectSheet/ConnectionString.utils.ts
++++ b/apps/studio/components/interfaces/ConnectSheet/ConnectionString.utils.ts
+@@ -1,8 +1,10 @@
+ import type { ConnectionStringMethod } from './Connect.constants'
+ import type { ConnectionStringPooler } from './Connect.types'
++import { IS_PLATFORM } from '@/lib/constants'
+ 
+ export const DEFAULT_PORT = '5432'
+-export const PASSWORD_PLACEHOLDER = '[YOUR-DATABASE-PASSWORD]'
++// supapace: the placeholder of the hosted product's own connection strings
++export const PASSWORD_PLACEHOLDER = IS_PLATFORM ? '[YOUR-DATABASE-PASSWORD]' : '[YOUR-PASSWORD]'
+ 
+ /** Appends query params to a connection string, joining with `?` or `&` as needed */
+ export const appendConnectionStringParams = (uri: string, params: string) =>
+@@ -126,7 +128,11 @@ export const buildDotnetConnectionString = (params: ConnectionParams) => {
+   const sslNegotiation = params.search.includes('sslnegotiation=direct')
+     ? ';SSL Negotiation=Direct'
+     : ''
+-  return `Host=${params.host};Port=${params.port};Database=${params.database};Username=${params.user};Password=${PASSWORD_PLACEHOLDER};SSL Mode=Require;Trust Server Certificate=true${sslNegotiation}`
++  // supapace: a string that asks for the server's certificate to be verified keeps that
++  const sslMode = params.search.includes('sslmode=verify-full')
++    ? 'SSL Mode=VerifyFull'
++    : 'SSL Mode=Require;Trust Server Certificate=true'
++  return `Host=${params.host};Port=${params.port};Database=${params.database};Username=${params.user};Password=${PASSWORD_PLACEHOLDER};${sslMode}${sslNegotiation}`
+ }
+ 
+ export const buildConnectionStringWithPassword = (
+@@ -146,9 +152,14 @@ export const buildConnectionStringWithPassword = (
+   return connectionString.split(PASSWORD_PLACEHOLDER).join(encodedPassword)
+ }
+ 
+-export const buildConnectionParameters = (params: ConnectionParams) => [
+-  { key: 'host', value: params.host },
+-  { key: 'port', value: params.port },
+-  { key: 'database', value: params.database },
+-  { key: 'user', value: params.user },
+-]
++export const buildConnectionParameters = (params: ConnectionParams) => {
++  // supapace: the string's sslmode is a parameter of the connection too
++  const sslmode = new URLSearchParams(params.search).get('sslmode')
++  return [
++    { key: 'host', value: params.host },
++    { key: 'port', value: params.port },
++    { key: 'database', value: params.database },
++    { key: 'user', value: params.user },
++    ...(sslmode ? [{ key: 'sslmode', value: sslmode }] : []),
++  ]
++}
+diff --git a/apps/studio/components/interfaces/ConnectSheet/DatabaseSettings.utils.ts b/apps/studio/components/interfaces/ConnectSheet/DatabaseSettings.utils.ts
+index e8798b0a..2654f08f 100644
+--- a/apps/studio/components/interfaces/ConnectSheet/DatabaseSettings.utils.ts
++++ b/apps/studio/components/interfaces/ConnectSheet/DatabaseSettings.utils.ts
+@@ -1,5 +1,40 @@
+ import type { ConnectionStringPooler, DeploymentMode } from './Connect.types'
+-import { appendConnectionStringParams } from './ConnectionString.utils'
++import { appendConnectionStringParams, PASSWORD_PLACEHOLDER } from './ConnectionString.utils'
++
++/** supapace: the node's pooler, as the settings answer carries it: names and ports only. */
++export type SelfHostedPooler = {
++  host: string
++  user: string
++  session_port: number
++  transaction_port: number
++}
++
++/** What Direct and ORM say on a node without a pooler, in place of any string or step. */
++export const NO_CLIENT_ENDPOINT_TEXT =
++  'This node has no database endpoint for clients. Connections from outside the node are not available here.'
++
++/** The pooler a settings answer names; null when it names none or not in this shape. */
++export const poolerOfSettings = (settings: unknown): SelfHostedPooler | null => {
++  const p = (settings as { pooler?: Partial<SelfHostedPooler> | null } | undefined)?.pooler
++  if (
++    !p ||
++    typeof p.host !== 'string' ||
++    typeof p.user !== 'string' ||
++    !Number.isInteger(p.session_port) ||
++    !Number.isInteger(p.transaction_port)
++  )
++    return null
++  return {
++    host: p.host,
++    user: p.user,
++    session_port: p.session_port!,
++    transaction_port: p.transaction_port!,
++  }
++}
++
++/** The pooler's string at one of its ports, with the password's placeholder. */
++export const poolerUri = (pooler: SelfHostedPooler, port: number) =>
++  `postgresql://${pooler.user}:${PASSWORD_PLACEHOLDER}@${pooler.host}:${port}/postgres?sslmode=verify-full`
+ 
+ /**
+  * Multigres (high-availability) projects only accept TLS connections with
+@@ -253,11 +288,11 @@ dbname=${poolerName}`
+  */
+ export const buildConnectionStringPooler = ({
+   deploymentMode,
+-  connectionInfo,
+   connectionStringsShared,
+   connectionStringsDedicated,
+   ipv4Addon,
+   isHighAvailability,
++  pooler,
+ }: {
+   deploymentMode: DeploymentMode
+   connectionInfo: { db_host: string; db_port: number | string }
+@@ -265,20 +300,19 @@ export const buildConnectionStringPooler = ({
+   connectionStringsDedicated?: { direct: ConnectionStrings; pooler: ConnectionStrings }
+   ipv4Addon: boolean
+   isHighAvailability: boolean
++  /** supapace: the node's pooler (self-hosted); null or absent: none */
++  pooler?: SelfHostedPooler | null
+ }): ConnectionStringPooler => {
+   if (deploymentMode.isSelfHosted) {
+-    const dbHost = connectionInfo.db_host
+-    const dbPort = connectionInfo.db_port || 5432
+-    const sessionPool = getSelfHostedPoolerStrings(dbHost, dbPort)
+-    const transactionPool = getSelfHostedPoolerStrings(dbHost, 6543)
+-    const directConn = getSelfHostedDirectStrings(dbHost, dbPort)
++    // supapace: the node's pooler and nothing else: its two modes, or no string at all. The
++    // database's own host, port and login are never a client's, so connectionInfo is not read.
+     return {
+-      transactionShared: transactionPool.uri,
+-      sessionShared: sessionPool.uri,
++      transactionShared: pooler ? poolerUri(pooler, pooler.transaction_port) : '',
++      sessionShared: pooler ? poolerUri(pooler, pooler.session_port) : '',
+       transactionDedicated: undefined,
+       sessionDedicated: undefined,
+       ipv4SupportedForDedicatedPooler: false,
+-      direct: directConn.uri,
++      direct: undefined,
+     }
+   }
+ 
+diff --git a/apps/studio/components/interfaces/ConnectSheet/PasswordEncodingNote.tsx b/apps/studio/components/interfaces/ConnectSheet/PasswordEncodingNote.tsx
+index bef1c734..ce841d5a 100644
+--- a/apps/studio/components/interfaces/ConnectSheet/PasswordEncodingNote.tsx
++++ b/apps/studio/components/interfaces/ConnectSheet/PasswordEncodingNote.tsx
+@@ -1,7 +1,14 @@
+ import { InlineLink } from '@/components/ui/InlineLink'
+-import { SPECIAL_SYMBOLS_IN_PASSWORDS_DOCS_URL } from '@/lib/constants'
++import { IS_PLATFORM, SPECIAL_SYMBOLS_IN_PASSWORDS_DOCS_URL } from '@/lib/constants'
++
++/** supapace: who issues the database password, in place of the hosted product's note */
++export const DATABASE_PASSWORD_NOTE =
++  "The database password is issued by the platform's operator, and a project's owners and developers share it."
+ 
+ export const PasswordEncodingNote = () => {
++  if (!IS_PLATFORM) {
++    return <p className="text-sm text-foreground-lighter mb-1">{DATABASE_PASSWORD_NOTE}</p>
++  }
+   return (
+     <p className="text-sm text-foreground-lighter mb-1">
+       If your database password contains special characters,{' '}
+diff --git a/apps/studio/components/interfaces/ConnectSheet/__tests__/DatabaseSettings.utils.test.ts b/apps/studio/components/interfaces/ConnectSheet/__tests__/DatabaseSettings.utils.test.ts
+index cc67ba16..78bfa1d7 100644
+--- a/apps/studio/components/interfaces/ConnectSheet/__tests__/DatabaseSettings.utils.test.ts
++++ b/apps/studio/components/interfaces/ConnectSheet/__tests__/DatabaseSettings.utils.test.ts
+@@ -143,40 +143,47 @@ describe('buildConnectionStringPooler', () => {
+     expect(result.ipv4SupportedForDedicatedPooler).toBe(false)
+   })
+ 
+-  test('self-hosted: uses Supavisor placeholders on 6543/dbPort, direct on dbPort', () => {
++  // supapace: self-hosted here, the node's pooler alone; the database's own host never
++  test('self-hosted: the pooler’s two modes, verify-full, no direct connection', () => {
+     const result = buildConnectionStringPooler({
+       deploymentMode: selfHosted,
+-      connectionInfo: { db_host: 'supabase.example.com', db_port: 5432 },
++      connectionInfo: { db_host: 'db.example.test', db_port: 5432 },
+       connectionStringsShared: sharedPlatform,
+       ipv4Addon: true,
+       isHighAvailability: false,
++      pooler: {
++        host: 'abcdefghij0123456789.pool.example.test',
++        user: 'postgres.abcdefghij0123456789',
++        session_port: 5432,
++        transaction_port: 6543,
++      },
+     })
+ 
+     expect(result.transactionShared).toBe(
+-      'postgresql://postgres.[POOLER_TENANT_ID]:[YOUR-DATABASE-PASSWORD]@supabase.example.com:6543/postgres'
++      'postgresql://postgres.abcdefghij0123456789:[YOUR-PASSWORD]@abcdefghij0123456789.pool.example.test:6543/postgres?sslmode=verify-full'
+     )
+     expect(result.sessionShared).toBe(
+-      'postgresql://postgres.[POOLER_TENANT_ID]:[YOUR-DATABASE-PASSWORD]@supabase.example.com:5432/postgres'
+-    )
+-    expect(result.direct).toBe(
+-      'postgresql://postgres:[YOUR-DATABASE-PASSWORD]@supabase.example.com:5432/postgres'
++      'postgresql://postgres.abcdefghij0123456789:[YOUR-PASSWORD]@abcdefghij0123456789.pool.example.test:5432/postgres?sslmode=verify-full'
+     )
++    expect(result.direct).toBeUndefined()
+     expect(result.transactionDedicated).toBeUndefined()
+     expect(result.sessionDedicated).toBeUndefined()
+     // ipv4Addon=true must NOT leak into self-hosted: there's no dedicated pooler here
+     expect(result.ipv4SupportedForDedicatedPooler).toBe(false)
+   })
+ 
+-  test('self-hosted: falls back to port 5432 when db_port is unset', () => {
++  test('self-hosted: without a pooler, no string at all', () => {
+     const result = buildConnectionStringPooler({
+       deploymentMode: selfHosted,
+-      connectionInfo: { db_host: 'supabase.example.com', db_port: 0 },
++      connectionInfo: { db_host: 'db.example.test', db_port: 5432 },
+       connectionStringsShared: sharedPlatform,
+       ipv4Addon: false,
+       isHighAvailability: false,
++      pooler: null,
+     })
+-    expect(result.sessionShared).toContain(':5432/postgres')
+-    expect(result.direct).toContain(':5432/postgres')
++    expect(result.sessionShared).toBe('')
++    expect(result.transactionShared).toBe('')
++    expect(result.direct).toBeUndefined()
+   })
+ 
+   test('platform high availability: collapses every slot to the direct URI with SSL params', () => {
+diff --git a/apps/studio/components/interfaces/ConnectSheet/__tests__/SelfHostedConnect.test.ts b/apps/studio/components/interfaces/ConnectSheet/__tests__/SelfHostedConnect.test.ts
+new file mode 100644
+index 00000000..e2d70a1f
+--- /dev/null
++++ b/apps/studio/components/interfaces/ConnectSheet/__tests__/SelfHostedConnect.test.ts
+@@ -0,0 +1,108 @@
++// SPDX-License-Identifier: Apache-2.0
++// Self-hosted here: the strings of the node's pooler, or none, and the tabs' steps.
++import { describe, expect, test } from 'vitest'
++
++import { connectSchema } from '../connect.schema'
++import { resolveSteps } from '../connect.resolver'
++import {
++  buildConnectionParameters,
++  buildDotnetConnectionString,
++  parseConnectionParams,
++  PASSWORD_PLACEHOLDER,
++  resolveConnectionString,
++} from '../ConnectionString.utils'
++import { buildConnectionStringPooler, poolerOfSettings } from '../DatabaseSettings.utils'
++
++const SELF_HOSTED = { isPlatform: false, isCli: false, isSelfHosted: true }
++const REF = 'abcdefghij0123456789'
++const HOST = `${REF}.pool.example.test`
++const API_HOST = `${REF}.example.test`
++const pooler = (user: string) => ({ host: HOST, user, session_port: 5432, transaction_port: 6543 })
++const noStrings = { direct: {} as any, pooler: {} as any }
++
++const bag = (p: ReturnType<typeof pooler> | null) =>
++  buildConnectionStringPooler({
++    deploymentMode: SELF_HOSTED,
++    // what the settings answer names for the database itself: never a client's
++    connectionInfo: { db_host: API_HOST, db_port: 5432 },
++    connectionStringsShared: noStrings,
++    ipv4Addon: false,
++    isHighAvailability: false,
++    pooler: p,
++  })
++
++describe('the pooler of a settings answer', () => {
++  test('all four members', () => {
++    expect(poolerOfSettings({ pooler: pooler(`postgres.${REF}`) })).toEqual(pooler(`postgres.${REF}`))
++  })
++  test.each([
++    ['no member', {}],
++    ['null', { pooler: null }],
++    ['a port as text', { pooler: { ...pooler('u'), session_port: '5432' } }],
++    ['no user', { pooler: { host: HOST, session_port: 5432, transaction_port: 6543 } }],
++    ['no answer', undefined],
++  ])('none for %s', (_, settings) => {
++    expect(poolerOfSettings(settings)).toBeNull()
++  })
++})
++
++describe('the strings', () => {
++  test('the placeholder is the password’s', () => {
++    expect(PASSWORD_PLACEHOLDER).toBe('[YOUR-PASSWORD]')
++  })
++
++  test('session and transaction, verify-full, no direct connection', () => {
++    const b = bag(pooler(`postgres.${REF}`))
++    expect(b.sessionShared).toBe(
++      `postgresql://postgres.${REF}:[YOUR-PASSWORD]@${HOST}:5432/postgres?sslmode=verify-full`
++    )
++    expect(b.transactionShared).toBe(
++      `postgresql://postgres.${REF}:[YOUR-PASSWORD]@${HOST}:6543/postgres?sslmode=verify-full`
++    )
++    expect(
++      resolveConnectionString({
++        connectionMethod: 'direct',
++        useSharedPooler: false,
++        connectionStringPooler: b,
++      })
++    ).toBe('')
++  })
++
++  test('a read-only member’s login', () => {
++    const b = bag(pooler(`supabase_read_only_user.${REF}`))
++    expect(b.sessionShared).toContain(`//supabase_read_only_user.${REF}:[YOUR-PASSWORD]@`)
++    expect(parseConnectionParams(b.transactionShared).user).toBe(`supabase_read_only_user.${REF}`)
++  })
++
++  test('without a pooler: no string, and the database host nowhere', () => {
++    const b = bag(null)
++    expect(b).toMatchObject({ sessionShared: '', transactionShared: '', direct: undefined })
++    expect(JSON.stringify(b)).not.toContain(API_HOST)
++  })
++
++  test('the parameters and the .NET string keep verify-full', () => {
++    const params = parseConnectionParams(bag(pooler(`postgres.${REF}`)).sessionShared)
++    expect(buildConnectionParameters(params)).toEqual([
++      { key: 'host', value: HOST },
++      { key: 'port', value: '5432' },
++      { key: 'database', value: 'postgres' },
++      { key: 'user', value: `postgres.${REF}` },
++      { key: 'sslmode', value: 'verify-full' },
++    ])
++    expect(buildDotnetConnectionString(params)).toBe(
++      `Host=${HOST};Port=5432;Database=postgres;Username=postgres.${REF};Password=[YOUR-PASSWORD];SSL Mode=VerifyFull`
++    )
++  })
++})
++
++describe('the Server tab', () => {
++  test('installs supabase-js, sets the keys, creates a client; nothing of @supabase/server', () => {
++    const steps = resolveSteps(connectSchema, { mode: 'server' })
++    expect(steps.map((s) => s.content)).toEqual([
++      'server/keys-install',
++      'server/keys-env',
++      'server/keys-client',
++    ])
++    expect(JSON.stringify(steps)).not.toContain('@supabase/server')
++  })
++})
+diff --git a/apps/studio/components/interfaces/ConnectSheet/__tests__/SelfHostedTabs.test.tsx b/apps/studio/components/interfaces/ConnectSheet/__tests__/SelfHostedTabs.test.tsx
+new file mode 100644
+index 00000000..250a0439
+--- /dev/null
++++ b/apps/studio/components/interfaces/ConnectSheet/__tests__/SelfHostedTabs.test.tsx
+@@ -0,0 +1,119 @@
++// SPDX-License-Identifier: Apache-2.0
++// Self-hosted here: the tabs offered, and Direct and ORM showing the node's pooler without
++// asking for any key.
++import { renderHook, screen } from '@testing-library/react'
++import { HttpResponse } from 'msw'
++import { beforeEach, describe, expect, it, vi } from 'vitest'
++
++vi.mock('@/hooks/misc/useIsFeatureEnabled', () => ({
++  useIsFeatureEnabled: () => ({
++    projectConnectionShowAppFrameworks: true,
++    projectConnectionShowMobileFrameworks: true,
++    projectConnectionShowOrms: true,
++  }),
++}))
++vi.mock('@/hooks/misc/useIsWarehouseEnabled', () => ({ useIsWarehouseEnabled: () => true }))
++vi.mock('@/hooks/misc/useSelectedProject', () => ({ useIsHighAvailability: () => false }))
++vi.mock('@/hooks/misc/useCheckEntitlements', () => ({
++  useCheckEntitlements: () => ({ hasAccess: false }),
++}))
++vi.mock('@/lib/telemetry/track', () => ({ useTrack: () => () => {} }))
++const strings = vi.hoisted(() => ({ bag: {} as Record<string, unknown> }))
++vi.mock('@/components/interfaces/ConnectSheet/useConnectionStringDatabases', () => ({
++  useConnectionStringDatabases: () => strings.bag,
++}))
++
++import DrizzleContent from '../content/drizzle/content'
++import PrismaContent from '../content/prisma/content'
++import DirectConnectionContent from '../content/steps/direct-connection/content'
++import { buildConnectionStringPooler } from '../DatabaseSettings.utils'
++import { DATABASE_PASSWORD_NOTE } from '../PasswordEncodingNote'
++import { SELF_HOSTED_CONNECT_MODES, useAvailableConnectModes } from '../useAvailableConnectModes'
++import { customRender } from '@/tests/lib/custom-render'
++import { addAPIMock } from '@/tests/lib/msw'
++
++const SELF_HOSTED = { isPlatform: false, isCli: false, isSelfHosted: true }
++const REF = 'abcdefghij0123456789'
++const HOST = `${REF}.pool.example.test`
++const pooled = buildConnectionStringPooler({
++  deploymentMode: SELF_HOSTED,
++  connectionInfo: { db_host: `${REF}.example.test`, db_port: 5432 },
++  connectionStringsShared: { direct: {} as any, pooler: {} as any },
++  ipv4Addon: false,
++  isHighAvailability: false,
++  pooler: { host: HOST, user: `postgres.${REF}`, session_port: 5432, transaction_port: 6543 },
++})
++const SESSION = pooled.sessionShared
++const TRANSACTION = pooled.transactionShared
++const projectKeys = { apiUrl: null, anonKey: null, publishableKey: null }
++
++describe('the tabs offered', () => {
++  it('Framework, Server, Direct and ORM; no MCP, no warehouse', () => {
++    const { result } = renderHook(() => useAvailableConnectModes())
++    expect(result.current).toEqual(['framework', 'server', 'direct', 'orm'])
++    expect(SELF_HOSTED_CONNECT_MODES).not.toContain('mcp')
++  })
++})
++
++describe('Direct and ORM', () => {
++  let revealed: number
++
++  beforeEach(() => {
++    revealed = 0
++    strings.bag = { [REF]: pooled }
++    addAPIMock({
++      method: 'get',
++      path: '/v1/projects/:ref/api-keys/:id',
++      response: (() => {
++        revealed++
++        return HttpResponse.json({})
++      }) as any,
++    })
++  })
++
++  it.each([
++    ['session', SESSION],
++    ['transaction', TRANSACTION],
++  ])('Direct, %s pooler: its string, its parameters, the password’s note', (method, uri) => {
++    const { container } = customRender(
++      <DirectConnectionContent
++        state={{ mode: 'direct', connectionSource: REF, connectionMethod: method, connectionType: 'uri' }}
++        projectKeys={projectKeys}
++        connectionStringPooler={pooled}
++        deploymentMode={SELF_HOSTED}
++      />
++    )
++    expect(container.textContent).toContain(uri)
++    expect(container.textContent).toContain('verify-full')
++    expect(screen.getByText(DATABASE_PASSWORD_NOTE)).toBeInTheDocument()
++    expect(container.textContent).not.toContain('Reset database password')
++    expect(revealed).toBe(0)
++  })
++
++  it('Prisma: the transaction string with pgbouncer, the session string for migrations', () => {
++    const { container } = customRender(
++      <PrismaContent
++        state={{ mode: 'orm', orm: 'prisma' }}
++        projectKeys={projectKeys}
++        connectionStringPooler={pooled}
++        deploymentMode={SELF_HOSTED}
++      />
++    )
++    expect(container.textContent).toContain(`DATABASE_URL="${TRANSACTION}&pgbouncer=true"`)
++    expect(container.textContent).toContain(`DIRECT_URL="${SESSION}"`)
++    expect(revealed).toBe(0)
++  })
++
++  it('Drizzle: the transaction string', () => {
++    const { container } = customRender(
++      <DrizzleContent
++        state={{ mode: 'orm', orm: 'drizzle' }}
++        projectKeys={projectKeys}
++        connectionStringPooler={pooled}
++        deploymentMode={SELF_HOSTED}
++      />
++    )
++    expect(container.textContent).toContain(`DATABASE_URL="${TRANSACTION}"`)
++    expect(revealed).toBe(0)
++  })
++})
+diff --git a/apps/studio/components/interfaces/ConnectSheet/__tests__/useConnectState.test.ts b/apps/studio/components/interfaces/ConnectSheet/__tests__/useConnectState.test.ts
+index 48c5ea4f..1b7c9c68 100644
+--- a/apps/studio/components/interfaces/ConnectSheet/__tests__/useConnectState.test.ts
++++ b/apps/studio/components/interfaces/ConnectSheet/__tests__/useConnectState.test.ts
+@@ -417,7 +417,7 @@ describe('useConnectState', () => {
+     test.each([
+       ['platform', PLATFORM, ['direct', 'transaction', 'session']],
+       ['CLI', CLI, ['direct']],
+-      ['self-hosted', SELF_HOSTED, ['session', 'transaction', 'direct']],
++      ['self-hosted', SELF_HOSTED, ['session', 'transaction']],
+     ])('%s exposes connectionMethod options %j', (_label, mode, expected) => {
+       Object.assign(deploymentModeMock, mode)
+       const { result } = renderHook(() => useConnectState({ mode: 'direct' }))
+@@ -425,16 +425,22 @@ describe('useConnectState', () => {
+       expect(values).toEqual(expected)
+     })
+ 
+-    test('self-hosted overrides direct and session method descriptions', () => {
++    test('self-hosted offers no direct connection and describes the session pooler', () => {
+       Object.assign(deploymentModeMock, SELF_HOSTED)
+       const { result } = renderHook(() => useConnectState({ mode: 'direct' }))
+       const options = result.current.getFieldOptions('connectionMethod')
+-      expect(options.find((o) => o.value === 'direct')?.description).toBe(
+-        'Manually configurable for self-hosted Supabase.'
+-      )
++      expect(options.find((o) => o.value === 'direct')).toBeUndefined()
+       expect(options.find((o) => o.value === 'session')?.description).toBe(
+-        'Supavisor (default pooler for self-hosted Supabase).'
++        'One database session for each client connection: for long-lived clients and migrations.'
++      )
++    })
++
++    test('self-hosted reads a restored direct method as the session pooler', () => {
++      Object.assign(deploymentModeMock, SELF_HOSTED)
++      const { result } = renderHook(() =>
++        useConnectState({ mode: 'direct', connectionMethod: 'direct' })
+       )
++      expect(result.current.state.connectionMethod).toBe('session')
+     })
+ 
+     test.each([
+diff --git a/apps/studio/components/interfaces/ConnectSheet/connect.schema.ts b/apps/studio/components/interfaces/ConnectSheet/connect.schema.ts
+index 6338c77c..3bbfa168 100644
+--- a/apps/studio/components/interfaces/ConnectSheet/connect.schema.ts
++++ b/apps/studio/components/interfaces/ConnectSheet/connect.schema.ts
+@@ -1,6 +1,7 @@
+ import { FEATURE_GROUPS_NON_PLATFORM, FEATURE_GROUPS_PLATFORM } from 'ui-patterns/McpUrlBuilder'
+ 
+ import type { ConnectSchema, StepDefinition } from './Connect.types'
++import { IS_PLATFORM } from '@/lib/constants'
+ 
+ /** MCP feature groups enabled by default on platform. */
+ export const DEFAULT_MCP_FEATURES = FEATURE_GROUPS_PLATFORM.filter(
+@@ -214,6 +215,30 @@ const serverEnvStep: StepDefinition = {
+   content: 'server/env',
+ }
+ 
++// supapace: the Server tab here. The platform issues the legacy anon and service_role keys,
++// which @supabase/server refuses, and has no auth server whose key set it could read; a server
++// uses supabase-js with the two keys instead.
++const keysServerInstallStep: StepDefinition = {
++  id: 'server-install',
++  title: 'Install package',
++  description: 'Add supabase-js to your server.',
++  content: 'server/keys-install',
++}
++
++const keysServerEnvStep: StepDefinition = {
++  id: 'server-env',
++  title: 'Set environment variables',
++  description: "Copy these into your server's environment.",
++  content: 'server/keys-env',
++}
++
++const keysServerClientStep: StepDefinition = {
++  id: 'server-client',
++  title: 'Create a client',
++  description: 'Use the service_role key on your server only.',
++  content: 'server/keys-client',
++}
++
+ const skillsInstallStep: StepDefinition = {
+   id: 'install-skills',
+   title: 'Install Agent Skills',
+@@ -502,7 +527,9 @@ export const connectSchema: ConnectSchema = {
+           DEFAULT: [mcpConfigureStep, skillsInstallStep],
+         },
+       },
+-      server: [serverInstallStep, serverEnvStep, serverSkillsInstallStep],
++      server: IS_PLATFORM
++        ? [serverInstallStep, serverEnvStep, serverSkillsInstallStep]
++        : [keysServerInstallStep, keysServerEnvStep, keysServerClientStep],
+       // Warehouse renders its own fully custom panel (WarehouseModePanel) instead of the
+       // generic field/step abstraction, so it has no steps of its own here.
+       warehouse: [],
+diff --git a/apps/studio/components/interfaces/ConnectSheet/content/server/keys-client/content.tsx b/apps/studio/components/interfaces/ConnectSheet/content/server/keys-client/content.tsx
+new file mode 100644
+index 00000000..8f984349
+--- /dev/null
++++ b/apps/studio/components/interfaces/ConnectSheet/content/server/keys-client/content.tsx
+@@ -0,0 +1,29 @@
++// SPDX-License-Identifier: Apache-2.0
++import { CodeBlock } from 'ui-patterns/CodeBlock'
++
++export const SERVER_CLIENT_SNIPPET = `import { createClient } from '@supabase/supabase-js'
++
++const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_ROLE_KEY, {
++  auth: { persistSession: false, autoRefreshToken: false },
++})`
++
++function KeysClientContent() {
++  return (
++    <div className="flex flex-col gap-y-2">
++      <CodeBlock
++        className="[&_code]:text-foreground"
++        wrapperClassName="lg:col-span-2"
++        value={SERVER_CLIENT_SNIPPET}
++        hideLineNumbers
++        language="js"
++      >
++        {SERVER_CLIENT_SNIPPET}
++      </CodeBlock>
++      <p className="text-sm text-foreground-lighter">
++        This key bypasses row level security and belongs only on a server.
++      </p>
++    </div>
++  )
++}
++
++export default KeysClientContent
+diff --git a/apps/studio/components/interfaces/ConnectSheet/content/server/keys-env/content.test.tsx b/apps/studio/components/interfaces/ConnectSheet/content/server/keys-env/content.test.tsx
+new file mode 100644
+index 00000000..5515dd62
+--- /dev/null
++++ b/apps/studio/components/interfaces/ConnectSheet/content/server/keys-env/content.test.tsx
+@@ -0,0 +1,97 @@
++// SPDX-License-Identifier: Apache-2.0
++// The Server tab's keys per role: the anon key for everyone; the service_role key revealed by
++// an owner's click only, hidden again after a while; a copied prompt holds no key.
++import { act, screen } from '@testing-library/react'
++import userEvent from '@testing-library/user-event'
++import { HttpResponse } from 'msw'
++import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
++
++const member = vi.hoisted(() => ({ isOwner: true }))
++vi.mock('@/lib/member-role', () => ({ useCanRevealKeys: () => member.isOwner }))
++
++import KeysEnvContent, { AUTO_HIDE_MS, OWNER_ONLY_TEXT } from './content'
++import { ConnectSheetStep } from '@/components/interfaces/ConnectSheet/ConnectSheetStep'
++import { buildConnectPrompt } from '@/components/interfaces/ConnectSheet/CopyPromptAdmonition'
++import { customRender } from '@/tests/lib/custom-render'
++import { addAPIMock } from '@/tests/lib/msw'
++
++const KEYS = 'http://localhost:3000/api/v1/projects/default/api-keys'
++const ANON = 'the-anon-key'
++const SERVICE = 'the-service-role-key'
++const legacy = (name: string, api_key: string) => ({ name, id: name, api_key, type: 'legacy' })
++
++describe('the Server tab’s keys', () => {
++  let requested: string[]
++
++  beforeEach(() => {
++    vi.useFakeTimers({ shouldAdvanceTime: true })
++    requested = []
++    member.isOwner = true
++    addAPIMock({
++      method: 'get',
++      path: '/platform/projects/:ref/settings',
++      response: { app_config: { db_schema: 'public', endpoint: 'default.example.test', protocol: 'https' } } as any,
++    })
++    addAPIMock({
++      method: 'get',
++      path: '/v1/projects/:ref/api-keys',
++      response: (({ request }: { request: Request }) => {
++        requested.push(request.url)
++        return HttpResponse.json([legacy('anon', ANON)])
++      }) as any,
++    })
++    addAPIMock({
++      method: 'get',
++      path: '/v1/projects/:ref/api-keys/:id',
++      response: (({ request }: { request: Request }) => {
++        requested.push(request.url)
++        return HttpResponse.json(legacy('service_role', SERVICE))
++      }) as any,
++    })
++  })
++  afterEach(() => {
++    vi.useRealTimers()
++  })
++
++  const inStep = () => (
++    <ConnectSheetStep number={1} title="Set environment variables" description="d">
++      <KeysEnvContent />
++    </ConnectSheetStep>
++  )
++
++  it('an owner: the URL and anon key, the service_role key only on a click, hidden again', async () => {
++    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime })
++    const { container } = customRender(inStep())
++
++    expect(await screen.findByText(ANON)).toBeInTheDocument()
++    expect(screen.getByText('https://default.example.test')).toBeInTheDocument()
++    expect(requested).toEqual([`${KEYS}?reveal=false`])
++
++    await user.click(screen.getByRole('button', { name: 'Reveal service_role key' }))
++    expect(await screen.findByText(SERVICE)).toBeInTheDocument()
++    expect(requested).toEqual([`${KEYS}?reveal=false`, `${KEYS}/service_role?reveal=true`])
++
++    // a prompt copied now holds neither key, nor the URL
++    const prompt = buildConnectPrompt(container as HTMLElement)
++    expect(prompt).toContain('SUPABASE_SERVICE_ROLE_KEY=')
++    expect(prompt).not.toContain(SERVICE)
++    expect(prompt).not.toContain(ANON)
++
++    act(() => {
++      vi.advanceTimersByTime(AUTO_HIDE_MS)
++    })
++    expect(screen.queryByText(SERVICE)).not.toBeInTheDocument()
++    expect(requested).toHaveLength(2)
++  })
++
++  it.each(['developer', 'read_only'])('a %s member: told who can reveal; nothing asked', async () => {
++    member.isOwner = false
++    customRender(<KeysEnvContent />)
++
++    expect(await screen.findByText(ANON)).toBeInTheDocument()
++    expect(screen.getByText(OWNER_ONLY_TEXT)).toBeInTheDocument()
++    expect(screen.queryByRole('button', { name: /Reveal/ })).toBeNull()
++    expect(requested).toEqual([`${KEYS}?reveal=false`])
++  })
++})
++
+diff --git a/apps/studio/components/interfaces/ConnectSheet/content/server/keys-env/content.tsx b/apps/studio/components/interfaces/ConnectSheet/content/server/keys-env/content.tsx
+new file mode 100644
+index 00000000..ab924e8e
+--- /dev/null
++++ b/apps/studio/components/interfaces/ConnectSheet/content/server/keys-env/content.tsx
+@@ -0,0 +1,100 @@
++// SPDX-License-Identifier: Apache-2.0
++// The Server tab's environment: the project's API URL, its anon key and its service_role key.
++// The service_role key is asked for only by its owner's click, and hidden again after a while;
++// any other member is told who can reveal it. A copied prompt holds none of the values.
++import { useQuery } from '@tanstack/react-query'
++import { useParams } from 'common'
++import { EyeIcon, EyeOffIcon } from 'lucide-react'
++import { useEffect, type ReactNode } from 'react'
++import { toast } from 'sonner'
++import { Button } from 'ui'
++
++import { useRevealedSecret } from '@/components/interfaces/APIKeys/useRevealedSecret'
++import CopyButton from '@/components/ui/CopyButton'
++import { apiKeysQueryOptions, getKeys } from '@/data/api-keys/api-keys-query'
++import { useProjectApiUrl } from '@/data/config/project-endpoint-query'
++import { useGrant } from '@/lib/grants'
++import { useCanRevealKeys } from '@/lib/member-role'
++
++export const AUTO_HIDE_MS = 10_000
++export const OWNER_ONLY_TEXT = 'Only an owner of this project can reveal this key'
++const REVEAL_REFUSED = 'Could not reveal the key. Only an owner of this project may reveal a key.'
++const HIDDEN = '••••••••••••••••••••'
++
++function KeyRow({ name, value, children }: { name: string; value: string; children?: ReactNode }) {
++  return (
++    <div className="flex items-center gap-x-2 py-2.5 pl-4 pr-2 font-mono text-sm">
++      <span className="shrink-0 text-foreground-lighter">{name}=</span>
++      {/* the value stays out of a copied prompt */}
++      <span className="flex-1 truncate text-foreground" title={value} data-connect-prompt-ignore>
++        {value}
++      </span>
++      <div className="flex items-center gap-x-1">{children}</div>
++    </div>
++  )
++}
++
++function KeysEnvContent() {
++  const { ref: projectRef } = useParams()
++  const canReveal = useCanRevealKeys()
++  const { data: apiUrl = '' } = useProjectApiUrl({ projectRef })
++  const apiKeysGrant = useGrant('GET /v1/projects/{ref}/api-keys', { projectRef })
++  const { data: keys } = useQuery(
++    apiKeysQueryOptions({ projectRef, grant: apiKeysGrant.grant }, { select: getKeys })
++  )
++  const anonKey = keys?.anonKey?.api_key ?? ''
++  const {
++    data: serviceKey,
++    isLoading: isRevealing,
++    reveal,
++    clear,
++  } = useRevealedSecret({ projectRef, id: 'service_role' })
++
++  // a revealed key is hidden again after a while
++  useEffect(() => {
++    if (!serviceKey) return
++    const timer = setTimeout(clear, AUTO_HIDE_MS)
++    return () => clearTimeout(timer)
++  }, [serviceKey, clear])
++
++  const handleToggle = () => {
++    if (serviceKey) return clear()
++    reveal().catch(() => toast.error(REVEAL_REFUSED))
++  }
++
++  return (
++    <div className="overflow-hidden rounded-lg border bg-surface-75 divide-y">
++      <KeyRow name="SUPABASE_URL" value={apiUrl}>
++        <CopyButton variant="default" size="tiny" iconOnly aria-label="Copy project URL" text={apiUrl} />
++      </KeyRow>
++      <KeyRow name="SUPABASE_ANON_KEY" value={anonKey}>
++        <CopyButton variant="default" size="tiny" iconOnly aria-label="Copy anon key" text={anonKey} />
++      </KeyRow>
++      {canReveal ? (
++        <KeyRow name="SUPABASE_SERVICE_ROLE_KEY" value={serviceKey ?? HIDDEN}>
++          <Button
++            size="tiny"
++            className="px-1.5"
++            aria-label={serviceKey ? 'Hide service_role key' : 'Reveal service_role key'}
++            loading={isRevealing}
++            icon={serviceKey ? <EyeOffIcon strokeWidth={2} /> : <EyeIcon strokeWidth={2} />}
++            onClick={handleToggle}
++          />
++          {serviceKey && (
++            <CopyButton
++              variant="default"
++              size="tiny"
++              iconOnly
++              aria-label="Copy service_role key"
++              text={serviceKey}
++            />
++          )}
++        </KeyRow>
++      ) : (
++        <KeyRow name="SUPABASE_SERVICE_ROLE_KEY" value={OWNER_ONLY_TEXT} />
++      )}
++    </div>
++  )
++}
++
++export default KeysEnvContent
+diff --git a/apps/studio/components/interfaces/ConnectSheet/content/server/keys-install/content.tsx b/apps/studio/components/interfaces/ConnectSheet/content/server/keys-install/content.tsx
+new file mode 100644
+index 00000000..c3d599c3
+--- /dev/null
++++ b/apps/studio/components/interfaces/ConnectSheet/content/server/keys-install/content.tsx
+@@ -0,0 +1,20 @@
++// SPDX-License-Identifier: Apache-2.0
++import { CodeBlock } from 'ui-patterns/CodeBlock'
++
++const INSTALL_COMMAND = 'npm install @supabase/supabase-js'
++
++function KeysInstallContent() {
++  return (
++    <CodeBlock
++      className="[&_code]:text-foreground"
++      wrapperClassName="lg:col-span-2"
++      value={INSTALL_COMMAND}
++      hideLineNumbers
++      language="bash"
++    >
++      {INSTALL_COMMAND}
++    </CodeBlock>
++  )
++}
++
++export default KeysInstallContent
+diff --git a/apps/studio/components/interfaces/ConnectSheet/useAvailableConnectModes.ts b/apps/studio/components/interfaces/ConnectSheet/useAvailableConnectModes.ts
+index 136c535e..19e33064 100644
+--- a/apps/studio/components/interfaces/ConnectSheet/useAvailableConnectModes.ts
++++ b/apps/studio/components/interfaces/ConnectSheet/useAvailableConnectModes.ts
+@@ -5,6 +5,9 @@ import { useIsFeatureEnabled } from '@/hooks/misc/useIsFeatureEnabled'
+ import { useIsWarehouseEnabled } from '@/hooks/misc/useIsWarehouseEnabled'
+ import { IS_PLATFORM } from '@/lib/constants'
+ 
++/** The tabs offered when not on the hosted platform, in the sheet's order. */
++export const SELF_HOSTED_CONNECT_MODES: ConnectMode[] = ['framework', 'server', 'direct', 'orm']
++
+ export function useAvailableConnectModes(): ConnectMode[] {
+   const {
+     projectConnectionShowAppFrameworks: showAppFrameworks,
+@@ -26,9 +29,9 @@ export function useAvailableConnectModes(): ConnectMode[] {
+       { id: 'mcp', enabled: true },
+       { id: 'warehouse', enabled: isWarehouseEnabled },
+     ]
+-    // supapace: self-hosted here, only what is true on this platform: the project's API URL and its
+-    // anon key. No database port, pooler, auth server or MCP server is offered to a member.
+-    if (!IS_PLATFORM) return ['framework'] as ConnectMode[]
++    // supapace: self-hosted here, what is true on this platform: the client libraries, a server
++    // with the project's keys, and the node's pooler (Direct, ORM). No MCP or warehouse tab.
++    if (!IS_PLATFORM) return SELF_HOSTED_CONNECT_MODES
+     return allModes.filter((m) => m.enabled).map((m) => m.id)
+   }, [showAppFrameworks, showMobileFrameworks, showOrms, isWarehouseEnabled])
+ }
+diff --git a/apps/studio/components/interfaces/ConnectSheet/useConnectState.ts b/apps/studio/components/interfaces/ConnectSheet/useConnectState.ts
+index dd460d9f..82f5ed77 100644
+--- a/apps/studio/components/interfaces/ConnectSheet/useConnectState.ts
++++ b/apps/studio/components/interfaces/ConnectSheet/useConnectState.ts
+@@ -120,10 +120,11 @@ function getFieldOptionsFromSource({
+ 
+     case 'connectionMethods': {
+       const all = Object.values(connectionStringMethodOptions)
++      // supapace: self-hosted here, the node's pooler is the one endpoint for clients
+       const allowed: string[] = deploymentMode.isCli
+         ? ['direct']
+         : deploymentMode.isSelfHosted
+-          ? ['session', 'transaction', 'direct']
++          ? ['session', 'transaction']
+           : ['direct', 'transaction', 'session']
+       const filtered = allowed
+         .map((value) => all.find((m) => m.value === value))
+@@ -132,11 +133,9 @@ function getFieldOptionsFromSource({
+         value: m.value,
+         label: m.label,
+         description:
+-          deploymentMode.isSelfHosted && m.value === 'direct'
+-            ? 'Manually configurable for self-hosted Supabase.'
+-            : deploymentMode.isSelfHosted && m.value === 'session'
+-              ? 'Supavisor (default pooler for self-hosted Supabase).'
+-              : m.description,
++          deploymentMode.isSelfHosted && m.value === 'session'
++            ? 'One database session for each client connection: for long-lived clients and migrations.'
++            : m.description,
+       }))
+     }
+ 
+@@ -385,6 +384,9 @@ export function useConnectState(initialState?: Partial<ConnectState>): UseConnec
+   // falls back to the primary, since HA sources are only the primary and the
+   // load balancer.
+   const resolvedState = useMemo(() => {
++    // supapace: a direct connection restored from the URL or localStorage is not offered here
++    if (deploymentMode.isSelfHosted && state.connectionMethod === 'direct')
++      return { ...state, connectionMethod: 'session' }
+     if (!isHighAvailability) return state
+ 
+     const next: ConnectState = { ...state, connectionMethod: 'direct', useSharedPooler: false }
+@@ -394,7 +396,7 @@ export function useConnectState(initialState?: Partial<ConnectState>): UseConnec
+       state.connectionSource === CONNECTION_SOURCE_LOAD_BALANCER
+     if (!hasValidSource) next.connectionSource = projectRef ?? '_'
+     return next
+-  }, [state, isHighAvailability, projectRef])
++  }, [state, isHighAvailability, projectRef, deploymentMode.isSelfHosted])
+ 
+   const activeFields = useMemo(() => {
+     let fields = getActiveFields(connectSchema, resolvedState)
+diff --git a/apps/studio/components/interfaces/ConnectSheet/useConnectionStringDatabases.ts b/apps/studio/components/interfaces/ConnectSheet/useConnectionStringDatabases.ts
+index 5909a068..39acb85e 100644
+--- a/apps/studio/components/interfaces/ConnectSheet/useConnectionStringDatabases.ts
++++ b/apps/studio/components/interfaces/ConnectSheet/useConnectionStringDatabases.ts
+@@ -8,6 +8,7 @@ import {
+   getConnectionStrings,
+   getHighAvailabilityLoadBalancerConnectionInfo,
+ } from './DatabaseSettings.utils'
++import { useSelfHostedPooler } from './useSelfHostedPooler'
+ import { getAddons } from '@/components/interfaces/Billing/Subscription/Subscription.utils'
+ import { usePgbouncerConfigQuery } from '@/data/database/pgbouncer-config-query'
+ import { useSupavisorConfigurationQuery } from '@/data/database/supavisor-configuration-query'
+@@ -41,6 +42,7 @@ export const useConnectionStringDatabases = (deploymentMode: DeploymentMode) =>
+   )
+   const { data: addons } = useProjectAddonsQuery({ projectRef })
+   const { ipv4: ipv4Addon } = getAddons(addons?.selected_addons ?? [])
++  const pooler = useSelfHostedPooler()
+ 
+   // Memoized so the per-database pooler bag (consumed by resolveConnectionString
+   // downstream) keeps a stable identity across renders. Without this the inner
+@@ -97,6 +99,7 @@ export const useConnectionStringDatabases = (deploymentMode: DeploymentMode) =>
+             connectionStringsDedicated,
+             ipv4Addon: !!ipv4Addon,
+             isHighAvailability,
++            pooler,
+           }),
+         ]
+       })
+@@ -133,5 +136,6 @@ export const useConnectionStringDatabases = (deploymentMode: DeploymentMode) =>
+     projectRef,
+     deploymentMode,
+     isHighAvailability,
++    pooler,
+   ])
+ }
+diff --git a/apps/studio/components/interfaces/ConnectSheet/useSelfHostedPooler.ts b/apps/studio/components/interfaces/ConnectSheet/useSelfHostedPooler.ts
+new file mode 100644
+index 00000000..008f72f6
+--- /dev/null
++++ b/apps/studio/components/interfaces/ConnectSheet/useSelfHostedPooler.ts
+@@ -0,0 +1,18 @@
++// SPDX-License-Identifier: Apache-2.0
++// The node's pooler as the project's settings answer names it: undefined while that answer is
++// loading, null on a node without one (and on the hosted platform, which does not ask).
++import { useParams } from 'common'
++
++import { poolerOfSettings, type SelfHostedPooler } from './DatabaseSettings.utils'
++import { useProjectSettingsV2Query } from '@/data/config/project-settings-v2-query'
++import { IS_PLATFORM } from '@/lib/constants'
++
++export function useSelfHostedPooler({ enabled = true }: { enabled?: boolean } = {}):
++  | SelfHostedPooler
++  | null
++  | undefined {
++  const { ref: projectRef } = useParams()
++  const { data } = useProjectSettingsV2Query({ projectRef }, { enabled: enabled && !IS_PLATFORM })
++  if (IS_PLATFORM) return null
++  return data === undefined ? undefined : poolerOfSettings(data)
++}
+diff --git a/apps/studio/lib/warehouse.test.ts b/apps/studio/lib/warehouse.test.ts
+index 742a4420..a1185648 100644
+--- a/apps/studio/lib/warehouse.test.ts
++++ b/apps/studio/lib/warehouse.test.ts
+@@ -1,5 +1,6 @@
+ import { describe, expect, test, vi } from 'vitest'
+ 
++import { PASSWORD_PLACEHOLDER } from '@/components/interfaces/ConnectSheet/ConnectionString.utils'
+ import {
+   getDuckLakeSetupScript,
+   parseWarehouseCatalogUrl,
+@@ -167,7 +168,7 @@ describe('Warehouse Flight SQL connections', () => {
+     const hostname = `project-ref.warehouse.${domain}`
+     expect(warehouse.getWarehouseFlightSqlEndpoint('project-ref')).toBe(hostname)
+     expect(warehouse.getWarehouseFlightSqlConnectionString('project-ref')).toBe(
+-      `flightsql://postgres:[YOUR-DATABASE-PASSWORD]@${hostname}:443?tls=enabled`
++      `flightsql://postgres:${PASSWORD_PLACEHOLDER}@${hostname}:443?tls=enabled`
+     )
+     expect(warehouse.getWarehouseUsqlCommand('project-ref')).toBe(
+       `usql -X -W 'flightsql://postgres@${hostname}:443?tls=enabled'`

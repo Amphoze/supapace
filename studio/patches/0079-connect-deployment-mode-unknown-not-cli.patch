@@ -1,0 +1,78 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Amphoze <184834775+Amphoze@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 00:00:00 +0000
+Subject: [PATCH 79/81] connect: an unknown deployment mode is not the CLI's
+
+While the deployment-mode answer is pending or has failed, this build reads it as self-hosted:
+the CLI's strings name the database's own host and login.
+---
+ .../__tests__/ConnectSheet.selfhosted.test.tsx   | 16 ++++++++++++++++
+ .../misc/__tests__/useDeploymentMode.test.ts     |  5 ++---
+ apps/studio/hooks/misc/useDeploymentMode.ts      | 10 ++++------
+ 3 files changed, 22 insertions(+), 9 deletions(-)
+
+diff --git a/apps/studio/components/interfaces/ConnectSheet/__tests__/ConnectSheet.selfhosted.test.tsx b/apps/studio/components/interfaces/ConnectSheet/__tests__/ConnectSheet.selfhosted.test.tsx
+index c0e0f585..b0a55c84 100644
+--- a/apps/studio/components/interfaces/ConnectSheet/__tests__/ConnectSheet.selfhosted.test.tsx
++++ b/apps/studio/components/interfaces/ConnectSheet/__tests__/ConnectSheet.selfhosted.test.tsx
+@@ -88,6 +88,22 @@ describe('the sheet off the hosted platform, Direct', () => {
+     expect(document.body.textContent).not.toContain('@default.example.test')
+   })
+ 
++  it('before the deployment mode is known: the pooler’s string, never the database host', async () => {
++    addAPIMock({
++      method: 'get',
++      path: '/platform/deployment-mode' as any,
++      response: (async () => {
++        await delay('infinite')
++        return HttpResponse.json({ is_cli_mode: false })
++      }) as any,
++    })
++    settings = () => HttpResponse.json({ app_config: { endpoint: 'default.example.test' }, pooler: POOLER })
++    openOnDirect()
++    await waitFor(() => expect(document.body.textContent).toContain(SESSION))
++    expect(document.body.textContent).not.toContain('@default.example.test')
++    expect(screen.queryByText('Direct connection')).toBeNull()
++  })
++
+   it('a node without a pooler: the sentence in place of every step', async () => {
+     settings = () => HttpResponse.json({ app_config: { endpoint: 'default.example.test' }, pooler: null })
+     openOnDirect()
+diff --git a/apps/studio/hooks/misc/__tests__/useDeploymentMode.test.ts b/apps/studio/hooks/misc/__tests__/useDeploymentMode.test.ts
+index e0d33ca4..ceff7e2c 100644
+--- a/apps/studio/hooks/misc/__tests__/useDeploymentMode.test.ts
++++ b/apps/studio/hooks/misc/__tests__/useDeploymentMode.test.ts
+@@ -42,10 +42,9 @@ describe('useDeploymentMode', () => {
+     })
+   })
+ 
+-  // Loading (data undefined) defaults to CLI via the `?? true` flip — see useDeploymentMode for
+-  // the asymmetry rationale: `'direct'` is the only universally-valid connection method.
++  // supapace: loading (data undefined) reads as self-hosted: this build is never the CLI's.
+   test.each([
+-    ['loading window (data undefined)', undefined, { isCli: true, isSelfHosted: false }],
++    ['loading window (data undefined)', undefined, { isCli: false, isSelfHosted: true }],
+     ['resolved is_cli_mode=true', { is_cli_mode: true }, { isCli: true, isSelfHosted: false }],
+     ['resolved is_cli_mode=false', { is_cli_mode: false }, { isCli: false, isSelfHosted: true }],
+   ])('non-platform, %s', (_, data, expected) => {
+diff --git a/apps/studio/hooks/misc/useDeploymentMode.ts b/apps/studio/hooks/misc/useDeploymentMode.ts
+index dafbd9a6..3cf83a79 100644
+--- a/apps/studio/hooks/misc/useDeploymentMode.ts
++++ b/apps/studio/hooks/misc/useDeploymentMode.ts
+@@ -27,12 +27,10 @@ export type DeploymentMode = {
+  */
+ export function useDeploymentMode(): DeploymentMode {
+   const { data } = useDeploymentModeQuery()
+-  // Default to CLI (`?? true`) during the loading window. `'direct'` is the only
+-  // method valid in every environment, so a self-hosted user briefly seeing CLI
+-  // defaults lands on a valid (if not preferred) choice — whereas a CLI user
+-  // briefly seeing self-hosted defaults gets `connectionMethod` pinned to
+-  // `'session'`, which isn't a valid CLI method.
+-  const isCli = !IS_PLATFORM && (data?.is_cli_mode ?? true)
++  // supapace: this build is never the CLI's, so an answer that has not arrived, or has failed, is
++  // read as self-hosted. Upstream read it as the CLI, whose connect sheet shows the database's own
++  // host and login as a client's string.
++  const isCli = !IS_PLATFORM && (data?.is_cli_mode ?? false)
+   const isSelfHosted = !IS_PLATFORM && !isCli
+   return useMemo(() => ({ isPlatform: IS_PLATFORM, isCli, isSelfHosted }), [isCli, isSelfHosted])
+ }

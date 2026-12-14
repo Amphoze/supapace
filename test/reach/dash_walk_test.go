@@ -20,7 +20,8 @@ import (
 // dashNotSaved is the message of an address that names a query the store does not hold.
 const dashNotSaved = "This query was not saved, or no longer exists. A new query is open."
 
-// dashWalkRun runs steps in engine as sub on ref's origin and returns each step's value.
+// dashWalkRun runs steps in engine as sub on ref's origin and returns each step's value
+// (of an errors or a requests step, its list).
 func dashWalkRun(t *testing.T, engine, ref, sub string, steps []map[string]any) []json.RawMessage {
 	t.Helper()
 	studio := needDash(t)
@@ -35,8 +36,9 @@ func dashWalkRun(t *testing.T, engine, ref, sub string, steps []map[string]any) 
 		t.Fatalf("%s: the browser: %s; tabs %v", engine, e, res["tabs"])
 	}
 	var out []struct {
-		Value  json.RawMessage `json:"value"`
-		Errors json.RawMessage `json:"errors"` // of an errors step
+		Value    json.RawMessage `json:"value"`
+		Errors   json.RawMessage `json:"errors"`   // of an errors step
+		Requests json.RawMessage `json:"requests"` // of a requests step
 	}
 	b, _ := json.Marshal(res["steps"])
 	if err := json.Unmarshal(b, &out); err != nil || len(out) != len(steps) {
@@ -49,6 +51,9 @@ func dashWalkRun(t *testing.T, engine, ref, sub string, steps []map[string]any) 
 	for i, s := range out {
 		if s.Errors != nil {
 			vals[i] = s.Errors
+		}
+		if s.Requests != nil {
+			vals[i] = s.Requests
 		}
 	}
 	return vals

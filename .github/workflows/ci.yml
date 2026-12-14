@@ -13,7 +13,8 @@
 #               (no stand-in), at layout 2, except test 14
 #   dash        the dashboard: the Studio image (cached), the browser harness's own
 #               tests in a bare node, then the suite on a node with a studio domain,
-#               for a studio domain off the public suffix list and one on it. Its projects
+#               for a studio domain off the public suffix list and one on it, and the connect
+#               sheet's tests (TestDash30) alone on a node with a pooler label. Its projects
 #               are at layout 1 (SUPAPACE_LAYOUT=1): projects without backups stay a state
 #               nodes hold until an operator restarts them, so the one whole run at layout 1
 #               is here, and with it the layout-1 paths of tests 06 and 14 (the cluster's
@@ -740,6 +741,9 @@ jobs:
   # stops after its checkout. The first registers the test issuer with the
   # authorization-code flow (the node's daemon redeems each code at the stand-in's
   # token endpoint), the second with the implicit flow: each flow has a whole run.
+  # A third configuration, pooler, starts the node with a pooler label (POOLER=1, 8 GiB as
+  # the other two) and runs only the connect sheet's tests (TestDash30_), whose pooler half
+  # (the strings, and the owner's string connecting) the other two cannot reach.
   dash:
     needs: [public]
     # A tag names a commit that master's run covers: its push runs the short jobs only.
@@ -766,6 +770,12 @@ jobs:
             flow: implicit
             part: browser
             args: "-test.run Browser"
+          - config: pooler
+            domain: studio.test
+            flow: code
+            part: connect
+            args: "-test.run '^TestDash30_' -test.v"
+            make_args: POOLER=1
     concurrency:
       group: dash-${{ matrix.config }}-${{ matrix.part }}-${{ github.ref }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -831,7 +841,7 @@ jobs:
           path: ~/.cache/supapace/images/dash/supapace-studio.build-record.json
       - name: make images and browsers
         if: env.CONFIG == 'unlisted' || env.DASH_TESTS == '1'
-        run: make images browsers DASH=1
+        run: make images browsers DASH=1 ${{ matrix.make_args }}
       # The harness's own tests run both configurations themselves: once is enough.
       - name: make browser-test
         if: env.CONFIG == 'unlisted'
@@ -850,7 +860,7 @@ jobs:
       - name: make node-up DASH=1
         if: env.CONFIG == 'unlisted' || env.DASH_TESTS == '1'
         # 8 GiB, not 6: the suite's browser container may take 4 GiB beside Studio and the projects.
-        run: make node-up DASH=1 STUDIO_DOMAIN=${{ matrix.domain }} NODE_MEM=8
+        run: make node-up DASH=1 STUDIO_DOMAIN=${{ matrix.domain }} NODE_MEM=8 ${{ matrix.make_args }}
       - name: the suite on the dashboard node
         if: env.CONFIG == 'unlisted' || env.DASH_TESTS == '1'
         run: |
@@ -862,6 +872,13 @@ jobs:
           fi
           if [ "${DASH_TESTS:-}" != 1 ]; then make reach
           else make reach-dash DASH_FLOW="$DASH_FLOW" REACH_ARGS="${{ matrix.args }}"; fi 2>&1 | tee "$RUNNER_TEMP/reach.log"
+      # The pooler configuration: each of its tests passed, none skipped its pooler half.
+      - name: The connect sheet's tests on a node with a pooler
+        if: env.CONFIG == 'pooler'
+        run: |
+          for t in TestDash30_ConnectSheet TestDash30_ConnectSheet_Browser TestDash30_ConnectSheet_Browser/the_string_connects; do
+            grep -q -- "--- PASS: $t " "$RUNNER_TEMP/reach.log" || { echo "$t did not pass" >&2; exit 1; }
+          done
       - name: Skipped suite tests
         if: always() && (env.CONFIG == 'unlisted' || env.DASH_TESTS == '1')
         run: echo "::notice title=skipped suite tests (dash ${{ matrix.config }} ${{ matrix.part }})::$(grep -c -- '--- SKIP' "$RUNNER_TEMP/reach.log" 2>/dev/null) skipped"

@@ -1,0 +1,717 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Amphoze <184834775+Amphoze@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 00:00:00 +0000
+Subject: [PATCH 78/81] connect: Prisma's certificate check, the root
+ certificate, a failed settings answer, the CLI export
+
+Prisma's engine reads sslmode=verify-full as prefer: its strings carry sslmode=require with
+sslaccept=strict instead. Direct strings and the CLI export say that libpq needs a root
+certificate for verify-full. Direct and ORM show a failed settings answer with a retry in place
+of a loader that never ends, and lose the agent skills step. The table editor's CLI export runs
+psql and pg_dump through the node's pooler at its session port, or says the node has none. The
+Server tab's owner-only sentence wraps instead of being cut. The warehouse test asserts the
+literal placeholder again.
+---
+ .../components/header/ExportDialog.test.tsx   |  54 ++++++++
+ .../grid/components/header/ExportDialog.tsx   |  25 +++-
+ .../interfaces/ConnectSheet/ConnectSheet.tsx  |  11 +-
+ .../ConnectSheet/ConnectStepsSection.tsx      |   2 +-
+ .../ConnectSheet/PoolerUnavailable.tsx        |  38 ++++++
+ .../ConnectSheet.selfhosted.test.tsx          | 121 ++++++++++++++++++
+ .../__tests__/SelfHostedTabs.test.tsx         |  15 ++-
+ .../__tests__/connect.schema.test.ts          |  12 +-
+ .../interfaces/ConnectSheet/connect.schema.ts |  17 ++-
+ .../ConnectSheet/content/prisma/content.tsx   |   9 +-
+ .../content/server/keys-env/content.test.tsx  |   2 +
+ .../content/server/keys-env/content.tsx       |  23 +++-
+ .../steps/direct-connection/content.tsx       |   3 +
+ .../content/steps/direct-files/content.tsx    |   3 +
+ .../useConnectionStringDatabases.ts           |   2 +-
+ .../ConnectSheet/useSelfHostedPooler.ts       |  26 ++--
+ apps/studio/lib/warehouse.test.ts             |   4 +-
+ 17 files changed, 329 insertions(+), 38 deletions(-)
+ create mode 100644 apps/studio/components/grid/components/header/ExportDialog.test.tsx
+ create mode 100644 apps/studio/components/interfaces/ConnectSheet/PoolerUnavailable.tsx
+ create mode 100644 apps/studio/components/interfaces/ConnectSheet/__tests__/ConnectSheet.selfhosted.test.tsx
+
+diff --git a/apps/studio/components/grid/components/header/ExportDialog.test.tsx b/apps/studio/components/grid/components/header/ExportDialog.test.tsx
+new file mode 100644
+index 00000000..0f743e71
+--- /dev/null
++++ b/apps/studio/components/grid/components/header/ExportDialog.test.tsx
+@@ -0,0 +1,54 @@
++// SPDX-License-Identifier: Apache-2.0
++// Off the hosted platform the CLI export goes through the node's pooler, at its session port and
++// with verify-full; on a node without a pooler the dialog says so instead.
++import { screen, waitFor } from '@testing-library/react'
++import userEvent from '@testing-library/user-event'
++import { HttpResponse } from 'msw'
++import { beforeEach, describe, expect, it, vi } from 'vitest'
++
++vi.mock('@/lib/telemetry/track', () => ({ useTrack: () => () => {} }))
++
++import { ExportDialog } from './ExportDialog'
++import { NO_CLIENT_ENDPOINT_TEXT } from '@/components/interfaces/ConnectSheet/DatabaseSettings.utils'
++import { customRender } from '@/tests/lib/custom-render'
++import { addAPIMock } from '@/tests/lib/msw'
++
++const TARGET =
++  '"postgresql://postgres.default@default.pool.example.test:5432/postgres?sslmode=verify-full"'
++const table = { name: 'items', schema: 'public', columns: [] } as any
++let pooler: unknown
++
++describe('the CLI export off the hosted platform', () => {
++  beforeEach(() => {
++    addAPIMock({
++      method: 'get',
++      path: '/platform/projects/:ref/settings',
++      response: (() => HttpResponse.json({ app_config: { endpoint: 'default.example.test' }, pooler })) as any,
++    })
++    addAPIMock({
++      method: 'get',
++      path: '/platform/projects/:ref/databases',
++      response: [
++        { identifier: 'default', db_host: 'default.example.test', db_port: 5432, db_user: 'postgres', db_name: 'postgres' },
++      ] as any,
++    })
++  })
++
++  it('psql and pg_dump through the pooler, never the database host', async () => {
++    pooler = { host: 'default.pool.example.test', user: 'postgres.default', session_port: 5432, transaction_port: 6543 }
++    customRender(<ExportDialog table={table} open onOpenChange={() => {}} />)
++    await waitFor(() => expect(document.body.textContent).toContain(`psql ${TARGET} -c "COPY (`))
++    await userEvent.click(screen.getByRole('tab', { name: 'As SQL' }))
++    await waitFor(() => expect(document.body.textContent).toContain(`pg_dump -d ${TARGET} --table="public.items"`))
++    expect(document.body.textContent).not.toContain('-h default.example.test')
++    expect(screen.getByText('PGSSLROOTCERT=system')).toBeInTheDocument()
++  })
++
++  it('a node without a pooler: the sentence, no command', async () => {
++    pooler = null
++    customRender(<ExportDialog table={table} open onOpenChange={() => {}} />)
++    expect(await screen.findByText(NO_CLIENT_ENDPOINT_TEXT)).toBeInTheDocument()
++    expect(document.body.textContent).not.toContain('psql ')
++    expect(document.body.textContent).not.toContain('pg_dump -')
++  })
++})
+diff --git a/apps/studio/components/grid/components/header/ExportDialog.tsx b/apps/studio/components/grid/components/header/ExportDialog.tsx
+index c4bdb275..6ff1f199 100644
+--- a/apps/studio/components/grid/components/header/ExportDialog.tsx
++++ b/apps/studio/components/grid/components/header/ExportDialog.tsx
+@@ -20,8 +20,14 @@ import { CodeBlock } from 'ui-patterns/CodeBlock'
+ 
+ import { Filter, Sort, SupaTable } from '@/components/grid/types'
+ import { getConnectionStrings } from '@/components/interfaces/Connect/DatabaseSettings.utils'
++import {
++  PoolerUnavailable,
++  RootCertificateNote,
++} from '@/components/interfaces/ConnectSheet/PoolerUnavailable'
++import { useSelfHostedPooler } from '@/components/interfaces/ConnectSheet/useSelfHostedPooler'
+ import { useReadReplicasQuery } from '@/data/read-replicas/replicas-query'
+ import { getAllTableRowsSql } from '@/data/table-rows/table-rows-query'
++import { IS_PLATFORM } from '@/lib/constants'
+ import { pluckObjectFields } from '@/lib/helpers'
+ import { RoleImpersonationState, wrapWithRoleImpersonation } from '@/lib/role-impersonation'
+ import { useRoleImpersonationStateSnapshot } from '@/state/role-impersonation-state'
+@@ -64,6 +70,14 @@ export const ExportDialog = ({
+     poolingInfo: { connectionString: '', db_host: '', db_name: '', db_port: 0, db_user: '' },
+   })
+ 
++  // supapace: off the hosted platform the node's pooler, at its session port, is the one way in;
++  // the database's own host and login are no client's
++  const poolerState = useSelfHostedPooler({ enabled: open && !IS_PLATFORM })
++  const { pooler } = poolerState
++  const poolerTarget = pooler
++    ? `"postgresql://${pooler.user}@${pooler.host}:${pooler.session_port}/postgres?sslmode=verify-full"`
++    : undefined
++
+   const outputName = `${table?.name}_rows`
+   const queryChains = !table ? undefined : getAllTableRowsSql({ table, sorts, filters })
+   const queryWithSemicolon = !!queryChains
+@@ -78,10 +92,10 @@ export const ExportDialog = ({
+   const query = queryWithSemicolon.replace(/;\s*$/, '')
+ 
+   const csvExportCommand = `
+-${connectionStrings.direct.psql} -c "COPY (${query}) TO STDOUT WITH CSV HEADER DELIMITER ',';" > ${outputName}.csv`.trim()
++${poolerTarget ? `psql ${poolerTarget}` : connectionStrings.direct.psql} -c "COPY (${query}) TO STDOUT WITH CSV HEADER DELIMITER ',';" > ${outputName}.csv`.trim()
+ 
+   const sqlExportCommand = `
+-pg_dump -h ${db_host} -p ${db_port} -d ${db_name} -U ${db_user} --table="${table?.schema}.${table?.name}" --data-only --column-inserts > ${outputName}.sql
++pg_dump ${poolerTarget ? `-d ${poolerTarget}` : `-h ${db_host} -p ${db_port} -d ${db_name} -U ${db_user}`} --table="${table?.schema}.${table?.name}" --data-only --column-inserts > ${outputName}.sql
+   `.trim()
+ 
+   return (
+@@ -93,6 +107,11 @@ pg_dump -h ${db_host} -p ${db_port} -d ${db_name} -U ${db_user} --table="${table
+ 
+         <DialogSectionSeparator />
+ 
++        {!IS_PLATFORM && !pooler ? (
++          <DialogSection>
++            <PoolerUnavailable state={poolerState} />
++          </DialogSection>
++        ) : (
+         <DialogSection className="flex flex-col gap-y-4">
+           <p className="text-sm">
+             We highly recommend using <code>{selectedTab === 'csv' ? 'psql' : 'pg_dump'}</code> to
+@@ -146,7 +165,9 @@ pg_dump -h ${db_host} -p ${db_port} -d ${db_name} -U ${db_user} --table="${table
+               before running the command.
+             </p>
+           )}
++          {!IS_PLATFORM && <RootCertificateNote />}
+         </DialogSection>
++        )}
+         <DialogFooter>
+           <Button onClick={() => onOpenChange(false)}>Close</Button>
+         </DialogFooter>
+diff --git a/apps/studio/components/interfaces/ConnectSheet/ConnectSheet.tsx b/apps/studio/components/interfaces/ConnectSheet/ConnectSheet.tsx
+index eb9ef462..7e66c318 100644
+--- a/apps/studio/components/interfaces/ConnectSheet/ConnectSheet.tsx
++++ b/apps/studio/components/interfaces/ConnectSheet/ConnectSheet.tsx
+@@ -13,7 +13,6 @@ import {
+   SheetHeader,
+   SheetTitle,
+ } from 'ui'
+-import { GenericSkeletonLoader } from 'ui-patterns/ShimmeringLoader'
+ 
+ import type { ConnectMode, ProjectKeys } from './Connect.types'
+ import { ConnectConfigSection, ModeSelector } from './ConnectConfigSection'
+@@ -22,7 +21,7 @@ import {
+   resolveConnectSheetHydration,
+ } from './ConnectSheet.utils'
+ import { ConnectStepsSection } from './ConnectStepsSection'
+-import { NO_CLIENT_ENDPOINT_TEXT } from './DatabaseSettings.utils'
++import { PoolerUnavailable } from './PoolerUnavailable'
+ import { useAvailableConnectModes } from './useAvailableConnectModes'
+ import { useConnectSheetParams } from './useConnectSheetParams'
+ import { useConnectSheetShortcut } from './useConnectSheetShortcut'
+@@ -137,7 +136,7 @@ export const ConnectSheet = () => {
+   }, [endpoint, apiKeysData])
+ 
+   // supapace: Direct and ORM show the node's pooler; without one, a note in place of every step
+-  const pooler = useSelfHostedPooler({ enabled: showConnect })
++  const poolerState = useSelfHostedPooler({ enabled: showConnect })
+   const needsPooler = !IS_PLATFORM && (state.mode === 'direct' || state.mode === 'orm')
+ 
+   const availableModes = useMemo(
+@@ -212,12 +211,10 @@ export const ConnectSheet = () => {
+                 />
+               )}
+ 
+-              {needsPooler && pooler === undefined ? (
++              {needsPooler && !poolerState.pooler ? (
+                 <div className="p-8">
+-                  <GenericSkeletonLoader />
++                  <PoolerUnavailable state={poolerState} />
+                 </div>
+-              ) : needsPooler && pooler === null ? (
+-                <p className="p-8 text-sm text-foreground-light">{NO_CLIENT_ENDPOINT_TEXT}</p>
+               ) : state.mode === 'warehouse' ? (
+                 <WarehouseTab />
+               ) : (
+diff --git a/apps/studio/components/interfaces/ConnectSheet/ConnectStepsSection.tsx b/apps/studio/components/interfaces/ConnectSheet/ConnectStepsSection.tsx
+index 23861bb8..1d555314 100644
+--- a/apps/studio/components/interfaces/ConnectSheet/ConnectStepsSection.tsx
++++ b/apps/studio/components/interfaces/ConnectSheet/ConnectStepsSection.tsx
+@@ -67,7 +67,7 @@ function useConnectionStringPooler(deploymentMode: DeploymentMode): ConnectionSt
+   )
+   const { data: addons } = useProjectAddonsQuery({ projectRef })
+   const { ipv4: ipv4Addon } = getAddons(addons?.selected_addons ?? [])
+-  const pooler = useSelfHostedPooler()
++  const { pooler } = useSelfHostedPooler()
+ 
+   // Each intermediate derived value is memoized so its reference stays stable
+   // across renders while the upstream query data is unchanged. Without this,
+diff --git a/apps/studio/components/interfaces/ConnectSheet/PoolerUnavailable.tsx b/apps/studio/components/interfaces/ConnectSheet/PoolerUnavailable.tsx
+new file mode 100644
+index 00000000..d710e995
+--- /dev/null
++++ b/apps/studio/components/interfaces/ConnectSheet/PoolerUnavailable.tsx
+@@ -0,0 +1,38 @@
++// SPDX-License-Identifier: Apache-2.0
++// What stands in place of a pooler's strings: a loader while the settings answer is asked, the
++// answer's failure with a retry, or the sentence of a node without a pooler.
++import { Button } from 'ui'
++import { GenericSkeletonLoader } from 'ui-patterns/ShimmeringLoader'
++
++import { NO_CLIENT_ENDPOINT_TEXT } from './DatabaseSettings.utils'
++import type { SelfHostedPoolerState } from './useSelfHostedPooler'
++import { AlertError } from '@/components/ui/AlertError'
++
++export const POOLER_ERROR_TEXT = "Could not read this project's connection details"
++
++export const PoolerUnavailable = ({ state }: { state: SelfHostedPoolerState }) => {
++  if (state.isError && state.pooler === undefined) {
++    return (
++      <AlertError
++        subject={POOLER_ERROR_TEXT}
++        showInstructions={false}
++        hideContactSupport
++        additionalActions={
++          <Button type="default" onClick={state.retry}>
++            Try again
++          </Button>
++        }
++      />
++    )
++  }
++  if (state.pooler === undefined) return <GenericSkeletonLoader />
++  return <p className="text-sm text-foreground-light">{NO_CLIENT_ENDPOINT_TEXT}</p>
++}
++
++/** psql and the other libpq clients refuse verify-full without a root certificate. */
++export const RootCertificateNote = () => (
++  <p className="text-sm text-foreground-lighter">
++    psql and other libpq clients need a root certificate for verify-full: set{' '}
++    <code>PGSSLROOTCERT=system</code> (libpq 16 or later) or the path of your CA bundle.
++  </p>
++)
+diff --git a/apps/studio/components/interfaces/ConnectSheet/__tests__/ConnectSheet.selfhosted.test.tsx b/apps/studio/components/interfaces/ConnectSheet/__tests__/ConnectSheet.selfhosted.test.tsx
+new file mode 100644
+index 00000000..c0e0f585
+--- /dev/null
++++ b/apps/studio/components/interfaces/ConnectSheet/__tests__/ConnectSheet.selfhosted.test.tsx
+@@ -0,0 +1,121 @@
++// SPDX-License-Identifier: Apache-2.0
++// The whole sheet off the hosted platform, opened on Direct: the settings answer asked for real
++// decides between the pooler's strings, the sentence of a node without one, a loader, and a
++// failure with a retry.
++import { screen, waitFor } from '@testing-library/react'
++import userEvent from '@testing-library/user-event'
++import { delay, HttpResponse } from 'msw'
++import { beforeEach, describe, expect, it, vi } from 'vitest'
++
++vi.mock('@/hooks/misc/useIsFeatureEnabled', async (importOriginal) => ({
++  ...(await importOriginal<typeof import('@/hooks/misc/useIsFeatureEnabled')>()),
++  useIsFeatureEnabled: () => ({
++    projectConnectionShowAppFrameworks: true,
++    projectConnectionShowMobileFrameworks: true,
++    projectConnectionShowOrms: true,
++  }),
++}))
++vi.mock('@/hooks/misc/useIsWarehouseEnabled', () => ({ useIsWarehouseEnabled: () => false }))
++vi.mock('@/lib/telemetry/track', () => ({ useTrack: () => () => {} }))
++
++import { ConnectSheet } from '../ConnectSheet'
++import { NO_CLIENT_ENDPOINT_TEXT } from '../DatabaseSettings.utils'
++import { POOLER_ERROR_TEXT } from '../PoolerUnavailable'
++import { customRender } from '@/tests/lib/custom-render'
++import { addAPIMock } from '@/tests/lib/msw'
++
++const POOLER = {
++  host: 'default.pool.example.test',
++  user: 'postgres.default',
++  session_port: 5432,
++  transaction_port: 6543,
++}
++const SESSION =
++  'postgresql://postgres.default:[YOUR-PASSWORD]@default.pool.example.test:5432/postgres?sslmode=verify-full'
++
++type Answer = () => Response | Promise<Response>
++let settings: Answer
++
++const openOnDirect = () =>
++  customRender(<ConnectSheet />, {
++    nuqs: { searchParams: '?showConnect=true&connectTab=direct', hasMemory: true },
++  })
++
++describe('the sheet off the hosted platform, Direct', () => {
++  beforeEach(() => {
++    addAPIMock({
++      method: 'get',
++      path: '/platform/deployment-mode' as any,
++      response: { is_cli_mode: false } as any,
++    })
++    addAPIMock({
++      method: 'get',
++      path: '/platform/projects/:ref',
++      response: {
++        cloud_provider: 'localhost',
++        id: 1,
++        inserted_at: '2026-12-14T00:00:00.000Z',
++        name: 'Default Project',
++        organization_id: 1,
++        ref: 'default',
++        region: 'local',
++        status: 'ACTIVE_HEALTHY',
++      } as any,
++    })
++    addAPIMock({
++      method: 'get',
++      path: '/platform/projects/:ref/settings',
++      response: (() => settings()) as any,
++    })
++    addAPIMock({
++      method: 'get',
++      path: '/platform/projects/:ref/databases',
++      response: [
++        { identifier: 'default', db_host: 'default.example.test', db_port: 5432, db_user: 'postgres', db_name: 'postgres' },
++      ] as any,
++    })
++    addAPIMock({
++      method: 'get',
++      path: '/v1/projects/:ref/api-keys',
++      response: [{ name: 'anon', id: 'anon', api_key: 'the-anon-key', type: 'legacy' }] as any,
++    })
++  })
++
++  it('a node with a pooler: the session string, never the database host', async () => {
++    settings = () => HttpResponse.json({ app_config: { endpoint: 'default.example.test' }, pooler: POOLER })
++    openOnDirect()
++    await waitFor(() => expect(document.body.textContent).toContain(SESSION))
++    expect(document.body.textContent).not.toContain('@default.example.test')
++  })
++
++  it('a node without a pooler: the sentence in place of every step', async () => {
++    settings = () => HttpResponse.json({ app_config: { endpoint: 'default.example.test' }, pooler: null })
++    openOnDirect()
++    expect(await screen.findByText(NO_CLIENT_ENDPOINT_TEXT)).toBeInTheDocument()
++    expect(document.body.textContent).not.toContain('postgresql://')
++    expect(screen.queryByText('Follow these steps')).toBeNull()
++  })
++
++  it('while the settings are asked: neither a string nor the sentence', async () => {
++    settings = async () => {
++      await delay('infinite')
++      return HttpResponse.json({})
++    }
++    openOnDirect()
++    expect(await screen.findByText('Connect to your project')).toBeInTheDocument()
++    expect(screen.queryByText(NO_CLIENT_ENDPOINT_TEXT)).toBeNull()
++    expect(screen.queryByText(POOLER_ERROR_TEXT)).toBeNull()
++    expect(document.body.textContent).not.toContain('postgresql://')
++  })
++
++  it('a failed answer: one line and a retry that asks again', async () => {
++    settings = () => HttpResponse.json({ message: 'unavailable' }, { status: 503 })
++    openOnDirect()
++    expect(await screen.findByText(POOLER_ERROR_TEXT)).toBeInTheDocument()
++    expect(screen.queryByText(NO_CLIENT_ENDPOINT_TEXT)).toBeNull()
++
++    settings = () => HttpResponse.json({ app_config: { endpoint: 'default.example.test' }, pooler: POOLER })
++    await userEvent.click(screen.getByRole('button', { name: 'Try again' }))
++    await waitFor(() => expect(document.body.textContent).toContain(SESSION))
++  })
++})
+diff --git a/apps/studio/components/interfaces/ConnectSheet/__tests__/SelfHostedTabs.test.tsx b/apps/studio/components/interfaces/ConnectSheet/__tests__/SelfHostedTabs.test.tsx
+index 3e26ac62..a7ef8402 100644
+--- a/apps/studio/components/interfaces/ConnectSheet/__tests__/SelfHostedTabs.test.tsx
++++ b/apps/studio/components/interfaces/ConnectSheet/__tests__/SelfHostedTabs.test.tsx
+@@ -50,6 +50,8 @@ const pooled = buildConnectionStringPooler({
+ })
+ const SESSION = pooled.sessionShared
+ const TRANSACTION = pooled.transactionShared
++const ROOT_CERTIFICATE_LINE =
++  'psql and other libpq clients need a root certificate for verify-full: set PGSSLROOTCERT=system (libpq 16 or later) or the path of your CA bundle.'
+ const projectKeys = { apiUrl: null, anonKey: null, publishableKey: null }
+ 
+ describe('the tabs offered', () => {
+@@ -92,6 +94,8 @@ describe('Direct and ORM', () => {
+     expect(container.textContent).toContain(uri)
+     expect(container.textContent).toContain('verify-full')
+     expect(screen.getByText(DATABASE_PASSWORD_NOTE)).toBeInTheDocument()
++    expect(container.textContent).toContain(ROOT_CERTIFICATE_LINE)
++    expect(screen.getByText('PGSSLROOTCERT=system').tagName).toBe('CODE')
+     expect(container.textContent).not.toContain('Reset database password')
+     expect(revealed).toBe(0)
+   })
+@@ -105,8 +109,14 @@ describe('Direct and ORM', () => {
+         deploymentMode={SELF_HOSTED}
+       />
+     )
+-    expect(container.textContent).toContain(`DATABASE_URL="${TRANSACTION}&pgbouncer=true"`)
+-    expect(container.textContent).toContain(`DIRECT_URL="${SESSION}"`)
++    // Prisma's engine checks the certificate with sslaccept=strict, not with verify-full
++    expect(container.textContent).toContain(
++      `DATABASE_URL="postgresql://postgres.${REF}:[YOUR-PASSWORD]@${HOST}:6543/postgres?sslmode=require&sslaccept=strict&pgbouncer=true"`
++    )
++    expect(container.textContent).toContain(
++      `DIRECT_URL="postgresql://postgres.${REF}:[YOUR-PASSWORD]@${HOST}:5432/postgres?sslmode=require&sslaccept=strict"`
++    )
++    expect(container.textContent).not.toContain('verify-full')
+     expect(screen.getByText(DATABASE_PASSWORD_NOTE)).toBeInTheDocument()
+     expect(revealed).toBe(0)
+   })
+@@ -121,6 +131,7 @@ describe('Direct and ORM', () => {
+       />
+     )
+     expect(container.textContent).toContain(`DATABASE_URL="${TRANSACTION}"`)
++    expect(TRANSACTION).toContain('?sslmode=verify-full')
+     expect(screen.getByText(DATABASE_PASSWORD_NOTE)).toBeInTheDocument()
+     expect(revealed).toBe(0)
+   })
+diff --git a/apps/studio/components/interfaces/ConnectSheet/__tests__/connect.schema.test.ts b/apps/studio/components/interfaces/ConnectSheet/__tests__/connect.schema.test.ts
+index 0b959688..242be438 100644
+--- a/apps/studio/components/interfaces/ConnectSheet/__tests__/connect.schema.test.ts
++++ b/apps/studio/components/interfaces/ConnectSheet/__tests__/connect.schema.test.ts
+@@ -80,7 +80,8 @@ describe('connect.schema:steps resolution', () => {
+     ],
+     ['direct python', { mode: 'direct', connectionType: 'python' }, ['direct-install'], []],
+     ['direct dotnet', { mode: 'direct', connectionType: 'dotnet' }, ['direct-install'], []],
+-    ['orm prisma', { mode: 'orm', orm: 'prisma' }, ['install', 'configure', 'install-skills'], []],
++    // supapace: off the hosted platform, no agent skills step on Direct and ORM
++    ['orm prisma', { mode: 'orm', orm: 'prisma' }, ['install', 'configure'], ['install-skills']],
+     ['orm drizzle', { mode: 'orm', orm: 'drizzle' }, ['install', 'configure'], []],
+     ['mcp cursor', { mode: 'mcp', mcpClient: 'cursor' }, ['configure-mcp', 'install-skills'], []],
+     [
+@@ -102,13 +103,20 @@ describe('connect.schema:steps resolution', () => {
+     absent.forEach((id) => expect(ids).not.toContain(id))
+   })
+ 
+-  test.each<ConnectState['mode']>(['framework', 'direct', 'orm', 'mcp'])(
++  test.each<ConnectState['mode']>(['framework', 'mcp'])(
+     'includes the skills install step in %s mode',
+     (mode) => {
+       expect(stepIds({ mode })).toContain('install-skills')
+     }
+   )
+ 
++  test.each<ConnectState['mode']>(['direct', 'orm'])(
++    'has no skills install step in %s mode off the hosted platform',
++    (mode) => {
++      expect(stepIds({ mode })).not.toContain('install-skills')
++    }
++  )
++
+   test.each<[ConnectState, string]>([
+     [{ mode: 'framework', framework: 'nextjs', frameworkVariant: 'app' }, 'Install packages'],
+     [{ mode: 'framework', framework: 'nextjs', frameworkVariant: 'pages' }, 'Install package'],
+diff --git a/apps/studio/components/interfaces/ConnectSheet/connect.schema.ts b/apps/studio/components/interfaces/ConnectSheet/connect.schema.ts
+index 3bbfa168..d892e4de 100644
+--- a/apps/studio/components/interfaces/ConnectSheet/connect.schema.ts
++++ b/apps/studio/components/interfaces/ConnectSheet/connect.schema.ts
+@@ -256,6 +256,9 @@ const serverSkillsInstallStep: StepDefinition = {
+   content: 'steps/skills-install',
+ }
+ 
++// supapace: the agent skills teach the hosted product's tools; a database connection here needs none
++const hostedSkillsStep: StepDefinition[] = IS_PLATFORM ? [skillsInstallStep] : []
++
+ // ============================================================================
+ // Mode Prompts
+ // ============================================================================
+@@ -511,15 +514,15 @@ export const connectSchema: ConnectSchema = {
+       },
+       direct: {
+         connectionType: {
+-          nodejs: [directInstallStep, directFilesStep, skillsInstallStep],
+-          golang: [directInstallStep, directFilesStep, skillsInstallStep],
+-          dotnet: [directInstallStep, directFilesStep, skillsInstallStep],
+-          python: [directInstallStep, directFilesStep, skillsInstallStep],
+-          sqlalchemy: [directInstallStep, directFilesStep, skillsInstallStep],
+-          DEFAULT: [directConnectionStep, skillsInstallStep],
++          nodejs: [directInstallStep, directFilesStep, ...hostedSkillsStep],
++          golang: [directInstallStep, directFilesStep, ...hostedSkillsStep],
++          dotnet: [directInstallStep, directFilesStep, ...hostedSkillsStep],
++          python: [directInstallStep, directFilesStep, ...hostedSkillsStep],
++          sqlalchemy: [directInstallStep, directFilesStep, ...hostedSkillsStep],
++          DEFAULT: [directConnectionStep, ...hostedSkillsStep],
+         },
+       },
+-      orm: [ormInstallStep, ormConfigureStep, skillsInstallStep],
++      orm: [ormInstallStep, ormConfigureStep, ...hostedSkillsStep],
+       mcp: {
+         mcpClient: {
+           codex: [codexAddServerStep, codexAuthenticateStep, codexVerifyStep, skillsInstallStep],
+diff --git a/apps/studio/components/interfaces/ConnectSheet/content/prisma/content.tsx b/apps/studio/components/interfaces/ConnectSheet/content/prisma/content.tsx
+index 1a142f19..adde1060 100644
+--- a/apps/studio/components/interfaces/ConnectSheet/content/prisma/content.tsx
++++ b/apps/studio/components/interfaces/ConnectSheet/content/prisma/content.tsx
+@@ -13,6 +13,11 @@ import { useIsHighAvailability } from '@/hooks/misc/useSelectedProject'
+ const withPgbouncerParam = (uri: string | undefined) =>
+   appendConnectionStringParams(uri ?? '', 'pgbouncer=true')
+ 
++// supapace: Prisma's engine knows only sslmode disable, prefer and require (any other value,
++// verify-full included, is read as prefer) and checks the certificate only with sslaccept=strict
++export const forPrisma = (uri: string | undefined) =>
++  (uri ?? '').replace('sslmode=verify-full', 'sslmode=require&sslaccept=strict')
++
+ function getEnvCode({
+   connectionStringPooler,
+   deploymentMode,
+@@ -40,10 +45,10 @@ DIRECT_URL="${connectionStringPooler.direct}"
+     case 'self-hosted':
+       return `
+ # Connect to Postgres via the self-hosted transaction-mode pooler
+-DATABASE_URL="${withPgbouncerParam(connectionStringPooler.transactionShared)}"
++DATABASE_URL="${withPgbouncerParam(forPrisma(connectionStringPooler.transactionShared))}"
+ 
+ # Connect to Postgres via the self-hosted session-mode pooler (used for migrations)
+-DIRECT_URL="${connectionStringPooler.sessionShared}"
++DIRECT_URL="${forPrisma(connectionStringPooler.sessionShared)}"
+ `
+     case 'high-availability':
+       return `
+diff --git a/apps/studio/components/interfaces/ConnectSheet/content/server/keys-env/content.test.tsx b/apps/studio/components/interfaces/ConnectSheet/content/server/keys-env/content.test.tsx
+index 5515dd62..1f83775f 100644
+--- a/apps/studio/components/interfaces/ConnectSheet/content/server/keys-env/content.test.tsx
++++ b/apps/studio/components/interfaces/ConnectSheet/content/server/keys-env/content.test.tsx
+@@ -90,6 +90,8 @@ describe('the Server tab’s keys', () => {
+ 
+     expect(await screen.findByText(ANON)).toBeInTheDocument()
+     expect(screen.getByText(OWNER_ONLY_TEXT)).toBeInTheDocument()
++    // the whole sentence wraps; it is never cut with an ellipsis
++    expect(screen.getByText(OWNER_ONLY_TEXT).className).not.toContain('truncate')
+     expect(screen.queryByRole('button', { name: /Reveal/ })).toBeNull()
+     expect(requested).toEqual([`${KEYS}?reveal=false`])
+   })
+diff --git a/apps/studio/components/interfaces/ConnectSheet/content/server/keys-env/content.tsx b/apps/studio/components/interfaces/ConnectSheet/content/server/keys-env/content.tsx
+index ab924e8e..9296db8a 100644
+--- a/apps/studio/components/interfaces/ConnectSheet/content/server/keys-env/content.tsx
++++ b/apps/studio/components/interfaces/ConnectSheet/content/server/keys-env/content.tsx
+@@ -21,12 +21,29 @@ export const OWNER_ONLY_TEXT = 'Only an owner of this project can reveal this ke
+ const REVEAL_REFUSED = 'Could not reveal the key. Only an owner of this project may reveal a key.'
+ const HIDDEN = '••••••••••••••••••••'
+ 
+-function KeyRow({ name, value, children }: { name: string; value: string; children?: ReactNode }) {
++function KeyRow({
++  name,
++  value,
++  isNote = false,
++  children,
++}: {
++  name: string
++  value: string
++  /** a sentence in place of a value: it wraps instead of being cut */
++  isNote?: boolean
++  children?: ReactNode
++}) {
+   return (
+     <div className="flex items-center gap-x-2 py-2.5 pl-4 pr-2 font-mono text-sm">
+       <span className="shrink-0 text-foreground-lighter">{name}=</span>
+       {/* the value stays out of a copied prompt */}
+-      <span className="flex-1 truncate text-foreground" title={value} data-connect-prompt-ignore>
++      <span
++        className={
++          isNote ? 'min-w-0 flex-1 font-sans text-foreground-light' : 'flex-1 truncate text-foreground'
++        }
++        title={value}
++        data-connect-prompt-ignore
++      >
+         {value}
+       </span>
+       <div className="flex items-center gap-x-1">{children}</div>
+@@ -91,7 +108,7 @@ function KeysEnvContent() {
+           )}
+         </KeyRow>
+       ) : (
+-        <KeyRow name="SUPABASE_SERVICE_ROLE_KEY" value={OWNER_ONLY_TEXT} />
++        <KeyRow name="SUPABASE_SERVICE_ROLE_KEY" value={OWNER_ONLY_TEXT} isNote />
+       )}
+     </div>
+   )
+diff --git a/apps/studio/components/interfaces/ConnectSheet/content/steps/direct-connection/content.tsx b/apps/studio/components/interfaces/ConnectSheet/content/steps/direct-connection/content.tsx
+index 5d31ec63..9edea4d3 100644
+--- a/apps/studio/components/interfaces/ConnectSheet/content/steps/direct-connection/content.tsx
++++ b/apps/studio/components/interfaces/ConnectSheet/content/steps/direct-connection/content.tsx
+@@ -26,6 +26,7 @@ import {
+   resolveConnectionString,
+ } from '@/components/interfaces/ConnectSheet/ConnectionString.utils'
+ import { PasswordEncodingNote } from '@/components/interfaces/ConnectSheet/PasswordEncodingNote'
++import { RootCertificateNote } from '@/components/interfaces/ConnectSheet/PoolerUnavailable'
+ import { useConnectionStringDatabases } from '@/components/interfaces/ConnectSheet/useConnectionStringDatabases'
+ import { ResetDbPasswordDialog } from '@/components/interfaces/Settings/Database/DatabaseSettings/ResetDbPasswordDialog'
+ import { InlineLink } from '@/components/ui/InlineLink'
+@@ -184,6 +185,8 @@ function DirectConnectionContent({ state, deploymentMode }: StepContentProps) {
+         )}
+       </div>
+       {showPasswordPlaceholder && <PasswordEncodingNote />}
++      {/* supapace: verify-full needs a root certificate in libpq */}
++      {deploymentMode.isSelfHosted && <RootCertificateNote />}
+       {/* Persistent live region so screen readers announce the read-only state
+           when the load balancer is selected */}
+       <p
+diff --git a/apps/studio/components/interfaces/ConnectSheet/content/steps/direct-files/content.tsx b/apps/studio/components/interfaces/ConnectSheet/content/steps/direct-files/content.tsx
+index d6b97731..d7f8bf04 100644
+--- a/apps/studio/components/interfaces/ConnectSheet/content/steps/direct-files/content.tsx
++++ b/apps/studio/components/interfaces/ConnectSheet/content/steps/direct-files/content.tsx
+@@ -20,6 +20,7 @@ import {
+   withRequiredSslmode,
+ } from '@/components/interfaces/ConnectSheet/ConnectionString.utils'
+ import { PasswordEncodingNote } from '@/components/interfaces/ConnectSheet/PasswordEncodingNote'
++import { RootCertificateNote } from '@/components/interfaces/ConnectSheet/PoolerUnavailable'
+ import { useConnectionStringDatabases } from '@/components/interfaces/ConnectSheet/useConnectionStringDatabases'
+ import { useIsHighAvailability } from '@/hooks/misc/useSelectedProject'
+ 
+@@ -272,6 +273,8 @@ except Exception as e:
+         codeBlock
+       )}
+       {config.passwordInUrl && <PasswordEncodingNote />}
++      {/* supapace: verify-full needs a root certificate in libpq */}
++      {deploymentMode.isSelfHosted && <RootCertificateNote />}
+       {/* Persistent live region so screen readers announce the read-only state
+           when the load balancer is selected */}
+       <p
+diff --git a/apps/studio/components/interfaces/ConnectSheet/useConnectionStringDatabases.ts b/apps/studio/components/interfaces/ConnectSheet/useConnectionStringDatabases.ts
+index 39acb85e..198e2352 100644
+--- a/apps/studio/components/interfaces/ConnectSheet/useConnectionStringDatabases.ts
++++ b/apps/studio/components/interfaces/ConnectSheet/useConnectionStringDatabases.ts
+@@ -42,7 +42,7 @@ export const useConnectionStringDatabases = (deploymentMode: DeploymentMode) =>
+   )
+   const { data: addons } = useProjectAddonsQuery({ projectRef })
+   const { ipv4: ipv4Addon } = getAddons(addons?.selected_addons ?? [])
+-  const pooler = useSelfHostedPooler()
++  const { pooler } = useSelfHostedPooler()
+ 
+   // Memoized so the per-database pooler bag (consumed by resolveConnectionString
+   // downstream) keeps a stable identity across renders. Without this the inner
+diff --git a/apps/studio/components/interfaces/ConnectSheet/useSelfHostedPooler.ts b/apps/studio/components/interfaces/ConnectSheet/useSelfHostedPooler.ts
+index 008f72f6..10bb09e3 100644
+--- a/apps/studio/components/interfaces/ConnectSheet/useSelfHostedPooler.ts
++++ b/apps/studio/components/interfaces/ConnectSheet/useSelfHostedPooler.ts
+@@ -1,18 +1,26 @@
+ // SPDX-License-Identifier: Apache-2.0
+-// The node's pooler as the project's settings answer names it: undefined while that answer is
+-// loading, null on a node without one (and on the hosted platform, which does not ask).
++// The node's pooler as the project's settings answer names it: `pooler` is undefined while that
++// answer is loading or has failed, null on a node without one (and on the hosted platform,
++// which does not ask).
+ import { useParams } from 'common'
+ 
+ import { poolerOfSettings, type SelfHostedPooler } from './DatabaseSettings.utils'
+ import { useProjectSettingsV2Query } from '@/data/config/project-settings-v2-query'
+ import { IS_PLATFORM } from '@/lib/constants'
+ 
+-export function useSelfHostedPooler({ enabled = true }: { enabled?: boolean } = {}):
+-  | SelfHostedPooler
+-  | null
+-  | undefined {
++export type SelfHostedPoolerState = {
++  pooler: SelfHostedPooler | null | undefined
++  isError: boolean
++  retry: () => void
++}
++
++export function useSelfHostedPooler({ enabled = true }: { enabled?: boolean } = {}): SelfHostedPoolerState {
+   const { ref: projectRef } = useParams()
+-  const { data } = useProjectSettingsV2Query({ projectRef }, { enabled: enabled && !IS_PLATFORM })
+-  if (IS_PLATFORM) return null
+-  return data === undefined ? undefined : poolerOfSettings(data)
++  const { data, isError, refetch } = useProjectSettingsV2Query(
++    { projectRef },
++    { enabled: enabled && !IS_PLATFORM }
++  )
++  const retry = () => void refetch()
++  if (IS_PLATFORM) return { pooler: null, isError: false, retry }
++  return { pooler: data === undefined ? undefined : poolerOfSettings(data), isError, retry }
+ }
+diff --git a/apps/studio/lib/warehouse.test.ts b/apps/studio/lib/warehouse.test.ts
+index a1185648..a89c3ee7 100644
+--- a/apps/studio/lib/warehouse.test.ts
++++ b/apps/studio/lib/warehouse.test.ts
+@@ -1,6 +1,5 @@
+ import { describe, expect, test, vi } from 'vitest'
+ 
+-import { PASSWORD_PLACEHOLDER } from '@/components/interfaces/ConnectSheet/ConnectionString.utils'
+ import {
+   getDuckLakeSetupScript,
+   parseWarehouseCatalogUrl,
+@@ -168,7 +167,8 @@ describe('Warehouse Flight SQL connections', () => {
+     const hostname = `project-ref.warehouse.${domain}`
+     expect(warehouse.getWarehouseFlightSqlEndpoint('project-ref')).toBe(hostname)
+     expect(warehouse.getWarehouseFlightSqlConnectionString('project-ref')).toBe(
+-      `flightsql://postgres:${PASSWORD_PLACEHOLDER}@${hostname}:443?tls=enabled`
++      // supapace: the placeholder off the hosted platform
++      `flightsql://postgres:[YOUR-PASSWORD]@${hostname}:443?tls=enabled`
+     )
+     expect(warehouse.getWarehouseUsqlCommand('project-ref')).toBe(
+       `usql -X -W 'flightsql://postgres@${hostname}:443?tls=enabled'`

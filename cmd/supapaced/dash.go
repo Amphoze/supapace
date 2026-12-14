@@ -365,7 +365,9 @@ func (d *daemon) dashSocket() (*dashsock.Server, net.Listener) {
 	if err != nil {
 		return fail("the listener", err)
 	}
-	return dashsock.NewServer(pub, d.cfg.NodeID, d.cfg.Domain, ad, m, dr.DashProjects()), ln
+	s := dashsock.NewServer(pub, d.cfg.NodeID, d.cfg.Domain, ad, m, dr.DashProjects())
+	s.PoolerLabel = d.cfg.PoolerLabel // resolve names the pooled host of a project only on a node with one
+	return s, ln
 }
 
 // setDashboardSettings gives the store, on a node with a studio domain, the

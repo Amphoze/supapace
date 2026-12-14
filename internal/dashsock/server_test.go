@@ -28,6 +28,7 @@ import (
 	"github.com/Amphoze/supapace/internal/dashtok"
 	"github.com/Amphoze/supapace/internal/jwtx"
 	"github.com/Amphoze/supapace/internal/nodecfg"
+	"github.com/Amphoze/supapace/internal/poolcfg"
 )
 
 const (
@@ -593,6 +594,37 @@ func TestResolve_FieldsByRole(t *testing.T) {
 		for _, c := range r.f.take() {
 			if strings.HasPrefix(c, "Keys") {
 				t.Fatalf("resolve read the keys: %v", c)
+			}
+		}
+	}
+}
+
+func TestResolve_PoolerMembers_OnlyWithALabel(t *testing.T) {
+	keys := []string{"pooler_host", "pooler_user", "pooler_session_port", "pooler_transaction_port"}
+	roles := []struct{ sub, role, login string }{
+		{"owner-1", dashcfg.RoleOwner, "postgres"},
+		{"dev-1", dashcfg.RoleDeveloper, "postgres"},
+		{"ro-1", dashcfg.RoleReadOnly, dashcfg.LoginRO},
+	}
+	r := newRig(t, func(s *Server) { s.PoolerLabel = "db" })
+	for _, tc := range roles {
+		a, raw := resolve(t, r, refA, tc.sub, tc.role)
+		for _, k := range keys {
+			if _, ok := raw[k]; !ok {
+				t.Fatalf("%s: %s absent", tc.role, k)
+			}
+		}
+		if a.PoolerHost != refA+".db."+base || a.PoolerHost != poolcfg.Host(base, "db", refA) ||
+			a.PoolerUser != tc.login+"."+refA || a.PoolerSessionPort != 5432 || a.PoolerTransactionPort != 6543 {
+			t.Fatalf("%s: %+v", tc.role, a)
+		}
+	}
+	r = newRig(t)
+	for _, tc := range roles {
+		_, raw := resolve(t, r, refA, tc.sub, tc.role)
+		for _, k := range keys {
+			if _, ok := raw[k]; ok {
+				t.Fatalf("%s: %s present without a label", tc.role, k)
 			}
 		}
 	}
