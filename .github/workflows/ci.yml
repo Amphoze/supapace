@@ -6,9 +6,9 @@
 #               with the object-store stand-in beside the node, its projects at the default
 #               layout, 2 (backed up), except test 14 (see below); the object-store client's
 #               tests against the stand-in image; the release (make dist) as an artefact
-#   reach-backup the backup tests (SUPAPACE_BACKUP=1), in two legs on nodes with the stand-in,
-#               the wiped-node drill last; each leg fails on a skipped test or a test of its
-#               list that did not pass. Leg 1 runs tests 06 and 14 at layout 2
+#   reach-backup the backup tests (SUPAPACE_BACKUP=1), in five legs on nodes with the stand-in,
+#               the wiped-node drill last in the fifth; each leg fails on a skipped test or a
+#               test of its list that did not pass. Leg 1 runs tests 06 and 14 at layout 2
 #   reach-host  the suite on the runner VM itself, installed by scripts/install-node.sh
 #               (no stand-in), at layout 2, except test 14
 #   dash        the dashboard: the Studio image (cached), the browser harness's own
@@ -21,7 +21,8 @@
 #               projects at layout 2 is the svc job's
 #
 # Test 14 (the create saga, its steps and their failpoints) runs whole twice: at layout 2 in
-# reach-backup's leg 1, at layout 1 in dash's unlisted run. reach and reach-host skip it.
+# reach-backup's leg 1, at layout 1 in the suite part of dash's unlisted run. reach and
+# reach-host skip it.
 #   svc         the services: a node started DASH=1 SVC=1 (the three service images
 #               loaded) and the services' suite tests (TestReach70 to TestReach89) at
 #               layout 2 with the backup tests on (the restores with services, 84 and 85), then
@@ -40,6 +41,9 @@
 name: ci
 
 # Pushes to master and tags, and pull requests: a branch with a pull request runs once.
+# The node jobs wait for the content gate only, and run beside the unit tests; a run lasts
+# about as long as its longest job. A tag's push runs no backup, dashboard or services job:
+# the same commit's run on master has them.
 # There is no workflow-wide concurrency group: a pending push run is never cancelled before
 # its commits are range-checked; only the long node jobs share a group per ref.
 on:
@@ -190,7 +194,7 @@ jobs:
   # private), free loop devices, and the kernel modules the node's mount and nft
   # load on demand (xfs, nf_tables, bridge connection tracking).
   reach:
-    needs: [public, unit]
+    needs: [public]
     runs-on: ubuntu-24.04
     concurrency:
       group: reach-${{ github.ref }}
@@ -276,29 +280,36 @@ jobs:
         if: always()
         run: make node-down
 
-  # The backup tests, in two legs, each on a node of its own with the object-store stand-in:
+  # The backup tests, in five legs, each on a node of its own with the object-store stand-in:
   # 06 and 14, 20 to 26, 28, 33 to 35 and 49 (its restore); then
   # 29 to 32 and the wiped-node drill alone and last, in a second invocation on the same node.
   # The other jobs skip the backup tests, but svc runs 84 and 85.
   reach-backup:
-    needs: [public, unit]
+    needs: [public]
+    # A tag names a commit that master's run covers: its push runs the short jobs only.
+    if: github.ref_type != 'tag'
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
         include:
-          # Measured on a workstation: about 90 minutes of tests, 30 of the schedule's, 10 of set-up.
+          # Minutes of tests on a hosted runner, beside about 10 of set-up: 49, 51, 58, 53,
+          # and 19 with 25 of drill. A leg is no longer than its longest test allows.
           - leg: 1
-            tests: TestReach06_Container|TestReach14_SagaAndIdentity|TestReach20_NoBackupSecret|TestReach21_ArchiveContract|TestReach22_Spool|TestReach23_WorkerConfinement|TestReach24_RepositoryScope|TestReach25_ObjectLock|TestReach26_BackupRole|TestReach28_Quarantine|TestReach33_Schedule|TestReach34_RepoQuota|TestReach35_SpoolDrop|TestReach49_ImageBump
-            timeout: 260
-          # Measured on a workstation: about 110 minutes of tests, 20 of drill, 10 of set-up.
+            tests: TestReach06_Container|TestReach14_SagaAndIdentity|TestReach20_NoBackupSecret|TestReach21_ArchiveContract|TestReach22_Spool|TestReach23_WorkerConfinement|TestReach24_RepositoryScope|TestReach25_ObjectLock|TestReach26_BackupRole
           - leg: 2
-            tests: TestReach29_Replicator|TestReach30_Restore|TestReach31_RestoreDrill|TestReach32_Switch
-            timeout: 290
+            tests: TestReach28_Quarantine|TestReach33_Schedule|TestReach34_RepoQuota|TestReach35_SpoolDrop|TestReach49_ImageBump
+          - leg: 3
+            tests: TestReach29_Replicator
+          - leg: 4
+            tests: TestReach30_Restore
+          - leg: 5
+            tests: TestReach31_RestoreDrill|TestReach32_Switch
+            drill: true
     concurrency:
       group: reach-backup-${{ matrix.leg }}-${{ github.ref }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-    timeout-minutes: ${{ matrix.timeout }}
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@v4
         with:
@@ -360,7 +371,7 @@ jobs:
       # The drill wipes the node: alone and last. It fails without its switch, so a PASS line
       # is what proves it ran.
       - name: make reach, the wiped-node drill
-        if: matrix.leg == 2
+        if: matrix.drill
         run: |
           set -o pipefail
           make reach SUPAPACE_BACKUP=1 SUPAPACE_WIPE_NODE=1 REACH_ARGS="-test.run '^TestReach27_WipedNode\$\$'" 2>&1 | tee "$RUNNER_TEMP/drill.log"
@@ -394,7 +405,7 @@ jobs:
   # The same suite on the runner VM, installed as a real node (systemd, the host's
   # Docker and nftables), with the host-only tests.
   reach-host:
-    needs: [public, unit]
+    needs: [public]
     runs-on: ubuntu-24.04
     concurrency:
       group: reach-host-${{ github.ref }}
@@ -413,6 +424,9 @@ jobs:
       - run: make images PULL_ONLY=1 SVC=1 IMAGE_CACHE="$RUNNER_TEMP/images"
       - name: Prepare the host
         run: |
+          # The hosted image carries third-party package lists this job needs nothing from;
+          # one of them answering an error fails the whole update. The distribution's stay.
+          sudo find /etc/apt/sources.list.d -type f ! -name 'ubuntu.sources' -delete
           sudo apt-get update -q
           sudo apt-get install -y -q nftables xfsprogs
           # init writes daemon.json itself and refuses one holding other keys.
@@ -512,7 +526,7 @@ jobs:
   # one, none skipped), and the suite's reboot run on a full-mode node. By dispatch on any
   # ref and on every push to master; never on a pull request or a tag.
   lab-limits:
-    needs: [public, unit]
+    needs: [public]
     if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
     runs-on: ubuntu-24.04
     timeout-minutes: 160
@@ -727,20 +741,33 @@ jobs:
   # authorization-code flow (the node's daemon redeems each code at the stand-in's
   # token endpoint), the second with the implicit flow: each flow has a whole run.
   dash:
-    needs: [public, unit]
+    needs: [public]
+    # A tag names a commit that master's run covers: its push runs the short jobs only.
+    if: github.ref_type != 'tag'
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
         include:
+          # The unlisted configuration's whole run, in two parts that together name every
+          # test once: the dashboard's tests, and the rest of the suite.
           - config: unlisted
             domain: studio.test
             flow: code
+            part: dashboard
+            args: "-test.run '^TestDash'"
+          - config: unlisted
+            domain: studio.test
+            flow: code
+            part: suite
+            args: "-test.skip '^TestDash'"
           - config: listed
             domain: dyndns.org
             flow: implicit
+            part: browser
+            args: "-test.run Browser"
     concurrency:
-      group: dash-${{ matrix.config }}-${{ github.ref }}
+      group: dash-${{ matrix.config }}-${{ matrix.part }}-${{ github.ref }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     timeout-minutes: 150
     env:
@@ -800,7 +827,7 @@ jobs:
         if: env.CONFIG == 'unlisted' || env.DASH_TESTS == '1'
         uses: actions/upload-artifact@v4
         with:
-          name: studio-build-record-${{ matrix.config }}
+          name: studio-build-record-${{ matrix.config }}-${{ matrix.part }}
           path: ~/.cache/supapace/images/dash/supapace-studio.build-record.json
       - name: make images and browsers
         if: env.CONFIG == 'unlisted' || env.DASH_TESTS == '1'
@@ -834,11 +861,10 @@ jobs:
               { echo "no test of the suite matches Browser: this configuration would run nothing" >&2; exit 1; }
           fi
           if [ "${DASH_TESTS:-}" != 1 ]; then make reach
-          elif [ "$CONFIG" = unlisted ]; then make reach-dash DASH_FLOW="$DASH_FLOW"
-          else make reach-dash DASH_FLOW="$DASH_FLOW" REACH_ARGS="-test.run Browser"; fi 2>&1 | tee "$RUNNER_TEMP/reach.log"
+          else make reach-dash DASH_FLOW="$DASH_FLOW" REACH_ARGS="${{ matrix.args }}"; fi 2>&1 | tee "$RUNNER_TEMP/reach.log"
       - name: Skipped suite tests
         if: always() && (env.CONFIG == 'unlisted' || env.DASH_TESTS == '1')
-        run: echo "::notice title=skipped suite tests (dash ${{ matrix.config }})::$(grep -c -- '--- SKIP' "$RUNNER_TEMP/reach.log" 2>/dev/null) skipped"
+        run: echo "::notice title=skipped suite tests (dash ${{ matrix.config }} ${{ matrix.part }})::$(grep -c -- '--- SKIP' "$RUNNER_TEMP/reach.log" 2>/dev/null) skipped"
       - name: Node logs
         if: failure()
         run: |
@@ -849,7 +875,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
-          name: dash-${{ matrix.config }}-node-logs
+          name: dash-${{ matrix.config }}-${{ matrix.part }}-node-logs
           path: |
             ${{ runner.temp }}/supapaced.log
             ${{ runner.temp }}/gateway.log
@@ -859,10 +885,16 @@ jobs:
         if: always()
         run: make node-down
   svc:
-    needs: [public, unit]
+    needs: [public]
+    # A tag names a commit that master's run covers: its push runs the short jobs only.
+    if: github.ref_type != 'tag'
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [suite, browser]
     concurrency:
-      group: svc-${{ github.ref }}
+      group: svc-${{ matrix.part }}-${{ github.ref }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     timeout-minutes: 150
     steps:
@@ -904,6 +936,7 @@ jobs:
       - name: make node-up DASH=1 SVC=1
         run: make node-up DASH=1 SVC=1
       - name: the services' suite tests
+        if: matrix.part == 'suite'
         run: |
           set -o pipefail
           make reach DASH=1 SVC=1 SUPAPACE_BACKUP=1 REACH_ARGS="-test.run 'TestReach(7[0-9]|8[0-9])_'" 2>&1 | tee "$RUNNER_TEMP/reach.log"
@@ -913,6 +946,7 @@ jobs:
       # The dash jobs' nodes have no service: these run only here. The node's default 10 GiB
       # holds the services, Studio and the 4 GiB browser container; one engine runs at a time.
       - name: the dashboard's service tests in a browser
+        if: matrix.part == 'browser'
         run: |
           set -o pipefail
           make reach-dash DASH=1 SVC=1 REACH_ARGS="-test.run '^(TestDash13_|TestDash23_|TestDash25_|TestDash26_)' -test.timeout 60m" 2>&1 | tee "$RUNNER_TEMP/reach-dash.log"
@@ -932,7 +966,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
-          name: svc-node-logs
+          name: svc-${{ matrix.part }}-node-logs
           path: |
             ${{ runner.temp }}/supapaced.log
             ${{ runner.temp }}/gateway.log

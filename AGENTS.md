@@ -12301,3 +12301,16 @@ key set after its create.
   `make images` and start it last, as the release steps do — a running daemon re-creates the
   gateway within 60 s of its image changing, which would run a new gateway against an old
   daemon.
+
+### 2026-12-14 — CI: a run lasts as long as its longest job
+- A run took about 175 minutes: 13 of unit tests that every node job waited for, then the
+  longest node job (reach-backup's second leg, 159: tests 29 and 30 take 58 and 53).
+- `.github/workflows/ci.yml`: the node jobs need `public` only; reach-backup has five legs
+  (06/14/20–26; 28/33/34/35/49; 29; 30; 31/32 and the wiped-node drill, `drill: true`); dash's
+  unlisted configuration has two parts that together name every test once (`-test.run
+  '^TestDash'`, `-test.skip '^TestDash'`), the listed one is the part `browser`; svc has the
+  parts `suite` and `browser`; artefact and concurrency names carry the part. A tag's push
+  runs no reach-backup, dash or svc job (master's run on the same commit has them).
+- The host job removes the hosted image's third-party package lists before `apt-get
+  update` (the distribution's `ubuntu.sources` stays): one of them answering 403 failed the
+  whole update.
