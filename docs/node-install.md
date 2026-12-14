@@ -1084,14 +1084,22 @@ load, something else is changing the tables: find it before going on; meanwhile 
 
 ## Upgrading
 
-Build the new binaries, put them in place and restart the daemon:
+Build the new binaries, stop the daemon, make the images, put the binaries in place and start
+the daemon:
 
 ```sh
-install -m 0755 bin/supapaced bin/supapace /usr/local/bin/
+make build
+systemctl stop supapaced           # the containers keep running
 make images PULL_ONLY=1            # the new lock's images, by digest (DASH=1, POOLER=1, SVC=1 as the node has them)
+install -m 0755 bin/supapaced bin/supapace /usr/local/bin/
 supapaced images upgrade           # the node file's images to the new lock; see below
-systemctl restart supapaced
+systemctl start supapaced
 ```
+
+Stop the daemon before the images are made: a running daemon checks its platform containers
+every 60 s and would re-create the gateway on the new image while the old daemon still runs,
+and a release's daemon and gateway go together. What stops answering meanwhile is listed
+under [upgrading from a release](#upgrading-from-a-release).
 
 Do not rerun `scripts/install-node.sh` for an upgrade: it restarts Docker, which stops every
 container on the node (the daemon then starts the projects again). A daemon restart does not restart

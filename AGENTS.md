@@ -12292,3 +12292,12 @@ key set after its create.
   through `ensure` (granted, changed or unchanged; the add or the change drops the
   invitation), by `MemberChanger.change` and by `addByEmail` alike. Test:
   `TestByEmail_SignedInWhileInvited` (the sign-in arrives at the containment check).
+
+### 2026-12-14 — the narrow top bar; the source upgrade stops the daemon first
+- `pickerStyle` (`internal/gateway/dashpicker.go`), ≤ 640 px: "Signed in as …" takes its own
+  line below the brand (`order:1;flex-basis:100%`) and Log out stays at the right of the first
+  line; the address is never cut. Wider layouts are unchanged.
+- `docs/node-install.md`, "Upgrading": the source steps now stop the daemon before
+  `make images` and start it last, as the release steps do — a running daemon re-creates the
+  gateway within 60 s of its image changing, which would run a new gateway against an old
+  daemon.
