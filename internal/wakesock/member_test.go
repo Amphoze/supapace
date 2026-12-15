@@ -84,7 +84,19 @@ func TestMember_AnswersAndErrors(t *testing.T) {
 	if got := h.calls(); got[0] != okChange || got[len(got)-1] != remove {
 		t.Fatalf("the handler was told %+v", got)
 	}
+	// A key kept crosses, in force or not; only then is key_kept in the answer.
+	for _, inForce := range []bool{true, false} {
+		want := MemberResult{Result: "removed", InForce: inForce, KeyKept: true}
+		h.set(want, nil)
+		if got, err := c.ChangeMember(ctx, okChange); err != nil || got != want {
+			t.Errorf("%+v: %+v %v", want, got, err)
+		}
+	}
 	hc := rawClient(path)
+	h.set(MemberResult{Result: "removed", InForce: true, KeyKept: true}, nil)
+	if status, got := post(t, hc, "/v1/member", memberBody(okChange)); status != http.StatusOK || got != `{"result":"removed","in_force":true,"key_kept":true}`+"\n" {
+		t.Errorf("listener, key kept: %d %q", status, got)
+	}
 	h.set(MemberResult{Result: "granted", InForce: true}, nil)
 	if status, got := post(t, hc, "/v1/member", memberBody(okChange)); status != http.StatusOK || got != `{"result":"granted","in_force":true}`+"\n" {
 		t.Errorf("listener: %d %q", status, got)
@@ -130,16 +142,20 @@ func TestMember_ClientReadsExactAnswers(t *testing.T) {
 		status int
 		body   string
 	}{
-		"403 other":        {403, `{"code":"no_project"}`},
-		"404 other":        {404, `{"code":"not_admin"}`},
-		"404 not found":    {404, `{"code":"not_found"}`},
-		"409 other":        {409, `{"code":"full"}`},
-		"503 other":        {503, `{"code":"busy"}`},
-		"200 bad result":   {200, `{"result":"x","in_force":true}`},
-		"200 no in_force":  {200, `{"result":"granted"}`},
-		"200 extra member": {200, `{"result":"granted","in_force":true,"x":1}`},
-		"200 not JSON":     {200, `granted`},
-		"400":              {400, `{"code":"bad_request"}`},
+		"403 other":          {403, `{"code":"no_project"}`},
+		"404 other":          {404, `{"code":"not_admin"}`},
+		"404 not found":      {404, `{"code":"not_found"}`},
+		"409 other":          {409, `{"code":"full"}`},
+		"503 other":          {503, `{"code":"busy"}`},
+		"200 bad result":     {200, `{"result":"x","in_force":true}`},
+		"200 no in_force":    {200, `{"result":"granted"}`},
+		"200 extra member":   {200, `{"result":"granted","in_force":true,"x":1}`},
+		"200 key_kept false": {200, `{"result":"removed","in_force":true,"key_kept":false}`},
+		"200 key_kept text":  {200, `{"result":"removed","in_force":true,"key_kept":"true"}`},
+		"200 key_kept and x": {200, `{"result":"removed","in_force":true,"key_kept":true,"x":1}`},
+		"200 key_kept alone": {200, `{"result":"removed","key_kept":true,"x":1}`},
+		"200 not JSON":       {200, `granted`},
+		"400":                {400, `{"code":"bad_request"}`},
 	} {
 		path := sockPath(t)
 		srv := fakeListener(t, path, a.status, a.body)

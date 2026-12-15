@@ -311,9 +311,11 @@ Dashboard members (a node with a studio domain):
       member's database password stays valid, and a read_only member keeps
       the means to schedule jobs.
       A developer's removal rotates nothing by default
-      (--rotate-service-key does). A removal ends dashboard access only: a
-      statement the member already started runs to its end, and what an
-      owner or developer did in the database as postgres stays.
+      (--rotate-service-key does): a developer could read the key, and the
+      answer's still_valid says that it stays valid and how to rotate it
+      (project rotate-key REF --service). A removal ends dashboard access
+      only: a statement the member already started runs to its end, and
+      what an owner or developer did in the database as postgres stays.
   member list REF          the project's members: issuer, subject, role,
                            when each was added and the e-mail address of
                            their latest dashboard sign-in when known (also
@@ -957,9 +959,15 @@ func run(args []string, c client, stdout, stderr io.Writer) int {
 	if status != http.StatusAccepted || cl.wait == "" {
 		stdout.Write(body)
 		if cl.notes != nil {
-			return cl.notes(stderr, status, body)
+			w := &said{Writer: stderr}
+			code := cl.notes(w, status, body)
+			if status/100 != 2 && !w.any {
+				refused(stderr, status, body)
+			}
+			return code
 		}
 		if status/100 != 2 {
+			refused(stderr, status, body)
 			return 1
 		}
 		if cl.check {
@@ -1016,6 +1024,7 @@ func run(args []string, c client, stdout, stderr io.Writer) int {
 		var op operation
 		if status != http.StatusOK || json.Unmarshal(b, &op) != nil {
 			stdout.Write(b)
+			refused(stderr, status, b)
 			return 1
 		}
 		switch op.State {
@@ -1078,6 +1087,30 @@ func noted(w io.Writer, body []byte) {
 	if json.Unmarshal(body, &op) == nil && op.Result.Note != "" {
 		fmt.Fprintf(w, "supapace: %s\n", op.Result.Note)
 	}
+}
+
+// refused says on stderr why an answer is not a success: its status, and the
+// code and message of a refusal document, as one sanitised line. The body
+// itself goes to stdout.
+func refused(w io.Writer, status int, body []byte) {
+	var r struct{ Code, Message string }
+	if json.Unmarshal(body, &r) == nil && r.Code != "" {
+		say(w, "refused: %d %s: %s", status, r.Code, r.Message)
+		return
+	}
+	say(w, "refused: %d", status)
+}
+
+// said records whether a command's own notes wrote anything: a refusal they
+// say nothing about still gets its line.
+type said struct {
+	io.Writer
+	any bool
+}
+
+func (s *said) Write(p []byte) (int, error) {
+	s.any = s.any || len(p) > 0
+	return s.Writer.Write(p)
 }
 
 // interrupted ends a wait on a signal: the last body received on stdout, and

@@ -187,7 +187,8 @@ func TestTeamPage_Notices(t *testing.T) {
 	admin := e.sessionOf(t, "_", subOwnerA)
 	page := func(q string) string { return e.teamOf(t, admin, q).Body.String() }
 	failed := map[string]bool{"not_admin": true, "no_project": true, "not_member": true, "containment": true, "busy": true, "invalid": true, "unavailable": true}
-	codes := []string{"granted", "changed", "removed", "unchanged", "invited", "cancelled", "pending", "not_admin", "no_project", "not_member", "containment", "busy", "invalid", "unavailable"}
+	codes := []string{"granted", "changed", "removed", "unchanged", "invited", "cancelled", "pending", "not_admin", "no_project", "not_member", "containment", "busy", "invalid", "unavailable",
+		"changed_key", "removed_key", "pending_key"}
 	if len(codes) != len(doneText) {
 		t.Errorf("%d codes tested, %d known", len(codes), len(doneText))
 	}
@@ -197,6 +198,12 @@ func TestTeamPage_Notices(t *testing.T) {
 		if m == nil || html.UnescapeString(m[2]) != doneText[c] || doneText[c] == "" || (m[1] != "") != failed[c] ||
 			strings.Index(body, `class="note`) > strings.Index(body, "<h1>Team</h1>") {
 			t.Errorf("%s: notice %q", c, m)
+		}
+	}
+	for _, c := range []string{"changed_key", "removed_key", "pending_key"} {
+		if !strings.Contains(doneText[c], "service_role key, which this person could read, stays valid") ||
+			!strings.Contains(doneText[c], "'supapace project rotate-key <project ref> --service'") {
+			t.Errorf("%s: %q", c, doneText[c])
 		}
 	}
 	if doneText["invited"] != "Invitation saved. It takes effect the next time they sign in." {
@@ -574,6 +581,11 @@ func TestAdminMember_Outcomes(t *testing.T) {
 		{wakesock.MemberResult{Result: "unchanged", InForce: true}, nil, "unchanged"},
 		{wakesock.MemberResult{Result: "granted"}, nil, "pending"},
 		{wakesock.MemberResult{Result: "removed"}, nil, "pending"},
+		{wakesock.MemberResult{Result: "changed", InForce: true, KeyKept: true}, nil, "changed_key"},
+		{wakesock.MemberResult{Result: "removed", InForce: true, KeyKept: true}, nil, "removed_key"},
+		{wakesock.MemberResult{Result: "removed", KeyKept: true}, nil, "pending_key"},
+		{wakesock.MemberResult{Result: "granted", InForce: true, KeyKept: true}, nil, "granted"},
+		{wakesock.MemberResult{Result: "other", InForce: true, KeyKept: true}, nil, "unavailable"},
 		{wakesock.MemberResult{Result: "other", InForce: true}, nil, "unavailable"},
 		{wakesock.MemberResult{}, wakesock.ErrNotAdmin, "not_admin"},
 		{wakesock.MemberResult{}, wakesock.ErrNoProject, "no_project"},

@@ -464,17 +464,24 @@ func TestMembers_RotationDecision(t *testing.T) {
 		name, from, path, body string
 		rotated                bool
 		serviceKey             string
+		stillValid             string // the sentence's clause on who reads the key; "" no sentence
 	}{
-		{"owner removed", "owner", "/members/remove", `{"subject":"a"}`, true, "rotated"},
-		{"owner removed, default named", "owner", "/members/remove", `{"subject":"a","service_key":"default"}`, true, "rotated"},
-		{"owner removed, kept", "owner", "/members/remove", `{"subject":"a","service_key":"keep"}`, false, "kept"},
-		{"owner to developer", "owner", "/members/role", `{"subject":"a","role":"developer"}`, true, "rotated"},
-		{"owner to read_only, kept", "owner", "/members/role", `{"subject":"a","role":"read_only","service_key":"keep"}`, false, "kept"},
-		{"developer removed", "developer", "/members/remove", `{"subject":"a"}`, false, "unchanged"},
-		{"developer removed, rotate", "developer", "/members/remove", `{"subject":"a","service_key":"rotate"}`, true, "rotated"},
-		{"developer to owner", "developer", "/members/role", `{"subject":"a","role":"owner"}`, false, "unchanged"},
-		{"owner stays owner", "owner", "/members/role", `{"subject":"a","role":"owner"}`, false, "unchanged"},
-		{"owner stays owner, default named", "owner", "/members/role", `{"subject":"a","role":"owner","service_key":"default"}`, false, "unchanged"},
+		{"owner removed", "owner", "/members/remove", `{"subject":"a"}`, true, "rotated", ""},
+		{"owner removed, default named", "owner", "/members/remove", `{"subject":"a","service_key":"default"}`, true, "rotated", ""},
+		{"owner removed, kept", "owner", "/members/remove", `{"subject":"a","service_key":"keep"}`, false, "kept", "this owner could read"},
+		{"owner to developer", "owner", "/members/role", `{"subject":"a","role":"developer"}`, true, "rotated", ""},
+		{"owner to read_only, kept", "owner", "/members/role", `{"subject":"a","role":"read_only","service_key":"keep"}`, false, "kept", "this owner could read"},
+		{"owner to developer, kept", "owner", "/members/role", `{"subject":"a","role":"developer","service_key":"keep"}`, false, "kept", "this member can still read"},
+		{"developer removed", "developer", "/members/remove", `{"subject":"a"}`, false, "unchanged", "this developer could read"},
+		{"developer removed, keep named", "developer", "/members/remove", `{"subject":"a","service_key":"keep"}`, false, "unchanged", "this developer could read"},
+		{"developer to read_only", "developer", "/members/role", `{"subject":"a","role":"read_only"}`, false, "unchanged", "this developer could read"},
+		{"developer removed, rotate", "developer", "/members/remove", `{"subject":"a","service_key":"rotate"}`, true, "rotated", ""},
+		{"developer to read_only, rotate", "developer", "/members/role", `{"subject":"a","role":"read_only","service_key":"rotate"}`, true, "rotated", ""},
+		{"developer to owner", "developer", "/members/role", `{"subject":"a","role":"owner"}`, false, "unchanged", ""},
+		{"read_only removed", "read_only", "/members/remove", `{"subject":"a"}`, false, "unchanged", ""},
+		{"read_only to developer", "read_only", "/members/role", `{"subject":"a","role":"developer"}`, false, "unchanged", ""},
+		{"owner stays owner", "owner", "/members/role", `{"subject":"a","role":"owner"}`, false, "unchanged", ""},
+		{"owner stays owner, default named", "owner", "/members/role", `{"subject":"a","role":"owner","service_key":"default"}`, false, "unchanged", ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			e := newEnv(t)
@@ -485,8 +492,13 @@ func TestMembers_RotationDecision(t *testing.T) {
 			m := e.member(t, c.path, c.body, 200)
 			rotatedCall := slices.ContainsFunc(d.Calls(), func(s string) bool { return strings.HasPrefix(s, "rotate-member ") })
 			if rotatedCall != c.rotated || m.ServiceKey != c.serviceKey || (m.Rotation != nil) != c.rotated ||
-				(m.StillValid != nil) != (c.serviceKey == "kept") {
+				(m.StillValid != nil) != (c.stillValid != "") {
 				t.Fatalf("calls %q, doc %+v", d.Calls(), m)
+			}
+			if want := "the service_role key of project " + demoRef + ", which " + c.stillValid + ", stays valid: " +
+				"it passes the gateway and bypasses row-level security until it is rotated ('supapace project rotate-key " + demoRef +
+				" --service')"; m.StillValid != nil && *m.StillValid != want {
+				t.Fatalf("still_valid %q, want %q", *m.StillValid, want)
 			}
 		})
 	}

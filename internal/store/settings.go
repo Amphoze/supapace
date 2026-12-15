@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/Amphoze/supapace/internal/jwtx"
 	"github.com/Amphoze/supapace/internal/nodecfg"
@@ -292,6 +293,135 @@ func (s *Store) SubmitRekey(ctx context.Context, ref, login string) (opID int64,
 	return opID, queued, err
 }
 
+// Why SubmitChosenRekey refuses a password while the project is busy; each
+// is an ErrConflict.
+var (
+	// ErrRekeyOpen: a re-key of the project is open (running or settling).
+	ErrRekeyOpen = fmt.Errorf("%w: a re-key of the project is open", ErrConflict)
+	// ErrRekeyQueued: a re-key of the login is queued to run.
+	ErrRekeyQueued = fmt.Errorf("%w: a re-key of the login is queued", ErrConflict)
+	// ErrNotActive: the project is not active (an operation left it so).
+	ErrNotActive = fmt.Errorf("%w: the project is not active", ErrConflict)
+)
+
+// ErrCommitUnknown is what SubmitChosenRekey returns when its commit was sent
+// and no answer came: the password and its operation may have been stored.
+var ErrCommitUnknown = errors.New("store: the commit's outcome is unknown")
+
+// chosenCommitWait bounds SubmitChosenRekey's commit, which runs past the
+// caller's deadline: a commit the database makes is answered as made. It
+// fits within the dashboard socket's write timeout.
+const chosenCommitWait = time.Second
+
+// chosenBeforeCommit runs before SubmitChosenRekey's commit; tests set it.
+var chosenBeforeCommit = func(context.Context, pgx.Tx) {}
+
+// SubmitChosenRekey adopts a password an owner chose in the dashboard for
+// login: its secret, sealed by the caller under the secret's name, stored as
+// name + ".next"; an issuance naming the member (iss, sub) and the dashboard;
+// and the operation rekey-login marked "chosen", whose first step keeps that
+// secret and whose promotion leaves the re-keys queued meanwhile. One
+// transaction under the project's row lock, never queued; nothing written
+// when it refuses: ErrConflict when an operation of another kind is open,
+// ErrRekeyOpen when a re-key is, ErrNotActive when the project is not
+// active, ErrRekeyQueued when a re-key of login is queued; ErrNotFound when
+// (iss, sub) is not an owner of ref now. A name + ".next" left by a re-key
+// that failed (none is open or queued, so none will run) is replaced: the
+// new operation runs every step, setting the cluster and the stored secret
+// to this password whatever step the failed one reached; a retry of that
+// one is refused (RetryOperation).
+//
+// The commit runs past ctx's deadline, for at most chosenCommitWait: once
+// the database has the commit, its outcome is the answer. A commit sent
+// without an answer is ErrCommitUnknown.
+func (s *Store) SubmitChosenRekey(ctx context.Context, ref, login, name string, nonce, ct []byte, iss, sub string) (opID int64, err error) {
+	if !loginRE.MatchString(login) {
+		return 0, fmt.Errorf("%w: login %.64q", ErrConflict, login)
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return 0, wrap(err)
+	}
+	defer tx.Rollback(context.WithoutCancel(ctx)) // a no-op after the commit
+	if opID, err = insertChosen(ctx, tx, ref, login, name, nonce, ct, iss, sub); err != nil {
+		return 0, wrap(err)
+	}
+	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), chosenCommitWait)
+	defer cancel()
+	chosenBeforeCommit(cctx, tx)
+	if err := tx.Commit(cctx); err != nil {
+		if pe := (*pgconn.PgError)(nil); errors.As(err, &pe) || pgconn.SafeToRetry(err) {
+			return 0, wrap(err) // answered, or never sent: not committed
+		}
+		return 0, fmt.Errorf("%w: %v", ErrCommitUnknown, err)
+	}
+	return opID, nil
+}
+
+func insertChosen(ctx context.Context, tx pgx.Tx, ref, login, name string, nonce, ct []byte, iss, sub string) (opID int64, err error) {
+	var state string
+	var gen int64
+	var queued bool
+	if err := tx.QueryRow(ctx, `select state, generation,
+			exists (select 1 from jsonb_array_elements(rekey_pending) e where e->>'login' = $2)
+		from project where ref = $1 for update`, ref, login).Scan(&state, &gen, &queued); err != nil {
+		return 0, err
+	}
+	var role string
+	if err := tx.QueryRow(ctx, "select role from member where ref = $1 and issuer = $2 and subject = $3", ref, iss, sub).Scan(&role); err != nil {
+		return 0, err
+	}
+	if role != "owner" {
+		return 0, ErrNotFound
+	}
+	var openKind string
+	err = tx.QueryRow(ctx, "select kind from operation where ref = $1 and state in "+openStates+" order by id limit 1", ref).Scan(&openKind)
+	switch {
+	case err == nil && openKind == "rekey-login":
+		return 0, ErrRekeyOpen
+	case err == nil:
+		return 0, fmt.Errorf("%w: operation %s of the project is open", ErrConflict, openKind)
+	case !errors.Is(err, pgx.ErrNoRows):
+		return 0, err
+	case state != "active":
+		return 0, fmt.Errorf("%w; it is %s", ErrNotActive, state)
+	case queued:
+		return 0, ErrRekeyQueued
+	}
+	if _, err := tx.Exec(ctx, `insert into secret (ref, name, nonce, ciphertext) values ($1, $2 || '.next', $3, $4)
+		on conflict (ref, name) do update set nonce = excluded.nonce, ciphertext = excluded.ciphertext, created_at = now()`,
+		ref, name, nonce, ct); err != nil {
+		return 0, err
+	}
+	if _, err := tx.Exec(ctx, "insert into issuance (ref, login, role, asked_by) values ($1, $2, 'owner', $3)",
+		ref, login, chosenAskedBy(iss, sub)); err != nil {
+		return 0, err
+	}
+	err = tx.QueryRow(ctx, `insert into operation (ref, kind, state, params, epoch, generation)
+		values ($1, 'rekey-login', 'pending', jsonb_build_object('login', $2::text, 'chosen', true), (select epoch from cp_meta), $3)
+		returning id`, ref, login, gen).Scan(&opID)
+	return opID, err
+}
+
+// chosenAskedBy names the member in an issuance: "dashboard", the issuer and
+// the subject quoted in ASCII, held to maxTextLen bytes as RecordIssuance
+// holds it.
+func chosenAskedBy(iss, sub string) string {
+	a := fmt.Sprintf("dashboard %+q %+q", iss, sub)
+	return a[:min(len(a), maxTextLen)]
+}
+
+// DropChosenNext removes name + ".next" when the newest rekey-login of login
+// before opID was a chosen one (SubmitChosenRekey): a password chosen in the
+// dashboard is adopted by its own re-key only, never by a later one, which
+// makes a password of its own.
+func (s *Store) DropChosenNext(ctx context.Context, ref, name, login string, opID int64) error {
+	_, err := s.pool.Exec(ctx, `delete from secret where ref = $1 and name = $2 || '.next' and coalesce((
+			select (params->>'chosen')::boolean from operation where ref = $1 and kind = 'rekey-login' and params->>'login' = $3 and id < $4
+			order by id desc limit 1), false)`, ref, name, login, opID)
+	return wrap(err)
+}
+
 func collectRekeys(rows pgx.Rows, err error) ([]PendingRekey, error) {
 	if err != nil {
 		return nil, wrap(err)
@@ -326,10 +456,12 @@ func (s *Store) OverdueRekeys(ctx context.Context, after time.Duration) ([]Pendi
 }
 
 // PromoteNextSecret replaces the secret name with name + ".next", removes the
-// latter and takes login out of the pending re-keys, in one transaction; for
-// the read-only login the same transaction owes its clean-up again. Without a
-// ".next" it writes nothing.
-func (s *Store) PromoteNextSecret(ctx context.Context, ref, name, login string) error {
+// latter and, unless keepQueued, takes login out of the pending re-keys, in
+// one transaction; for the read-only login the same transaction owes its
+// clean-up again. Without a ".next" it writes nothing. A chosen re-key keeps
+// the queue: a re-key queued beside it was asked after its password was
+// chosen, and must replace that password.
+func (s *Store) PromoteNextSecret(ctx context.Context, ref, name, login string, keepQueued bool) error {
 	return s.tx(ctx, func(tx pgx.Tx) error {
 		if _, err := lockProject(ctx, tx, ref); err != nil {
 			return err
@@ -347,9 +479,11 @@ func (s *Store) PromoteNextSecret(ctx context.Context, ref, name, login string) 
 			ref, name, nonce, ct); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `update project set rekey_pending = coalesce((select jsonb_agg(e order by n)
-			from jsonb_array_elements(rekey_pending) with ordinality as x(e, n) where e->>'login' <> $2), '[]') where ref = $1`, ref, login); err != nil {
-			return err
+		if !keepQueued {
+			if _, err := tx.Exec(ctx, `update project set rekey_pending = coalesce((select jsonb_agg(e order by n)
+				from jsonb_array_elements(rekey_pending) with ordinality as x(e, n) where e->>'login' <> $2), '[]') where ref = $1`, ref, login); err != nil {
+				return err
+			}
 		}
 		if login == readOnlyLogin {
 			return oweReadOnlyCleanupTx(ctx, tx, ref)

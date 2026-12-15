@@ -71,6 +71,31 @@ type MCPToken struct {
 // placed on this node, or not live.
 var ErrNotHere = errors.New("dashsock: project not placed on this node")
 
+// DBPassword is the dashboard's reset of a project's database password.
+type DBPassword interface {
+	// SetDBPassword seals password as the pending secret of ref's postgres
+	// login, records that the owner (iss, sub) set it from the dashboard, and
+	// submits the re-key that adopts it: one transaction under the project's
+	// row lock, the member's role read in it. Nothing written: ErrBusy when an
+	// operation of another kind is open, PasswordBusy when a re-key is open or
+	// one of the login is queued, ErrNotActive when the project is not
+	// active; ErrPasswordInUse when another platform login has that password;
+	// ErrNotMember when the member is not an owner there. ErrUnknownOutcome
+	// when the commit was sent and not answered. A pending secret of a re-key
+	// that failed is replaced. A commit made is answered as made, though ctx
+	// ran out while it ran.
+	SetDBPassword(ctx context.Context, ref, iss, sub, password string) (opID int64, err error)
+}
+
+// ErrBusy is what DBPassword.SetDBPassword returns when the project cannot
+// take a password now: as it is, because an operation of another kind is
+// open (PasswordBusy and ErrNotActive are the other causes).
+var ErrBusy = errors.New("dashsock: the project is busy")
+
+// ErrPasswordInUse is what DBPassword.SetDBPassword returns when the password
+// is that of another of the project's platform logins.
+var ErrPasswordInUse = errors.New("dashsock: the password is another login's")
+
 // ErrNotMember is what Projects.ServiceToken returns when the member's role,
 // read with the key, is not the one asked.
 var ErrNotMember = errors.New("dashsock: not a member in this role")
@@ -100,8 +125,14 @@ var chown = os.Chown
 type Server struct {
 	Log *slog.Logger
 	// PoolerLabel, when set before Serve, is the node's pooler label: a
-	// resolve then carries the project's pooled host, user and ports.
+	// resolve then carries the project's pooled host, user and ports. Without
+	// one the database password is not set from the dashboard.
 	PoolerLabel string
+	// DBPassword and Contained, when both set before Serve, serve POST
+	// /v1/db-password; Contained reports whether the node's containment is
+	// verified. Either nil answers that route 503.
+	DBPassword DBPassword
+	Contained  func() bool
 
 	pub      ed25519.PublicKey
 	node     string
@@ -264,7 +295,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch r.RequestURI {
-	case "/v1/resolve", "/v1/keys", "/v1/token", "/v1/functions":
+	case "/v1/resolve", "/v1/keys", "/v1/token", "/v1/functions", "/v1/db-password":
 	default:
 		refuse(w, http.StatusNotFound, "not_found")
 		return
@@ -273,7 +304,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		refuse(w, http.StatusMethodNotAllowed, "method_not_allowed")
 		return
 	}
-	if r.ContentLength != 0 {
+	// One route takes a body, of at most MaxPasswordBody bytes; the others none.
+	if r.RequestURI == "/v1/db-password" && r.ContentLength > MaxPasswordBody {
+		refuseWords(w, "body_too_large")
+		return
+	}
+	if r.RequestURI != "/v1/db-password" && r.ContentLength != 0 {
 		refuse(w, http.StatusBadRequest, "bad_request")
 		return
 	}
@@ -350,6 +386,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.keys(ctx, w, a)
 	case "/v1/functions":
 		s.functions(ctx, w, a, f)
+	case "/v1/db-password":
+		s.dbPassword(ctx, w, r, a)
 	default:
 		s.token(ctx, w, a, f)
 	}
@@ -425,9 +463,9 @@ func (s *Server) keys(ctx context.Context, w http.ResponseWriter, a dashtok.Asse
 		ans.SigningKeys = append(ans.SigningKeys, SigningKey{Kid: k.KID, Class: string(k.Class), Alg: "RS256",
 			Kty: "RSA", N: b64.EncodeToString(k.Pub.N.Bytes()), E: b64.EncodeToString(big.NewInt(int64(k.Pub.E)).Bytes())})
 	}
-	if a.Role == dashcfg.RoleOwner && a.Purpose == "reveal" {
+	if (a.Role == dashcfg.RoleOwner || a.Role == dashcfg.RoleDeveloper) && a.Purpose == "reveal" {
 		ans.ServiceRoleKey = service
-		s.log().Info("dashboard service key released", "ref", a.Ref, "iss", a.Iss, "sub", a.Sub)
+		s.log().Info("dashboard service key released", "ref", a.Ref, "iss", a.Iss, "sub", a.Sub, "role", a.Role)
 	}
 	answer(w, http.StatusOK, ans)
 }

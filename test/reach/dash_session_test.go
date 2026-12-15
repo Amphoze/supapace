@@ -112,6 +112,8 @@ var dashSessionPages = []struct {
 	{"/integrations/webhooks/overview", false},
 	{"/integrations/data_api/overview", true},
 	{"/integrations/graphiql", false},
+	// The Connect sheet's Server tab, opened by its address: no reveal without a click.
+	{"?showConnect=true&connectTab=server", true},
 }
 
 // dashSessionRoles are the fixture members of A the session runs as.
@@ -147,13 +149,17 @@ func dashOriginDigest(u *url.URL) string {
 }
 
 // dashTemplate is p with every segment equal to ref (in any letter case)
-// written {ref}.
+// written {ref}; a page's query, after its last segment, is kept.
 func dashTemplate(p, ref string) string {
+	p, q, hasQ := strings.Cut(p, "?")
 	segs := strings.Split(p, "/")
 	for i, s := range segs {
 		if strings.EqualFold(s, ref) {
 			segs[i] = "{ref}"
 		}
+	}
+	if hasQ {
+		return strings.Join(segs, "/") + "?" + q
 	}
 	return strings.Join(segs, "/")
 }

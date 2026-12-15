@@ -1251,3 +1251,57 @@ func TestDashSocket_CarriesTheNodesPoolerLabel(t *testing.T) {
 		}
 	}
 }
+
+// dbProjects is a view of the projects that sets a database password.
+type dbProjects struct{ noProjects }
+
+func (dbProjects) SetDBPassword(context.Context, string, string, string, string) (int64, error) {
+	return 0, errors.New("none")
+}
+
+type dbRunnerFake struct{ dashRunnerFake }
+
+func (dbRunnerFake) DashProjects() dashsock.Projects { return dbProjects{} }
+
+// TestDashSocket_DBPasswordCapability: the socket server gets the worker's
+// database password and the agent's containment flag, read at each call;
+// a worker without it gives none, and the route answers 503.
+func TestDashSocket_DBPasswordCapability(t *testing.T) {
+	for _, withDB := range []bool{true, false} {
+		x := newDashWorld(t)
+		if withDB {
+			x.d.rn = dbRunnerFake{x.drn}
+		}
+		dp := dashcfg.PathsFor(x.d.p)
+		if err := os.MkdirAll(dp.KeyDir(), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		_, pub, err := dashtok.GenerateKey()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dp.KeyDir(), "assert.pub"), pub, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		sock := filepath.Join(t.TempDir(), "dash.sock")
+		x.d.listenDash = func(dashcfg.Paths) (net.Listener, error) { return net.Listen("unix", sock) }
+		s, ln := x.d.dashSocket()
+		if s == nil {
+			t.Fatal("no socket server")
+		}
+		ln.Close()
+		if !withDB {
+			if s.DBPassword != nil || s.Contained != nil {
+				t.Fatal("a capability without the worker's")
+			}
+			continue
+		}
+		if s.DBPassword == nil || s.Contained == nil || !s.Contained() {
+			t.Fatal("no capability, or not contained")
+		}
+		x.dag.SetContainmentFailed(true)
+		if s.Contained() {
+			t.Fatal("the containment flag is not read at the call")
+		}
+	}
+}

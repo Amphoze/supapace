@@ -439,7 +439,8 @@ $ supapace op retry 1
 
 `op list` is newest first. `op show` prints one operation; `step` is the last step completed
 (`""` before the first). `op retry` puts a `failed` operation back in the queue; it continues
-from its step.
+from its step. A `restore` or a `service` change is retried only while it is the project's newest
+operation, a `rekey-login` only while it is its login's newest re-key (409 otherwise).
 
 ### `node check`
 
@@ -1362,9 +1363,12 @@ The guide for developers is `docs/functions.md`. For the operator:
   or a raised role while containment is not verified, the same service-key rotation when an owner stops
   being one, and the same change of the database password the former role used. An admin cannot
   create or delete projects or manage admins, and the page shows no key.
-- An admin can make anyone an owner of any project, itself included, and an owner can reveal
-  that project's service_role key; an admin can also remove or lower an owner, which rotates that
-  key. Name as admins only people trusted with every project of the node.
+- An admin can make anyone an owner or a developer of any project, itself included, and an owner or
+  a developer can reveal that project's service_role key; an admin can also remove or lower an owner,
+  which rotates that key. Removing or lowering a developer does not rotate it: the page then says that
+  the key stays valid and names the command that rotates it (see
+  [The service_role key and the database password in the dashboard](#the-service_role-key-and-the-database-password-in-the-dashboard)).
+  Name as admins only people trusted with every project of the node.
 - The daemon takes the gateway's word for who is signed in. While at least one admin is listed,
   whoever controls the gateway can make these changes in a listed admin's name, on every live
   project of the node; with no admin listed the daemon takes no member change from the gateway,
@@ -1541,19 +1545,20 @@ The guide for developers is `docs/functions.md`. For the operator:
 ### The connect sheet
 
 The dashboard's Connect button opens "Connect to your project" with four tabs. It never shows a
-database password, a connection string with a password, or the service_role key without an owner's click.
+database password, a connection string with a password, or the service_role key without a member's click.
 
 - Framework: the client libraries, with the project's API URL and its anon key.
 - Server: `npm install @supabase/supabase-js`; `SUPABASE_URL`, `SUPABASE_ANON_KEY` and
   `SUPABASE_SERVICE_ROLE_KEY`; a `createClient` for a server. The service_role key is shown to an owner
-  who clicks its Reveal, and hidden again after ten seconds; a developer or a read-only member reads "Only
-  an owner of this project can reveal this key". A copied prompt holds none of the three values.
+  or a developer who clicks its Reveal; a read-only member is told the key is not available to that
+  role. A copied prompt holds none of the three values.
 - Direct and ORM (Prisma, Drizzle), on a node with a pooler label: the pooler's two modes,
   `postgresql://<login>.<ref>:[YOUR-PASSWORD]@<ref>.<L>.<domain>:<port>/postgres?sslmode=verify-full`
   with the session port 5432 and the transaction port 6543, the login of the member's role (`postgres`
-  for an owner or a developer, `supabase_read_only_user` for a read-only member). The database password
-  is issued by the platform's operator (`supapace project connection REF --role ROLE`); owners and
-  developers share the `postgres` login's, read-only members the read-only login's. Prisma's strings
+  for an owner or a developer, `supabase_read_only_user` for a read-only member). An owner sets the
+  `postgres` login's password from the dashboard (see below), or the platform's operator issues it
+  (`supapace project connection REF --role ROLE`); owners and developers share it. The read-only
+  login's is issued by the operator only. Prisma's strings
   carry `sslmode=require&sslaccept=strict` in place of `sslmode=verify-full` (its engine checks the
   certificate only that way), the transaction one with `pgbouncer=true`. Except for the JDBC type, Direct
   adds: psql and other libpq clients need a root certificate for `verify-full`: set
@@ -1576,6 +1581,110 @@ of it. A project made before the label has no pooled path until it is restarted 
 project restart REF`). Until then its sheet shows the strings all the same, and they cannot be
 used: `supapace project connection REF` answers `this project has no pooled path yet: restart
 it once`.
+
+## The service_role key and the database password in the dashboard
+
+### Who may reveal the service_role key
+
+- An owner or a developer of a project may reveal its service_role key in the dashboard (the API keys
+  page and the Connect sheet's Server tab); a read-only member may not. Each reveal is one click, one
+  request and one daemon log line `dashboard service key released` naming the project, the member's
+  issuer and subject, and the role. The gateway marks only an owner's or a developer's exact reveal
+  request; the control plane checks the member's stored role again before it answers; the page's
+  own check comes last and decides nothing.
+- The key does not expire and bypasses row level security. A developer now holds what an owner held.
+- An owner's removal or demotion rotates the key by default (`--keep-service-key` keeps it, and the
+  answer's `still_valid` says what stays usable). A developer's removal, or a developer lowered to
+  read_only, does not rotate it (`--rotate-service-key` does): the command's answer and the Team
+  page say that the key, which this member could read, stays valid until the operator rotates it with
+  `supapace project rotate-key REF --service`. An owner lowered to developer with the key kept is
+  told the key, which this member can still read, stays valid. Rotating breaks the project's own
+  server-side clients until they take the new key (`supapace project keys REF`).
+- Upgrade the gateway and the daemon together: an older gateway beside this daemon shows "Nothing was
+  changed" on the Team page for a developer's removal that did happen.
+
+### Resetting the database password from the dashboard
+
+- Who: an owner, on a node with a pooler label, from Database settings or the Connect sheet's Direct
+  tab. The browser generates the password and shows it once; it travels from the browser to the
+  server and never back, and the dashboard never shows the current one.
+  Developers and read-only members see that only an owner can reset it; the gateway refuses their
+  request (a developer's `403 owner_only`, a read-only member's `403 read_only`), and the control plane
+  refuses any request that does not carry the gateway's mark for an owner's reset and the stored role
+  owner.
+- What: the `postgres` login's password, which owners and developers share. The read-only login's
+  stays the operator's (`supapace project reset-password REF --login supabase_read_only_user`).
+- The rule: 32 to 128 characters, each printable ASCII other than the space (`0x21` to `0x7e`), at
+  least 8 of them different; and not the password of another of the project's platform logins.
+- Why generated: the project's read-only login can read the password verifiers in `pg_authid` (it is
+  a member of `pg_read_all_data`), so a read-only member can guess a typed password offline. The
+  dashboard therefore sets a generated password and the control plane refuses anything under 32
+  characters. It cannot tell a random value from one that is not: a caller of the route who sends a
+  32-character value that is not random weakens their own project.
+- What it does: the daemon stores the chosen password sealed with the project's key, records who set
+  it, and submits the same `rekey-login` operation as `project reset-password`, which uses that
+  password instead of making one. New logins with the old password are refused within seconds, every
+  session of the `postgres` login (every owner's and developer's, the dashboard's own included) is
+  ended, the pooler's sessions of the project reconnect, and the sessions are ended again about ten
+  minutes later. Everything that connects with the old password, a project's own server included,
+  stops working until it is given the new one. The dashboard's own editor works again by itself
+  within about a minute.
+- Refused, with nothing changed: while the node's containment is not verified (503 `containment`); on
+  a node without a pooler label (409 `no_pooler`); a password that breaks the rule (400
+  `bad_password`) or is another platform login's (400 `password_in_use`); and 409 `busy`, whose
+  message names the cause: an operation of another kind open (a restart, a restore…); a password
+  change open, running or in its second termination, so a new password is accepted about eleven
+  minutes (the settle time) after the previous one began; a re-key of that login queued by a member
+  change; the project not active. A reset is never queued.
+- `503 unknown_outcome`: the daemon sent the commit and had no answer, so the password may have been
+  set and its operation may be running; the dashboard tells the owner to try the new password before
+  resetting again. A commit the database made is answered 202, even when the request's time ran out
+  while it committed.
+- A member change that asks for a re-key of the `postgres` login while a dashboard reset is under way
+  is queued, as it is beside any open operation, and runs after it with a password of its own: the
+  owner's chosen password never stands in for it. A dashboard reset whose operation failed is not
+  adopted later either: the next re-key of the login makes its own password.
+- A reset that fails: its `rekey-login` operation ends `failed` after its attempts, the reconciler
+  raises `rekey-pending` (`failed_postgres`) and `supapace op list REF` shows it. Depending on the step
+  it reached, the cluster may already have the chosen password while the control plane still stores
+  the old one, so the dashboard's editor and anything given the new password may fail until it ends.
+  The owner sees the reset accepted, then the old password refused or not, as the step reached; a new
+  reset is accepted. It ends when a newer re-key of the login completes: the owner's next reset (its
+  operation replaces the abandoned password and runs every step, so the cluster and the stored
+  password are both the new one), or the operator's `supapace project reset-password REF --login
+  postgres` (a password of its own). While the failed operation is still the login's newest re-key,
+  `supapace op retry ID` finishes it with the owner's password; once a newer re-key of the login
+  exists, `op retry` refuses it (409), so it can neither adopt nor undo another's password.
+- The record: an `issuance` row of the control-plane database with the login `postgres`, the role
+  `owner` and `asked_by` = `dashboard "<issuer>" "<subject>"`, written in the same transaction as the
+  operation; the daemon's log line `dashboard database password set` names the project, the member and
+  the operation. The operator follows it with `supapace op show ID` and sees it in `supapace op list
+  REF`. The password is in no log line, answer, error or operation result.
+
+### Trust notes
+
+- Developers hold what owners hold: a long-lived key that passes the gateway and bypasses row level
+  security. A departed developer's copy stays valid until the operator rotates it
+  (`supapace project rotate-key REF --service`); the removal says so.
+- An owner's chosen password passes through the gateway, which ends TLS, and the dashboard's server on
+  its way to the daemon, as a revealed key passes back. Whoever controls the gateway or the dashboard's
+  server during a reset learns that password. The daemon is the only part that stores it.
+- One owner's reset ends every owner's and developer's database sessions and invalidates the password
+  they hold.
+- A member change's re-key queued behind a dashboard reset runs only after that reset's second
+  termination. For about the settle time (eleven minutes) the password set by an owner who was
+  removed meanwhile stays valid at the pooler; `supapace op list REF` shows the open `rekey-login`.
+  If that reset's operation fails after the cluster took the password, the queued re-key is
+  submitted a quarter-hour after the failure, and the password stays valid until then: the
+  reconciler raises `rekey-pending` (`failed_postgres`), and `supapace project reset-password REF
+  --login postgres` replaces it at once.
+- When a queued re-key later replaces a password set from the dashboard, the dashboard does not
+  announce it: the operator's `supapace project connection REF --role ROLE` is the source of the
+  current one.
+- On a node with a pooler label, every removal or lowering of an owner or a developer changes the
+  shared `postgres` password for every application using it, unless `--keep-db-password` is given;
+  the Team page never keeps it (its confirmation says the password that role was given is
+  replaced).
 
 ## The project MCP endpoint
 

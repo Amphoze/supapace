@@ -209,6 +209,9 @@ func dashChange(t testing.TB, admin *http.Cookie, token, ref, sub, role, want, s
 		if page.StatusCode != http.StatusOK || !strings.Contains(body, `role="status">`+dashDoneNotice[want]) {
 			t.Errorf("the page after %s: %s, no notice %q: %s", want, describe(page), dashDoneNotice[want], brief(body))
 		}
+		if strings.HasSuffix(want, "_key") && (!strings.Contains(body, dashKeyStaysValid) || !strings.Contains(body, dashRotateServiceCmd)) {
+			t.Errorf("the page after %s does not say the service key stays valid (%q) and how to rotate it (%q)", want, dashKeyStaysValid, dashRotateServiceCmd)
+		}
 		if !shown(body) {
 			t.Errorf("the page after %s shows %s on %s as %q at once, want %q", want, sub, ref, dashAccessMember(body, ref, sub), stored)
 		}
@@ -224,8 +227,16 @@ func dashChange(t testing.TB, admin *http.Cookie, token, ref, sub, role, want, s
 	}
 }
 
+// A developer's exit keeps the project's service key valid; the Team page's
+// notice and the CLI's answer say so and name the rotation.
+const (
+	dashKeyStaysValid    = "stays valid"
+	dashRotateServiceCmd = "supapace project rotate-key"
+)
+
 // dashDoneNotice is the first sentence of the page's notice of an outcome.
 var dashDoneNotice = map[string]string{"granted": "Access granted.", "changed": "Role changed.", "removed": "Access removed.",
+	"changed_key": "Role changed.", "removed_key": "Access removed.",
 	"invited": "Invitation saved.", "cancelled": "Invitation cancelled.", "not_member": "That person is not a member of that project",
 	"invalid": "That request was not valid."}
 
@@ -324,7 +335,8 @@ func TestDash28_AdminAccess(t *testing.T) {
 	}
 
 	t.Log("5. the admin changes the person to read_only")
-	dashChange(t, admin, token, S.Ref, dashGranteeSub, "read_only", "changed", dashcfg.RoleReadOnly)
+	// A developer lowered: the notice says the key they could read stays valid.
+	dashChange(t, admin, token, S.Ref, dashGranteeSub, "read_only", "changed_key", dashcfg.RoleReadOnly)
 	if got := dashCard(string(bodyOf(dashProjectPage(t, grantee))), S.Ref); got != "Read-only" {
 		t.Errorf("the grantee's page after the change shows the project as %q, want Read-only", got)
 	}

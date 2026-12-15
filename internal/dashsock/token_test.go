@@ -213,11 +213,11 @@ func tokenRig(t *testing.T) *rig {
 }
 
 // The token is bound to its route: an assertion the gateway made for any
-// other request (no purpose, or the reveal) gets none, and nothing is signed.
+// other request (no purpose, the reveal, the password reset) gets none, and nothing is signed.
 // Control: the same member with the token purpose.
 func TestToken_OnlyUnderTheTokenPurpose(t *testing.T) {
 	r := tokenRig(t)
-	for _, p := range []string{"", "reveal"} {
+	for _, p := range []string{"", "reveal", "dbpass"} {
 		st, b := r.call("/v1/token", r.assertion(refA, "owner-1", dashcfg.RoleOwner, p))
 		wantRefusal(t, st, b, 403, "not_allowed")
 	}

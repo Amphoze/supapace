@@ -17,16 +17,23 @@ import (
 )
 
 // The operation rekey-login: a new password for one platform login, postgres
-// or the read-only login. Its parameters are {"login"}; the steps add
+// or the read-only login. Its parameters are {"login"}, and "chosen" when an
+// owner chose the password in the dashboard (store.SubmitChosenRekey stored
+// it as ".next" before the operation was submitted); the steps add
 // settle_generation and settle_after.
 //
 //	L1 a new password, sealed and stored under the login's secret name + ".next"
-//	   (one left by an earlier attempt is kept: it may already be the verifier);
+//	   (one left by an earlier attempt is kept: it may already be the verifier;
+//	   but one a chosen re-key left is dropped first: a chosen password is
+//	   adopted by its own re-key only). A chosen re-key makes none: it keeps
+//	   the one stored, and fails without it;
 //	L2 the cluster's verifier set to it and the role's sessions terminated
 //	   (the read-only login's large objects removed); the counts and
 //	   rekeyed_at go into the result;
 //	L3 the secret replaced by ".next", the login out of the pending re-keys
-//	   (for the read-only login the clean-up owed again), one transaction;
+//	   (for the read-only login the clean-up owed again), one transaction; a
+//	   chosen re-key leaves the pending re-keys, which were asked after the
+//	   password was chosen and must replace it;
 //	L4 the pooler tenant terminated, so its cached credential goes now;
 //	L5 the second termination, RekeySettle after its first entry: a login in
 //	   its authentication exchange at L2 completes with the old password, and
@@ -82,6 +89,7 @@ var rekeySecrets = map[string]string{"postgres": "pg.postgres.password", dashcfg
 
 type rekeyParams struct {
 	Login            string `json:"login"`
+	Chosen           bool   `json:"chosen"`
 	SettleAfter      string `json:"settle_after"`
 	SettleGeneration int64  `json:"settle_generation"`
 }
@@ -121,12 +129,20 @@ func (x *job) result(ctx context.Context, kv map[string]any) error {
 
 // L1: a new password under ".next", unless one is there.
 func (x *job) rekeyNewPassword(ctx context.Context) error {
-	_, secret, err := x.rekeyParams()
+	p, secret, err := x.rekeyParams()
 	if err != nil {
 		return err
 	}
+	if !p.Chosen {
+		if err := x.r.st.DropChosenNext(ctx, x.op.Ref, secret, p.Login, x.op.ID); err != nil {
+			return err
+		}
+	}
 	if _, _, err := x.r.st.GetSecret(ctx, x.op.Ref, secret+".next"); !errors.Is(err, store.ErrNotFound) {
 		return err
+	}
+	if p.Chosen {
+		return final("internal", errors.New("the password chosen in the dashboard is no longer stored"))
 	}
 	plain, err := password()
 	if err != nil {
@@ -191,7 +207,7 @@ func (x *job) rekeyPromote(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	return x.r.st.PromoteNextSecret(ctx, x.op.Ref, secret, p.Login)
+	return x.r.st.PromoteNextSecret(ctx, x.op.Ref, secret, p.Login, p.Chosen)
 }
 
 // L4: the tenant's pools ended; nil where there is none (a stopped project,

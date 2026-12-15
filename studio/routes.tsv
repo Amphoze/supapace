@@ -87,6 +87,7 @@ api	/api/platform/projects/$ref/content/folders/	DELETE,GET,POST	served	y	-
 api	/api/platform/projects/$ref/content/folders/$id	GET,PATCH	served	y	-
 api	/api/platform/projects/$ref/content/item/$id	GET	served	y	-
 api	/api/platform/projects/$ref/databases	GET	served	y	-
+api	/api/platform/projects/$ref/db-password	PATCH	served	y	-
 api	/api/platform/projects/$ref/infra-monitoring	GET	served	y	-
 api	/api/platform/projects/$ref/run-lints	GET	served	y	-
 api	/api/platform/projects/$ref/settings	GET	served	y	-

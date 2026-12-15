@@ -552,17 +552,23 @@ func TestDashProxy_AssertionVerifiesAndCarriesThePurpose(t *testing.T) {
 	rec := recordStudio(t, nil)
 	pub := e.priv.Public().(ed25519.PublicKey)
 	keys := "/api/v1/projects/" + refA + "/api-keys"
+	dbpass := "/api/platform/projects/" + refA + "/db-password"
 	for _, c := range []struct {
 		sub, target, role, purpose string
+		method                     string
 	}{
-		{subOwnerA, keys + "?reveal=true", "owner", "reveal"},
-		{subOwnerA, keys + "/k?reveal=true", "owner", "reveal"},
-		{subOwnerA, keys, "owner", ""},
-		{subOwnerA, "/x", "owner", ""},
-		{subDevA, keys + "?reveal=true", "developer", ""},
-		{subROA, "/x", "read_only", ""},
+		{subOwnerA, keys + "?reveal=true", "owner", "reveal", "GET"},
+		{subOwnerA, keys + "/k?reveal=true", "owner", "reveal", "GET"},
+		{subOwnerA, keys, "owner", "", "GET"},
+		{subOwnerA, "/x", "owner", "", "GET"},
+		{subDevA, keys + "?reveal=true", "developer", "reveal", "GET"},
+		{subDevA, keys + "/k?reveal=true", "developer", "reveal", "GET"},
+		{subROA, keys + "?reveal=true", "read_only", "", "GET"},
+		{subROA, "/x", "read_only", "", "GET"},
+		{subOwnerA, dbpass, "owner", "dbpass", "PATCH"},
+		{subOwnerA, dbpass, "owner", "", "GET"},
 	} {
-		w := e.do(e.as(t, rawReq("GET", dhostA, c.target), refA, c.sub))
+		w := e.do(e.as(t, rawReq(c.method, dhostA, c.target), refA, c.sub))
 		if w.Code != 200 {
 			t.Fatalf("%s %s: %d", c.sub, c.target, w.Code)
 		}

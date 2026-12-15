@@ -237,15 +237,19 @@ func (c *MemberChanger) change(ctx context.Context, m wakesock.MemberChange) (_ 
 	} else {
 		sub = m.Sub
 	}
-	result, _, err := a.ensure(ctx, p, m.Ref, iss, sub, m.Role, by, docTag{})
+	result, doc, err := a.ensure(ctx, p, m.Ref, iss, sub, m.Role, by, docTag{})
 	var nif *notInForceError
 	switch {
 	case err == nil:
-		return wakesock.MemberResult{Result: result, InForce: true}, "", nil
+		d, _ := doc.(*memberDocJSON)
+		return wakesock.MemberResult{Result: result, InForce: true, KeyKept: d != nil && d.StillValid != nil}, "", nil
 	case errors.As(err, &nif): // committed; not yet in force
-		var e errorJSON
+		var e struct {
+			errorJSON
+			StillValid *string `json:"still_valid"`
+		}
 		json.Unmarshal(nif.body, &e) // its message: what is still owed
-		return wakesock.MemberResult{Result: result, InForce: false}, e.Message, nil
+		return wakesock.MemberResult{Result: result, InForce: false, KeyKept: e.StillValid != nil}, e.Message, nil
 	}
 	return wakesock.MemberResult{}, "", memberError(err)
 }

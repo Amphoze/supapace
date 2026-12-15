@@ -67,13 +67,22 @@ var doneText = map[string]string{
 	"busy":        "Another change is in progress, or that project already has as many members as it can hold. Try again in a moment.",
 	"invalid":     "That request was not valid. Check the e-mail address and try again.",
 	"unavailable": "The node did not answer. Nothing was changed, as far as this page knows; check the member list before trying again.",
+	// A developer removed or lowered: the key it could read stays valid.
+	"changed_key": "Role changed. It can take a few seconds to reach the project's dashboard. " + textKeyKept,
+	"removed_key": "Access removed. It can take a few seconds to reach the project's dashboard. " + textKeyKept,
+	"pending_key": "The change is recorded. The node is still applying it to the running project: check the member list again in a minute. " + textKeyKept,
 }
+
+// textKeyKept is what a change says that leaves valid the service_role key
+// the member could read.
+const textKeyKept = "The project's service_role key, which this person could read, stays valid until the platform's operator rotates it with 'supapace project rotate-key <project ref> --service'."
 
 // changeResults are the daemon's results of a committed change.
 var changeResults = map[string]bool{"granted": true, "changed": true, "removed": true, "unchanged": true, "invited": true, "cancelled": true}
 
 // doneOK are the outcomes that are not a refusal or a failure.
-var doneOK = map[string]bool{"granted": true, "changed": true, "removed": true, "unchanged": true, "invited": true, "cancelled": true, "pending": true}
+var doneOK = map[string]bool{"granted": true, "changed": true, "removed": true, "unchanged": true, "invited": true, "cancelled": true, "pending": true,
+	"changed_key": true, "removed_key": true, "pending_key": true}
 
 // formToken is the access forms' token of a session cookie's value: of the
 // cookie alone, so a page of another session, or another browser, has
@@ -343,14 +352,21 @@ func (d *Dashboard) changeMember(ctx context.Context, m wakesock.MemberChange) s
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), wakesock.MemberWait)
 	defer cancel()
 	res, err := d.changer.ChangeMember(ctx, m)
+	key := ""
+	if res.KeyKept {
+		key = "_key"
+	}
 	switch {
 	case err == nil && changeResults[res.Result] && !res.InForce:
-		return "pending"
+		return "pending" + key
 	case err == nil && changeResults[res.Result]:
 		// The daemon wrote the dashboard file before it answered: read it now,
 		// so that the page the answer redirects to shows the change.
 		if err := d.Reload(); err != nil {
 			log.Printf("gateway: dashboard file ignored, last good table kept: %s", err)
+		}
+		if res.Result == "changed" || res.Result == "removed" {
+			return res.Result + key
 		}
 		return res.Result
 	case errors.Is(err, wakesock.ErrNotAdmin):

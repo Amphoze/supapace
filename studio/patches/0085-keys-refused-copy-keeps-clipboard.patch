@@ -1,0 +1,94 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Amphoze <184834775+Amphoze@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 00:00:00 +0000
+Subject: [PATCH 85/86] keys: a refused copy leaves the clipboard as it was
+
+A copy whose reveal is refused, or not yet granted, fails: nothing is written to the clipboard and nothing says it was copied.
+---
+ .../content/server/keys-env/content.test.tsx  | 20 +++++++++++++++++++
+ .../content/server/keys-env/content.tsx       | 11 +++++-----
+ .../ui/ProjectSettings/DisplayApiSettings.tsx | 11 +++++-----
+ 3 files changed, 32 insertions(+), 10 deletions(-)
+
+diff --git a/apps/studio/components/interfaces/ConnectSheet/content/server/keys-env/content.test.tsx b/apps/studio/components/interfaces/ConnectSheet/content/server/keys-env/content.test.tsx
+index 9d40d845..062cad9f 100644
+--- a/apps/studio/components/interfaces/ConnectSheet/content/server/keys-env/content.test.tsx
++++ b/apps/studio/components/interfaces/ConnectSheet/content/server/keys-env/content.test.tsx
+@@ -124,6 +124,26 @@ describe('the Server tab’s keys', () => {
+     expect(requested).toHaveLength(3)
+   })
+ 
++  it('a refused copy leaves the clipboard as it was', async () => {
++    addAPIMock({
++      method: 'get',
++      path: '/v1/projects/:ref/api-keys/:id',
++      response: (({ request }: { request: Request }) => {
++        requested.push(request.url)
++        return HttpResponse.json({ code: 'not_allowed', message: 'refused' }, { status: 403 })
++      }) as any,
++    })
++    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime })
++    customRender(inStep(), { profileContext: as('developer'), queryClient: client })
++    await screen.findByText(ANON)
++    await navigator.clipboard.writeText('held-before')
++
++    await user.click(screen.getByRole('button', { name: 'Copy service_role key' }))
++    await waitFor(() => expect(requested).toHaveLength(2))
++    await new Promise((r) => setTimeout(r, 100))
++    expect(await navigator.clipboard.readText()).toBe('held-before')
++  })
++
+   it('a revealed key goes with the component: a tab change or the sheet closing', async () => {
+     const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime })
+     const { unmount } = customRender(inStep(), { profileContext: as('owner'), queryClient: client })
+diff --git a/apps/studio/components/interfaces/ConnectSheet/content/server/keys-env/content.tsx b/apps/studio/components/interfaces/ConnectSheet/content/server/keys-env/content.tsx
+index f6956abe..7574990e 100644
+--- a/apps/studio/components/interfaces/ConnectSheet/content/server/keys-env/content.tsx
++++ b/apps/studio/components/interfaces/ConnectSheet/content/server/keys-env/content.tsx
+@@ -72,15 +72,16 @@ function KeysEnvContent() {
+     if (serviceKey) return clear()
+     reveal().catch(() => toast.error(REVEAL_REFUSED_TEXT))
+   }
+-  // a copy shows nothing: the key shown, or one request whose answer is kept nowhere
++  // a copy shows nothing: the key shown, or one request whose answer is kept nowhere. A refused
++  // copy throws, so the clipboard keeps what it held and the control does not say "Copied".
+   const copyServiceKey = async () => {
+     if (serviceKey) return serviceKey
+-    try {
+-      return (await fetchUnshown()) ?? ''
+-    } catch {
++    const key = await fetchUnshown().catch(() => undefined)
++    if (!key) {
+       toast.error(REVEAL_REFUSED_TEXT)
+-      return ''
++      throw new Error('the key was not copied')
+     }
++    return key
+   }
+ 
+   return (
+diff --git a/apps/studio/components/ui/ProjectSettings/DisplayApiSettings.tsx b/apps/studio/components/ui/ProjectSettings/DisplayApiSettings.tsx
+index c4ea242c..d601e755 100644
+--- a/apps/studio/components/ui/ProjectSettings/DisplayApiSettings.tsx
++++ b/apps/studio/components/ui/ProjectSettings/DisplayApiSettings.tsx
+@@ -72,14 +72,15 @@ export const DisplayApiSettings = ({
+   } = useRevealedSecret({ projectRef, id: 'service_role' })
+   const keyOf = (tags: string) => (tags === 'anon' ? anonKey : serviceKey)
+   const handleReveal = () => reveal().catch(() => toast.error(REVEAL_REFUSED_TEXT))
+-  // supapace: a copy that shows nothing: one request, its answer kept nowhere
++  // supapace: a copy that shows nothing: one request, its answer kept nowhere. A refused copy
++  // throws, so the clipboard keeps what it held and the control does not say "Copied".
+   const copyUnshown = async () => {
+-    try {
+-      return (await fetchUnshown()) ?? ''
+-    } catch {
++    const key = await fetchUnshown().catch(() => undefined)
++    if (!key) {
+       toast.error(REVEAL_REFUSED_TEXT)
+-      return ''
++      throw new Error('the key was not copied')
+     }
++    return key
+   }
+ 
+   const now = useRef(new Date()).current

@@ -243,8 +243,8 @@ var pickerPage = template.Must(template.New("picker").Parse(`<!doctype html><htm
 
 // The roles in one line each, as the invitation sheet offers them.
 const (
-	textRoleOwner     = "Reads and writes everything, and can reveal the project's secret key."
-	textRoleDeveloper = "Reads and writes everything, but cannot reveal the secret key."
+	textRoleOwner     = "Reads and writes everything, can reveal the project's secret key and can reset its database password."
+	textRoleDeveloper = "Reads and writes everything, and can reveal the project's secret key."
 	textRoleReadOnly  = "Reads, and changes nothing."
 )
 
@@ -252,7 +252,7 @@ const (
 // change replaces and ends.
 const (
 	textCostOwner     = "The project's secret key and the database password that role was given are replaced: anything that uses the old ones stops working until it is given the new ones."
-	textCostDeveloper = "The database password that role was given is replaced: anything that connects with the old one stops working until it is given the new one. The secret key stays."
+	textCostDeveloper = "The database password that role was given is replaced: anything that connects with the old one stops working until it is given the new one. The project's secret key, which a developer can read, stays valid until the platform's operator rotates it."
 	textCostReadOnly  = "The read-only database password is replaced, and the open sessions and scheduled jobs of the read-only login end, for every read-only member."
 	textInviteMember  = "If this address already has a role in the project, the role changes at once; a lower role replaces what the former one was given, as Manage access says. If the node has not recorded this address for a member yet, the invitation gives that member the role the next time they sign in with it, in the same way."
 	textLowered       = "Lowering a role does the same to what the former role could see. Granting or raising a role replaces nothing. A change of role and a removal both end the MCP tokens issued to that person for the project."

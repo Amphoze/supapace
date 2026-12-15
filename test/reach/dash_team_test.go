@@ -234,7 +234,7 @@ func TestDash29_Team(t *testing.T) {
 	if !strings.Contains(team, "Manage access — "+mailB+"</h2>") {
 		t.Errorf("B's sheet is not titled by B's e-mail")
 	}
-	dashChange(t, A, token, P.Ref, subB, "read_only", "changed", dashcfg.RoleReadOnly)
+	dashChange(t, A, token, P.Ref, subB, "read_only", "changed_key", dashcfg.RoleReadOnly) // a developer could read the service key
 	dashWritesRefused(t, P, open)
 	dashChange(t, A, token, P.Ref, subB, "none", "removed", "")
 	refusedWithin(t, P.Ref, open, pushBound)

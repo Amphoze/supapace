@@ -12438,3 +12438,247 @@ gate refuses in an added line.
 - CI: the `dash` job has a third configuration, `pooler` (`make_args: POOLER=1`, `NODE_MEM=8`).
   It runs only `^TestDash30_` and fails unless both tests and `the_string_connects` passed. The
   two other configurations run the tests in the no-pooler state.
+
+### 2026-12-14 — the service key for developers; the database password from the dashboard
+- Reveal: `gateway/dashrules.go` rule 9 sets purpose `reveal` for an owner's **or a developer's**
+  exact `GET /api/v1/projects/<ref>/api-keys[/<id>]?reveal=true`. `dashsock` `/v1/keys` adds
+  `service_role_key` for owner or developer under `reveal` (read_only never); the release line
+  `dashboard service key released` carries `role`. The stand-in socket mirrors it. Tests:
+  `TestDashPurpose_OnlyTheTwoRequests`, `TestDashProxy_AssertionVerifiesAndCarriesThePurpose`,
+  `TestKeys_ServiceKeyOnlyForOwnerOrDeveloperWithReveal`, `TestSocketStub_AnswersFromTable`,
+  `dashpurpose_parity_test.go`, `dbpassword_parity_test.go`, `stub_parity_test.go`.
+- A developer's exit: the rotation rule is unchanged (`members.go`: an owner's exit rotates by
+  default, `--rotate-service-key` for anyone). `stillValidSentence` is set for an owner whose key is
+  kept ("which this owner could read", or "which this member can still read" for an owner lowered
+  to developer) and for a developer removed or lowered to read_only without a rotation ("which this
+  developer could read"; `service_key` stays `unchanged`). The CLI prints `still_valid` in the
+  `unchanged` case and keeps its older line for a daemon that sends none. The wake socket's
+  `MemberResult` has `key_kept` (omitted when false; the client takes 2 members, or 3 with
+  `key_kept: true`, so an older gateway reads a kept-key answer as no answer: upgrade both
+  together); `MemberChanger` sets it from the change's document. The gateway maps it to
+  `?done=changed_key|removed_key|pending_key`, whose words name `supapace project rotate-key
+  <project ref> --service`. Picker texts: owner "can reset its database password", developer "can
+  reveal the project's secret key"; the developer's cost text says the key stays valid.
+- Database password, gateway: rule 9 matches `PATCH` of `api/platform/projects/<ref>/db-password`
+  on the decoded, lower-cased path segments, so any spelling is refused for a non-owner (developer
+  `403 owner_only`, "Only an owner of this project can do this."; read_only at rule 8, `403
+  read_only`); only the exact spelling with no query carries purpose `dbpass` (dashtok's
+  allow-list). Its body is held to `dbPasswordBody` = 1 KiB (413 `body_too_large`).
+- `dashsock` `POST /v1/db-password` (`dbpassword.go`), the socket's one body route: the common
+  checks (a declared body over `MaxPasswordBody` = 1024 is 413 before the assertion; an MCP purpose
+  is 404 `no_mcp`), then purpose `dbpass` (403 `not_allowed`), role owner (403 `not_owner`),
+  `Server.DBPassword` and `Server.Contained` both set (503 `unavailable`), `Contained()` (503
+  `containment`), `PoolerLabel` (409 `no_pooler`), the body (`ReadPassword`: one object, one member
+  `password` spelled exactly, a string, nothing after; 413 `body_too_large`, 400 `bad_request`),
+  `PasswordOK` (`MinPassword` 32 to 128 bytes of 0x21–0x7e, at least `MinDistinct` = 8 different;
+  400 `bad_password` with `PasswordRule`, the one sentence of the rule). The minimum is for a
+  generated password: the read-only login can read `pg_authid` verifiers (`pg_read_all_data`), so
+  the dashboard generates the password and shows it once, then `SetDBPassword`:
+  `ErrPasswordInUse` 400 `password_in_use`; `ErrBusy` 409 `busy` whose message names the cause
+  (`busyMessage`: plain `ErrBusy` another operation; `PasswordBusy{Queued, Settle}` a password
+  change open or queued, the wait in minutes from `Settle`; `ErrNotActive`); `ErrUnknownOutcome`
+  503 `unknown_outcome` (logged); `ErrNotMember` 403 `not_a_member`; else 503 `unavailable`. 202
+  `{"operation_id":N}`. Refusals with words are `PasswordRefusal` `{code, error, message}`, every
+  message printable ASCII of at most 512 bytes (`TestDBPassword_EveryRefusalsMessage`). One log
+  line `dashboard database password set` (ref, iss, sub, role, operation); never the password.
+- `saga` `dashProjects.SetDBPassword`: unwraps the DEK, refuses `ErrPasswordInUse` when the password
+  equals another platform login's stored secret (constant-time; `distinctFromPostgres`), seals it
+  under `pg.postgres.password`, and calls `store.SubmitChosenRekey`; maps `ErrRekeyOpen` /
+  `ErrRekeyQueued` to `PasswordBusy` with `settleTime()` (`RekeySettle` = 615 s unless a dev node
+  shortened it), `ErrNotActive`, other `ErrConflict` to `ErrBusy`, `ErrCommitUnknown` to
+  `ErrUnknownOutcome`, `ErrNotFound` to `ErrNotMember`.
+- `store.SubmitChosenRekey`: one transaction under the project row lock: the member's role (owner,
+  else `ErrNotFound`); refused, nothing written, for an open operation (`rekey-login`:
+  `ErrRekeyOpen`; other kinds: `ErrConflict`), a project not active (`ErrNotActive`), a queued
+  re-key of the login (`ErrRekeyQueued`). Then it upserts the `.next` row (a `.next` that no open or
+  queued re-key will take, left by a failed one, is replaced), an `issuance` row (`postgres`,
+  `owner`, `asked_by` = `dashboard <iss> <sub>` quoted ASCII, at most 255 bytes) and the operation
+  `rekey-login` `{"login":"postgres","chosen":true}`. The commit runs detached from the caller's
+  deadline for at most `chosenCommitWait` = 1 s (within the socket's 2 s write timeout): a made
+  commit is answered as made; a sent commit with no answer (neither a server error nor
+  safe-to-retry) is `ErrCommitUnknown`. No migration.
+- `rekey-login` with `chosen`: L1 keeps the stored `.next` and fails final without one; L3 calls
+  `PromoteNextSecret(…, keepQueued=true)`, so a re-key queued beside it stays queued and runs after
+  with its own password. L1 of a re-key without `chosen` first calls `store.DropChosenNext`, which
+  deletes `.next` when the newest earlier `rekey-login` of that login has `chosen` true (its value,
+  not the key's presence). `store.RetryOperation` refuses (409) a `rekey-login` once a newer re-key
+  of the same login exists, so a failed reset's retry can neither adopt nor undo another's
+  password; while it is the newest, retry finishes it with its own `.next`. A failed reset at any
+  step followed by a new reset ends with the cluster and the stored secret both the new password
+  (`TestChosenRekey_AFailedResetAtEachStep`, L1–L5). Other tests: `store/chosen_test.go`,
+  `store/chosen_parity_test.go`, `saga/chosen_test.go`, `saga/chosen_parity_test.go`.
+- `cmd/supapaced` `dashSocket` sets `DBPassword` when the worker's projects implement it and
+  `Contained` to `!ag.ContainmentFailed()` read at each call (`TestDashSocket_DBPasswordCapability`).
+- `sp-dashstub socket`: `/v1/db-password` with the same refusals, order and messages; an MCP
+  purpose is 404 `no_mcp`; the password `In-Use-Password-1-In-Use-Password-1` is refused
+  `password_in_use`; a
+  project's table entry may hold `db_password` (`unavailable`, `containment`, `no_pooler`, `busy`,
+  `unknown_outcome`) in place of the node's and the store's answers (`busy` with the
+  another-operation words); accepted passwords get increasing operation ids; no re-key, no body
+  logged.
+- `docs/operations.md`: "The service_role key and the database password in the dashboard",
+  including why the password is generated, how a failed reset shows and ends, the queued re-key's
+  window after an owner's removal, and `op retry`'s re-key rule.
+- CLI (`cmd/supapace/main.go` `refused`): a non-2xx answer, and a wait whose operation can no
+  longer be read, print `supapace: refused: STATUS CODE: MESSAGE` on stderr, the body still on
+  stdout (`TestCLI_RefusalOnStderr`). Before, a `project delete` refused 409 while a member
+  change's re-key was running (not yet settling) exited 1 with an empty stderr. A command with
+  notes of its own (`call.notes`: the member, invite, issuer and admin commands, `op show`,
+  `project reset-password`, `service show`, `dashboard show`, the logs) gets the line when its
+  notes wrote nothing (`said`); the line is written by `say`, so it is one sanitised line of
+  bounded length whatever the message holds (`TestCLI_RefusalNeverSilent`).
+
+### 2026-12-14 — the dashboard: a developer reveals the key; an owner sets the database password
+
+Patches `0082-keys-developer-reveal-copy-db-password` through `0088-dbpassword-generated-only`;
+gate `studio/gates/65-devtools.sh`.
+The connect-sheet series 0074–0081 is unchanged.
+
+- Key: an owner or a developer may reveal and copy the service_role key; a read_only member reads
+  `REVEAL_ROLES_TEXT` ("Only an owner or developer of this project can reveal this key", in
+  `lib/member-role.ts`), and a refused reveal toasts `REVEAL_REFUSED_TEXT`. `dash-socket.ts`
+  `checkKeys` accepts `service_role_key` for role owner|developer under purpose `reveal` only.
+  The Server tab has no auto-hide: a revealed key stays until the same control hides it or the
+  component unmounts (tab change, sheet closed). The Server tab and the API keys page have a copy
+  control (`useRevealedSecret().fetchUnshown`): one reveal request per click, the key not shown and
+  not kept; a refused or ungranted copy throws, so the clipboard is left as it was and "Copied" is
+  not shown. No reveal request on load.
+- Database password: `PATCH /api/platform/projects/<ref>/db-password`
+  (`lib/api/self-hosted/db-password.ts`, body exactly `{"password":string}`, ≤ 1 KiB,
+  `application/json`) calls the socket's `POST /v1/db-password` `{"password"}` through
+  `dbPassword()` in `dash-socket.ts`, which refuses before sending unless role owner and purpose
+  `dbpass` (in `assertion.ts` PURPOSES) and the password holds the control plane's rule
+  (`dbPasswordAllowed`: `^[\x21-\x7e]{32,128}$` and at least 8 different characters; refused
+  with `DB_PASSWORD_POLICY`, "The password must be 32 to 128 characters long, each a printable
+  ASCII character other than a space, with at least 8 different characters.").
+  Answers: 202 `{operation_id}` → 200 `{"message":"ok"}` and `dropProject(ref)` (the memory and
+  disk resolve caches; a resolve in flight is not cancelled); 400 bad_password, 409
+  busy|no_pooler, 400 password_in_use, 403, 503 → same status, the socket's message as sent if
+  printable, ≤ 512 chars and free of the password (fallbacks: `DB_PASSWORD_POLICY`,
+  `DB_PASSWORD_IN_USE`, …); 404 other than `not_here` → 501 `not_available` "Resetting the
+  database password is not available on this node."; no answer, a 202 without `operation_id`, or
+  the control plane's 503 `unknown_outcome` → 503 `unknown_outcome` (`DB_PASSWORD_OUTCOME_UNKNOWN`:
+  the password may or may not have been changed) and `dropProject(ref)`. The password is in no
+  log, error, URL or cache key.
+- UI: upstream's `ResetDbPassword` panel on Database Settings off the hosted platform when the
+  settings answer has a pooler (`SelfHostedDbPassword.tsx`); the owner gets upstream's dialog,
+  others read "Only an owner of this project can reset the database password." Off the hosted
+  platform the dialog takes no typed password, because the project's read-only login can read the
+  cluster's password verifiers, so a chosen password could be guessed offline from them: on open
+  it holds `generateDbPassword()` (`lib/database-password.ts`: 40 characters of A-Za-z0-9 from
+  `crypto.getRandomValues`, a byte ≥ 248 drawn again so no character is likelier, drawn again
+  until the rule holds), shown in a read-only field with a copy control and "Generate another",
+  no strength meter, under `GENERATED_NOTE` ("The new password is generated. Copy it now: it is
+  not shown again after this dialog closes.") or, on the Direct tab, `GENERATED_NOTE_IN_SHEET`
+  ("The new password is generated. It stays in the connection strings below until this sheet
+  closes."); the confirm button reads "Reset database password", and the dialog sends only a
+  password that holds the rule (`lib/database-password.ts` mirrors it, with the same sentence).
+  The hosted platform's dialog is upstream's. A success toasts `DB_PASSWORD_RESET_STARTED`
+  ("Database password reset started. Connections using the old password end within seconds.").
+  The mutation has `gcTime: 0`; on success and on every close the dialog clears the password and
+  calls the mutation's `reset()`, and it does not close while the request is pending, so the
+  password is held only in the dialog's state and the mutation's variables while it is open. The Direct tab offers
+  the reset to an owner; the new password is held in that component's state (upstream's
+  temporary password) until the sheet closes, inserted by `buildConnectionStringWithPassword` with
+  `encodeURIComponent` plus `!'()*` encoded (a password that cannot be encoded is not inserted);
+  psql carries none and shows no "New password shown" line. `DATABASE_PASSWORD_NOTE` reads "A
+  project owner sets the database password under Database Settings; a project's owners and
+  developers share it."
+- Records: `routes.tsv` row for the route (PATCH, served); `session.tsv` the settings request of
+  `/project/{ref}/database/settings` for each role; `prove/paths.json` regenerated (additions
+  only); `prove/secrets.sh` proves developer reveal, read_only never, and section 6 the password
+  route (refusals before sending, size, strict body, the 32-character and 8-different rule, one
+  send for an owner
+  under `dbpass`, the stand-in's `password_in_use` and `unknown_outcome`). Gate 65-devtools fails
+  the image build when its output holds `tsqd-main-panel` or `tsqd-queries-container`, string
+  literals of TanStack Query's devtools panel module (the panel shows mutation variables).
+- Limit: while the gateway and the daemon are of different versions during an upgrade, a reset is
+  answered with a refusal (403 or 401), not with the "not available on this node" text.
+- Limit: between the cluster's switch to the new password and the promotion of the stored secret,
+  every SQL statement of the dashboard fails, and each logs a line, until the promotion; after it
+  pg-meta's existing re-resolve and single retry heals the next statement, without a sign-out.
+
+### 2026-12-14 — end-to-end tests of the key and the database password (TestDash31–33)
+- `test/reach/dash_parity_test.go`. The dashboard's sentences are named constants
+  (`dashPolicyText`, `dashResetDone`, `dashResetOwnerOnly`, `dashNewPasswordShown`,
+  `dashGeneratedNote`, `dashGeneratedNoteSheet`, `dashStillReadable`); a busy refusal is asserted by its cause
+  (`dashBusySettling`, `dashBusyQueued`), never by its minute count. `dashRevealRoles` replaces
+  the owner-only sentence in `dash_connect_test.go`.
+- `TestDash31_KeyReveal` (HTTP): both reveal routes give an owner and a developer the project's
+  key with `no-store`, and the API takes it; a read_only member's answers hold no key of a role
+  other than anon. `forged`: a developer's session on another project's host; forged
+  assertions (another project's reveal; a read_only reveal on the single-key route; `dbpass` for a
+  developer, 403 `owner_only`, and a read_only member, 403 `read_only`); an owner's PATCH with a
+  query (403 `not_allowed`); other spellings of the route for a developer and a read_only member
+  (`%2D`, letter case: 403; a trailing slash, `//`, `%2F`, `./`: the gateway's own 400
+  `bad_request`); a body over 1 KiB (owner 413). `socket`: `/v1/db-password` under the wrong
+  purpose, a non-owner, a claimed role, another project, an assertion ten minutes old; on a node
+  without a pooler 409 `no_pooler` (also over the gateway, `no_pooler`, stored password unchanged).
+- `TestDash31_KeyReveal_Browser`: owner and developer — no reveal request on the API keys page's
+  or the Server tab's load; the copy control makes one reveal request and puts the key on the
+  (replaced) clipboard without showing it; Reveal makes one; in the sheet the key stays past 12 s
+  and is hidden by Hide, a tab change and the sheet closed and reopened. `refused_copy`: a
+  developer lowered to read_only while the page is open clicks copy; the one reveal is refused
+  and the clipboard keeps what it held. read_only: the sentence, no Reveal, no copy control.
+- `TestDash32_DBPassword_Browser`: no pooler — no panel, no reset in the Direct tab. Pooler
+  (`needPooler`), two scratch projects:
+  - `connect_sheet`: the dialog's generated password (the next entry); Cancel forgets it; one
+    PATCH; the toast; the sheet shows it percent-encoded in both modes until it closes; the shown strings connect (pgx at the pooler ingress, TLS
+    verified); no storage, cookie, cache or reloaded answer holds it. Then the common checks, a
+    second reset at once (409 `busy`, settling cause; the dialog shows the message), a developer
+    removed at once, the reset's operation done (one ~10 min wait), a reset still busy for the
+    removal's re-key, and that re-key's password new: neither the chosen one nor the first.
+  - `database_settings`: developer 403 `owner_only`, read_only 403 `read_only`, owner 400
+    `bad_password` (31 and 129 characters, a space, non-ASCII, seven different characters) and
+    400 `password_in_use` (the read-only login's password, never printed), nothing changed and
+    the read-only login still logging in; the panel as developer and read_only; a reset asked
+    while the project is stopped (accepted; after the start the new password logs in, the old one
+    is refused, `project connection` prints it, a further reset is busy with the settling cause);
+    when its operation ends, the owner's generated password from the dialog is accepted (the busy
+    window, measured once) and the common checks hold for it.
+  - Common checks (`dashResetChecks`): the old password refused on both pooler ports within 30 s
+    (a refused port is not tried again, `pooler-unban` after), the new one logs in on both,
+    `project connection` prints it (compared, never printed), the owner's SQL door answers within
+    60 s without a new sign-in, the newest `issuance` row `dashboard "<iss>" "<sub>"`, the daemon's
+    log line, and no password in the daemon's log, `op show` or Studio's log.
+- `TestDash33_DeveloperExit` (scratch): a developer removed and one lowered, by the CLI and from
+  the Team page, are told the key stays valid with the rotate command; an owner lowered to
+  developer with the key kept reads "which this member can still read"; the key they revealed
+  still passes; removed with `--rotate-service-key` it is refused.
+- `dashSessionPages` opens the Connect sheet's Server tab by its address
+  (`?showConnect=true&connectTab=server`); `dashTemplate` keeps a page's query. `studio/session.tsv`
+  re-recorded with `TestDashSession_Record -dash.session-out`: 16 added rows per role for that
+  page, all served, none a reveal; no other row changed.
+- Changed on purpose: TestDash10 (a developer's reveal carries the key), TestDash16 (key in an
+  owner's or a developer's reveal), TestDash28 (`changed_key`; `dashDoneNotice` knows
+  `changed_key`/`removed_key`, `dashChange` wants the stays-valid sentence for them), TestDash30
+  (no auto-hide; a developer has Reveal; read_only reads the new sentence; the new password note).
+- Removing or lowering an owner or developer re-keys the project's shared `postgres` login, so
+  the fixture password read at the suite's start goes stale: `sqlAs` as postgres retries once
+  with `pgPassword` (the node's current one, kept in the fixture pair) on an authentication
+  failure, and logs that it did; TestDash21's proxy check asks `pgPassword`. Also changed on purpose: TestDash18 warms
+  A's developer entry again after the removal (the re-key drops A's cache entries), TestDash13's
+  `restore_parked` waits out the member changes' re-keys first, the first and the one the
+  later changes queued behind it (a restore is refused until the last ends, about 11 minutes
+  each), TestDash29 wants `changed_key` for a developer lowered to read_only, TestDash19 knows
+  the `65-devtools` gate.
+- CI: the `pooler` configuration runs `^TestDash3[0-2]_` and its step names the new tests.
+
+### 2026-12-15 — TestDash32 on the generated-only reset dialog
+- The dialog has no typed entry: a read-only "New password" field holding 40 letters and digits,
+  its copy control, "Generate another" and the confirm "Reset database password"
+  (`dashResetInput`, `dashResetAnother`, `dashResetConfirm`, the last button of that name: the
+  Direct tab's opener has the same one). `dashGeneratedNote` and `dashGeneratedNoteSheet` are
+  the two dialogs' notes; `dashPolicyText` says 32 to 128.
+- `connect_sheet`: the field is read-only and an editing command or a paste from the page leaves
+  it unchanged (`dashTypeInto`); "Generate another" gives a different value, which the copy
+  control puts on the (replaced) clipboard; nothing is sent before the confirm; Cancel and open
+  again gives another value. The confirmed value (read from the field) is the one the strings
+  show in both modes until the sheet closes, connects, and passes the common checks; the
+  storage checks look for it through `window.__gen` (`dashStorageExpr` takes a page expression).
+- `database_settings`: the rule's refusals over the route are 31 and 129 characters, a space,
+  non-ASCII and seven different characters, each otherwise 32+; `password_in_use` needs the
+  read-only login's password to be 32+ (the test says so if not). The stopped project's reset
+  uses `dashPW` (41 characters with ``@ : / ? # % & + ! ' ( ) * "``); after the start the
+  session and transaction strings, encoded as the sheet would show them, connect. The dialog
+  part checks its note, the read-only field and "Generate another" before the confirm.

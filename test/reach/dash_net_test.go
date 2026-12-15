@@ -597,22 +597,27 @@ func TestDash10_DirectAccess(t *testing.T) {
 		want("a ref that is not this node's", dashcfg.StudioUID, "/v1/resolve", at("zzzzzzzzzzzzzzzzzzzz", dashOwnerA, dashcfg.RoleOwner, ""), 404, "not_here")
 		want("a peer of another uid (root)", 0, "/v1/resolve", at(A.Ref, dashOwnerA, dashcfg.RoleOwner, ""), 403, "peer")
 		var k dashsock.KeysAnswer
+		subOf := map[string]string{dashcfg.RoleOwner: dashOwnerA, dashcfg.RoleDeveloper: dashDeveloperA, dashcfg.RoleReadOnly: dashReadOnlyA}
 		for _, c := range []struct{ what, role, purpose string }{
 			{"keys for the settings route and the unrevealed list (no purpose)", dashcfg.RoleOwner, ""},
-			{"keys for a developer's reveal", dashcfg.RoleDeveloper, "reveal"},
+			{"keys for a developer without the purpose", dashcfg.RoleDeveloper, ""},
+			{"keys for a read_only member's reveal", dashcfg.RoleReadOnly, "reveal"},
+			{"keys for an owner under another purpose", dashcfg.RoleOwner, "dbpass"},
 		} {
-			sub := map[string]string{dashcfg.RoleOwner: dashOwnerA, dashcfg.RoleDeveloper: dashDeveloperA}[c.role]
-			body := want(c.what, dashcfg.StudioUID, "/v1/keys", at(A.Ref, sub, c.role, c.purpose), 200, "")
+			body := want(c.what, dashcfg.StudioUID, "/v1/keys", at(A.Ref, subOf[c.role], c.role, c.purpose), 200, "")
 			if k = (dashsock.KeysAnswer{}); json.Unmarshal([]byte(body), &k) != nil || k.ServiceRoleKey != "" || k.AnonKey == "" {
 				t.Errorf("%s: the answer carries the service key or no anonymous key", c.what)
 			}
 		}
-		body := want("control: an owner's reveal", dashcfg.StudioUID, "/v1/keys", at(A.Ref, dashOwnerA, dashcfg.RoleOwner, "reveal"), 200, "")
-		if k = (dashsock.KeysAnswer{}); json.Unmarshal([]byte(body), &k) != nil || k.ServiceRoleKey == "" {
-			t.Errorf("control: an owner's reveal carries no service key")
-		}
-		if !bytes.Contains([]byte(body), []byte(A.ServiceKey)) {
-			t.Errorf("control: an owner's reveal does not carry A's service key")
+		// An owner's or a developer's reveal carries the key.
+		for _, role := range []string{dashcfg.RoleOwner, dashcfg.RoleDeveloper} {
+			body := want("a reveal by the "+role, dashcfg.StudioUID, "/v1/keys", at(A.Ref, subOf[role], role, "reveal"), 200, "")
+			if k = (dashsock.KeysAnswer{}); json.Unmarshal([]byte(body), &k) != nil || k.ServiceRoleKey == "" {
+				t.Errorf("the %s's reveal carries no service key", role)
+			}
+			if !bytes.Contains([]byte(body), []byte(A.ServiceKey)) {
+				t.Errorf("the %s's reveal does not carry A's service key", role)
+			}
 		}
 	})
 }

@@ -31,8 +31,8 @@ import (
 // The sheet's own sentences (Studio's patch series).
 const (
 	dashNoEndpoint   = "This node has no database endpoint for clients. Connections from outside the node are not available here."
-	dashOwnerOnly    = "Only an owner of this project can reveal this key"
-	dashPasswordNote = "The database password is issued by the platform's operator, and a project's owners and developers share it."
+	dashRevealRoles  = "Only an owner or developer of this project can reveal this key"
+	dashPasswordNote = "A project owner sets the database password under Database Settings; a project's owners and developers share it."
 	dashReadOnlyNote = "The read-only login's password is issued by the platform's operator, and a project's read-only members share it."
 	dashRootCertNote = "psql and other libpq clients need a root certificate for verify-full: set PGSSLROOTCERT=system (libpq 16 or later) or the path of your CA bundle."
 	dashPlaceholder  = "[YOUR-PASSWORD]"
@@ -183,7 +183,7 @@ type dashSheetState struct {
 	Millis           float64 `json:"at"` // the page's clock
 	NoDialog         bool    `json:"noDialog"`
 	ConnectionString []string
-	// Clipped: an element showing the owner-only sentence is narrower than
+	// Clipped: an element showing the reveal-roles sentence is narrower than
 	// its text (cut); null when none can be measured.
 	Clipped *bool
 }
@@ -210,7 +210,7 @@ const dashSheetExpr = `(() => {
     at: Date.now(),
     connectionString: d.innerText.match(/postgres(?:ql)?:\/\/[^\s"'\x60]+/g) || [],
     clipped: (ns => ns.length ? ns.some(e => e.scrollWidth > e.clientWidth + 1) : null)(
-      [...d.querySelectorAll('*')].filter(e => e.children.length === 0 && e.clientWidth > 0 && e.textContent.includes('Only an owner of this project can reveal this key'))),
+      [...d.querySelectorAll('*')].filter(e => e.children.length === 0 && e.clientWidth > 0 && e.textContent.includes('Only an owner or developer of this project can reveal this key'))),
   });
 })()`
 
@@ -240,10 +240,10 @@ func dashJWTShown(anon string) string {
 // the member's login on a node with a pooler label (Direct and Drizzle
 // verify-full with the root certificate line, Prisma require with
 // sslaccept=strict), the one sentence and no string on a node without;
-// Server reveals the service_role key on a click and hides it again about ten
-// seconds later, and a copied prompt holds no key. A developer reads the
-// whole refusal and has no reveal button; a read-only member's string names
-// the read-only login, with its own note. Every answer the owner's sheet
+// Server reveals the service_role key on a click, keeps it shown until Hide
+// (no timer), and a copied prompt holds no key. A developer has the reveal
+// and copy controls too; a read-only member reads the whole refusal, has
+// neither, and its string names the read-only login, with its own note. Every answer the owner's sheet
 // read, fetched again, holds no secret. The table editor's CLI export names
 // the pooler's session string, or the sentence, never the API host. On a node
 // with a pooler label the owner's strings, with the operator's password,
@@ -313,6 +313,10 @@ func TestDash30_ConnectSheet_Browser(t *testing.T) {
 		s.add(dashClick(0, `[role="dialog"] button:has-text("Copy prompt")`))
 		s.add(dashStep{"op": "pause", "ms": 1000})
 		copied := s.add(dashStep{"op": "eval", "expr": dashSheetExpr})
+		// No timer hides it: still shown well past the ten seconds the sheet once kept it.
+		s.add(dashStep{"op": "pause", "ms": 12000})
+		kept := s.add(dashStep{"op": "eval", "expr": dashSheetExpr})
+		s.add(dashClick(0, `[role="dialog"] button[aria-label="Hide service_role key"]`))
 		s.add(dashStep{"op": "wait", "contains": home, "until": "!(" + dashJWTShown(A.AnonKey) + ")"})
 		hidden := s.add(dashStep{"op": "eval", "expr": dashSheetExpr})
 		reqs := s.add(dashRequests())
@@ -405,8 +409,8 @@ func TestDash30_ConnectSheet_Browser(t *testing.T) {
 				t.Errorf("Server: no %q: %s", w, brief(sv.Text))
 			}
 		}
-		if !sv.Reveal || strings.Contains(sv.Text, dashOwnerOnly) || slices.Contains(sv.Values, A.ServiceKey) {
-			t.Errorf("Server, an owner's, before a click: reveal button %v, values %q", sv.Reveal, sv.Values)
+		if !sv.Reveal || strings.Contains(sv.Text, dashRevealRoles) || slices.Contains(sv.Values, A.ServiceKey) {
+			t.Errorf("Server, an owner's, before a click: reveal button %v, values %s", sv.Reveal, redact(fmt.Sprintf("%q", sv.Values)))
 		}
 		rv := read(t, v, revealed)
 		if !slices.Contains(rv.Values, A.ServiceKey) || !dashJWT.MatchString(A.ServiceKey) || !rv.Hide {
@@ -427,12 +431,12 @@ func TestDash30_ConnectSheet_Browser(t *testing.T) {
 				t.Errorf("the copied prompt does not name the variables: %s", brief(cp.CopiedText))
 			}
 		}
-		hd := read(t, v, hidden)
-		took := time.Duration(hd.Millis-rv.Millis) * time.Millisecond
-		t.Logf("RECORD the revealed key was hidden again %v after it was read", took.Round(100*time.Millisecond))
-		if slices.Contains(hd.Values, A.ServiceKey) || !hd.Reveal || took < 7*time.Second || took > 13*time.Second {
-			t.Errorf("after the auto-hide (%v): reveal button %v, the key still shown %v; want hidden after about 10 s",
-				took, hd.Reveal, slices.Contains(hd.Values, A.ServiceKey))
+		kp := read(t, v, kept)
+		if took := time.Duration(kp.Millis-rv.Millis) * time.Millisecond; !slices.Contains(kp.Values, A.ServiceKey) || !kp.Hide {
+			t.Errorf("%v after Reveal the key is no longer shown (hide button %v): want it shown until Hide", took.Round(100*time.Millisecond), kp.Hide)
+		}
+		if hd := read(t, v, hidden); slices.Contains(hd.Values, A.ServiceKey) || !hd.Reveal {
+			t.Errorf("after Hide: reveal button %v, the key still shown %v", hd.Reveal, slices.Contains(hd.Values, A.ServiceKey))
 		}
 		var es []any
 		if json.Unmarshal(v[errs], &es) == nil && len(es) > 0 {
@@ -464,7 +468,7 @@ func TestDash30_ConnectSheet_Browser(t *testing.T) {
 		if len(seen) == 0 {
 			t.Errorf("no answer of the sheet was searched")
 		}
-		for _, i := range []int{direct, directTx, prisma, drizzle, server, revealed, hidden} {
+		for _, i := range []int{direct, directTx, prisma, drizzle, server, revealed, kept, hidden} {
 			if leak := dashConnectLeak(read(t, v, i).Text, map[string]string{"A's database password": A.PostgresPassword}); leak != "" {
 				t.Errorf("step %d: the sheet shows %s", i, leak)
 			}
@@ -476,15 +480,10 @@ func TestDash30_ConnectSheet_Browser(t *testing.T) {
 		server := sheet(&s, "connectTab=server", "SUPABASE_SERVICE_ROLE_KEY")
 		direct := sheet(&s, "connectTab=direct&method=session", dbState...)
 		v := dashWalkRun(t, engine, A.Ref, dashDeveloperA, s.s)
+		// A developer may reveal: the controls an owner has, the key not shown before a click.
 		sv := read(t, v, server)
-		if !strings.Contains(sv.Text, dashOwnerOnly) || sv.Reveal || sv.Hide || slices.Contains(sv.Values, A.ServiceKey) {
-			t.Errorf("Server, a developer's: refusal %v, reveal button %v: %s", strings.Contains(sv.Text, dashOwnerOnly), sv.Reveal, brief(sv.Text))
-		}
-		switch {
-		case sv.Clipped == nil:
-			t.Logf("FACT the owner-only sentence's element could not be measured")
-		case *sv.Clipped:
-			t.Errorf("Server, a developer's: the owner-only sentence is cut short")
+		if strings.Contains(sv.Text, dashRevealRoles) || !sv.Reveal || slices.Contains(sv.Values, A.ServiceKey) {
+			t.Errorf("Server, a developer's: refusal %v, reveal button %v: %s", strings.Contains(sv.Text, dashRevealRoles), sv.Reveal, redact(brief(sv.Text)))
 		}
 		checkDB(t, "a developer's Direct", read(t, v, direct), dashcfg.RoleDeveloper, poolcfg.SessionPort)
 	})
@@ -495,8 +494,15 @@ func TestDash30_ConnectSheet_Browser(t *testing.T) {
 		direct := sheet(&s, "connectTab=direct&method=session", dbState...)
 		orm := sheet(&s, "connectTab=orms&framework=drizzle", dbState...)
 		v := dashWalkRun(t, engine, A.Ref, dashReadOnlyA, s.s)
-		if sv := read(t, v, server); !strings.Contains(sv.Text, dashOwnerOnly) || sv.Reveal {
+		sv := read(t, v, server)
+		if !strings.Contains(sv.Text, dashRevealRoles) || sv.Reveal || sv.Hide {
 			t.Errorf("Server, a read-only member's: reveal button %v: %s", sv.Reveal, brief(sv.Text))
+		}
+		switch {
+		case sv.Clipped == nil:
+			t.Logf("FACT the reveal-roles sentence's element could not be measured")
+		case *sv.Clipped:
+			t.Errorf("Server, a read-only member's: the reveal-roles sentence is cut short")
 		}
 		st := read(t, v, direct)
 		checkDB(t, "a read-only member's Direct", st, dashcfg.RoleReadOnly, poolcfg.SessionPort)

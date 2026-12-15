@@ -319,9 +319,9 @@ func TestDash16_NoSecretInResponses(t *testing.T) {
 				t.Errorf("%s, %s: holds %s", m.role, ans.What, s)
 			}
 		}
-		// The service key only in an owner's reveal.
+		// The service key only in an owner's or a developer's reveal.
 		w := dashDo(t, c.H1, "GET", c.Origin+"/api/v1/projects/"+A.Ref+"/api-keys?reveal=true", "")
-		if has := strings.Contains(string(bodyOf(w)), A.ServiceKey); has != (m.role == dashcfg.RoleOwner) {
+		if has := strings.Contains(string(bodyOf(w)), A.ServiceKey); has != (m.role != dashcfg.RoleReadOnly) {
 			t.Errorf("%s's reveal: %d, holds the service key %v", m.role, w.StatusCode, has)
 		}
 	}
@@ -472,7 +472,7 @@ func TestDash19_BuildGates(t *testing.T) {
 	if err := json.Unmarshal([]byte(out), &rec); err != nil {
 		t.Fatalf("the build record: %v", err)
 	}
-	gates := []string{"10-delete", "20-apply", "30-dotenv", "40-compat", "45-paths", "50-routes", "55-record", "60-env",
+	gates := []string{"10-delete", "20-apply", "30-dotenv", "40-compat", "45-paths", "50-routes", "55-record", "60-env", "65-devtools",
 		"70-public", "80-licence", "85-single-caller"}
 	seeds := map[string]int{}
 	names := map[string]bool{}

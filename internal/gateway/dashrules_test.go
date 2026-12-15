@@ -340,14 +340,90 @@ func TestDashPurpose_OnlyTheTwoRequests(t *testing.T) {
 			t.Errorf("%s: purpose %q", name, p)
 		}
 	}
-	if p := purpose("developer", "GET", keysPath+"?reveal=true", subDevA); p != "" {
-		t.Errorf("developer: purpose %q", p)
+	// An owner's and a developer's exact reveal; never a read_only member's.
+	for _, target := range []string{keysPath + "?reveal=true", keysPath + "/abc?reveal=true"} {
+		if p := purpose("developer "+target, "GET", target, subDevA); p != "reveal" {
+			t.Errorf("developer %s: purpose %q", target, p)
+		}
+		if p := purpose("read_only "+target, "GET", target, subROA); p != "" {
+			t.Errorf("read_only %s: purpose %q", target, p)
+		}
+	}
+	if p := purpose("developer, second parameter", "GET", keysPath+"?reveal=true&x=1", subDevA); p != "" {
+		t.Errorf("developer, second parameter: purpose %q", p)
 	}
 	if p := purpose("POST", "POST", keysPath+"?reveal=true", subOwnerA); p != "" {
 		t.Errorf("POST: purpose %q", p)
 	}
 	if p := purpose("HEAD", "HEAD", keysPath+"?reveal=true", subOwnerA); p != "" {
 		t.Errorf("HEAD: purpose %q", p)
+	}
+}
+
+// The dbpass purpose: an owner's PATCH of the project's database password,
+// spelled exactly, with no query. A developer's PATCH of that path is
+// refused at the gateway (403 owner_only), a read_only member's as every
+// write of theirs (403 read_only); anything else passes with no purpose.
+func TestDashPurpose_DBPass(t *testing.T) {
+	e := newDashEnv(t, active(), true)
+	path := "/api/platform/projects/" + refA + "/db-password"
+	subs := map[string]string{"owner": subOwnerA, "developer": subDevA, "read_only": subROA}
+	for role, sub := range subs {
+		for _, m := range []string{"GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"} {
+			name := role + " " + m
+			req := e.as(t, rawReq(m, dhostA, path), refA, sub)
+			switch {
+			case role == "read_only" && m != "GET" && m != "HEAD" && m != "OPTIONS":
+				e.dexpect(t, name, req, 403, "read_only")
+			case role == "developer" && m == "PATCH":
+				e.dexpect(t, name, req, 403, "owner_only")
+			case role == "owner" && m == "PATCH":
+				if p := e.passes(t, name, req).Purpose; p != "dbpass" {
+					t.Errorf("%s: purpose %q", name, p)
+				}
+			default:
+				if p := e.passes(t, name, req).Purpose; p != "" {
+					t.Errorf("%s: purpose %q", name, p)
+				}
+			}
+		}
+	}
+	for name, target := range map[string]string{
+		"query": path + "?x=1", "empty query": path + "?", "deeper": path + "/x",
+		"path case": "/API/platform/projects/" + refA + "/db-password", "segment case": "/api/platform/projects/" + refA + "/DB-password",
+		"encoded": "/api/platform/projects/" + refA + "/db%2Dpassword", "other path": path + "x",
+		"no ref": "/api/platform/projects/db-password", "v1 path": "/api/v1/projects/" + refA + "/db-password",
+	} {
+		if p := e.passes(t, "owner "+name, e.as(t, rawReq("PATCH", dhostA, target), refA, subOwnerA)).Purpose; p != "" {
+			t.Errorf("owner %s: purpose %q", name, p)
+		}
+	}
+	e.dexpect(t, "another ref", e.as(t, rawReq("PATCH", dhostA, "/api/platform/projects/"+refB+"/db-password"), refA, subOwnerA), 404, "not_found")
+	// A developer's PATCH in any spelling of that path is refused here.
+	for _, target := range []string{path + "?x=1", "/api/platform/projects/" + refA + "/db%2Dpassword",
+		"/api/platform/projects/" + refA + "/DB-password", "/API/platform/projects/" + refA + "/db-password"} {
+		e.dexpect(t, "developer "+target, e.as(t, rawReq("PATCH", dhostA, target), refA, subDevA), 403, "owner_only")
+	}
+	// The body: 1 KiB, as the socket's.
+	owner := func(body string, length int64) *http.Request {
+		r := e.as(t, rawReq("PATCH", dhostA, path), refA, subOwnerA)
+		r.Body, r.ContentLength = nopCloser{strings.NewReader(body)}, length
+		return r
+	}
+	kib := strings.Repeat("x", 1<<10)
+	e.dexpect(t, "declared above 1 KiB", owner(kib+"x", 1<<10+1), 413, "body_too_large")
+	e.readBody = true
+	defer func() { e.readBody = false }()
+	for _, c := range []struct {
+		name     string
+		body     string
+		tooLarge bool
+	}{{"at 1 KiB", kib, false}, {"undeclared above 1 KiB", kib + "x", true}} {
+		e.passes(t, c.name, owner(c.body, -1))
+		var mb *http.MaxBytesError
+		if got := errors.As(e.bodyErr, &mb); got != c.tooLarge {
+			t.Errorf("%s: body error %v", c.name, e.bodyErr)
+		}
 	}
 }
 

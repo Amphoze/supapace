@@ -161,6 +161,7 @@ var refusedText = map[string]string{
 	"not_found":            "There is no such page here.",
 	"cross_origin":         "This address cannot be opened from another site. Open it from your projects.",
 	"read_only":            "Your role on this project lets you read, not change.",
+	"owner_only":           "Only an owner of this project can do this.",
 	"unavailable":          "The dashboard is not available at the moment. Try again shortly.",
 	"too_many_requests":    "Too many requests at once. Try again shortly.",
 	"misdirected":          "This address cannot be opened on this connection. Open it again from your projects.",

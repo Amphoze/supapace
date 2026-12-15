@@ -227,8 +227,11 @@ func TestMemberChangerHostile_EveryTransition(t *testing.T) {
 			case to == from:
 				want = "unchanged"
 			}
+			// A developer removed or lowered leaves valid the key it could
+			// read (an owner's is rotated by default): the result says so.
+			kept := from == "developer" && (to == "" || to == "read_only")
 			r, err := c.ChangeMember(ctx, mc(dashIss, "boss", "", sub, to))
-			if err != nil || r != (wakesock.MemberResult{Result: want, InForce: true}) {
+			if err != nil || r != (wakesock.MemberResult{Result: want, InForce: true, KeyKept: kept}) {
 				t.Errorf("%s -> %q: %+v %v, want %s", from, to, r, err, want)
 			}
 			if to != "" && e.role(t, dashIss, sub) != to || to == "" && e.role(t, dashIss, sub) != "" {
@@ -478,7 +481,7 @@ POST /members/role {"subject":"alice","role":"owner","service_key":"nope"} -> 40
 POST /members/role {"subject":"erin","role":"developer","service_key":"rotate"} -> 200 {"ref":"abcdefghij0123456789","issuer":"https://id.example.test","subject":"erin","role":"developer","previous_role":"read_only","service_key":"rotated","rotation":{"gateway":"done","rest":"done"},"still_valid":null,"jobs":"ran","dashboard_generation":8}
 POST /members/remove {"subject":"carol","issuer":"https://other.example.test"} -> 200 {"ref":"abcdefghij0123456789","issuer":"https://other.example.test","subject":"carol","role":null,"previous_role":"owner","service_key":"rotated","rotation":{"gateway":"done","rest":"done"},"still_valid":null,"jobs":null,"dashboard_generation":9}
 POST /members/remove {"subject":"carol","issuer":"https://other.example.test"} -> 404 {"code":"not_found","message":"the principal is not a member of project abcdefghij0123456789; see 'supapace member list abcdefghij0123456789'"}
-POST /members/remove {"subject":"erin","service_key":"keep"} -> 200 {"ref":"abcdefghij0123456789","issuer":"https://id.example.test","subject":"erin","role":null,"previous_role":"developer","service_key":"unchanged","rotation":null,"still_valid":null,"jobs":null,"dashboard_generation":10}
+POST /members/remove {"subject":"erin","service_key":"keep"} -> 200 {"ref":"abcdefghij0123456789","issuer":"https://id.example.test","subject":"erin","role":null,"previous_role":"developer","service_key":"unchanged","rotation":null,"still_valid":"the service_role key of project abcdefghij0123456789, which this developer could read, stays valid: it passes the gateway and bypasses row-level security until it is rotated ('supapace project rotate-key abcdefghij0123456789 --service')","jobs":null,"dashboard_generation":10}
 POST /members/remove {"subject":"alice"} -> 200 {"ref":"abcdefghij0123456789","issuer":"https://id.example.test","subject":"alice","role":null,"previous_role":"read_only","service_key":"unchanged","rotation":null,"still_valid":null,"jobs":"ran","dashboard_generation":11}
 POST /members/remove {} -> 400 {"code":"bad_request","message":"subject must be 1 to 255 bytes of printable ASCII: the principal's sub claim at its issuer"}
 POST /members {"subject":"frank","role":"developer"} -> 503 {"code":"not_in_force","message":"committed; not yet in force: dashboard file: disk full","ref":"abcdefghij0123456789","issuer":"https://id.example.test","subject":"frank","role":"developer","previous_role":null,"service_key":"unchanged","rotation":null,"still_valid":null,"jobs":null,"dashboard_generation":null}

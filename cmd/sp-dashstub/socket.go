@@ -2,10 +2,18 @@ package main
 
 // sp-dashstub socket --listen PATH --public FILE --node ID --table FILE [--mode answer|silent|refuse:CODE]
 //
-// A stand-in for the control plane's dashboard socket: POST /v1/resolve and
-// /v1/keys on a Unix socket, the assertion checked with the given public key
-// and node id, membership and answers read from the table, no peer check and
-// no rate limit. Every request appends one JSON line to PATH.log.
+// A stand-in for the control plane's dashboard socket: POST /v1/resolve,
+// /v1/keys and /v1/db-password on a Unix socket, the assertion checked with
+// the given public key and node id, membership and answers read from the
+// table, no peer check and no rate limit. /v1/db-password refuses as the
+// daemon does and re-keys nothing: a project's "db_password" in the table is
+// the refusal it answers after the role and purpose (unavailable,
+// containment, no_pooler, or after the password rule busy or
+// unknown_outcome; empty accepts); the password
+// In-Use-Password-1-In-Use-Password-1 is refused password_in_use, as another
+// login's would be; an accepted password is answered 202 with the next
+// operation id. An MCP purpose on it is answered 404 no_mcp. Every request
+// appends one JSON line to PATH.log, never a body.
 
 import (
 	"crypto/ed25519"
@@ -19,6 +27,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/Amphoze/supapace/internal/dashcfg"
@@ -43,6 +52,9 @@ type stubProject struct {
 	} `json:"members"`
 	Resolve dashsock.ResolveAnswer `json:"resolve"`
 	Keys    dashsock.KeysAnswer    `json:"keys"`
+	// DBPassword is the refusal /v1/db-password answers in place of the
+	// node's checks and the store's; empty accepts.
+	DBPassword string `json:"db_password,omitempty"`
 }
 
 type socketLogLine struct {
@@ -60,6 +72,7 @@ type socketStub struct {
 	table map[string]stubProject
 	mode  string // "answer", "silent" or a refusal code
 	log   *os.File
+	ops   atomic.Int64 // the last operation id answered
 }
 
 func socket(args []string, stdout, stderr io.Writer) int {
@@ -131,6 +144,13 @@ func newSocketStub(args []string, stderr io.Writer) (*socketStub, string, error)
 	if dec.More() {
 		return nil, "", fmt.Errorf("%s: data after the table", *table)
 	}
+	for ref, p := range s.table {
+		switch p.DBPassword {
+		case "", "unavailable", "containment", "no_pooler", "busy", "unknown_outcome":
+		default:
+			return nil, "", fmt.Errorf("%s: %s: db_password %q is not unavailable, containment, no_pooler, busy or unknown_outcome", *table, ref, p.DBPassword)
+		}
+	}
 	if s.log, err = os.OpenFile(*listen+".log", os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o644); err != nil {
 		return nil, "", err
 	}
@@ -187,17 +207,27 @@ func (s *socketStub) answer(r *http.Request, a dashtok.Assertion, aerr error) (i
 	if s.mode == "peer" {
 		return refuse(403, "peer")
 	}
+	words := func(code string) (int, any) {
+		w := dashsock.DBPasswordRefusals[code]
+		return w.Status, dashsock.PasswordRefusal{Code: code, Error: code, Message: w.Message}
+	}
+	db := r.RequestURI == "/v1/db-password"
 	switch {
-	case r.RequestURI != "/v1/resolve" && r.RequestURI != "/v1/keys":
+	case r.RequestURI != "/v1/resolve" && r.RequestURI != "/v1/keys" && !db:
 		return refuse(404, "not_found")
 	case r.Method != http.MethodPost:
 		return refuse(405, "method_not_allowed")
-	case r.ContentLength != 0:
+	case db && r.ContentLength > dashsock.MaxPasswordBody:
+		return words("body_too_large")
+	case !db && r.ContentLength != 0:
 		return refuse(400, "bad_request")
 	}
 	// Every refusal mode but peer answers after the assertion is checked.
 	if aerr != nil {
 		return refuse(401, "bad_assertion")
+	}
+	if _, _, mcp := dashtok.MCPPurpose(a.Purpose); mcp && db {
+		return refuse(404, "no_mcp")
 	}
 	if st, ok := refusals[s.mode]; ok {
 		return refuse(st, s.mode)
@@ -213,16 +243,51 @@ func (s *socketStub) answer(r *http.Request, a dashtok.Assertion, aerr error) (i
 	if !member {
 		return refuse(403, "not_a_member")
 	}
+	if db {
+		return s.dbPassword(r, a, p, words)
+	}
 	if r.RequestURI == "/v1/resolve" {
 		if dashsock.RoleClass(a.Role) != "rw" {
 			p.Resolve.DSNRW = ""
 		}
 		return 200, p.Resolve
 	}
-	if a.Role != dashcfg.RoleOwner || a.Purpose != "reveal" {
+	if a.Role != dashcfg.RoleOwner && a.Role != dashcfg.RoleDeveloper || a.Purpose != "reveal" {
 		p.Keys.ServiceRoleKey = ""
 	}
 	return 200, p.Keys
+}
+
+// stubInUse is the password the stand-in refuses as another login's.
+const stubInUse = "In-Use-Password-1-In-Use-Password-1"
+
+// dbPassword is the daemon's POST /v1/db-password without the store: its
+// refusals in its order, the table's in place of the node's and the store's.
+func (s *socketStub) dbPassword(r *http.Request, a dashtok.Assertion, p stubProject, words func(string) (int, any)) (int, any) {
+	switch {
+	case a.Purpose != "dbpass":
+		return 403, map[string]string{"code": "not_allowed"}
+	case a.Role != dashcfg.RoleOwner:
+		return 403, map[string]string{"code": "not_owner"}
+	case p.DBPassword == "unavailable", p.DBPassword == "containment", p.DBPassword == "no_pooler":
+		return words(p.DBPassword)
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(nil, r.Body, dashsock.MaxPasswordBody))
+	if mb := (*http.MaxBytesError)(nil); errors.As(err, &mb) {
+		return words("body_too_large")
+	}
+	pw, ok := dashsock.ReadPassword(body)
+	switch {
+	case err != nil || !ok:
+		return words("bad_request")
+	case !dashsock.PasswordOK(pw):
+		return words("bad_password")
+	case pw == stubInUse:
+		return words("password_in_use")
+	case p.DBPassword == "busy", p.DBPassword == "unknown_outcome":
+		return words(p.DBPassword)
+	}
+	return 202, dashsock.DBPasswordAnswer{OperationID: s.ops.Add(1)}
 }
 
 func (s *socketStub) write(l socketLogLine) {

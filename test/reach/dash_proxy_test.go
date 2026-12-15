@@ -631,7 +631,7 @@ func TestDash21_ProxyContract(t *testing.T) {
 		meta := dashPid(t, dashcfg.PgMeta0Name)
 		for _, q := range []Project{A, B} {
 			addr := netip.AddrPortFrom(ad.Pgcap, uint16(dashcfg.MetaPort(q.SubnetIndex))).String()
-			c, err := dashPgConnect(meta, addr, dashcfg.LoginRW, q.PostgresPassword)
+			c, err := dashPgConnect(meta, addr, dashcfg.LoginRW, pgPassword(t, q))
 			if err != nil {
 				t.Fatalf("the node's proxy, %s's port: %v", q.Ref, err)
 			}

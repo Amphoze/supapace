@@ -192,10 +192,13 @@ type MemberChange struct {
 // MemberResult is a committed change: Result is granted, changed, removed,
 // unchanged, invited (an invitation written or replaced) or cancelled (an
 // invitation removed); InForce is false while a push, rotation or clean-up is
-// owed.
+// owed; KeyKept is true when the member could read the project's service_role
+// key and it stays valid (a developer removed or lowered), and only then
+// present in the answer.
 type MemberResult struct {
 	Result  string `json:"result"`
 	InForce bool   `json:"in_force"`
+	KeyKept bool   `json:"key_kept,omitempty"`
 }
 
 // MemberHandler is the daemon's half of the dashboard's member change: the
@@ -400,8 +403,8 @@ func (c *Client) ChangeMember(ctx context.Context, m MemberChange) (MemberResult
 	if status == http.StatusOK {
 		var r MemberResult
 		var raw map[string]json.RawMessage
-		if json.Unmarshal(answer, &raw) != nil || len(raw) != 2 || raw["result"] == nil || raw["in_force"] == nil ||
-			json.Unmarshal(answer, &r) != nil || !memberResults[r.Result] {
+		if json.Unmarshal(answer, &raw) != nil || len(raw) != 2 && (len(raw) != 3 || string(raw["key_kept"]) != "true") ||
+			raw["result"] == nil || raw["in_force"] == nil || json.Unmarshal(answer, &r) != nil || !memberResults[r.Result] {
 			return MemberResult{}, ErrUnavailable
 		}
 		return r, nil

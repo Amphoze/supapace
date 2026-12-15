@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"net"
 	"os"
 	"path/filepath"
@@ -374,6 +375,20 @@ func TestCLI_DeveloperEnded_KeyLine(t *testing.T) {
 		_, stderr, code := f.run(t, args...)
 		if code != 0 || strings.Contains(stderr, line) != c.want {
 			t.Fatalf("%q: %q", c.role, stderr)
+		}
+	}
+	// A daemon that says it: its still_valid, and not the line above.
+	sv := "the service_role key of project " + mref + ", which this developer could read, stays valid: it passes the gateway and bypasses row-level security until it is rotated ('supapace project rotate-key " + mref + " --service')"
+	svJSON, _ := json.Marshal(sv)
+	for _, role := range []string{"", "read_only"} {
+		f := newFake(t, reply{200, memberDoc(role, "developer", "unchanged", `,"rotation":null,"still_valid":`+string(svJSON)+`,"jobs":null`)})
+		args := []string{"member", "remove", mref, "--subject", "alice"}
+		if role != "" {
+			args = []string{"member", "set-role", mref, "--subject", "alice", "--role", role}
+		}
+		_, stderr, code := f.run(t, args...)
+		if code != 0 || !strings.Contains(stderr, sv) || strings.Contains(stderr, line) {
+			t.Fatalf("%q with still_valid: %q", role, stderr)
 		}
 	}
 	// Rotated: no such line.

@@ -146,7 +146,10 @@ func TestMemberChanger(t *testing.T) {
 			t.Fatalf("%+v without containment: %v", m, err)
 		}
 	}
-	want(ch("carol", "read_only"), "changed")
+	// A developer lowered: the key it could read stays valid, and the result says so.
+	if r, err := c.ChangeMember(ctx, ch("carol", "read_only")); err != nil || r != (wakesock.MemberResult{Result: "changed", InForce: true, KeyKept: true}) {
+		t.Fatalf("developer lowered: %+v %v", r, err)
+	}
 	e.ops.failed = false
 	// Committed, not in force: the admin API's not_in_force.
 	d.pushErr = errors.New("disk full")
@@ -182,6 +185,13 @@ func TestMemberChanger(t *testing.T) {
 		t.Fatalf("no studio domain: %v", err)
 	}
 	d.domain = "studio.example.test"
+	// A developer removed while the push fails: not in force, and the key kept said.
+	want(ch("frank", "developer"), "granted")
+	d.pushErr = errors.New("disk full")
+	if r, err := c.ChangeMember(ctx, ch("frank", "")); err != nil || r != (wakesock.MemberResult{Result: "removed", InForce: false, KeyKept: true}) {
+		t.Fatalf("developer removed, not in force: %+v %v", r, err)
+	}
+	d.pushErr = nil
 	fl := lines("dashboard member change failed")
 	if len(fl) != 1 || !strings.Contains(fl[0], `target="\"\" \"erin\""`) || !strings.Contains(fl[0], "studio domain") {
 		t.Fatalf("failure line: %q", fl)

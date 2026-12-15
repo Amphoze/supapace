@@ -701,12 +701,12 @@ func TestResolve_RoleMustMatchTheTable(t *testing.T) {
 	}
 }
 
-func TestKeys_ServiceKeyOnlyForOwnerWithReveal(t *testing.T) {
+func TestKeys_ServiceKeyOnlyForOwnerOrDeveloperWithReveal(t *testing.T) {
 	r := newRig(t)
 	for _, tc := range []struct{ sub, role string }{
 		{"owner-1", dashcfg.RoleOwner}, {"dev-1", dashcfg.RoleDeveloper}, {"ro-1", dashcfg.RoleReadOnly},
 	} {
-		for _, purpose := range []string{"", "reveal"} {
+		for _, purpose := range []string{"", "reveal", "token", "test", "dbpass"} {
 			st, b := r.call("/v1/keys", r.assertion(refA, tc.sub, tc.role, purpose))
 			if st != 200 {
 				t.Fatalf("%s %q: %d %s", tc.role, purpose, st, b)
@@ -716,7 +716,7 @@ func TestKeys_ServiceKeyOnlyForOwnerWithReveal(t *testing.T) {
 				t.Fatal(err)
 			}
 			v, present := raw["service_role_key"]
-			want := tc.role == dashcfg.RoleOwner && purpose == "reveal"
+			want := tc.role != dashcfg.RoleReadOnly && purpose == "reveal"
 			if present != want || want && string(v) != `"`+svcTok+`"` {
 				t.Fatalf("%s %q: service_role_key %s present %v", tc.role, purpose, v, present)
 			}
@@ -922,7 +922,7 @@ func TestServer_LogsResolutionsAndKeyReleases_NeverASecret(t *testing.T) {
 			releases = append(releases, m)
 		}
 	}
-	if len(resolves) != 3 || len(releases) != 1 {
+	if len(resolves) != 3 || len(releases) != 2 {
 		t.Fatalf("%d resolve lines, %d release lines:\n%s", len(resolves), len(releases), logs)
 	}
 	for i, want := range []string{"owner-1", "ro-1", "dev-1"} {
@@ -931,8 +931,10 @@ func TestServer_LogsResolutionsAndKeyReleases_NeverASecret(t *testing.T) {
 			t.Fatalf("resolve line %v", m)
 		}
 	}
-	if m := releases[0]; m["ref"] != refA || m["sub"] != "owner-1" || m["iss"] != iss {
-		t.Fatalf("release line %v", m)
+	for i, want := range [][2]string{{"owner-1", dashcfg.RoleOwner}, {"dev-1", dashcfg.RoleDeveloper}} {
+		if m := releases[i]; m["ref"] != refA || m["sub"] != want[0] || m["iss"] != iss || m["role"] != want[1] {
+			t.Fatalf("release line %v", m)
+		}
 	}
 }
 

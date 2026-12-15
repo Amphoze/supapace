@@ -679,6 +679,17 @@ func (c cronRun) stoppedAfterTheSecondRun(t testing.TB) {
 // renders the new key, nothing pending is printed; on a project a failed
 // restore left restoring the rotation starts nothing.
 func restoreClauses(t *testing.T, S Project) {
+	// The earlier member changes re-keyed the shared login: one re-key, and
+	// the changes made while it ran queued as one more behind it. A restore
+	// is refused until the last has ended (each settles about 11 minutes).
+	deadline, last := time.Now().Add(35*time.Minute), int64(0)
+	for op := dashNewestOp(t, S.Ref); op.Kind == "rekey-login" && op.ID != last; op = dashNewestOp(t, S.Ref) {
+		if st, ok := pollOp(t, op.ID, deadline); !ok || st.State != "done" {
+			t.Fatalf("the re-key before the restore: %s at %s", st.State, st.Step)
+		}
+		last = op.ID
+		time.Sleep(dashRound) // a queued re-key is submitted in a later round of the daemon (7 s and 38 s seen)
+	}
 	sub := "reach-owner-restore"
 	memberOn(t, S.Ref, sub, dashcfg.RoleOwner)
 	old := serviceKey(t, S.Ref)

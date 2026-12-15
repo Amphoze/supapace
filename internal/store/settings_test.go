@@ -260,14 +260,14 @@ func TestPromoteNextSecret_OneTransactionAndIdempotent(t *testing.T) {
 	// The last statement fails: nothing of the swap stays.
 	sqlExec(t, s, `create function no_pending() returns trigger language plpgsql as $$ begin raise exception 'refused'; end $$`)
 	sqlExec(t, s, `create trigger no_pending before update of rekey_pending on project for each row execute function no_pending()`)
-	if err := s.PromoteNextSecret(ctx, r, name, "postgres"); err == nil {
+	if err := s.PromoteNextSecret(ctx, r, name, "postgres", false); err == nil {
 		t.Fatal("promoted through a failing statement")
 	}
 	if secretValue(t, s, r, name) != "old" || secretValue(t, s, r, name+".next") != "new" {
 		t.Fatal("a failed promotion left part of its writes")
 	}
 	sqlExec(t, s, "drop trigger no_pending on project")
-	must(t, s.PromoteNextSecret(ctx, r, name, "postgres"))
+	must(t, s.PromoteNextSecret(ctx, r, name, "postgres", false))
 	n, ct, err := s.GetSecret(ctx, r, name)
 	must(t, err)
 	if string(ct) != "new" || string(n) != "n-new" {
@@ -278,7 +278,7 @@ func TestPromoteNextSecret_OneTransactionAndIdempotent(t *testing.T) {
 		t.Fatalf("still pending %+v", p)
 	}
 	// A second call finds no .next and changes nothing.
-	must(t, s.PromoteNextSecret(ctx, r, name, "postgres"))
+	must(t, s.PromoteNextSecret(ctx, r, name, "postgres", false))
 	if secretValue(t, s, r, name) != "new" {
 		t.Fatal("a second call changed the secret")
 	}
@@ -292,7 +292,7 @@ func TestPromoteNextSecret_ReadOnlyLoginOwesTheCleanupAgain(t *testing.T) {
 	name := "pg." + roLogin + ".password"
 	// The converger had removed the record: it is there again, due after the delay.
 	promoteSecrets(t, s, r, name)
-	must(t, s.PromoteNextSecret(ctx, r, name, roLogin))
+	must(t, s.PromoteNextSecret(ctx, r, name, roLogin, false))
 	row, ok := memberCleanupRow(t, s, r)
 	if !ok {
 		t.Fatal("no clean-up record")
@@ -303,21 +303,21 @@ func TestPromoteNextSecret_ReadOnlyLoginOwesTheCleanupAgain(t *testing.T) {
 	sqlExec(t, s, "update readonly_cleanup set due = $2, due_fixed = true, failures = 3 where ref = $1", r, later)
 	sqlExec(t, s, "delete from secret where ref = $1", r)
 	promoteSecrets(t, s, r, name)
-	must(t, s.PromoteNextSecret(ctx, r, name, roLogin))
+	must(t, s.PromoteNextSecret(ctx, r, name, roLogin, false))
 	row, _ = memberCleanupRow(t, s, r)
 	if !row.Due.Equal(later) || row.DueFixed || row.Failures != 0 {
 		t.Fatalf("existing record after the promotion: %+v", row)
 	}
 	// A second call writes nothing.
 	sqlExec(t, s, "update readonly_cleanup set failures = 2 where ref = $1", r)
-	must(t, s.PromoteNextSecret(ctx, r, name, roLogin))
+	must(t, s.PromoteNextSecret(ctx, r, name, roLogin, false))
 	if row, _ = memberCleanupRow(t, s, r); row.Failures != 2 {
 		t.Fatal("a second call wrote the record")
 	}
 	// For postgres nothing is written.
 	r2 := newActive(t, s, 2)
 	promoteSecrets(t, s, r2, "pg.postgres.password")
-	must(t, s.PromoteNextSecret(ctx, r2, "pg.postgres.password", "postgres"))
+	must(t, s.PromoteNextSecret(ctx, r2, "pg.postgres.password", "postgres", false))
 	if _, ok := memberCleanupRow(t, s, r2); ok {
 		t.Fatal("a re-key of postgres owed the clean-up")
 	}

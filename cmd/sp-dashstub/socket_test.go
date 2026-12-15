@@ -224,7 +224,9 @@ func TestSocketStub_AnswersFromTable(t *testing.T) {
 	}{
 		{"u-owner", "owner", "reveal", true},
 		{"u-owner", "owner", "", false},
-		{"u-dev", "developer", "reveal", false},
+		{"u-dev", "developer", "reveal", true},
+		{"u-dev", "developer", "", false},
+		{"u-owner", "owner", "dbpass", false},
 		{"u-ro", "read_only", "reveal", false},
 	} {
 		status, body := h.post("/v1/keys", c.sub, c.role, c.purpose)
@@ -737,4 +739,114 @@ func TestSocketStub_ReadWriteIdleTimeouts(t *testing.T) {
 			t.Errorf("control: %v", err)
 		}
 	})
+}
+
+// /v1/db-password as the daemon answers it, without a re-key: the role and
+// purpose, the table's refusal, the body and the rule; an accepted password
+// gets the next operation id; the log holds no body.
+func TestSocketStub_DBPassword(t *testing.T) {
+	const pw = "Stub-Chosen-Pw-77-Stub-Chosen-Pw-77"
+	body := `{"password":"` + pw + `"}`
+	h := startSocket(t, stubTable())
+	send := func(sub, role, purpose, b string) (int, []byte) {
+		return h.do("POST", "/v1/db-password", h.assertion(dashtok.Assertion{Sub: sub, Ref: refA, Role: role, Purpose: purpose}), b)
+	}
+	// Each refusal with words: the daemon's message, printable ASCII of at
+	// most 512 bytes (what the dashboard passes through).
+	words := func(what string, st int, b []byte, status int, code string) {
+		t.Helper()
+		var m map[string]string
+		if json.Unmarshal(b, &m) != nil || st != status || m["code"] != code || m["error"] != code ||
+			m["message"] != dashsock.DBPasswordRefusals[code].Message || len(m) != 3 || len(m["message"]) > 512 ||
+			strings.ContainsFunc(m["message"], func(r rune) bool { return r < 0x20 || r > 0x7e }) {
+			t.Errorf("%s: %d %s, want %d %s", what, st, b, status, code)
+		}
+	}
+	// The fixed password of another login; an MCP purpose.
+	st, b := send("u-owner", "owner", "dbpass", `{"password":"In-Use-Password-1-In-Use-Password-1"}`)
+	words("in use", st, b, 400, "password_in_use")
+	st, b = send("u-owner", "owner", dashtok.MCPPurposePrefix+"0123456789abcdef", body)
+	wantCode(t, "mcp purpose", st, b, 404, "no_mcp")
+	st, b = send("u-owner", "owner", "dbpass", `{"password":"`+strings.Repeat("abcdefg", 5)+`"}`)
+	words("7 different", st, b, 400, "bad_password")
+	for _, c := range []struct{ sub, role string }{{"u-owner", "owner"}, {"u-dev", "developer"}, {"u-ro", "read_only"}} {
+		for _, purpose := range []string{"", "reveal", "token", "dbpass"} {
+			st, b := send(c.sub, c.role, purpose, body)
+			switch {
+			case c.role == "owner" && purpose == "dbpass":
+				if st != 202 {
+					t.Errorf("owner dbpass: %d %s", st, b)
+				}
+			case purpose != "dbpass":
+				wantCode(t, c.role+" "+purpose, st, b, 403, "not_allowed")
+			default:
+				wantCode(t, c.role+" dbpass", st, b, 403, "not_owner")
+			}
+		}
+	}
+	st, b = send("u-owner", "owner", "dbpass", body)
+	if st != 202 || string(b) != `{"operation_id":2}` {
+		t.Errorf("second: %d %s", st, b)
+	}
+	st, b = send("u-dev", "owner", "dbpass", body)
+	wantCode(t, "claimed owner", st, b, 403, "not_a_member")
+	for name, c := range map[string]struct {
+		body, code string
+		status     int
+	}{
+		"31":           {`{"password":"abcdefgh` + strings.Repeat("a", 23) + `"}`, "bad_password", 400},
+		"129":          {`{"password":"` + strings.Repeat("a", 129) + `"}`, "bad_password", 400},
+		"a space":      {`{"password":"abcdef ghijklm"}`, "bad_password", 400},
+		"non-ASCII":    {`{"password":"abcdéfghijklm"}`, "bad_password", 400},
+		"empty":        {``, "bad_request", 400},
+		"extra member": {`{"password":"` + pw + `","x":"y"}`, "bad_request", 400},
+		"1025 bytes":   {`{"password":"` + strings.Repeat("a", 1010) + `"}`, "body_too_large", 413},
+	} {
+		st, b := send("u-owner", "owner", "dbpass", c.body)
+		words(name, st, b, c.status, c.code)
+	}
+	if st, b := h.do("POST", "/v1/keys", h.assertion(dashtok.Assertion{Sub: "u-owner", Ref: refA, Role: "owner"}), "{}"); st != 400 {
+		t.Errorf("keys with a body: %d %s", st, b)
+	}
+	if bytes.Contains(must(os.ReadFile(h.sock+".log")), []byte(pw)) {
+		t.Error("the log holds the password")
+	}
+	for _, l := range h.logLines() {
+		if l.Path == "/v1/db-password" && l.Ref != refA {
+			t.Errorf("log line %+v", l)
+		}
+	}
+
+	for _, refusal := range []string{"unavailable", "containment", "no_pooler", "busy", "unknown_outcome"} {
+		table := strings.Replace(stubTable(), `"keys": {"anon_key"`, `"db_password": "`+refusal+`", "keys": {"anon_key"`, 1)
+		h := startSocket(t, table)
+		st, b := h.do("POST", "/v1/db-password", h.assertion(dashtok.Assertion{Sub: "u-owner", Ref: refA, Role: "owner", Purpose: "dbpass"}), body)
+		words(refusal, st, b, dashsock.DBPasswordRefusals[refusal].Status, refusal)
+		// The rule is read before busy, and after the node's refusals.
+		st, b = h.do("POST", "/v1/db-password", h.assertion(dashtok.Assertion{Sub: "u-owner", Ref: refA, Role: "owner", Purpose: "dbpass"}), `{"password":"short"}`)
+		if refusal == "busy" || refusal == "unknown_outcome" {
+			words(refusal+", short", st, b, 400, "bad_password")
+		} else {
+			words(refusal+", short", st, b, dashsock.DBPasswordRefusals[refusal].Status, refusal)
+		}
+		// The developer is refused first whatever the table says.
+		st, b = h.do("POST", "/v1/db-password", h.assertion(dashtok.Assertion{Sub: "u-dev", Ref: refA, Role: "developer", Purpose: "dbpass"}), body)
+		wantCode(t, refusal+", developer", st, b, 403, "not_owner")
+	}
+	var errb bytes.Buffer
+	dir := t.TempDir()
+	write(t, filepath.Join(dir, "table.json"), strings.Replace(stubTable(), `"keys": {"anon_key"`, `"db_password": "later", "keys": {"anon_key"`, 1))
+	_, pubFile, _ := dashtok.GenerateKey()
+	write(t, filepath.Join(dir, "assert.pub"), string(pubFile))
+	if _, _, err := newSocketStub([]string{"--listen", filepath.Join(dir, "s"), "--public", filepath.Join(dir, "assert.pub"),
+		"--node", node1, "--table", filepath.Join(dir, "table.json")}, &errb); err == nil || !strings.Contains(err.Error(), "db_password") {
+		t.Errorf("an unknown db_password: %v", err)
+	}
+}
+
+func must(b []byte, err error) []byte {
+	if err != nil {
+		panic(err)
+	}
+	return b
 }

@@ -77,7 +77,8 @@ type DataAPI struct {
 }
 
 // KeysAnswer is the answer to POST /v1/keys. ServiceRoleKey is set only for an
-// owner under an assertion whose purpose is reveal; otherwise it is absent.
+// owner or a developer under an assertion whose purpose is reveal; otherwise
+// it is absent.
 type KeysAnswer struct {
 	AnonKey        string       `json:"anon_key"`
 	SigningKeys    []SigningKey `json:"signing_keys"`

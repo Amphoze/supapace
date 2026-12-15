@@ -6,6 +6,7 @@ package saga
 
 import (
 	"context"
+	"crypto/subtle"
 	"errors"
 	"fmt"
 	"io"
@@ -18,6 +19,7 @@ import (
 	"github.com/Amphoze/supapace/internal/dashfile"
 	"github.com/Amphoze/supapace/internal/dashsock"
 	"github.com/Amphoze/supapace/internal/jwtx"
+	"github.com/Amphoze/supapace/internal/poolcfg"
 	"github.com/Amphoze/supapace/internal/secrets"
 	"github.com/Amphoze/supapace/internal/store"
 )
@@ -26,6 +28,9 @@ import (
 func (r *Runner) DashProjects() dashsock.Projects { return dashProjects{r} }
 
 type dashProjects struct{ r *Runner }
+
+// The worker seals the dashboard's database password: it holds the key.
+var _ dashsock.DBPassword = dashProjects{}
 
 // Facts: a project placed on this node in state active, restarting or
 // restoring; any other, and one the store does not know, is ErrNotHere.
@@ -128,6 +133,67 @@ func (d dashProjects) Keys(ctx context.Context, ref string) (anon, service strin
 		public = append(public, k)
 	}
 	return anon, service, public, nil
+}
+
+// distinctFromPostgres are the secrets of the platform's other logins, which
+// bootstrap's verifiers require to differ from the postgres login's.
+var distinctFromPostgres = []string{"pg.supabase_admin.password", "pg.authenticator.password",
+	dashcfg.SecretROPassword, "pg.supapace_realtime.password", poolcfg.SecretManagerPassword}
+
+// SetDBPassword seals password under the postgres login's secret name with
+// the project's key, as the re-key's L1 seals its own, and hands it to the
+// store, which stores it as the pending secret, records the issuance and
+// submits the chosen re-key in one transaction. Only sealed bytes leave here.
+// The store's refusals become the socket's: a re-key open or queued is
+// PasswordBusy with the settle time in force (RekeySettle on a node that is
+// not a development node).
+func (d dashProjects) SetDBPassword(ctx context.Context, ref, iss, sub, password string) (int64, error) {
+	const login = "postgres"
+	secret := rekeySecrets[login]
+	dek, err := d.r.dek(ctx, ref, false)
+	if err != nil {
+		return 0, err
+	}
+	defer clear(dek)
+	plain := []byte(password)
+	defer clear(plain)
+	// The platform's logins have distinct passwords: a restore's re-key
+	// (bootstrap.Rekey) refuses a project where two are the same, and a
+	// login that shared it would log in as postgres.
+	for _, name := range distinctFromPostgres {
+		b, err := d.r.secret(ctx, dek, ref, name)
+		if errors.Is(err, store.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return 0, err
+		}
+		same := subtle.ConstantTimeCompare(b, plain) == 1
+		clear(b)
+		if same {
+			return 0, dashsock.ErrPasswordInUse
+		}
+	}
+	n, ct, err := secrets.Seal(dek, ref, secret, plain)
+	if err != nil {
+		return 0, err
+	}
+	id, err := d.r.st.SubmitChosenRekey(ctx, ref, login, secret, n, ct, iss, sub)
+	switch {
+	case errors.Is(err, store.ErrRekeyOpen):
+		return 0, dashsock.PasswordBusy{Settle: settleTime()}
+	case errors.Is(err, store.ErrRekeyQueued):
+		return 0, dashsock.PasswordBusy{Queued: true, Settle: settleTime()}
+	case errors.Is(err, store.ErrNotActive):
+		return 0, dashsock.ErrNotActive
+	case errors.Is(err, store.ErrConflict):
+		return 0, dashsock.ErrBusy
+	case errors.Is(err, store.ErrCommitUnknown):
+		return 0, dashsock.ErrUnknownOutcome
+	case errors.Is(err, store.ErrNotFound):
+		return 0, dashsock.ErrNotMember
+	}
+	return id, err
 }
 
 // Functions: ref's deployed functions at their newest versions, and the names

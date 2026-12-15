@@ -450,8 +450,11 @@ func memberNotes(verb, ref string) func(io.Writer, int, []byte) int {
 				say(w, "%s", *d.StillValid)
 			}
 		case "unchanged":
-			// A developer whose membership ends or is lowered may hold the key.
-			if d.Previous == "developer" && (d.Role == nil || *d.Role == "read_only") {
+			// A developer whose membership ends or is lowered could read the key:
+			// the daemon says so; an older one did not, and this line stands in.
+			if d.StillValid != nil {
+				say(w, "%s", *d.StillValid)
+			} else if d.Previous == "developer" && (d.Role == nil || *d.Role == "read_only") {
 				say(w, "the service_role key of project %s was not rotated; a developer may have captured it from the "+
 					"project's traffic: 'supapace project rotate-key %s --service' rotates it", ref, ref)
 			}

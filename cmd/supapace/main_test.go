@@ -765,3 +765,54 @@ func TestNoted(t *testing.T) {
 		t.Fatalf("%q", b.String())
 	}
 }
+
+// A refusal names its status, code and message on stderr, the body still on
+// stdout as received: a delete refused beside a running re-key, and a wait
+// whose operation can no longer be read.
+func TestCLI_RefusalOnStderr(t *testing.T) {
+	refusal := `{"code":"conflict","message":"operation 7 (rekey-login) of the project is running; wait for it to end"}`
+	f := newFake(t, reply{409, refusal})
+	out, errOut, code := f.run(t, "project", "delete", "abcdefghij0123456789")
+	if out != refusal || code != 1 || !strings.Contains(errOut, "409 conflict: operation 7 (rekey-login) of the project is running") {
+		t.Fatalf("stdout %q stderr %q exit %d", out, errOut, code)
+	}
+	f = newFake(t, reply{202, accepted}, reply{404, `{"code":"not_found","message":"no operation 1"}`})
+	if _, errOut, code = f.run(t, "project", "delete", "abcdefghij0123456789"); code != 1 || !strings.Contains(errOut, "404 not_found: no operation 1") {
+		t.Fatalf("stderr %q exit %d", errOut, code)
+	}
+	// A body that is not a refusal document: the status alone.
+	f = newFake(t, reply{502, "bad gateway"})
+	if _, errOut, code = f.run(t, "project", "show", "abcdefghij0123456789"); code != 1 || !strings.Contains(errOut, "refused: 502") {
+		t.Fatalf("stderr %q exit %d", errOut, code)
+	}
+}
+
+// No refusal leaves stderr empty: a command with notes of its own gets the
+// line when its notes said nothing, and one that says the message itself
+// (logs) is not told twice. The line is one sanitised line whatever the
+// message holds.
+func TestCLI_RefusalNeverSilent(t *testing.T) {
+	ref := "abcdefghij0123456789"
+	busy := `{"code":"conflict","message":"operation 7 (rekey-login) of the project is running; wait for it to end"}`
+	for _, args := range [][]string{
+		{"project", "reset-password", ref, "--login", "postgres"},
+		{"op", "show", "7"},
+		{"member", "list", ref},
+		{"service", "show", ref},
+		{"dashboard", "show"},
+	} {
+		f := newFake(t, reply{409, busy})
+		out, errOut, code := f.run(t, args...)
+		if out != busy || code != 1 || errOut != "supapace: refused: 409 conflict: operation 7 (rekey-login) of the project is running; wait for it to end\n" {
+			t.Errorf("%v: stdout %q stderr %q exit %d", args, out, errOut, code)
+		}
+	}
+	f := newFake(t, reply{409, `{"code":"conflict","message":"the pooler does not run on this node"}`})
+	if _, errOut, _ := f.run(t, "node", "logs", "--container", "pooler"); strings.Contains(errOut, "refused") || strings.Count(errOut, "\n") != 1 {
+		t.Errorf("logs: stderr %q", errOut)
+	}
+	f = newFake(t, reply{400, `{"code":"bad_request","message":"a\u001b[31mb\nsupapace: done"}`})
+	if _, errOut, _ := f.run(t, "project", "show", ref); strings.ContainsRune(errOut, 0x1b) || strings.Count(errOut, "\n") != 1 || !strings.Contains(errOut, "refused: 400 bad_request") {
+		t.Errorf("a message with control characters: stderr %q", errOut)
+	}
+}

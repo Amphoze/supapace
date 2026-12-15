@@ -345,7 +345,8 @@ func (s *Store) FinishOperation(ctx context.Context, id int64, state, lastError 
 
 // RetryOperation puts a failed operation back to pending with attempts 0,
 // unless its ref has another open operation, and a restore or a service change
-// only while it is the ref's newest operation. It also raises params.job_floor
+// only while it is the ref's newest operation, a re-key only while it is its
+// login's newest re-key. It also raises params.job_floor
 // to the highest job id, so the retried steps never take an earlier pass's job.
 func (s *Store) RetryOperation(ctx context.Context, id int64) error {
 	return s.tx(ctx, func(tx pgx.Tx) error {
@@ -377,6 +378,20 @@ func (s *Store) RetryOperation(ctx context.Context, id int64) error {
 		if err := tx.QueryRow(ctx, "select coalesce((select max(id) from operation where ref = $2 and id > $1), 0)",
 			id, ref).Scan(&newer); err != nil {
 			return err
+		}
+		// A re-key's steps read and promote its login's pending secret: after a
+		// newer re-key of that login it would adopt that one's password (a
+		// password chosen in the dashboard, say) or find none.
+		if kind == "rekey-login" {
+			var newerKey int64
+			if err := tx.QueryRow(ctx, `select coalesce(max(n.id), 0) from operation o join operation n on n.ref = o.ref
+					and n.kind = 'rekey-login' and n.params->>'login' = o.params->>'login' and n.id > o.id
+				where o.id = $1`, id).Scan(&newerKey); err != nil {
+				return err
+			}
+			if newerKey != 0 {
+				return fmt.Errorf("%w: operation %d, a newer re-key of this login, was accepted after it; a re-key is retried only while it is its login's newest", ErrConflict, newerKey)
+			}
 		}
 		switch {
 		case newer == 0:

@@ -78,7 +78,10 @@ func TestMemberChanger_ByEmail(t *testing.T) {
 	}
 	want(byMail("boss", anaMail, "developer"), "granted")
 	want(byMail("boss", anaMail, "developer"), "unchanged")
-	want(byMail("boss", anaMail, "read_only"), "changed")
+	if r, err := c.ChangeMember(ctx, byMail("boss", anaMail, "read_only")); err != nil ||
+		r != (wakesock.MemberResult{Result: "changed", InForce: true, KeyKept: true}) { // a developer lowered
+		t.Fatalf("lowered: %+v %v", r, err)
+	}
 	if e.role(t, dashIss, "ana-sub") != "read_only" || len(e.invites(t, demoRef)) != 0 {
 		t.Fatal("a known person was not changed in place")
 	}

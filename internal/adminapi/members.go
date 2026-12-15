@@ -75,7 +75,7 @@ const (
 	noStudioDomain     = "this node has no studio domain, so it serves no dashboard; give it one with 'supapaced init --studio-domain DOMAIN' (see 'supapaced init --help')"
 	maxPrincipal       = 255
 	maxIssuerURL       = dashfile.MaxURLBytes
-	stillValidSentence = "the service_role key of project %s, which this owner could read, stays valid: it passes the gateway " +
+	stillValidSentence = "the service_role key of project %s, which %s, stays valid: it passes the gateway " +
 		"and bypasses row-level security until it is rotated ('supapace project rotate-key %s --service')"
 )
 
@@ -491,9 +491,19 @@ func (a *api) change(ctx context.Context, p dashboardPusher, ref, iss, subject, 
 		if err != nil {
 			return nil, err
 		}
-		if from == "owner" && toRole != "owner" {
-			sv := fmt.Sprintf(stillValidSentence, ref, ref)
-			doc.ServiceKey, doc.StillValid = "kept", &sv
+		// An owner or a developer could read the key: one whose role ends or
+		// is lowered leaves it valid, and the answer says so. Only an owner's
+		// is a key kept against the default.
+		if from == "owner" && toRole != "owner" || from == "developer" && rank[toRole] < rank[from] {
+			who := "this " + from + " could read"
+			if toRole == "developer" { // an owner lowered: still a reader of it
+				who = "this member can still read"
+			}
+			sv := fmt.Sprintf(stillValidSentence, ref, who, ref)
+			doc.StillValid = &sv
+			if from == "owner" {
+				doc.ServiceKey = "kept"
+			}
 		}
 	}
 	if !tag.invite {

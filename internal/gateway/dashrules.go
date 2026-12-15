@@ -11,6 +11,10 @@ import (
 	"github.com/Amphoze/supapace/internal/dashtok"
 )
 
+// dbPasswordBody is the body cap of the database password route: the
+// dashboard socket's (dashsock.MaxPasswordBody).
+const dbPasswordBody = 1 << 10
+
 // sessionCookie is the dashboard's session cookie, host-only.
 const sessionCookie = "__Host-sp-session"
 
@@ -101,11 +105,26 @@ func (d *Dashboard) rules(w http.ResponseWriter, r *http.Request, dt *dashTable,
 			return refuse(8, http.StatusForbidden, "read_only")
 		}
 	}
-	// 9. The reveal purpose: an owner's GET of the project's keys, spelled exactly.
+	// 9. The reveal purpose: an owner's or a developer's GET of the project's
+	// keys, spelled exactly. The dbpass purpose: an owner's PATCH of the
+	// project's database password, spelled exactly and without a query; a
+	// developer's is refused here (read_only's was, by rule 8).
 	_, query, _ := strings.Cut(r.RequestURI, "?")
-	if keys, ok := strings.CutPrefix(raw, "/api/v1/projects/"+dr.Ref+"/api-keys"); ok && role == dashcfg.RoleOwner &&
+	if keys, ok := strings.CutPrefix(raw, "/api/v1/projects/"+dr.Ref+"/api-keys"); ok && (role == dashcfg.RoleOwner || role == dashcfg.RoleDeveloper) &&
 		r.Method == http.MethodGet && query == "reveal=true" && (keys == "" || keys[0] == '/' && !strings.Contains(keys[1:], "/")) {
 		dr.Purpose = "reveal"
+	}
+	// The database password route is matched on the decoded, lower-cased
+	// path, so that no spelling a server may route as it passes for a
+	// developer; only the exact one carries the purpose.
+	dbPass := r.Method == http.MethodPatch && strings.Join(lp, "/") == "api/platform/projects/"+dr.Ref+"/db-password"
+	if dbPass {
+		if role != dashcfg.RoleOwner {
+			return refuse(9, http.StatusForbidden, "owner_only")
+		}
+		if raw == "/api/platform/projects/"+dr.Ref+"/db-password" && r.RequestURI == raw {
+			dr.Purpose = "dbpass"
+		}
 	}
 	// The token purposes, under which alone the dashboard socket issues a token, each route
 	// spelled exactly (the query is the page's and is not read): "token", a member's POST of the
@@ -124,6 +143,9 @@ func (d *Dashboard) rules(w http.ResponseWriter, r *http.Request, dt *dashTable,
 	limit := int64(dashcfg.Limits.BodyBytes)
 	if r.Method == http.MethodPost && apiPath(lp) && len(lp) == 2 && lp[1] == "parse-query" {
 		limit = int64(dashcfg.Limits.ParseBodyBytes)
+	}
+	if dbPass {
+		limit = dbPasswordBody
 	}
 	if r.ContentLength > limit {
 		return refuse(10, http.StatusRequestEntityTooLarge, "body_too_large")
