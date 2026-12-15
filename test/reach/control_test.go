@@ -356,7 +356,7 @@ func TestPool_QueuedRekeySubmittedByAPass(t *testing.T) {
 	if err := pooledLogin(t, S.Ref, "postgres", mid, poolcfg.TxnPort); err != nil {
 		t.Fatalf("the password in force while the second is queued: %v", err)
 	}
-	if op, ok := pollOp(t, first, time.Now().Add(13*time.Minute)); !ok || op.State != "done" {
+	if op, ok := pollOp(t, first, time.Now().Add(settleBound(t))); !ok || op.State != "done" {
 		t.Fatalf("the first re-key: %+v", op)
 	}
 	// The pass submits the queued one: a re-key of S newer than the first.
@@ -381,7 +381,7 @@ func TestPool_QueuedRekeySubmittedByAPass(t *testing.T) {
 	if err := pooledLogin(t, S.Ref, "postgres", connection(t, S.Ref, "owner", "transaction").Password, poolcfg.TxnPort); err != nil {
 		t.Errorf("the second re-key's password: %v", err)
 	}
-	if op, ok := pollOp(t, second, time.Now().Add(13*time.Minute)); !ok || op.State != "done" {
+	if op, ok := pollOp(t, second, time.Now().Add(settleBound(t))); !ok || op.State != "done" {
 		t.Errorf("the second re-key: %+v", op)
 	}
 }

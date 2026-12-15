@@ -692,9 +692,9 @@ func restoreClauses(t *testing.T, S Project) {
 	// An earlier member change that re-keyed a shared login (a read_only
 	// member's ends rotate the read-only one; a rotation asked for, postgres):
 	// one re-key, and the changes made while it ran queued as one more
-	// behind it. A restore is refused until the last has ended (each settles
-	// about 11 minutes).
-	deadline, last := time.Now().Add(35*time.Minute), int64(0)
+	// behind it. A restore is refused until the last has ended (each waits
+	// the node's settle time).
+	deadline, last := time.Now().Add(2*settleBound(t)+5*time.Minute), int64(0)
 	for op := dashNewestOp(t, S.Ref); op.Kind == "rekey-login" && op.ID != last; op = dashNewestOp(t, S.Ref) {
 		if st, ok := pollOp(t, op.ID, deadline); !ok || st.State != "done" {
 			t.Fatalf("the re-key before the restore: %s at %s", st.State, st.Step)

@@ -47,6 +47,11 @@ SVC ?=
 # authorization-code flow (the node's daemon then redeems each code at the stand-in's token
 # endpoint); unset or implicit: with the implicit flow. One flow for the whole run.
 DASH_FLOW ?=
+# SETTLE: the seconds a re-key of a database password waits before its second
+# termination on the node make node-up starts (its node file's rekey_settle_s, which a
+# development node alone honours); 0: the built-in 615 s of a real node. The suite reads
+# the node's value for its waits.
+SETTLE ?= 90
 # The node's memory limit in GiB; node-up and node-bare refuse to start the node
 # unless this machine has that and 2 GiB more available.
 # make reach-dash runs the browser tests, whose container may take 4 GiB: start that
@@ -279,7 +284,7 @@ node-up node-bare:
 		[ "$$avail" -ge $$(($(NODE_MEM) + 2)) ] || { echo "node: $$avail GiB available; a node of $(NODE_MEM) GiB needs $$(($(NODE_MEM) + 2))" >&2; exit 1; }
 	docker build --build-arg NODE_IMAGE=$(NODE_BASE) -t $(NODE_IMAGE) test/harness/node
 	mkdir -p $(BIN) "$(IMAGE_CACHE)"
-	docker run -d --privileged --cgroupns private --memory $(NODE_MEM)g --stop-timeout 60 --name $(NODE) -e SP_NODE_MODE=$(MODE)$(if $(nolimits), -e SP_LIMITS=0)$(if $(DASH), -e SP_STUDIO_DOMAIN=$(STUDIO_DOMAIN))$(if $(POOLER), -e POOLER=1 -e SP_POOLER_LABEL=db)$(if $(SVC), -e SVC=1) \
+	docker run -d --privileged --cgroupns private --memory $(NODE_MEM)g --stop-timeout 60 --name $(NODE) -e SP_NODE_MODE=$(MODE) -e SP_REKEY_SETTLE_S=$(SETTLE)$(if $(nolimits), -e SP_LIMITS=0)$(if $(DASH), -e SP_STUDIO_DOMAIN=$(STUDIO_DOMAIN))$(if $(POOLER), -e POOLER=1 -e SP_POOLER_LABEL=db)$(if $(SVC), -e SVC=1) \
 		$(if $(filter 0,$(SP_OFFSITE)),,--add-host $(S3_NAME):$(S3_ADDR1)) \
 		$(builtin_mount) \
 		-v $(NODE)-docker:/var/lib/docker -v $(NODE)-state:/var/lib/sp \

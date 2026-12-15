@@ -169,11 +169,11 @@ func TestDash34_RemovalKeepsPassword(t *testing.T) {
 		t.Fatalf("a read_only member's removal: exit %d, want the read-only login re-keyed: %s", code, brief(out))
 	}
 	t.Logf("RECORD a read_only member's removal: re-key of %s, queued %v", d.DBPassword.Login, d.DBPassword.Queued)
-	if !waitUntil(15*time.Minute, func() bool {
+	if !waitUntil(settleBound(t), func() bool {
 		time.Sleep(10 * time.Second)
 		return pooledLogin(t, S.Ref, dashcfg.LoginRO, roOld, poolcfg.SessionPort) != nil
 	}) {
-		t.Errorf("the read-only login's old password still connects 15 min after the removal")
+		t.Errorf("the read-only login's old password still connects %v after the removal", settleBound(t))
 	} else {
 		t.Logf("RECORD the read-only login's old password refused %v after the removal", time.Since(at).Round(time.Second))
 	}

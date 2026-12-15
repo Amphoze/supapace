@@ -1047,8 +1047,9 @@ func dashResetFromSheet(t *testing.T, engine string) {
 	if rc != 0 || d.DBPassword == nil || d.DBPassword.Kept || d.DBStillValid != nil {
 		t.Fatalf("member remove --rotate-db-password of the developer: exit %d: %s", rc, brief(out))
 	}
-	t.Logf("RECORD the removal right after the reset: service_key %s, still_valid %v", d.ServiceKey, d.StillValid != nil)
-	op, ok := pollOp(t, chosen.ID, time.Now().Add(14*time.Minute))
+	t.Logf("RECORD the removal right after the reset (%v after it, the node's settle time %v): service_key %s, still_valid %v",
+		time.Since(since).Round(time.Second), rekeySettle(t), d.ServiceKey, d.StillValid != nil)
+	op, ok := pollOp(t, chosen.ID, time.Now().Add(settleBound(t)))
 	if !ok || op.State != "done" {
 		t.Fatalf("the reset's operation %d: %s at %s", chosen.ID, op.State, op.Step)
 	}
@@ -1171,10 +1172,11 @@ func dashResetFromSettings(t *testing.T, engine string) {
 	if st != http.StatusConflict || code != "busy" || !strings.Contains(msg, dashBusySettling) {
 		t.Errorf("a reset after the stopped project's: %d %s %q, want 409 busy naming the settling change", st, code, msg)
 	}
+	t.Logf("RECORD the reset after the stopped project's asked %v after it (the node's settle time %v)", time.Since(first).Round(time.Second), rekeySettle(t))
 	old = stopped
 	// The window, measured once: the next reset is the dialog's below, asked
 	// as soon as the operation has ended.
-	if op, ok := pollOp(t, window.ID, time.Now().Add(14*time.Minute)); !ok || op.State != "done" {
+	if op, ok := pollOp(t, window.ID, time.Now().Add(settleBound(t))); !ok || op.State != "done" {
 		t.Fatalf("the stopped project's reset, operation %d: %s at %s", window.ID, op.State, op.Step)
 	}
 	t.Logf("RECORD the reset's operation %d ended %v after it was asked", window.ID, time.Since(first).Round(time.Second))

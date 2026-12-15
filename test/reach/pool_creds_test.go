@@ -87,9 +87,9 @@ func TestPool_ResetPasswordCutsTheOldOneOnBothPorts(t *testing.T) {
 	if !strings.Contains(res["rekeyed_at"].(string), "T") {
 		t.Fatalf("result %v", res)
 	}
-	// The second termination at the settle time (the full 615 s unless the
-	// node file shortens it).
-	op, ok := pollOp(t, rk.OperationID, time.Now().Add(13*time.Minute))
+	// The second termination at the settle time (the node's: the full 615 s
+	// unless a development node's file shortens it).
+	op, ok := pollOp(t, rk.OperationID, time.Now().Add(settleBound(t)))
 	_, res = opDoc(t, rk.OperationID)
 	if !ok || op.State != "done" || res["second_termination"] != "done" {
 		t.Fatalf("the re-key did not end done with its second termination: %+v %v", op, res)

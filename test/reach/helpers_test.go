@@ -52,6 +52,7 @@ import (
 
 	"github.com/Amphoze/supapace/internal/jwtx"
 	"github.com/Amphoze/supapace/internal/nodecfg"
+	"github.com/Amphoze/supapace/internal/saga"
 	"github.com/Amphoze/supapace/internal/secrets"
 	"github.com/Amphoze/supapace/internal/store"
 )
@@ -716,6 +717,24 @@ func nodeConf(t testing.TB) nodecfg.Config {
 		t.Fatalf("node config: %v", err)
 	}
 	return c
+}
+
+// rekeySettle is the wait of a re-key on this node between its first and
+// second termination: the node file's rekey_settle_s on a development node
+// (make node-up SETTLE), the built-in one otherwise.
+func rekeySettle(t testing.TB) time.Duration {
+	t.Helper()
+	if s := nodeConf(t).RekeySettleS; s > 0 && nodecfg.DevNode(paths) {
+		return time.Duration(s) * time.Second
+	}
+	return saga.RekeySettle
+}
+
+// settleBound is how long a test waits for a re-key to end: its settle time
+// and five minutes for its steps, a daemon round and a slow node.
+func settleBound(t testing.TB) time.Duration {
+	t.Helper()
+	return rekeySettle(t) + 5*time.Minute
 }
 
 func uplink(t testing.TB) string {

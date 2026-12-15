@@ -12750,3 +12750,20 @@ The connect-sheet series 0074–0081 is unchanged.
   asked for; it still logs a line when it does.
 - CI: the `pooler` configuration runs `^TestDash3[0-4]_` and its PASS check names TestDash33 and
   TestDash34 too.
+
+### 2026-12-15 — test nodes re-key with a short settle time (make node-up SETTLE)
+- `make node-up` passes `SETTLE` (default 90 s) to the node as `SP_REKEY_SETTLE_S`; `node-init.sh`
+  writes it into the node file's `rekey_settle_s` on first boot, right after `supapaced init --dev`
+  (the key goes before the indented file's last `}`; the file stays 0600). `SETTLE=0` leaves the
+  key out: the built-in 615 s. Every node `make node-up` starts is a development node, CI's
+  included, so the daemon honours it; `reach-host` (also `--dev`) has no pooler and no re-key wait.
+- `rekeySettle(t)` (helpers_test.go) reads the node's value (the built-in `saga.RekeySettle` unless
+  the node is a development node with the key set); `settleBound(t)` is it plus 5 minutes. The waits
+  for a re-key's end use it: TestPool_ResetPasswordCutsTheOldOneOnBothPorts,
+  TestPool_QueuedRekeySubmittedByAPass, TestDash32's two pollOp, TestDash34's read-only rotation,
+  and the re-keys before restore_parked (2 × settleBound + 5 min). With 615 s each bound is at least
+  the fixed one it replaced.
+- The checks made inside a settle window need it to outlast them: TestDash32's last ones came 13 s
+  (the removal queued behind the reset) and 10 s (the busy refusal after the stopped project's
+  reset) into it on a local pooler node (RECORD lines name both times and the node's settle time);
+  90 s leaves a slow runner several times that.

@@ -4,7 +4,9 @@
 #   1  loop-backed XFS with user and project quotas at /var/lib/supapace/projects,
 #      and the repository filesystem (user quota, nosuid, nodev, noexec) at
 #      /var/lib/supapace/repo
-#   2  supapaced init, first boot only; the object-store stand-in declared  (full)
+#   2  supapaced init, first boot only, with SP_REKEY_SETTLE_S (make node-up SETTLE)
+#      as the node file's rekey_settle_s unless it is 0; the object-store stand-in
+#      declared  (full)
 #   3  supapaced nft load before dockerd; table record  (full)
 #   4  dockerd; docker load the cached images it lacks; /run/sp-node-ready
 #   5  supervisor loop: supapaced serve, again after 1 s, never while
@@ -214,6 +216,14 @@ if [ "$mode" = full ]; then
 		(umask 077 && "$BIN/supapaced" init --dev --no-systemd --ack-escrow --domain sp.test \
 			${studio:+--studio-domain "$studio"} ${label:+--pooler-label "$label"} ${nolimits:+--flow-limits off} >"$STATE/init.out" 2>&1) ||
 			{ log "supapaced init failed; its output is in $STATE/init.out"; exit 1; }
+		# The node file is init's indented JSON: the key goes in before its last line.
+		settle=${SP_REKEY_SETTLE_S:-0}
+		if [ "$settle" != 0 ]; then
+			case $settle in *[!0-9]*) log "SP_REKEY_SETTLE_S=$settle is not a number of seconds"; exit 1 ;; esac
+			[ "$(tail -n 1 /etc/supapace/node.json)" = "}" ] || { log "the node file does not end with }: rekey_settle_s not set"; exit 1; }
+			(umask 077 && { sed '$d' /etc/supapace/node.json; printf '  ,"rekey_settle_s": %s\n}\n' "$settle"; } >/etc/supapace/node.json.tmp) &&
+				mv /etc/supapace/node.json.tmp /etc/supapace/node.json
+		fi
 	fi
 	declare_offsite || { log "declaring the object-store stand-in failed"; exit 1; }
 	"$BIN/supapaced" nft load
