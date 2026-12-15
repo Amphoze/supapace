@@ -87,6 +87,16 @@ type memberDoc struct {
 	} `json:"rotation"`
 	StillValid *string `json:"still_valid"`
 	Jobs       *string `json:"jobs"`
+	// The database password of the login the former role used: kept, or a
+	// re-key submitted (operation_id) or queued; db_still_valid says a kept
+	// postgres password of a member who no longer uses that login.
+	DBPassword *struct {
+		Login       string `json:"login"`
+		OperationID int64  `json:"operation_id"`
+		Queued      bool   `json:"queued"`
+		Kept        bool   `json:"kept"`
+	} `json:"db_password"`
+	DBStillValid *string `json:"db_still_valid"`
 }
 
 func memberCLI(t testing.TB, args ...string) (memberDoc, string, int) {
@@ -679,9 +689,11 @@ func (c cronRun) stoppedAfterTheSecondRun(t testing.TB) {
 // renders the new key, nothing pending is printed; on a project a failed
 // restore left restoring the rotation starts nothing.
 func restoreClauses(t *testing.T, S Project) {
-	// The earlier member changes re-keyed the shared login: one re-key, and
-	// the changes made while it ran queued as one more behind it. A restore
-	// is refused until the last has ended (each settles about 11 minutes).
+	// An earlier member change that re-keyed a shared login (a read_only
+	// member's ends rotate the read-only one; a rotation asked for, postgres):
+	// one re-key, and the changes made while it ran queued as one more
+	// behind it. A restore is refused until the last has ended (each settles
+	// about 11 minutes).
 	deadline, last := time.Now().Add(35*time.Minute), int64(0)
 	for op := dashNewestOp(t, S.Ref); op.Kind == "rekey-login" && op.ID != last; op = dashNewestOp(t, S.Ref) {
 		if st, ok := pollOp(t, op.ID, deadline); !ok || st.State != "done" {

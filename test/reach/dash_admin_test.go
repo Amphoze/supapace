@@ -199,8 +199,8 @@ func dashChange(t testing.TB, admin *http.Cookie, token, ref, sub, role, want, s
 	form := url.Values{"token": {token}, "ref": {ref}, "issuer": {issuer(t).Iss}, "subject": {sub}, "role": {role}}
 	r := dashAdminPost(t, admin, form)
 	shown := func(b string) bool { return dashAccessMember(b, ref, sub) == stored }
-	switch done := dashDone(r); done {
-	case want:
+	switch done := dashDone(r); {
+	case done == want:
 		// The gateway takes the change in before it answers: the page the
 		// answer sends to shows the notice and the person's sheet as changed.
 		si := dash(t, "_", admin)
@@ -209,14 +209,17 @@ func dashChange(t testing.TB, admin *http.Cookie, token, ref, sub, role, want, s
 		if page.StatusCode != http.StatusOK || !strings.Contains(body, `role="status">`+dashDoneNotice[want]) {
 			t.Errorf("the page after %s: %s, no notice %q: %s", want, describe(page), dashDoneNotice[want], brief(body))
 		}
-		if strings.HasSuffix(want, "_key") && (!strings.Contains(body, dashKeyStaysValid) || !strings.Contains(body, dashRotateServiceCmd)) {
+		if strings.Contains(want, "_key") && (!strings.Contains(body, dashKeyStaysValid) || !strings.Contains(body, dashRotateServiceCmd)) {
 			t.Errorf("the page after %s does not say the service key stays valid (%q) and how to rotate it (%q)", want, dashKeyStaysValid, dashRotateServiceCmd)
+		}
+		if db := strings.HasSuffix(want, "_db"); db != strings.Contains(body, dashDBKept) || db && !strings.Contains(body, dashDBResetHint) {
+			t.Errorf("the page after %s: says the database password stays valid %v, want %v (with %q)", want, strings.Contains(body, dashDBKept), db, dashDBResetHint)
 		}
 		if !shown(body) {
 			t.Errorf("the page after %s shows %s on %s as %q at once, want %q", want, sub, ref, dashAccessMember(body, ref, sub), stored)
 		}
-	case "pending":
-		t.Logf("%s of %s on %s: pending", role, sub, ref)
+	case strings.HasPrefix(done, "pending"):
+		t.Logf("%s of %s on %s: %s", role, sub, ref, done)
 		inForceWithin(t, dashRound)
 		dashTeamUntil(t, "the person's sheet after a pending change", admin, shown)
 	default:
@@ -235,10 +238,34 @@ const (
 )
 
 // dashDoneNotice is the first sentence of the page's notice of an outcome.
-var dashDoneNotice = map[string]string{"granted": "Access granted.", "changed": "Role changed.", "removed": "Access removed.",
-	"changed_key": "Role changed.", "removed_key": "Access removed.",
-	"invited": "Invitation saved.", "cancelled": "Invitation cancelled.", "not_member": "That person is not a member of that project",
-	"invalid": "That request was not valid."}
+var dashDoneNotice = func() map[string]string {
+	m := map[string]string{"granted": "Access granted.", "changed": "Role changed.", "removed": "Access removed.",
+		"changed_key": "Role changed.", "removed_key": "Access removed.", "pending": "The change is recorded.", "pending_key": "The change is recorded.",
+		"invited": "Invitation saved.", "cancelled": "Invitation cancelled.", "not_member": "That person is not a member of that project",
+		"invalid": "That request was not valid."}
+	for _, c := range []string{"changed", "removed", "pending", "changed_key", "removed_key", "pending_key"} {
+		m[c+"_db"] = m[c]
+	}
+	return m
+}()
+
+// dashDBKept is what an outcome with "_db" adds: the database password the
+// person knew stays valid, and how an owner changes it.
+const (
+	dashDBKept      = "The database password this person knew stays valid"
+	dashDBResetHint = "Reset database password"
+)
+
+// dashDB is code as the Team page answers a change that keeps the postgres
+// password of a member who no longer uses it: with "_db" on a node with a
+// pooler (where that password is issued), code itself otherwise.
+func dashDB(t testing.TB, code string) string {
+	t.Helper()
+	if poolerLabel(t) != "" {
+		return code + "_db"
+	}
+	return code
+}
 
 // TestDash28_AdminAccess: an admin grants, changes and removes a person's
 // access from the Team page's forms (by subject, as a person's sheet posts);
@@ -336,7 +363,7 @@ func TestDash28_AdminAccess(t *testing.T) {
 
 	t.Log("5. the admin changes the person to read_only")
 	// A developer lowered: the notice says the key they could read stays valid.
-	dashChange(t, admin, token, S.Ref, dashGranteeSub, "read_only", "changed_key", dashcfg.RoleReadOnly)
+	dashChange(t, admin, token, S.Ref, dashGranteeSub, "read_only", dashDB(t, "changed_key"), dashcfg.RoleReadOnly)
 	if got := dashCard(string(bodyOf(dashProjectPage(t, grantee))), S.Ref); got != "Read-only" {
 		t.Errorf("the grantee's page after the change shows the project as %q, want Read-only", got)
 	}

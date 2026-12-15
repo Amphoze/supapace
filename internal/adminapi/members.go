@@ -77,6 +77,9 @@ const (
 	maxIssuerURL       = dashfile.MaxURLBytes
 	stillValidSentence = "the service_role key of project %s, which %s, stays valid: it passes the gateway " +
 		"and bypasses row-level security until it is rotated ('supapace project rotate-key %s --service')"
+	dbStillValidSentence = "the database password of the postgres login of project %s, which this %s knew, stays valid: " +
+		"it connects to the project's database until it is changed (by an owner: 'Reset database password' under " +
+		"Database Settings in the dashboard; by the operator: 'supapace project reset-password %s --login postgres')"
 )
 
 type rotationJSON struct {
@@ -102,10 +105,14 @@ type memberDocJSON struct {
 	ServiceKey   string        `json:"service_key"`
 	Rotation     *rotationJSON `json:"rotation"`
 	StillValid   *string       `json:"still_valid"`
-	Jobs         *string       `json:"jobs"`
-	Generation   *int64        `json:"dashboard_generation"`
+	// DBStillValid says that the postgres password a former owner or
+	// developer knew was kept and stays valid, and how to change it.
+	DBStillValid *string `json:"db_still_valid,omitempty"`
+	Jobs         *string `json:"jobs"`
+	Generation   *int64  `json:"dashboard_generation"`
 	// DBPassword is the re-key of the login the former role used: submitted,
-	// queued, or kept as the request asked; absent when the change owes none
+	// queued, or kept (the postgres login's default, or as the request
+	// asked); absent when the change owes none
 	// (a raised role, no capability).
 	DBPassword *rekeyJSON `json:"db_password,omitempty"`
 	// Email and Result are a change asked by e-mail's: the address and
@@ -365,8 +372,9 @@ func (a *api) setRole(r *http.Request) (any, error) {
 		Role       string  `json:"role"`
 		ServiceKey string  `json:"service_key"`
 		KeepDB     bool    `json:"keep_db_password"`
+		RotateDB   bool    `json:"rotate_db_password"`
 	}
-	return a.changeMember(r, &req, &req.Issuer, &req.Subject, &req.Role, &req.ServiceKey, &req.KeepDB)
+	return a.changeMember(r, &req, &req.Issuer, &req.Subject, &req.Role, &req.ServiceKey, &req.KeepDB, &req.RotateDB)
 }
 
 func (a *api) removeMember(r *http.Request) (any, error) {
@@ -375,16 +383,18 @@ func (a *api) removeMember(r *http.Request) (any, error) {
 		Subject    string  `json:"subject"`
 		ServiceKey string  `json:"service_key"`
 		KeepDB     bool    `json:"keep_db_password"`
+		RotateDB   bool    `json:"rotate_db_password"`
 	}
-	return a.changeMember(r, &req, &req.Issuer, &req.Subject, nil, &req.ServiceKey, &req.KeepDB)
+	return a.changeMember(r, &req, &req.Issuer, &req.Subject, nil, &req.ServiceKey, &req.KeepDB, &req.RotateDB)
 }
 
 // changeMember changes a member's role (to "" removes it). An owner whose
 // membership ends rotates the project's service key unless the request
 // keeps it; any change rotates it when the request asks, but an owner who
 // stays an owner never does. A read_only membership that ends cleans the
-// read-only role once the change is in force.
-func (a *api) changeMember(r *http.Request, req any, issuer **string, subject, to, serviceKey *string, keepDB *bool) (any, error) {
+// read-only role once the change is in force. keep_db_password and
+// rotate_db_password name the database password's fate (change).
+func (a *api) changeMember(r *http.Request, req any, issuer **string, subject, to, serviceKey *string, keepDB, rotateDB *bool) (any, error) {
 	p, err := a.writer()
 	if err != nil {
 		return nil, err
@@ -410,18 +420,27 @@ func (a *api) changeMember(r *http.Request, req any, issuer **string, subject, t
 	default:
 		return nil, badRequest("service_key must be default, keep or rotate")
 	}
+	db := "default"
+	switch {
+	case *keepDB && *rotateDB:
+		return nil, badRequest("keep_db_password and rotate_db_password exclude each other")
+	case *keepDB:
+		db = "keep"
+	case *rotateDB:
+		db = "rotate"
+	}
 	ctx := r.Context()
 	iss, err := a.principal(ctx, *issuer, *subject)
 	if err != nil {
 		return nil, err
 	}
-	return a.change(ctx, p, ref, iss, *subject, toRole, sk, *keepDB, byOperator, docTag{})
+	return a.change(ctx, p, ref, iss, *subject, toRole, sk, db, byOperator, docTag{})
 }
 
 // change changes a member's role, toRole "" removes it, and brings the change
 // into force: the one change, of the admin API and of a dashboard admin
-// alike. sk is default, keep or rotate.
-func (a *api) change(ctx context.Context, p dashboardPusher, ref, iss, subject, toRole, sk string, keepDB bool, by string, tag docTag) (any, error) {
+// alike. sk is default, keep or rotate; so is db, the database password's.
+func (a *api) change(ctx context.Context, p dashboardPusher, ref, iss, subject, toRole, sk, db string, by string, tag docTag) (any, error) {
 	from, err := a.st.MemberRole(ctx, ref, iss, subject)
 	if errors.Is(err, store.ErrNotFound) {
 		return nil, a.notMember(ctx, ref)
@@ -433,6 +452,12 @@ func (a *api) change(ctx context.Context, p dashboardPusher, ref, iss, subject, 
 	if ownerStays && sk == "rotate" {
 		return nil, badRequest("an owner who stays an owner keeps the project's service key; rotate it on its own with "+
 			"'supapace project rotate-key %s --service'", ref)
+	}
+	// An asked re-key that the change does not owe (a role raised or kept) is
+	// refused: it would be dropped in silence.
+	if db == "rotate" && rank[toRole] >= rank[from] {
+		return nil, badRequest("rotate_db_password goes with a removal or a lowered role, and this change is neither; change a "+
+			"database password on its own with 'supapace project reset-password %s --login LOGIN'", ref)
 	}
 	rotate := !ownerStays && (sk == "rotate" || from == "owner" && sk != "keep")
 	jobs := from == "read_only" && toRole != "read_only"
@@ -453,23 +478,32 @@ func (a *api) change(ctx context.Context, p dashboardPusher, ref, iss, subject, 
 	if toRole != "" {
 		doc.Role = &toRole
 	}
-	// A removal or a lowered role re-keys the login the former role used,
-	// unless kept: submitted before the change, so that no committed change
-	// is left without its re-key. Without the capability, and on a node
-	// without a pooler label, it is as before: no password of that login
-	// was issued there.
-	// A password kept is said in the answer and in the change's log line.
-	dbPassword := "unchanged"
+	// A removal or a lowered role owes a decision on the password of the
+	// login the former role used. The postgres login, shared by every owner
+	// and developer and their applications, is kept unless the request
+	// rotates it (as on the hosted platform); the read-only login is
+	// re-keyed unless the request keeps it. A re-key is submitted before the
+	// change, so that no committed change is left without it. Without the
+	// capability, and on a node without a pooler label, it is as before: no
+	// password of that login was issued there.
+	// A password kept is said in the answer and in the change's log line;
+	// for a former owner or developer who no longer uses the postgres login,
+	// with db_still_valid.
+	dbPassword, dbValid := "unchanged", ""
 	if _, ok := a.ops.(credentialOps); ok && rank[toRole] < rank[from] && a.issues() {
-		rk := rekeyJSON{Ref: ref, Login: roleLogin[from], Kept: true}
+		login := roleLogin[from]
+		rk := rekeyJSON{Ref: ref, Login: login, Kept: true}
 		dbPassword = "kept"
-		if !keepDB {
+		if db == "rotate" || login != "postgres" && db != "keep" {
 			if rk, err = a.submitRekey(ctx, ref, roleLogin[from]); err != nil {
 				return nil, err
 			}
 			if dbPassword = "submitted"; rk.Queued {
 				dbPassword = "queued"
 			}
+		} else if login == "postgres" && roleLogin[toRole] != "postgres" {
+			dbValid = fmt.Sprintf(dbStillValidSentence, ref, from, ref)
+			doc.DBStillValid = &dbValid
 		}
 		doc.DBPassword = &rk
 	}
@@ -512,7 +546,7 @@ func (a *api) change(ctx context.Context, p dashboardPusher, ref, iss, subject, 
 	// The one record of who changed whose role, and of a service key or a
 	// database password kept.
 	slog.Info("admin API: member changed", "ref", ref, "issuer", iss, "subject", subject,
-		"from", from, "to", toRole, "service_key", doc.ServiceKey, "db_password", dbPassword, "by", by)
+		"from", from, "to", toRole, "service_key", doc.ServiceKey, "db_password", dbPassword, "db_still_valid", dbValid, "by", by)
 	return a.inForce(ctx, p, &doc, outcome, jobs)
 }
 

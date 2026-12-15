@@ -947,7 +947,8 @@ under the SIL Open Font License); the pages load nothing from any other origin, 
 scripting off. `/` has no form for anyone. The Team page lists one row per person over every
 project, with their access, and the pending invitations; **Manage access** opens a sheet with
 one role per project of the node, each saved on its own, and what lowering or removing a role
-replaces. A change by `sub` takes none with a space at either end: such a paste would name a
+replaces and what stays valid (an owner's or a developer's database password stays valid; an
+owner changes it with "Reset database password" under Database Settings). A change by `sub` takes none with a space at either end: such a paste would name a
 person who never signs in.
 
 **Dashboard admins.** An admin's change from the page is the change `supapace member add`,
@@ -1184,6 +1185,12 @@ systemctl start supapaced
   person's sessions.
 - While the old daemon still runs beside a new gateway, log-outs are kept by the gateway and
   recorded once the new daemon answers; an old gateway never asks the daemon to record one.
+- A changed default: removing an owner or a developer, or lowering their role, no longer
+  changes the shared `postgres` password (an older build changed it unless
+  `--keep-db-password` was given). A script or a runbook that removed a member to end their
+  database access must now add `--rotate-db-password` (`rotate_db_password` in the admin
+  API); without it the answer's `db_still_valid` says that the password the member knew
+  stays valid. A read-only member's removal changes the read-only login's password as before.
 
 ### Going back to an older build
 

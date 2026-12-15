@@ -154,6 +154,10 @@ func TestMember_ClientReadsExactAnswers(t *testing.T) {
 		"200 key_kept text":  {200, `{"result":"removed","in_force":true,"key_kept":"true"}`},
 		"200 key_kept and x": {200, `{"result":"removed","in_force":true,"key_kept":true,"x":1}`},
 		"200 key_kept alone": {200, `{"result":"removed","key_kept":true,"x":1}`},
+		"200 db empty":       {200, `{"result":"removed","in_force":true,"db_still_valid":""}`},
+		"200 db not text":    {200, `{"result":"removed","in_force":true,"db_still_valid":true}`},
+		"200 db control":     {200, `{"result":"removed","in_force":true,"db_still_valid":"a\nb"}`},
+		"200 db and x":       {200, `{"result":"removed","in_force":true,"db_still_valid":"a","x":1}`},
 		"200 not JSON":       {200, `granted`},
 		"400":                {400, `{"code":"bad_request"}`},
 	} {
@@ -288,5 +292,89 @@ func fakeListener(t *testing.T, path string, status int, body string) io.Closer 
 func TestMember_CallerWaitsLongerThanTheDaemon(t *testing.T) {
 	if MemberWait != MemberBound+5*time.Second || MemberWait <= MemberBound+peerWindow {
 		t.Fatalf("MemberWait %v, MemberBound %v, listener writes until %v", MemberWait, MemberBound, MemberBound+peerWindow)
+	}
+}
+
+// The kept database password crosses on the current path, with key_kept or
+// without; the path an older gateway calls never carries it, so its answer
+// stays one that gateway reads (two members, or three with key_kept): a new
+// daemon with an old gateway.
+func TestMember_DBStillValidCrossesOnlyTheNewPath(t *testing.T) {
+	h := &memberHandler{}
+	path := serve(t, os.Getuid(), h)
+	c := NewClient(path)
+	// As long as the admin API's sentence, which is over 255 bytes.
+	sv := "the database password of the postgres login of project x, which this developer knew, stays valid" + strings.Repeat(" ok", 100)
+	for _, key := range []bool{false, true} {
+		want := MemberResult{Result: "removed", InForce: true, KeyKept: key, DBStillValid: sv}
+		h.set(want, nil)
+		if got, err := c.ChangeMember(context.Background(), okChange); err != nil || got != want {
+			t.Errorf("%+v: %+v %v", want, got, err)
+		}
+	}
+	hc := rawClient(path)
+	h.set(MemberResult{Result: "removed", InForce: true, KeyKept: true, DBStillValid: sv}, nil)
+	if status, got := post(t, hc, "/v1/member", memberBody(okChange)); status != http.StatusOK || got != `{"result":"removed","in_force":true,"key_kept":true}`+"\n" {
+		t.Errorf("the older path: %d %q", status, got)
+	}
+	h.set(MemberResult{Result: "removed", InForce: true, DBStillValid: sv}, nil)
+	if status, got := post(t, hc, "/v1/member", memberBody(okChange)); status != http.StatusOK || got != `{"result":"removed","in_force":true}`+"\n" {
+		t.Errorf("the older path: %d %q", status, got)
+	}
+	if status, got := post(t, hc, "/v1/member/2", memberBody(okChange)); status != http.StatusOK ||
+		got != `{"result":"removed","in_force":true,"db_still_valid":"`+sv+`"}`+"\n" {
+		t.Errorf("the current path: %d %q", status, got)
+	}
+}
+
+// An older daemon has no current path (404 not_found): the client asks the
+// older one, once, and reads its answer; nothing of a kept database password
+// is claimed. A new gateway with an old daemon.
+func TestMember_OlderDaemon(t *testing.T) {
+	path := sockPath(t)
+	ln, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var asked []string
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		asked = append(asked, r.RequestURI)
+		mu.Unlock()
+		if r.RequestURI != "/v1/member" {
+			w.WriteHeader(404)
+			io.WriteString(w, `{"code":"not_found"}`)
+			return
+		}
+		io.WriteString(w, `{"result":"removed","in_force":true,"key_kept":true}`)
+	})}
+	go srv.Serve(ln)
+	defer srv.Close()
+	got, err := NewClient(path).ChangeMember(context.Background(), okChange)
+	if want := (MemberResult{Result: "removed", InForce: true, KeyKept: true}); err != nil || got != want {
+		t.Fatalf("%+v %v", got, err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if strings.Join(asked, " ") != "/v1/member/2 /v1/member" {
+		t.Fatalf("asked %q", asked)
+	}
+}
+
+// A current daemon's own 404 (no such project, no such member) is its answer,
+// not an older daemon's missing path: the client does not ask the older path
+// after it, so the handler is asked for one change once.
+func TestMember_A404OfTheCurrentPathIsNotAskedAgain(t *testing.T) {
+	for _, want := range []error{ErrNoProject, ErrNotMember} {
+		h := &memberHandler{}
+		c := NewClient(serve(t, os.Getuid(), h))
+		h.set(MemberResult{}, want)
+		if _, err := c.ChangeMember(context.Background(), okChange); !errors.Is(err, want) {
+			t.Errorf("%v: %v", want, err)
+		}
+		if n := len(h.calls()); n != 1 {
+			t.Errorf("%v: the handler was asked %d times, want once", want, n)
+		}
 	}
 }

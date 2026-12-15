@@ -91,8 +91,14 @@ const (
 	codePath   = "/v1/code"
 	logOutPath = "/v1/logout"
 	memberPath = "/v1/member"
-	seenPath   = "/v1/seen"
-	maxSeen    = 1 << 10 // a seen request's body
+	// member2Path is the member change whose answer may carry
+	// db_still_valid; memberPath's never does, for a gateway that reads
+	// only its members.
+	member2Path = "/v1/member/2"
+	seenPath    = "/v1/seen"
+	maxSeen     = 1 << 10 // a seen request's body
+	// maxStillValid bounds a member result's db_still_valid.
+	maxStillValid = 1 << 10
 )
 
 // MemberBound is the daemon's bound for one member change: a change may
@@ -194,11 +200,14 @@ type MemberChange struct {
 // invitation removed); InForce is false while a push, rotation or clean-up is
 // owed; KeyKept is true when the member could read the project's service_role
 // key and it stays valid (a developer removed or lowered), and only then
-// present in the answer.
+// present in the answer. DBStillValid is the admin API's sentence when the
+// postgres password the member knew is kept and stays valid, and only then
+// present, on member2Path alone.
 type MemberResult struct {
-	Result  string `json:"result"`
-	InForce bool   `json:"in_force"`
-	KeyKept bool   `json:"key_kept,omitempty"`
+	Result       string `json:"result"`
+	InForce      bool   `json:"in_force"`
+	KeyKept      bool   `json:"key_kept,omitempty"`
+	DBStillValid string `json:"db_still_valid,omitempty"`
 }
 
 // MemberHandler is the daemon's half of the dashboard's member change: the
@@ -396,15 +405,27 @@ func (c *Client) ChangeMember(ctx context.Context, m MemberChange) (MemberResult
 	if err != nil {
 		return MemberResult{}, ErrUnavailable
 	}
-	status, answer, err := c.do(ctx, memberPath, b, MemberWait)
+	status, answer, err := c.do(ctx, member2Path, b, MemberWait)
+	if err == nil && status == http.StatusNotFound && string(answer) == `{"code":"not_found"}` {
+		// A daemon older than member2Path: nothing was changed; ask its path.
+		status, answer, err = c.do(ctx, memberPath, b, MemberWait)
+	}
 	if err != nil {
 		return MemberResult{}, err
 	}
 	if status == http.StatusOK {
 		var r MemberResult
 		var raw map[string]json.RawMessage
-		if json.Unmarshal(answer, &raw) != nil || len(raw) != 2 && (len(raw) != 3 || string(raw["key_kept"]) != "true") ||
-			raw["result"] == nil || raw["in_force"] == nil || json.Unmarshal(answer, &r) != nil || !memberResults[r.Result] {
+		json.Unmarshal(answer, &raw)
+		n := 2
+		for _, k := range []string{"key_kept", "db_still_valid"} {
+			if raw[k] != nil {
+				n++
+			}
+		}
+		if raw == nil || len(raw) != n || raw["key_kept"] != nil && string(raw["key_kept"]) != "true" ||
+			raw["result"] == nil || raw["in_force"] == nil || json.Unmarshal(answer, &r) != nil || !memberResults[r.Result] ||
+			raw["db_still_valid"] != nil && !stillValidOK(r.DBStillValid) {
 			return MemberResult{}, ErrUnavailable
 		}
 		return r, nil
@@ -558,7 +579,7 @@ func (s server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	lh, hasLogOut := s.h.(LogOutHandler)
 	isLogOut := hasLogOut && r.RequestURI == logOutPath
 	mh, hasMember := s.h.(MemberHandler)
-	isMember := hasMember && r.RequestURI == memberPath
+	isMember := hasMember && (r.RequestURI == memberPath || r.RequestURI == member2Path)
 	sh, hasSeen := s.h.(SeenHandler)
 	isSeen := hasSeen && r.RequestURI == seenPath
 	switch {
@@ -728,6 +749,9 @@ func serveMember(w http.ResponseWriter, r *http.Request, h MemberHandler) {
 		return err
 	})
 	if err == nil && memberResults[res.Result] {
+		if r.RequestURI != member2Path || !stillValidOK(res.DBStillValid) {
+			res.DBStillValid = "" // a gateway older than member2Path reads only its members
+		}
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(res)
 		return
@@ -808,6 +832,11 @@ func readStrings(body io.Reader, fields map[string]*string, optional string) boo
 }
 
 // printable: 1 to 255 bytes of printable ASCII, as an issuer and a subject are.
+// stillValidOK: a db_still_valid of 1 to maxStillValid printable ASCII bytes.
+func stillValidOK(s string) bool {
+	return s != "" && len(s) <= maxStillValid && !strings.ContainsFunc(s, func(r rune) bool { return r < 0x20 || r > 0x7e })
+}
+
 func printable(s string) bool {
 	return s != "" && len(s) <= 255 && !strings.ContainsFunc(s, func(r rune) bool { return r < 0x20 || r > 0x7e })
 }

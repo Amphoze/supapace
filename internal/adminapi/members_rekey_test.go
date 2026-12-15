@@ -58,7 +58,7 @@ func TestMemberRemove_SubmitsTheRekeyOfThatRolesLogin(t *testing.T) {
 	e.setIssuer(t)
 	for _, c := range []struct{ role, login string }{{"owner", "postgres"}, {"developer", "postgres"}, {"read_only", dashcfg.LoginRO}} {
 		e.memberOf(t, "m-"+c.role, c.role)
-		rk := e.change(t, "/members/remove", `{"subject":"m-`+c.role+`","service_key":"keep"}`)
+		rk := e.change(t, "/members/remove", `{"subject":"m-`+c.role+`","service_key":"keep","rotate_db_password":true}`)
 		if rk == nil || rk.Login != c.login || rk.OperationID == 0 {
 			t.Fatalf("%s: %+v", c.role, rk)
 		}
@@ -80,11 +80,11 @@ func TestMemberDemote_SubmitsTheRekeyOfTheFormerRolesLogin(t *testing.T) {
 	if rk := e.change(t, "/members/role", `{"subject":"a","role":"owner"}`); rk != nil {
 		t.Fatalf("raised: %+v", rk)
 	}
-	if rk := e.change(t, "/members/role", `{"subject":"a","role":"developer","service_key":"keep"}`); rk == nil || rk.Login != "postgres" {
+	if rk := e.change(t, "/members/role", `{"subject":"a","role":"developer","service_key":"keep","rotate_db_password":true}`); rk == nil || rk.Login != "postgres" || rk.OperationID == 0 {
 		t.Fatalf("owner to developer: %+v", rk)
 	}
 	e.finishRekeys(t)
-	if rk := e.change(t, "/members/role", `{"subject":"a","role":"read_only"}`); rk == nil || rk.Login != "postgres" {
+	if rk := e.change(t, "/members/role", `{"subject":"a","role":"read_only","rotate_db_password":true}`); rk == nil || rk.Login != "postgres" || rk.OperationID == 0 {
 		t.Fatalf("developer to read_only: %+v", rk)
 	}
 }
@@ -97,7 +97,7 @@ func TestMemberRemove_OpenOperationQueuesAndTheRemovalStillCommits(t *testing.T)
 	e.setIssuer(t)
 	e.memberOf(t, "a", "developer")
 	e.memberOf(t, "b", "read_only")
-	if rk := e.change(t, "/members/remove", `{"subject":"a"}`); rk == nil || rk.Queued || rk.OperationID == 0 {
+	if rk := e.change(t, "/members/remove", `{"subject":"a","rotate_db_password":true}`); rk == nil || rk.Queued || rk.OperationID == 0 {
 		t.Fatalf("first: %+v", rk)
 	}
 	rk := e.change(t, "/members/remove", `{"subject":"b"}`)
@@ -136,8 +136,8 @@ func TestMemberRemove_KeepDbPasswordSubmitsNothing(t *testing.T) {
 		t.Fatalf("the kept password is not logged: %s", b.String())
 	}
 	b.Reset()
-	// Control: without the flag the same removal submits.
-	if rk := e.change(t, "/members/remove", `{"subject":"b"}`); rk == nil || rk.Kept || len(rekeyOps(t, e, demoRef)) != 1 {
+	// Control: asked to rotate, the same removal submits.
+	if rk := e.change(t, "/members/remove", `{"subject":"b","rotate_db_password":true}`); rk == nil || rk.Kept || len(rekeyOps(t, e, demoRef)) != 1 {
 		t.Fatalf("control: %+v", rk)
 	}
 	if !strings.Contains(b.String(), "db_password=submitted") {
@@ -179,7 +179,7 @@ func TestMemberRemove_OnANodeWithoutAPoolerSubmitsNothing(t *testing.T) {
 	e.memberOf(t, "a", "developer")
 	e.memberOf(t, "b", "developer")
 	b := logs(t)
-	if rk := e.change(t, "/members/remove", `{"subject":"a"}`); rk != nil || len(rekeyOps(t, e, demoRef)) != 0 {
+	if rk := e.change(t, "/members/remove", `{"subject":"a","rotate_db_password":true}`); rk != nil || len(rekeyOps(t, e, demoRef)) != 0 {
 		t.Fatalf("no pooler: %+v, %d re-keys", rk, len(rekeyOps(t, e, demoRef)))
 	}
 	l, err := e.st.PendingRekeys(context.Background())
@@ -189,7 +189,7 @@ func TestMemberRemove_OnANodeWithoutAPoolerSubmitsNothing(t *testing.T) {
 	}
 	e.nodeFile(t, "db")
 	e.withDashCreds(t)
-	if rk := e.change(t, "/members/remove", `{"subject":"b"}`); rk == nil || rk.OperationID == 0 {
+	if rk := e.change(t, "/members/remove", `{"subject":"b","rotate_db_password":true}`); rk == nil || rk.OperationID == 0 {
 		t.Fatalf("control, a pooler node: %+v", rk)
 	}
 }
@@ -223,7 +223,7 @@ func TestMemberRemove_RekeysWhileContainmentIsNotVerified(t *testing.T) {
 	if n := len(rekeyOps(t, e, demoRef)); n != 0 {
 		t.Fatalf("the refused reset submitted %d", n)
 	}
-	if rk := e.change(t, "/members/remove", `{"subject":"a"}`); rk == nil || rk.OperationID == 0 {
+	if rk := e.change(t, "/members/remove", `{"subject":"a","rotate_db_password":true}`); rk == nil || rk.OperationID == 0 {
 		t.Fatalf("removal while not contained: %+v", rk)
 	}
 }

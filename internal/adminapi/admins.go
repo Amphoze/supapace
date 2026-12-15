@@ -242,14 +242,22 @@ func (c *MemberChanger) change(ctx context.Context, m wakesock.MemberChange) (_ 
 	switch {
 	case err == nil:
 		d, _ := doc.(*memberDocJSON)
-		return wakesock.MemberResult{Result: result, InForce: true, KeyKept: d != nil && d.StillValid != nil}, "", nil
+		r := wakesock.MemberResult{Result: result, InForce: true}
+		if d != nil {
+			r.KeyKept = d.StillValid != nil
+			if d.DBStillValid != nil {
+				r.DBStillValid = *d.DBStillValid
+			}
+		}
+		return r, "", nil
 	case errors.As(err, &nif): // committed; not yet in force
 		var e struct {
 			errorJSON
-			StillValid *string `json:"still_valid"`
+			StillValid   *string `json:"still_valid"`
+			DBStillValid string  `json:"db_still_valid"`
 		}
 		json.Unmarshal(nif.body, &e) // its message: what is still owed
-		return wakesock.MemberResult{Result: result, InForce: false, KeyKept: e.StillValid != nil}, e.Message, nil
+		return wakesock.MemberResult{Result: result, InForce: false, KeyKept: e.StillValid != nil, DBStillValid: e.DBStillValid}, e.Message, nil
 	}
 	return wakesock.MemberResult{}, "", memberError(err)
 }
@@ -318,7 +326,7 @@ func (a *api) ensure(ctx context.Context, p dashboardPusher, ref, iss, sub, role
 	if role == "" {
 		tag.Result = "removed"
 	}
-	doc, err = a.change(ctx, p, ref, iss, sub, role, "default", false, by, tag)
+	doc, err = a.change(ctx, p, ref, iss, sub, role, "default", "default", by, tag)
 	return tag.Result, doc, err
 }
 

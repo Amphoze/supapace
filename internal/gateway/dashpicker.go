@@ -230,7 +230,7 @@ var pickerPage = template.Must(template.New("picker").Parse(`<!doctype html><htm
 <div class="sheet" id="{{.ID}}" role="dialog" aria-labelledby="{{.ID}}-t"><a class="scrim" href="#" tabindex="-1" aria-label="Close"></a><div class="panel">
 <div class="ph"><div><h2 id="{{.ID}}-t">Manage access — {{template "label" .}}</h2><p class="soft">Each project is saved on its own: Save changes that project's role and nothing else.</p></div><a class="x" href="#" aria-label="Close">{{template "i-x"}}</a></div>
 <div class="pb"><div class="rows">{{range .Roles}}<form method="post" action="` + adminMemberPath + `" autocomplete="off"><input type="hidden" name="token" value="{{$tok}}"><input type="hidden" name="ref" value="{{.Ref}}"><input type="hidden" name="issuer" value="{{$p.Iss}}"><input type="hidden" name="subject" value="{{$p.Sub}}"><span class="pn"><b>{{.Name}}</b><code>{{.Ref}}</code></span><select name="role" aria-label="Role in {{.Name}}" autocomplete="off"><option value="none"{{if not .Role}} selected{{end}}>No access</option><option value="read_only"{{if eq .Role "read_only"}} selected{{end}}>Read-only</option><option value="developer"{{if eq .Role "developer"}} selected{{end}}>Developer</option><option value="owner"{{if eq .Role "owner"}} selected{{end}}>Owner</option></select><button>Save<span class="vh"> the role in {{.Name}}</span></button></form>{{end}}</div>{{if $.Partial}}<p class="soft">This node has too many people and projects to list every project here: give access to another project with Invite member.</p>{{end}}
-<div class="cost"><p>Removing access, or lowering a role, replaces what that role was given:</p><dl><dt>Owner</dt><dd>` + textCostOwner + `</dd><dt>Developer</dt><dd>` + textCostDeveloper + `</dd><dt>Read-only</dt><dd>` + textCostReadOnly + `</dd></dl><p>` + textLowered + `</p></div></div>
+<div class="cost"><p>` + textCostIntro + `</p><dl><dt>Owner</dt><dd>` + textCostOwner + `</dd><dt>Developer</dt><dd>` + textCostDeveloper + `</dd><dt>Read-only</dt><dd>` + textCostReadOnly + `</dd></dl><p>` + textLowered + `</p></div></div>
 <div class="pf"><a class="btn" href="#">Close</a></div></div></div>{{end}}{{end}}{{end}}
 {{define "label"}}{{if .Email}}{{.Email}}{{else}}{{.Sub}}{{end}}{{end}}
 {{define "role"}}{{if eq . "owner"}}Owner{{else if eq . "developer"}}Developer{{else}}Read-only{{end}}{{end}}
@@ -249,11 +249,13 @@ const (
 )
 
 // What a removal or a lowered role also changes: what the daemon's member
-// change replaces and ends.
+// change replaces and ends, and what stays valid.
 const (
-	textCostOwner     = "The project's secret key and the database password that role was given are replaced: anything that uses the old ones stops working until it is given the new ones."
-	textCostDeveloper = "The database password that role was given is replaced: anything that connects with the old one stops working until it is given the new one. The project's secret key, which a developer can read, stays valid until the platform's operator rotates it."
+	textCostIntro     = "Removing access, or lowering a role, does this to what that role was given:"
+	textDBKnown       = `The database password this person knows stays valid: an owner can change it with "Reset database password" under Database Settings in the dashboard.`
+	textCostOwner     = "The project's secret key is replaced: anything that uses the old one stops working until it is given the new one. " + textDBKnown
+	textCostDeveloper = textDBKnown + " The project's secret key, which a developer can read, stays valid until the platform's operator rotates it."
 	textCostReadOnly  = "The read-only database password is replaced, and the open sessions and scheduled jobs of the read-only login end, for every read-only member."
-	textInviteMember  = "If this address already has a role in the project, the role changes at once; a lower role replaces what the former one was given, as Manage access says. If the node has not recorded this address for a member yet, the invitation gives that member the role the next time they sign in with it, in the same way."
+	textInviteMember  = "If this address already has a role in the project, the role changes at once; a lower role changes what the former one was given as Manage access says. If the node has not recorded this address for a member yet, the invitation gives that member the role the next time they sign in with it, in the same way."
 	textLowered       = "Lowering a role does the same to what the former role could see. Granting or raising a role replaces nothing. A change of role and a removal both end the MCP tokens issued to that person for the project."
 )

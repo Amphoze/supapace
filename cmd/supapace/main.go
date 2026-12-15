@@ -277,13 +277,14 @@ Dashboard members (a node with a studio domain):
       the dashboard issuer and rotations are served.
   member set-role REF --subject SUB --role ROLE [--issuer ISS]
                   [--keep-service-key | --rotate-service-key]
-                  [--keep-db-password]
+                  [--keep-db-password | --rotate-db-password]
       What a role change that ends an owner's or a read_only membership
       does is what a removal does: see 'supapace member remove --help'.
       Raising a role is refused while the node's containment is not
       verified; lowering one is served (see 'supapace member add --help').
   member remove REF --subject SUB [--issuer ISS]
-                [--keep-service-key | --rotate-service-key] [--keep-db-password]
+                [--keep-service-key | --rotate-service-key]
+                [--keep-db-password | --rotate-db-password]
       The gateway refuses the member's requests from its next reading of
       the dashboard file, which the command writes before it answers.
       An answer not_in_force (exit 1) means the change is stored but the
@@ -303,13 +304,18 @@ Dashboard members (a node with a studio domain):
       the command answers (while the node's containment is not verified,
       only once it is) and once more shortly after; a session can outlive
       the first run. Nothing skips it.
-      A removal or a lowered role changes the database password of the
-      login the former role used (postgres for an owner or a developer, the
-      read-only login for read_only): new logins with the old one are
-      refused within seconds, and its sessions are ended then and again
-      about ten minutes later. --keep-db-password changes nothing: the
-      member's database password stays valid, and a read_only member keeps
-      the means to schedule jobs.
+      The database password of the login the former role used: an owner's
+      or a developer's removal or lowered role keeps the postgres password,
+      which every owner, developer and their applications share; the
+      answer's db_still_valid says that the member still knows a valid
+      password and how to change it. --rotate-db-password changes it (and
+      every application using it must take the new one, 'project
+      connection'); with a role raised or unchanged it is refused, nothing
+      changed. A read_only member's removal changes the read-only
+      login's password; --keep-db-password keeps it, and the member keeps
+      the means to schedule jobs. A changed password: new logins with the
+      old one are refused within seconds, and its sessions are ended then
+      and again about ten minutes later.
       A developer's removal rotates nothing by default
       (--rotate-service-key does): a developer could read the key, and the
       answer's still_valid says that it stays valid and how to rotate it

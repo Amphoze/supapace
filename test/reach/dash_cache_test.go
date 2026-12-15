@@ -280,8 +280,8 @@ func TestDash18_CachesAndStores(t *testing.T) {
 		t.Fatalf("member remove: exit %d: %s", code, brief(out))
 	}
 	refusedWithin(t, A.Ref, other, pushBound)
-	// The removal re-keys A's shared login, which drops A's cache entries:
-	// the developer's entry is written again for the swap below.
+	// The developer's entry is written again for the swap below (a removal
+	// that re-keys A's shared login drops A's cache entries).
 	if cd, bd := door(t, A.Ref, dev, tables); cd != 200 || !strings.Contains(bd, "reach_dash_a") {
 		t.Fatalf("A's developer after the removal: %d %s", cd, brief(bd))
 	}

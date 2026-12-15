@@ -37,7 +37,7 @@ func say(w io.Writer, format string, args ...any) {
 func dashCall(verb string, fs *flag.FlagSet) func(pos []string, project string) (call, error) {
 	var subject, role, email string
 	var issuer *string
-	var keep, rotate, keepDB bool
+	var keep, rotate, keepDB, rotateDB bool
 	nonEmpty := func(name string, p *string) {
 		fs.Func(name, "", func(s string) error {
 			if s == "" {
@@ -61,6 +61,7 @@ func dashCall(verb string, fs *flag.FlagSet) func(pos []string, project string) 
 		fs.BoolVar(&keep, "keep-service-key", false, "")
 		fs.BoolVar(&rotate, "rotate-service-key", false, "")
 		fs.BoolVar(&keepDB, "keep-db-password", false, "")
+		fs.BoolVar(&rotateDB, "rotate-db-password", false, "")
 	}
 	// sk is the request's service_key; "" is the default.
 	sk := func() (string, error) {
@@ -81,6 +82,7 @@ func dashCall(verb string, fs *flag.FlagSet) func(pos []string, project string) 
 		Role       string  `json:"role,omitempty"`
 		ServiceKey string  `json:"service_key,omitempty"`
 		KeepDB     bool    `json:"keep_db_password,omitempty"`
+		RotateDB   bool    `json:"rotate_db_password,omitempty"`
 	}
 	switch verb {
 	case "member add":
@@ -111,11 +113,14 @@ func dashCall(verb string, fs *flag.FlagSet) func(pos []string, project string) 
 			if err != nil {
 				return call{}, err
 			}
+			if keepDB && rotateDB {
+				return call{}, usagef("%s: --keep-db-password and --rotate-db-password exclude each other", verb)
+			}
 			path := project + "/members/remove"
 			if verb == "member set-role" {
 				path = project + "/members/role"
 			}
-			return call{method: "POST", path: path, body: memberBody{Issuer: issuer, Subject: subject, Role: role, ServiceKey: s, KeepDB: keepDB},
+			return call{method: "POST", path: path, body: memberBody{Issuer: issuer, Subject: subject, Role: role, ServiceKey: s, KeepDB: keepDB, RotateDB: rotateDB},
 				look: "'supapace member list " + pos[0] + "' and 'supapace dashboard show'", before: endingNote(verb, s), notes: memberNotes(verb, pos[0])}, nil
 		}
 	case "member list":
@@ -381,6 +386,7 @@ func memberNotes(verb, ref string) func(io.Writer, int, []byte) int {
 			Previous   string   `json:"previous_role"`
 			ServiceKey string   `json:"service_key"`
 			StillValid *string  `json:"still_valid"`
+			DBValid    *string  `json:"db_still_valid"`
 			Jobs       *string  `json:"jobs"`
 			DBPassword *rekeyed `json:"db_password"`
 			Rotation   *struct {
@@ -431,7 +437,10 @@ func memberNotes(verb, ref string) func(io.Writer, int, []byte) int {
 				say(w, "the read-only role's sessions were ended and its scheduled jobs deleted")
 			}
 		}
-		if d.DBPassword != nil {
+		switch {
+		case d.DBValid != nil:
+			say(w, "%s", *d.DBValid)
+		case d.DBPassword != nil:
 			sayRekey(w, *d.DBPassword)
 		}
 		switch d.ServiceKey {

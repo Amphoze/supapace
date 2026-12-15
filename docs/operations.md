@@ -1361,7 +1361,8 @@ The guide for developers is `docs/functions.md`. For the operator:
   admin can add a member by e-mail address, change a member's role or remove a member. Each is the same change as
   `member add`, `member set-role` and `member remove` without their flags: the same refusal of an add
   or a raised role while containment is not verified, the same service-key rotation when an owner stops
-  being one, and the same change of the database password the former role used. An admin cannot
+  being one, and the same defaults for the database password the former role used (the `postgres`
+  password kept, the read-only login's changed). An admin cannot
   create or delete projects or manage admins, and the page shows no key.
 - An admin can make anyone an owner or a developer of any project, itself included, and an owner or
   a developer can reveal that project's service_role key; an admin can also remove or lower an owner,
@@ -1601,7 +1602,17 @@ it once`.
   told the key, which this member can still read, stays valid. Rotating breaks the project's own
   server-side clients until they take the new key (`supapace project keys REF`).
 - Upgrade the gateway and the daemon together: an older gateway beside this daemon shows "Nothing was
-  changed" on the Team page for a developer's removal that did happen.
+  changed" on the Team page for a developer's removal that did happen. The kept database password
+  does not break the answer (the daemon tells only a gateway that asks on its newer path, and a
+  newer gateway asks an older daemon's path when it has no newer one), but the page's words are the
+  gateway's and the change is the daemon's: an older gateway beside this daemon still says that the
+  database password an owner or a developer was given is replaced, and it is kept; a newer gateway
+  beside an older daemon says it stays valid, and that daemon replaces it. `supapace op list REF`
+  shows whether a `rekey-login` ran.
+- After a change on the Team page that leaves an owner's or a developer's database password valid,
+  the outcome adds: "The database password this person knew stays valid: an owner can change it
+  with "Reset database password" under Database Settings in the dashboard." Before the change, the
+  Manage access sheet says the same of the owner and developer roles.
 
 ### Resetting the database password from the dashboard
 
@@ -1671,7 +1682,8 @@ it once`.
   server during a reset learns that password. The daemon is the only part that stores it.
 - One owner's reset ends every owner's and developer's database sessions and invalidates the password
   they hold.
-- A member change's re-key queued behind a dashboard reset runs only after that reset's second
+- A member change's re-key of the `postgres` login (one asked with `--rotate-db-password`; the
+  default keeps the password) queued behind a dashboard reset runs only after that reset's second
   termination. For about the settle time (eleven minutes) the password set by an owner who was
   removed meanwhile stays valid at the pooler; `supapace op list REF` shows the open `rekey-login`.
   If that reset's operation fails after the cluster took the password, the queued re-key is
@@ -1681,10 +1693,20 @@ it once`.
 - When a queued re-key later replaces a password set from the dashboard, the dashboard does not
   announce it: the operator's `supapace project connection REF --role ROLE` is the source of the
   current one.
-- On a node with a pooler label, every removal or lowering of an owner or a developer changes the
-  shared `postgres` password for every application using it, unless `--keep-db-password` is given;
-  the Team page never keeps it (its confirmation says the password that role was given is
-  replaced).
+- A removal or a lowered role keeps the shared `postgres` password by default, as the hosted
+  platform does: every application using it keeps working, and the answer's `db_still_valid` says
+  that the password the member knew stays valid and how to change it. A removed owner or developer
+  who kept a copy can still connect through the pooler with it, as `postgres`, with every right that
+  login has (reading and changing all data, the schema included) and from anywhere the pooler is
+  reachable; the dashboard is cut off (and a removed owner's service_role key rotated; a
+  developer's stays valid, as above), the database is not. To cut it off, change the
+  password: `supapace member remove REF --subject SUB --rotate-db-password` (or `member set-role
+  … --rotate-db-password`) with the change, or afterwards an owner's "Reset database password"
+  under Database Settings or the operator's `supapace project reset-password REF --login
+  postgres`; every application then needs the new password. The Team page follows the same
+  defaults and has no choice of its own. A read-only member's removal still changes the read-only
+  login's password unless `--keep-db-password` is given. On a node without a pooler label no
+  password is issued and nothing changes.
 
 ## The project MCP endpoint
 

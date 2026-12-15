@@ -69,6 +69,48 @@ const dashTypeInto = `(() => {
   return JSON.stringify({readOnly: f.readOnly, before, after: f.value, typed});
 })()`
 
+// dashFieldFits measures the generated password's field: whether its value
+// overflows it, whether the copy control's box meets the box of the value's
+// text, and whether "Generate another" sits on a row below the field.
+const dashFieldFits = `(() => {
+  const f = document.querySelector('` + dashResetInput + `'), r = f.getBoundingClientRect(), cs = getComputedStyle(f);
+  const ctx = document.createElement('canvas').getContext('2d');
+  ctx.font = cs.font || (cs.fontSize + ' ' + cs.fontFamily);
+  const left = r.left + parseFloat(cs.borderLeftWidth) + parseFloat(cs.paddingLeft);
+  const text = {left, right: left + ctx.measureText(f.value).width, top: r.top, bottom: r.bottom};
+  const isCopy = (b) => /copy/i.test(b.innerText + (b.getAttribute('aria-label') || ''));
+  let e = f;
+  while (e && ![...e.querySelectorAll('button')].some(isCopy)) e = e.parentElement;
+  const c = e ? [...e.querySelectorAll('button')].find(isCopy).getBoundingClientRect() : null;
+  const g = [...document.querySelectorAll('[role="dialog"] button')].find(b => b.innerText.trim() === 'Generate another');
+  return JSON.stringify({scrollWidth: f.scrollWidth, clientWidth: f.clientWidth, length: f.value.length,
+    copy: !!c, overlap: !!c && c.left < text.right && c.right > text.left && c.top < text.bottom && c.bottom > text.top,
+    below: !!g && g.getBoundingClientRect().top >= r.bottom - 1, textRight: Math.round(text.right), copyLeft: c ? Math.round(c.left) : 0});
+})()`
+
+// dashFit is what dashFieldFits answers.
+type dashFit struct {
+	ScrollWidth, ClientWidth, Length int
+	Copy, Overlap, Below             bool
+	TextRight, CopyLeft              int
+}
+
+// dashFitsWhole fails t unless the dialog shows every character of the
+// generated password, clear of its copy control, "Generate another" below.
+func dashFitsWhole(t *testing.T, what string, v json.RawMessage) {
+	t.Helper()
+	var f dashFit
+	if json.Unmarshal([]byte(dashStr1(v)), &f) != nil || f.Length != 40 {
+		t.Errorf("%s: the field's measure: %s", what, v)
+		return
+	}
+	if f.ScrollWidth > f.ClientWidth || !f.Copy || f.Overlap || !f.Below {
+		t.Errorf("%s: the value overflows %v (%d > %d), copy control %v over the text %v (text ends at %d, copy starts at %d), Generate another below %v",
+			what, f.ScrollWidth > f.ClientWidth, f.ScrollWidth, f.ClientWidth, f.Copy, f.Overlap, f.TextRight, f.CopyLeft, f.Below)
+	}
+	t.Logf("RECORD %s: field %d/%d px, text ends at %d, copy starts at %d, Generate another below %v", what, f.ScrollWidth, f.ClientWidth, f.TextRight, f.CopyLeft, f.Below)
+}
+
 // dashCopyGenerated presses the copy control beside the generated password.
 const dashCopyGenerated = `(() => {
   let e = document.querySelector('` + dashResetInput + `');
@@ -851,6 +893,7 @@ func dashResetFromSheet(t *testing.T, engine string) {
 	s.add(dashClick(0, `[role="dialog"] button:has-text("Reset database password")`))
 	s.add(dashStep{"op": "wait", "contains": home, "until": `!!document.querySelector('` + dashResetInput + `') && /^[A-Za-z0-9]{40}$/.test(` + dashResetValue + `)`})
 	note := s.add(dashText())
+	fitsSheet := s.add(dashStep{"op": "eval", "expr": dashFieldFits})
 	first := s.add(dashStep{"op": "eval", "expr": dashResetValue})
 	// Nothing a person types or pastes reaches the field.
 	typed := s.add(dashStep{"op": "eval", "expr": dashTypeInto})
@@ -889,6 +932,7 @@ func dashResetFromSheet(t *testing.T, engine string) {
 	json.Unmarshal(v[at], &ms)
 	since := time.UnixMilli(int64(ms))
 
+	dashFitsWhole(t, "the Direct tab's dialog", v[fitsSheet])
 	if !strings.Contains(dashStr1(v[note]), dashGeneratedNoteSheet) {
 		t.Errorf("the Direct tab's dialog does not say %q", dashGeneratedNoteSheet)
 	}
@@ -997,11 +1041,11 @@ func dashResetFromSheet(t *testing.T, engine string) {
 		t.Errorf("a refused reset changed the password")
 	}
 
-	// A developer removed right after the reset: its re-key is queued behind
-	// the owner's and makes a password of its own.
-	d, out, rc := memberCLI(t, "member", "remove", S.Ref, "--subject", subs[dashcfg.RoleDeveloper])
-	if rc != 0 {
-		t.Fatalf("member remove of the developer: exit %d: %s", rc, brief(out))
+	// A developer removed right after the reset, asking for the rotation:
+	// its re-key is queued behind the owner's and makes a password of its own.
+	d, out, rc := memberCLI(t, "member", "remove", S.Ref, "--subject", subs[dashcfg.RoleDeveloper], "--rotate-db-password")
+	if rc != 0 || d.DBPassword == nil || d.DBPassword.Kept || d.DBStillValid != nil {
+		t.Fatalf("member remove --rotate-db-password of the developer: exit %d: %s", rc, brief(out))
 	}
 	t.Logf("RECORD the removal right after the reset: service_key %s, still_valid %v", d.ServiceKey, d.StillValid != nil)
 	op, ok := pollOp(t, chosen.ID, time.Now().Add(14*time.Minute))
@@ -1156,6 +1200,7 @@ func dashResetFromSettings(t *testing.T, engine string) {
 	s.add(dashClick(0, `#database-password button:has-text("Reset password")`))
 	s.add(dashStep{"op": "wait", "contains": settings, "until": `!!document.querySelector('` + dashResetInput + `') && /^[A-Za-z0-9]{40}$/.test(` + dashResetValue + `)`})
 	note := s.add(dashText())
+	fits := s.add(dashStep{"op": "eval", "expr": dashFieldFits})
 	typed := s.add(dashStep{"op": "eval", "expr": dashTypeInto})
 	s.add(dashClick(0, dashResetAnother), dashStep{"op": "pause", "ms": 500})
 	gen := s.add(dashStep{"op": "eval", "expr": dashResetValue})
@@ -1177,6 +1222,7 @@ func dashResetFromSettings(t *testing.T, engine string) {
 	if !dashGenerated.MatchString(pw) {
 		t.Fatalf("the generated password is not 40 letters and digits (%d characters)", len(pw))
 	}
+	dashFitsWhole(t, "Database Settings' dialog", v[fits])
 	if !strings.Contains(dashStr1(v[note]), dashGeneratedNote) {
 		t.Errorf("Database Settings' dialog does not say %q", dashGeneratedNote)
 	}
@@ -1277,9 +1323,9 @@ func TestDash33_DeveloperExit(t *testing.T) {
 	dashTeamUntil(t, "the Team page", admin, func(b string) bool { return b != "" })
 	token := dashFormToken(admin)
 	revealAs("reach-exit-dev-3")
-	dashChange(t, admin, token, S.Ref, "reach-exit-dev-3", "none", "removed_key", "")
+	dashChange(t, admin, token, S.Ref, "reach-exit-dev-3", "none", dashDB(t, "removed_key"), "")
 	revealAs("reach-exit-dev-4")
-	dashChange(t, admin, token, S.Ref, "reach-exit-dev-4", "read_only", "changed_key", dashcfg.RoleReadOnly)
+	dashChange(t, admin, token, S.Ref, "reach-exit-dev-4", "read_only", dashDB(t, "changed_key"), dashcfg.RoleReadOnly)
 	keyAnswers(t, S, key, http.StatusOK, time.Second)
 	t.Log("RECORD a developer's exit leaves the key valid: the CLI and the Team page say so")
 

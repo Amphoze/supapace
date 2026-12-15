@@ -188,7 +188,7 @@ func TestTeamPage_Notices(t *testing.T) {
 	page := func(q string) string { return e.teamOf(t, admin, q).Body.String() }
 	failed := map[string]bool{"not_admin": true, "no_project": true, "not_member": true, "containment": true, "busy": true, "invalid": true, "unavailable": true}
 	codes := []string{"granted", "changed", "removed", "unchanged", "invited", "cancelled", "pending", "not_admin", "no_project", "not_member", "containment", "busy", "invalid", "unavailable",
-		"changed_key", "removed_key", "pending_key"}
+		"changed_key", "removed_key", "pending_key", "changed_db", "removed_db", "pending_db", "changed_key_db", "removed_key_db", "pending_key_db"}
 	if len(codes) != len(doneText) {
 		t.Errorf("%d codes tested, %d known", len(codes), len(doneText))
 	}
@@ -198,6 +198,12 @@ func TestTeamPage_Notices(t *testing.T) {
 		if m == nil || html.UnescapeString(m[2]) != doneText[c] || doneText[c] == "" || (m[1] != "") != failed[c] ||
 			strings.Index(body, `class="note`) > strings.Index(body, "<h1>Team</h1>") {
 			t.Errorf("%s: notice %q", c, m)
+		}
+	}
+	for _, c := range []string{"changed_db", "removed_db", "pending_db", "changed_key_db", "removed_key_db", "pending_key_db"} {
+		if !strings.HasSuffix(doneText[c], ` The database password this person knew stays valid: an owner can change it with "Reset database password" under Database Settings in the dashboard.`) ||
+			strings.Contains(c, "_key") != strings.Contains(doneText[c], "service_role key") {
+			t.Errorf("%s: %q", c, doneText[c])
 		}
 	}
 	for _, c := range []string{"changed_key", "removed_key", "pending_key"} {
@@ -585,6 +591,11 @@ func TestAdminMember_Outcomes(t *testing.T) {
 		{wakesock.MemberResult{Result: "removed", InForce: true, KeyKept: true}, nil, "removed_key"},
 		{wakesock.MemberResult{Result: "removed", KeyKept: true}, nil, "pending_key"},
 		{wakesock.MemberResult{Result: "granted", InForce: true, KeyKept: true}, nil, "granted"},
+		{wakesock.MemberResult{Result: "removed", InForce: true, DBStillValid: "x"}, nil, "removed_db"},
+		{wakesock.MemberResult{Result: "changed", InForce: true, KeyKept: true, DBStillValid: "x"}, nil, "changed_key_db"},
+		{wakesock.MemberResult{Result: "removed", KeyKept: true, DBStillValid: "x"}, nil, "pending_key_db"},
+		{wakesock.MemberResult{Result: "removed", DBStillValid: "x"}, nil, "pending_db"},
+		{wakesock.MemberResult{Result: "granted", InForce: true, DBStillValid: "x"}, nil, "granted"},
 		{wakesock.MemberResult{Result: "other", InForce: true, KeyKept: true}, nil, "unavailable"},
 		{wakesock.MemberResult{Result: "other", InForce: true}, nil, "unavailable"},
 		{wakesock.MemberResult{}, wakesock.ErrNotAdmin, "not_admin"},
@@ -816,5 +827,25 @@ func TestAdminMember_ThePageThatFollowsShowsTheChange(t *testing.T) {
 	}
 	if !strings.Contains(page(), "<code>new-person</code>") {
 		t.Error("the page after the grant does not list the new member")
+	}
+}
+
+// TestTeamPage_CostTexts: before a change, the page says what a removal or a
+// lowered role does: an owner's or a developer's database password stays
+// valid, and how an owner changes it; the read-only login's is replaced.
+func TestTeamPage_CostTexts(t *testing.T) {
+	const kept = `The database password this person knows stays valid: an owner can change it with "Reset database password" under Database Settings in the dashboard.`
+	for name, text := range map[string]string{"owner": textCostOwner, "developer": textCostDeveloper} {
+		if !strings.Contains(text, kept) || strings.Contains(text, "database password that role was given") {
+			t.Errorf("%s: %q", name, text)
+		}
+	}
+	if !strings.Contains(textCostReadOnly, "The read-only database password is replaced") {
+		t.Errorf("read_only: %q", textCostReadOnly)
+	}
+	for _, s := range []string{textInviteMember, textCostIntro} {
+		if strings.Contains(s, "replaces what") {
+			t.Errorf("says a removal replaces everything: %q", s)
+		}
 	}
 }

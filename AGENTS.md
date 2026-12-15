@@ -12682,3 +12682,71 @@ The connect-sheet series 0074–0081 is unchanged.
   uses `dashPW` (41 characters with ``@ : / ? # % & + ! ' ( ) * "``); after the start the
   session and transaction strings, encoded as the sheet would show them, connect. The dialog
   part checks its note, the read-only field and "Generate another" before the confirm.
+
+### 2026-12-15 — a member's removal keeps the shared `postgres` password by default
+- `adminapi/members.go` `change(…, sk, db, …)`: `db` is `default`, `keep` or `rotate`, like `sk`.
+  On a removal or lowered role (with the credentials capability and a pooler label, as before) the
+  former role's login is re-keyed when `db == "rotate"`, or when the login is the read-only one and
+  `db != "keep"`; the `postgres` login (owner, developer) is otherwise kept. Wire: set-role and
+  remove take `keep_db_password` and `rotate_db_password` (bools); both true → 400 `bad_request`
+  "keep_db_password and rotate_db_password exclude each other". `db_password` keeps its shape
+  (`kept: true` now the postgres default). A kept `postgres` password of a member who no longer uses
+  that login (removed, or lowered to read_only) adds `db_still_valid` (`dbStillValidSentence`,
+  naming the dashboard's "Reset database password" and `supapace project reset-password REF --login
+  postgres`) to the answer and to the change's log line (`db_still_valid=`); an owner lowered to
+  developer gets none. The Team page (`admins.go`) passes `"default"`.
+- CLI `member set-role|remove`: `--keep-db-password | --rotate-db-password`, refused together before
+  sending (usage error, exit 2); the answer's `db_still_valid` is printed in place of the kept line.
+  Help text states both defaults.
+- Tests: `members_dbpass_test.go` (defaults by login, both fields, the Team page path),
+  `members_rekey_test.go` (now asks `rotate_db_password` where it expects a submit),
+  `cmd/supapace/creds_test.go` (`TestCLI_KeepDbPassword`, `TestCLI_DBStillValid`).
+- Docs: `operations.md` Trust notes and the Team page paragraph.
+- Team page and wake socket: `wakesock.MemberResult.DBStillValid` (`db_still_valid`, 1–1024
+  printable ASCII) is answered only on `/v1/member/2`; `/v1/member` never carries it, so a v0.7.0
+  gateway reads a new daemon's answer (`TestMember_DBStillValidCrossesOnlyTheNewPath`). The client
+  asks `/v1/member/2` and, on an exact `404 {"code":"not_found"}` (an older daemon), asks
+  `/v1/member` once (`TestMember_OlderDaemon`). The client accepts `key_kept` (true) and
+  `db_still_valid` each optional, nothing else. `MemberChanger` copies the admin API's
+  `db_still_valid`. The gateway appends `_db` to the outcome code (`changed|removed|pending`
+  [`_key`]`_db`), whose fixed text adds `textDBKept`; the page never shows the daemon's words. The
+  Manage access sheet: `textCostIntro`, `textDBKnown` in `textCostOwner` / `textCostDeveloper`;
+  `textCostReadOnly` unchanged (`TestTeamPage_CostTexts`, `TestTeamPage_Notices`,
+  `TestAdminMember_Outcomes`).
+
+### 2026-12-15 — the dashboard: the generated database password shown whole
+- Patch `0089-dbpassword-generated-shown-whole`: off the hosted platform the reset dialog's
+  read-only "New password" field takes a row of its own (`containerClassName="w-full"`, monospace
+  `text-xs`), so all 40 characters show beside its Copy control without overlap; "Generate
+  another" is on the row below. Labels, texts and the field's `aria-label` are unchanged.
+  `ResetDbPassword.selfhosted.test.tsx` checks that the field's group spans the row and does not
+  hold "Generate another".
+
+### 2026-12-15 — end-to-end tests of the kept postgres password (TestDash34)
+- A member's removal or lowered role keeps the shared `postgres` password unless the change asks
+  `--rotate-db-password`; the read-only login is still re-keyed unless `--keep-db-password`.
+- `TestDash34_RemovalKeepsPassword` (`dash_keep_test.go`, scratch): on a node with a pooler, a
+  developer removed by the CLI's default and from the Team page (`removed_key_db`) leaves the old
+  password connecting on both pooler ports and makes no operation; the CLI's answer has
+  `db_password.kept` and `db_still_valid` naming "Reset database password"; an owner lowered to
+  developer keeps it without `db_still_valid`; both flags are refused (CLI exit 2, admin API 400
+  `bad_request` over its socket, `adminPost`), and so is `--rotate-db-password` on a change that
+  keeps the role (400 `bad_request` "rotate_db_password goes with a removal or a lowered
+  role"), with the member and the password unchanged;
+  `--rotate-db-password` refuses the old password at the pooler within 30 s; a read_only
+  member's removal re-keys the read-only login (queued behind that rotation, up to ~11 min).
+  Without a pooler the answer names no database password and no operation is made.
+- `memberDoc` decodes `db_password` and `db_still_valid`. `dashDB` is an outcome code with
+  `_db` on a node with a pooler; `dashDoneNotice` knows the `_db` codes; `dashChange` wants the
+  kept-password sentence for `_db` codes and none otherwise, and takes any `pending*` answer.
+  TestDash28, TestDash29 and TestDash33 expect `changed_key_db` / `removed_key_db` on a pooler
+  node. TestDash29 reads the Manage access sheet's cost entries (`dashCostOf`): Owner and
+  Developer say the password this person knows stays valid, Read-only that its password is
+  replaced.
+- TestDash32's removal right after a reset asks `--rotate-db-password` (its queued re-key is
+  the proof). Both reset dialogs measure the generated password's field (`dashFieldFits`): no
+  overflow, the copy control clear of the value's text, "Generate another" on a row below.
+- `sqlAs`'s retry with the node's current password now fires only after a rotation a test
+  asked for; it still logs a line when it does.
+- CI: the `pooler` configuration runs `^TestDash3[0-4]_` and its PASS check names TestDash33 and
+  TestDash34 too.

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 )
@@ -80,8 +81,30 @@ func TestCLI_KeepDbPassword(t *testing.T) {
 		t.Fatalf("%+v %v", c, err)
 	}
 	c, err = parse([]string{"member", "remove", credRef, "--subject", "a"})
-	if err != nil || strings.Contains(mustJSONString(t, c.body), "keep_db_password") {
+	if b := mustJSONString(t, c.body); err != nil || strings.Contains(b, "keep_db_password") || strings.Contains(b, "rotate_db_password") {
 		t.Fatalf("control: %+v %v", c, err)
+	}
+	for _, verb := range [][]string{{"member", "remove", credRef, "--subject", "a"}, {"member", "set-role", credRef, "--subject", "a", "--role", "read_only"}} {
+		c, err = parse(append(verb, "--rotate-db-password"))
+		if b := mustJSONString(t, c.body); err != nil || !strings.Contains(b, `"rotate_db_password":true`) || strings.Contains(b, "keep_db_password") {
+			t.Fatalf("%v rotate: %+v %v", verb, c, err)
+		}
+		// Both: refused before anything is sent.
+		var ue usageError
+		if _, err = parse(append(verb, "--rotate-db-password", "--keep-db-password")); !errors.As(err, &ue) ||
+			!strings.Contains(err.Error(), "--keep-db-password and --rotate-db-password exclude each other") {
+			t.Fatalf("%v both: %v", verb, err)
+		}
+	}
+}
+
+// The answer's db_still_valid is said in place of the kept password's line.
+func TestCLI_DBStillValid(t *testing.T) {
+	var w strings.Builder
+	sv := "the database password of the postgres login of project r, which this developer knew, stays valid: x"
+	memberNotes("member remove", "r")(&w, 200, []byte(`{"db_password":{"ref":"r","login":"postgres","kept":true},"db_still_valid":"`+sv+`"}`))
+	if got := w.String(); !strings.Contains(got, sv) || strings.Contains(got, "was kept") {
+		t.Fatalf("%q", got)
 	}
 }
 

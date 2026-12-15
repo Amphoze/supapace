@@ -12,6 +12,7 @@ package reach
 
 import (
 	"encoding/json"
+	"html"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -36,6 +37,25 @@ func dashCLIAll(t testing.TB, args ...string) (stdout, stderr string, code int) 
 		t.Fatalf("supapace %s: %v", strings.Join(args[:min(2, len(args))], " "), err)
 	}
 	return r.stdout, r.stderr, r.code
+}
+
+// dashDBKnows is what the sheet says an owner's or a developer's lower role
+// or removal leaves of the database password.
+const dashDBKnows = "The database password this person knows stays valid"
+
+// dashCostOf is the text of the sheet's cost entry of role (Owner, Developer,
+// Read-only), "" when there is none.
+func dashCostOf(page, role string) string {
+	_, after, ok := strings.Cut(page, `<div class="cost">`)
+	if !ok {
+		return ""
+	}
+	_, dd, ok := strings.Cut(after, "<dt>"+role+"</dt><dd>")
+	if !ok {
+		return ""
+	}
+	dd, _, _ = strings.Cut(dd, "</dd>")
+	return html.UnescapeString(dd)
 }
 
 // dashInvites is supapace member invites REF: role by e-mail.
@@ -234,7 +254,15 @@ func TestDash29_Team(t *testing.T) {
 	if !strings.Contains(team, "Manage access — "+mailB+"</h2>") {
 		t.Errorf("B's sheet is not titled by B's e-mail")
 	}
-	dashChange(t, A, token, P.Ref, subB, "read_only", "changed_key", dashcfg.RoleReadOnly) // a developer could read the service key
+	// What a lower role or a removal does, before the change: the database
+	// password an owner or a developer knows stays valid; the read-only
+	// login's is replaced.
+	for role, want := range map[string]string{"Owner": dashDBKnows, "Developer": dashDBKnows, "Read-only": "The read-only database password is replaced"} {
+		if dd := dashCostOf(team, role); !strings.Contains(dd, want) || role != "Read-only" && (strings.Contains(dd, "database password is replaced") || !strings.Contains(dd, dashDBResetHint)) {
+			t.Errorf("the sheet's cost of %s reads %q, want %q", role, dd, want)
+		}
+	}
+	dashChange(t, A, token, P.Ref, subB, "read_only", dashDB(t, "changed_key"), dashcfg.RoleReadOnly) // a developer could read the key and knew the password
 	dashWritesRefused(t, P, open)
 	dashChange(t, A, token, P.Ref, subB, "none", "removed", "")
 	refusedWithin(t, P.Ref, open, pushBound)

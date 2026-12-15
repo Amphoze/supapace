@@ -201,7 +201,8 @@ type rekeyJSON struct {
 	Login       string `json:"login"`
 	OperationID int64  `json:"operation_id,omitempty"`
 	Queued      bool   `json:"queued,omitempty"`
-	// Kept: a member change asked to keep the password; nothing was submitted.
+	// Kept: a member change kept the password (the postgres login's
+	// default, or asked); nothing was submitted.
 	Kept bool `json:"kept,omitempty"`
 }
 

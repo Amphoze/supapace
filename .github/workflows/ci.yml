@@ -14,7 +14,8 @@
 #   dash        the dashboard: the Studio image (cached), the browser harness's own
 #               tests in a bare node, then the suite on a node with a studio domain,
 #               for a studio domain off the public suffix list and one on it, and the connect
-#               sheet's, the key's and the database password's tests (TestDash30 to 32) alone
+#               sheet's, the key's, the database password's and a member's exit's tests
+#               (TestDash30 to 34) alone
 #               on a node with a pooler label. Its projects
 #               are at layout 1 (SUPAPACE_LAYOUT=1): projects without backups stay a state
 #               nodes hold until an operator restarts them, so the one whole run at layout 1
@@ -743,9 +744,10 @@ jobs:
   # authorization-code flow (the node's daemon redeems each code at the stand-in's
   # token endpoint), the second with the implicit flow: each flow has a whole run.
   # A third configuration, pooler, starts the node with a pooler label (POOLER=1, 8 GiB as
-  # the other two) and runs only the connect sheet's, the key's and the database password's
-  # tests (TestDash30_ to TestDash32_), whose pooler half (the strings, the owner's string
-  # connecting, the password set from the dashboard) the other two cannot reach.
+  # the other two) and runs only the connect sheet's, the key's, the database password's and
+  # a member's exit's tests (TestDash30_ to TestDash34_), whose pooler half (the strings, the
+  # owner's string connecting, the password set from the dashboard, the password a removed
+  # member knew staying valid or rotated) the other two cannot reach.
   dash:
     needs: [public]
     # A tag names a commit that master's run covers: its push runs the short jobs only.
@@ -776,7 +778,7 @@ jobs:
             domain: studio.test
             flow: code
             part: connect
-            args: "-test.run '^TestDash3[0-2]_' -test.v"
+            args: "-test.run '^TestDash3[0-4]_' -test.v"
             make_args: POOLER=1
     concurrency:
       group: dash-${{ matrix.config }}-${{ matrix.part }}-${{ github.ref }}
@@ -880,7 +882,8 @@ jobs:
         run: |
           for t in TestDash30_ConnectSheet TestDash30_ConnectSheet_Browser TestDash30_ConnectSheet_Browser/the_string_connects \
             TestDash31_KeyReveal TestDash31_KeyReveal_Browser TestDash32_DBPassword_Browser \
-            TestDash32_DBPassword_Browser/connect_sheet TestDash32_DBPassword_Browser/database_settings; do
+            TestDash32_DBPassword_Browser/connect_sheet TestDash32_DBPassword_Browser/database_settings \
+            TestDash33_DeveloperExit TestDash34_RemovalKeepsPassword; do
             grep -q -- "--- PASS: $t " "$RUNNER_TEMP/reach.log" || { echo "$t did not pass" >&2; exit 1; }
           done
       - name: Skipped suite tests

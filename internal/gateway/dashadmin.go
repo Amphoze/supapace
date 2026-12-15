@@ -73,9 +73,22 @@ var doneText = map[string]string{
 	"pending_key": "The change is recorded. The node is still applying it to the running project: check the member list again in a minute. " + textKeyKept,
 }
 
+// The codes with "_db": the database password the member knew stays valid
+// (the daemon's db_still_valid), after the key's words when both.
+func init() {
+	for _, c := range []string{"changed", "removed", "pending", "changed_key", "removed_key", "pending_key"} {
+		doneText[c+"_db"] = doneText[c] + " " + textDBKept
+		doneOK[c+"_db"] = true
+	}
+}
+
 // textKeyKept is what a change says that leaves valid the service_role key
 // the member could read.
 const textKeyKept = "The project's service_role key, which this person could read, stays valid until the platform's operator rotates it with 'supapace project rotate-key <project ref> --service'."
+
+// textDBKept is what a change says that leaves valid the database password
+// the member knew. The page shows these fixed words, never the daemon's.
+const textDBKept = `The database password this person knew stays valid: an owner can change it with "Reset database password" under Database Settings in the dashboard.`
 
 // changeResults are the daemon's results of a committed change.
 var changeResults = map[string]bool{"granted": true, "changed": true, "removed": true, "unchanged": true, "invited": true, "cancelled": true}
@@ -355,6 +368,9 @@ func (d *Dashboard) changeMember(ctx context.Context, m wakesock.MemberChange) s
 	key := ""
 	if res.KeyKept {
 		key = "_key"
+	}
+	if res.DBStillValid != "" {
+		key += "_db"
 	}
 	switch {
 	case err == nil && changeResults[res.Result] && !res.InForce:

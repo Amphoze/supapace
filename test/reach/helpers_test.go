@@ -663,9 +663,9 @@ func sqlAs(t testing.TB, p Project, role, sql string) (string, error) {
 	}
 	r, err := run(cmdTimeout, []string{"PGPASSWORD=" + pw}, psqlArgv(p.Ref, role, sql)...)
 	if err == nil && role == "postgres" && r.code != 0 && strings.Contains(r.stderr, "password authentication failed") {
-		// A member change re-keys the shared login: once more with the
-		// password the node has now. Said, so that a re-key nothing asked
-		// for is seen in the run's output.
+		// A member change asked to rotate the shared login (it is kept by
+		// default): once more with the password the node has now. Said, so
+		// that a re-key nothing asked for is seen in the run's output.
 		t.Logf("sql as postgres in %s: the password read earlier is refused; once more with the node's current one", p.Ref)
 		r, err = run(cmdTimeout, []string{"PGPASSWORD=" + pgPassword(t, p)}, psqlArgv(p.Ref, role, sql)...)
 	}
@@ -679,8 +679,8 @@ func sqlAs(t testing.TB, p Project, role, sql string) (string, error) {
 }
 
 // pgPassword is p's postgres password as the node has it now, kept in the
-// fixture pair: removing or lowering an owner or developer re-keys the login,
-// so the value read when the suite started may be stale.
+// fixture pair: a member change with --rotate-db-password, or a reset,
+// re-keys the login, so the value read when the suite started may be stale.
 func pgPassword(t testing.TB, p Project) string {
 	t.Helper()
 	out, code := cli(t, "project", "keys", p.Ref)
