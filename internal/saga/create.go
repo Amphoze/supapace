@@ -78,7 +78,7 @@ var secretMakers = []struct {
 // scramRoles are the roles the platform logs in as or sets a password for.
 // The pooler's manager is among them on every node: its salt is derived,
 // never stored, and only a node with a pooler label gives it a password.
-var scramRoles = []string{"supabase_admin", "postgres", "authenticator", dashcfg.LoginRO, poolcfg.ManagerRole, svccfg.RealtimeLogin}
+var scramRoles = []string{"supabase_admin", "postgres", "authenticator", dashcfg.LoginRO, poolcfg.ManagerRole, svccfg.RealtimeLogin, svccfg.AuthLogin}
 
 // makers are the secrets step 2 writes: on a node with a pooler label also
 // the manager's password — one random password a project, which opens

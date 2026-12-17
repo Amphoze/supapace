@@ -137,6 +137,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusMisdirectedRequest, "misdirected")
 		return
 	}
+	corsOwn(w.Header())
 	g.serveProject(w, r, name, ref, p)
 }
 
@@ -144,6 +145,10 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (g *Gateway) serveREST(w http.ResponseWriter, r *http.Request, name, ref string, p *project) {
 	if len(headerValues(r.Header, "Upgrade")) > 0 {
 		fail(w, http.StatusBadRequest, "upgrade_not_supported")
+		return
+	}
+	if corsPreflight(r) {
+		answerCORSPreflight(w, r)
 		return
 	}
 	query, queryKeys, ok := splitQuery(r.URL.RawQuery)
@@ -185,7 +190,7 @@ func (g *Gateway) serveREST(w http.ResponseWriter, r *http.Request, name, ref st
 		fail(w, http.StatusServiceUnavailable, "unavailable")
 		return
 	}
-	g.forward(w, r, ref, upstream{transport: g.transport, addr: p.upstream.Host, host: p.upstream.Host,
+	g.forward(w, r, ref, upstream{transport: g.transport, addr: p.upstream.Host, host: p.upstream.Host, cors: true,
 		set: func(h http.Header, peer string) {
 			h["Authorization"] = []string{"Bearer " + bearer}
 			h.Set("X-Forwarded-Host", name)

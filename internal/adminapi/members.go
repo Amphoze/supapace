@@ -39,7 +39,12 @@ import (
 type RotationOutcome struct {
 	Gateway, Rest string
 	Functions     string // done, unchanged, skipped: not enabled, owed
-	Err           error
+	// Auth: the project's Auth server given the new verification keys (it
+	// checks the service_role key on its admin API): done, unchanged,
+	// skipped: not enabled, skipped: the project is stopped, or owed with
+	// the reason — then Err is set.
+	Auth string
+	Err  error
 }
 
 // The capabilities, implemented by the daemon.
@@ -86,6 +91,12 @@ type rotationJSON struct {
 	Gateway   string `json:"gateway"`
 	Rest      string `json:"rest"`
 	Functions string `json:"functions,omitempty"`
+	Auth      string `json:"auth,omitempty"`
+}
+
+func rotationOf(o RotationOutcome) *rotationJSON {
+	return &rotationJSON{pgsock.Sanitize(o.Gateway, maxMessage), pgsock.Sanitize(o.Rest, maxMessage),
+		pgsock.Sanitize(o.Functions, maxMessage), pgsock.Sanitize(o.Auth, maxMessage)}
 }
 
 type memberJSON struct {
@@ -560,7 +571,7 @@ func (a *api) inForce(ctx context.Context, p dashboardPusher, doc *memberDocJSON
 		doc.Generation = &gen
 	}
 	if rot != nil {
-		doc.Rotation = &rotationJSON{pgsock.Sanitize(rot.Gateway, maxMessage), pgsock.Sanitize(rot.Rest, maxMessage), pgsock.Sanitize(rot.Functions, maxMessage)}
+		doc.Rotation = rotationOf(*rot)
 		if rot.Err != nil {
 			failed = append(failed, "service-key rotation: "+cause(rot.Err))
 		}
@@ -671,7 +682,7 @@ func (a *api) rotateKey(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	doc := rotateJSON{ref, "rotated", &rotationJSON{pgsock.Sanitize(o.Gateway, maxMessage), pgsock.Sanitize(o.Rest, maxMessage), pgsock.Sanitize(o.Functions, maxMessage)}}
+	doc := rotateJSON{ref, "rotated", rotationOf(o)}
 	if o.Err != nil {
 		return nil, notInForce("committed; not yet in force: service-key rotation: "+cause(o.Err), doc)
 	}
@@ -737,7 +748,7 @@ func (a *api) setIssuerKeys(r *http.Request) (any, error) {
 	}
 	// A change of whom the project trusts leaves a line: it is no operation.
 	slog.Info("project issuer key set replaced", "ref", ref, "kids", strings.Join(kids, " "))
-	doc := issuerKeysJSON{ref, "replaced", kids, &rotationJSON{pgsock.Sanitize(o.Gateway, maxMessage), pgsock.Sanitize(o.Rest, maxMessage), pgsock.Sanitize(o.Functions, maxMessage)}}
+	doc := issuerKeysJSON{ref, "replaced", kids, rotationOf(o)}
 	if o.Err != nil {
 		return nil, notInForce("committed; not yet in force: issuer key set: "+cause(o.Err), doc)
 	}

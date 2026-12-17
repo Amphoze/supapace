@@ -307,7 +307,9 @@ func TestOutside_IsInNoImage(t *testing.T) {
 			t.Fatal(err)
 		}
 		checked++
-		if bytes.Contains(b, []byte("outside")) {
+		// The node's own boot reads the lab's address file (/var/lib/sp/outside);
+		// what must not appear is the helper: its binary or its package.
+		if bytes.Contains(b, []byte("sp-outside")) || bytes.Contains(b, []byte("harness/outside")) {
 			t.Errorf("%s names the outside helper", f)
 		}
 	}

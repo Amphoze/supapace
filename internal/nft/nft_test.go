@@ -67,10 +67,13 @@ define NOT_PUBLIC4 = { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.25
 define EGRESS_NET = 10.212.10.0/24
 # the function runtimes' addresses on the functions network
 define RUNTIME_ADDRS = 10.212.16.16-10.212.20.15
-# the resolvers a runtime's lookups are forwarded to (functions_dns)
+# the resolvers a runtime's and an Auth server's lookups are forwarded to (functions_dns)
 define FN_DNS = { 1.1.1.1, 9.9.9.9 }
 define GATEWAY_EDGE_IP = 10.212.16.2
 define POOLER_EDGE_IP = 10.212.16.3
+# the Auth servers' addresses on the Auth network
+define AUTH_ADDRS = 10.212.24.16-10.212.28.15
+define GATEWAY_AUTH_IP = 10.212.24.2
 
 table inet supapace {
 	# the declared off-site endpoint's addresses and port, as the agent last
@@ -107,6 +110,14 @@ table inet supapace {
 		iifname "spx0" ip saddr $RUNTIME_ADDRS ct state established,related accept comment "F14"
 		iifname "spx0" ip saddr $RUNTIME_ADDRS ct state new meta l4proto tcp ip daddr != $NOT_PUBLIC4 accept comment "F15"
 		iifname "spx0" ip saddr $RUNTIME_ADDRS ct state new ip daddr $FN_DNS udp dport 53 accept comment "F17"
+		# Auth servers: their own flows, and new ones from a server's address: TCP to
+		# ports 443, 465 and 587 of public IPv4 addresses (providers and mail), and
+		# UDP to port 53 of the functions resolvers (the engine's resolver forwards a
+		# server's lookups from its namespace); nothing else, and another member of
+		# the Auth bridge gets nothing
+		iifname "spa0" ip saddr $AUTH_ADDRS ct state established,related accept comment "F19"
+		iifname "spa0" ip saddr $AUTH_ADDRS ct state new ip daddr != $NOT_PUBLIC4 tcp dport { 443, 465, 587 } accept comment "F20"
+		iifname "spa0" ip saddr $AUTH_ADDRS ct state new ip daddr $FN_DNS udp dport 53 accept comment "F21"
 		# nothing is routed out of any bridge
 		meta iifkind "bridge" drop comment "F2"
 		# clients to the gateway's published ports, and to the pooler's two; nothing
@@ -124,6 +135,8 @@ table inet supapace {
 		oifname "spe0" ct state established,related accept comment "F9"
 		# replies to function runtimes; nothing new is routed in
 		oifname "spx0" ip daddr $RUNTIME_ADDRS ct state established,related accept comment "F16"
+		# replies to Auth servers; nothing new is routed in
+		oifname "spa0" ip daddr $AUTH_ADDRS ct state established,related accept comment "F22"
 		# nothing is routed into any other bridge
 		meta oifkind "bridge" drop comment "F4"
 	}
@@ -175,6 +188,12 @@ table bridge supapace {
 		meta ibrname "spx0" ether type ip ip saddr $RUNTIME_ADDRS ip daddr $GATEWAY_EDGE_IP tcp dport 443 ct state new accept comment "B28"
 		meta ibrname "spx0" ether type ip ip saddr $RUNTIME_ADDRS ip daddr $POOLER_EDGE_IP tcp dport { 5432, 6543 } ct state new accept comment "B29"
 		meta ibrname "spx0" drop comment "B30"
+		# Auth bridge: ARP, the gateway to a server's port, and the replies of that;
+		# nothing else between members, server to server and server to gateway included
+		meta ibrname "spa0" ether type arp accept comment "B31"
+		meta ibrname "spa0" ether type ip ct state established,related accept comment "B32"
+		meta ibrname "spa0" ether type ip ip saddr $GATEWAY_AUTH_IP ip daddr $AUTH_ADDRS tcp dport 9999 ct state new accept comment "B33"
+		meta ibrname "spa0" drop comment "B34"
 		# everything else, including while a reload installs this chain before its policy
 		drop comment "B9"
 	}
@@ -267,14 +286,15 @@ func TestRender_NoProjectIndexNoContainerAddress(t *testing.T) {
 	// The node's static addresses, each once: the gateway, the two ends of the
 	// PostgREST range, Studio, the two postgres-meta instances, the proxy; the
 	// gateway's ingress address, the pooler's two and the platform database's;
-	// Storage's and Realtime's.
+	// Storage's and Realtime's; the functions network's and the Auth network's.
 	quads := quadRE.FindAllString(rest, -1)
 	pa := poolcfg.Static(defaultConfig(t))
 	if pa.PoolerIngress.String() != "10.212.8.3" || pa.Pooler.String() != "10.212.0.8" || pa.PlatformDB.String() != "10.212.0.7" {
 		t.Errorf("the pooler's static addresses are %v", pa)
 	}
 	want := []string{"10.212.0.2", "10.212.0.16", "10.212.4.15", "10.212.0.3", "10.212.0.4", "10.212.0.5", "10.212.0.6",
-		"10.212.8.2", "10.212.8.3", "10.212.0.8", "10.212.0.7", "10.212.0.10", "10.212.0.9", "10.212.16.16", "10.212.20.15", "10.212.16.2", "10.212.16.3"}
+		"10.212.8.2", "10.212.8.3", "10.212.0.8", "10.212.0.7", "10.212.0.10", "10.212.0.9", "10.212.16.16", "10.212.20.15", "10.212.16.2", "10.212.16.3",
+		"10.212.24.16", "10.212.28.15", "10.212.24.2"}
 	if !slices.Equal(quads, want) {
 		t.Errorf("addresses in the ruleset: %q, want the static platform addresses %q, each once", quads, want)
 	}
@@ -407,8 +427,9 @@ func TestRender_EveryRuleHasUniqueComment(t *testing.T) {
 		"F1": "inet supapace/forward", "F5": "inet supapace/forward", "F6": "inet supapace/forward", "F7": "inet supapace/forward", "F2": "inet supapace/forward", "F3": "inet supapace/forward", "F4": "inet supapace/forward",
 		"F8": "inet supapace/forward", "F9": "inet supapace/forward", "F10": "inet supapace/forward", "F11": "inet supapace/forward", "F12": "inet supapace/forward", "F13": "inet supapace/forward",
 		"F14": "inet supapace/forward", "F15": "inet supapace/forward", "F16": "inet supapace/forward", "F17": "inet supapace/forward", "F18": "inet supapace/forward",
+		"F19": "inet supapace/forward", "F20": "inet supapace/forward", "F21": "inet supapace/forward", "F22": "inet supapace/forward",
 	}
-	for _, l := range []string{"B1", "B2", "B3", "B4", "B11", "B12", "B13", "B14", "B15", "B16", "B17", "B20", "B21", "B22", "B23", "B24", "B25", "B26", "B18", "B19", "B27", "B28", "B29", "B30", "B6", "B8", "B9", "B10"} {
+	for _, l := range []string{"B1", "B2", "B3", "B4", "B11", "B12", "B13", "B14", "B15", "B16", "B17", "B20", "B21", "B22", "B23", "B24", "B25", "B26", "B18", "B19", "B27", "B28", "B29", "B30", "B31", "B32", "B33", "B34", "B6", "B8", "B9", "B10"} {
 		want[l] = "bridge supapace/forward"
 	}
 	seen := map[string]bool{}
@@ -461,7 +482,7 @@ func TestRender_B8MatchesNotEstablishedOrRelated(t *testing.T) {
 }
 
 // closedListOrder is the label order of the whole ruleset.
-const closedListOrder = "I1 I2 F1 F5 F7 F12 F8 F14 F15 F17 F2 F3 F10 F13 F11 F6 F9 F16 F4 B1 B2 B3 B4 B11 B12 B13 B14 B15 B16 B20 B21 B22 B23 B24 B25 B26 B8 B6 B10 B17 B18 B19 B27 B28 B29 B30 B9"
+const closedListOrder = "I1 I2 F1 F5 F7 F12 F8 F14 F15 F17 F19 F20 F21 F2 F3 F10 F13 F11 F6 F9 F16 F22 F4 B1 B2 B3 B4 B11 B12 B13 B14 B15 B16 B20 B21 B22 B23 B24 B25 B26 B8 B6 B10 B17 B18 B19 B27 B28 B29 B30 B31 B32 B33 B34 B9"
 
 // closedListRecorded are the defines and the four flow rules of the default node.
 var closedListRecorded = []string{

@@ -1735,8 +1735,10 @@ func TestEnsureGateway_Args(t *testing.T) {
 	}
 	m := f.mutations()
 	want := []string{"docker network create --driver bridge --subnet 10.212.16.0/21 --ipv6=false -o com.docker.network.bridge.name=spx0 -- edge",
+		"docker network create --driver bridge --subnet 10.212.24.0/21 --ipv6=false -o com.docker.network.bridge.name=spa0 -- auth",
 		"docker " + strings.Join(creates[0], " "), "docker network connect --ip 10.212.0.2 -- platform sp-gateway",
-		"docker network connect --ip 10.212.16.2 --gw-priority -1 -- edge sp-gateway", "docker start -- sp-gateway"}
+		"docker network connect --ip 10.212.16.2 --gw-priority -1 -- edge sp-gateway",
+		"docker network connect --ip 10.212.24.2 --gw-priority -1 -- auth sp-gateway", "docker start -- sp-gateway"}
 	if !slices.Equal(m, want) {
 		t.Fatalf("calls:\n got %q\nwant %q", m, want)
 	}
@@ -1781,7 +1783,7 @@ func TestEnsureGateway_Args(t *testing.T) {
 	if err := a.EnsureGateway(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if m := f.mutations(); !slices.Equal(m, []string{want[2], want[4]}) {
+	if m := f.mutations(); !slices.Equal(m, []string{want[3], want[6]}) {
 		t.Fatalf("resume: %q", m)
 	}
 	// Resumed before the functions network's connect: that connect, at its
@@ -1791,7 +1793,7 @@ func TestEnsureGateway_Args(t *testing.T) {
 	if err := a.EnsureGateway(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if m := f.mutations(); !slices.Equal(m, []string{want[3]}) {
+	if m := f.mutations(); !slices.Equal(m, []string{want[4]}) {
 		t.Fatalf("resume before edge: %q", m)
 	}
 	// At a wrong address: removed and created again.
@@ -1800,7 +1802,7 @@ func TestEnsureGateway_Args(t *testing.T) {
 	if err := a.EnsureGateway(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if m := f.mutations(); len(m) != 5 || m[0] != "docker rm -f -- sp-gateway" {
+	if m := f.mutations(); len(m) != 6 || m[0] != "docker rm -f -- sp-gateway" {
 		t.Fatalf("wrong address: %q", m)
 	}
 	// At a wrong ingress address, or not on ingress at all: the same.
@@ -1808,13 +1810,14 @@ func TestEnsureGateway_Args(t *testing.T) {
 		"ingress address": {"ingress": "10.212.8.3", "platform": a.cfg.GatewayIP},
 		"no ingress":      {"platform": a.cfg.GatewayIP},
 		"edge address":    {"ingress": a.cfg.GatewayIngressIP, "platform": a.cfg.GatewayIP, "edge": "10.212.16.3"},
+		"auth address":    {"ingress": a.cfg.GatewayIngressIP, "platform": a.cfg.GatewayIP, "auth": "10.212.24.3"},
 	} {
 		f.ctrs["sp-gateway"].Nets = nets
 		f.resetLog()
 		if err := a.EnsureGateway(context.Background()); err != nil {
 			t.Fatal(err)
 		}
-		if m := f.mutations(); len(m) != 5 || m[0] != "docker rm -f -- sp-gateway" {
+		if m := f.mutations(); len(m) != 6 || m[0] != "docker rm -f -- sp-gateway" {
 			t.Fatalf("%s: %q", name, m)
 		}
 	}
@@ -2044,7 +2047,7 @@ func rows(t *testing.T, a *Agent) map[string]nodecfg.CheckResult {
 
 var blockingRows = []string{"nft", "docker-version", "daemon.json", "live-restore", "docker-networks", "docker-seccomp",
 	"uplinks", "quota-accounting", "quota-enforcement", "ptrace_scope", "kek", "platform-members", "core_pattern",
-	"br_netfilter", "file-max", "forwarding", "project-addresses", "kernel-modules", "edge-members"}
+	"br_netfilter", "file-max", "forwarding", "project-addresses", "kernel-modules", "edge-members", "auth-members"}
 
 func TestNodeCheck_Rows(t *testing.T) {
 	a, _ := goodNode(t)
@@ -2176,6 +2179,12 @@ func TestNodeCheck_Rows(t *testing.T) {
 				panic(err)
 			}
 			f.ctr(fakeCtr{Name: "sp-test-x", Running: true, CapDrop: []string{"ALL"}, Nets: map[string]string{"edge": "10.212.16.6"}})
+		}},
+		{"a stranger on the Auth network", "auth-members", func(a *Agent, f *fakeHost) {
+			if err := a.EnsureAuthNetwork(context.Background()); err != nil {
+				panic(err)
+			}
+			f.ctr(fakeCtr{Name: "sp-test-x", Running: true, CapDrop: []string{"ALL"}, Nets: map[string]string{"auth": "10.212.24.6"}})
 		}},
 		{"core_pattern pipe", "core_pattern", func(a *Agent, f *fakeHost) { put(a, "proc/sys/kernel/core_pattern", "|/usr/lib/crash %p\n") }},
 		{"br_netfilter loaded", "br_netfilter", func(a *Agent, f *fakeHost) { os.MkdirAll(filepath.Join(a.p.Root, "sys/module/br_netfilter"), 0o755) }},

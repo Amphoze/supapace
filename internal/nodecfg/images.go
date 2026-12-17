@@ -108,6 +108,10 @@ func RealtimeImage() (string, error)    { return lockedRef("realtime") }
 func StorageImage() (string, error)     { return lockedRef("storage") }
 func EdgeRuntimeImage() (string, error) { return lockedRef("edge_runtime") }
 
+// AuthImage returns the pinned Auth server image, "<repository>@<index
+// digest>". A node runs it once per project that has Auth enabled.
+func AuthImage() (string, error) { return lockedRef("auth") }
+
 // PostgresImages maps every cluster image of the lock to its version: the
 // "postgres" row, at LockedPostgresVersion, and each "postgres@<version>"
 // row, whose tag must carry that version. Two rows naming one image are an

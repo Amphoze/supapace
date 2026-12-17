@@ -9,13 +9,8 @@ apps/studio/routes/api/generate-attachment-url.ts
 apps/studio/routes/api/get-deployment-commit.ts
 apps/studio/routes/api/get-s3-keys.ts
 apps/studio/routes/api/integrations/stripe-sync.ts
-apps/studio/routes/api/platform/auth/$ref/invite.ts
-apps/studio/routes/api/platform/auth/$ref/magiclink.ts
 apps/studio/routes/api/platform/auth/$ref/otp.ts
-apps/studio/routes/api/platform/auth/$ref/recover.ts
 apps/studio/routes/api/platform/auth/$ref/users/$id/factors.ts
-apps/studio/routes/api/platform/auth/$ref/users/$id/index.ts
-apps/studio/routes/api/platform/auth/$ref/users/index.ts
 apps/studio/routes/api/platform/integrations/$slug.ts
 apps/studio/routes/api/platform/integrations/github/authorization.ts
 apps/studio/routes/api/platform/integrations/github/connections.ts

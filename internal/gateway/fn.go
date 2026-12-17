@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Amphoze/supapace/internal/jwtx"
 	"github.com/Amphoze/supapace/internal/routes"
 	"github.com/Amphoze/supapace/internal/svccfg"
 )
@@ -170,7 +171,8 @@ func hasFn(p *project) bool { return p.functions != nil }
 // with no apikey (header or query) and one "Authorization: Bearer" takes
 // that bearer as its apikey: an anon or service_role key of the project
 // passes, any other is refused as the same apikey would be, and a user
-// token alone is no_apikey (it still needs the project's key beside it).
+// token alone (an issuer's or the Auth server's) is no_apikey (it still
+// needs the project's key beside it).
 func authFn(r *http.Request, queryKeys []string, p *project, now time.Time) (bearer, code, msg string) {
 	if slug, _, ok := fnPath(r.URL.EscapedPath()); ok && p.functions != nil {
 		if v, known := p.functions.verify[slug]; known && !v {
@@ -179,7 +181,7 @@ func authFn(r *http.Request, queryKeys []string, p *project, now time.Time) (bea
 	}
 	if az := headerValues(r.Header, "Authorization"); len(az) == 1 && len(queryKeys) == 0 && len(headerValues(r.Header, "apikey")) == 0 {
 		if tok, ok := cutBearer(az[0]); ok {
-			if k, err := p.verify(tok, now); err == nil && k.Class == "issuer" {
+			if k, err := p.verify(tok, now); err == nil && (k.Class == "issuer" || k.Class == jwtx.ClassAuth) {
 				return "", "no_apikey", ""
 			}
 			queryKeys = []string{tok}

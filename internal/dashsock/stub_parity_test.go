@@ -39,6 +39,12 @@ type stubSock struct {
 // and ro-1, and refusal as its db_password.
 func startStub(t *testing.T, bin, refusal string) *stubSock {
 	t.Helper()
+	return startStubWith(t, bin, map[string]any{"db_password": refusal})
+}
+
+// startStubWith is startStub with extra members of refA's entry.
+func startStubWith(t *testing.T, bin string, extra map[string]any) *stubSock {
+	t.Helper()
 	privFile, pubFile, err := dashtok.GenerateKey()
 	if err != nil {
 		t.Fatal(err)
@@ -52,13 +58,16 @@ func startStub(t *testing.T, bin, refusal string) *stubSock {
 	if err := os.WriteFile(filepath.Join(dir, "pub"), pubFile, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	table, _ := json.Marshal(map[string]any{refA: map[string]any{
+	entry := map[string]any{
 		"members": []map[string]string{
 			{"iss": iss, "sub": "owner-1", "role": "owner"}, {"iss": iss, "sub": "dev-1", "role": "developer"},
 			{"iss": iss, "sub": "ro-1", "role": "read_only"}},
 		"resolve": map[string]any{"ref": refA}, "keys": map[string]any{"anon_key": "a", "service_role_key": "s"},
-		"db_password": refusal,
-	}})
+	}
+	for k, v := range extra {
+		entry[k] = v
+	}
+	table, _ := json.Marshal(map[string]any{refA: entry})
 	if err := os.WriteFile(filepath.Join(dir, "table.json"), table, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -191,5 +200,80 @@ func TestParity_StubMCPPurposeOnDBPassword(t *testing.T) {
 	st2, b2 := stub.post(t, "/v1/db-password", signNow(t, stub.priv, "owner-1", dashcfg.RoleOwner, p), pwBody(goodPW))
 	if outcome(st1, b1) != outcome(st2, b2) {
 		t.Fatalf("daemon %d %s, stand-in %d %s", st1, b1, st2, b2)
+	}
+}
+
+func (s *stubSock) do(t *testing.T, method, path, tok, body string) (int, []byte) {
+	t.Helper()
+	req, _ := http.NewRequest(method, "http://dash"+path, strings.NewReader(body))
+	req.Header.Set(HeaderAssertion, tok)
+	resp, err := s.cl.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, b
+}
+
+// The stand-in and the daemon's socket answer every request of the Auth
+// settings alike (status and code, and the whole body of a refusal), with
+// each state the stand-in can play: Auth off, and each refusal of the node
+// or the store.
+func TestParity_StubAuthConfig(t *testing.T) {
+	type req struct{ method, sub, role, purpose, body string }
+	var reqs []req
+	ok := `{"SITE_URL":"https://x.example.test","SMTP_PASS":"","DISABLE_SIGNUP":true}`
+	for _, m := range [][2]string{{"owner-1", "owner"}, {"dev-1", "developer"}, {"ro-1", "read_only"}, {"dev-1", "owner"}, {"nobody", "owner"}} {
+		for _, p := range []string{"", "reveal", "token", "dbpass", "authcfg", dashtok.MCPPurposePrefix + "0123456789abcdef"} {
+			reqs = append(reqs, req{"PATCH", m[0], m[1], p, ok}, req{"GET", m[0], m[1], p, ""})
+		}
+	}
+	for _, body := range []string{"", "null", "[]", "{}", `{"SITE_URL":null}`, `{"JWT_EXP":1.5}`, `{"JWT_EXP":1,"JWT_EXP":1}`,
+		ok + "x", `{"SMTP_PORT":25}`, `{"JWT_EXP":"1"}`, `{"bad name":1}`, `{"HOOK_X":"y"}`, `{"SMTP_PASS":"a\nb"}`,
+		`{"EXTERNAL_AZURE_URL":"http://a.example.test"}`, `{"SMTP_SENDER_NAME":"` + strings.Repeat("x", MaxAuthConfigBody) + `"}`,
+		`{"SMTP_HOST":"smtp.evil.example","SMTP_ADMIN_EMAIL":"a@evil.example"}`} {
+		reqs = append(reqs, req{"PATCH", "owner-1", "owner", "authcfg", body})
+	}
+	reqs = append(reqs, req{"POST", "owner-1", "owner", "authcfg", ok}, req{"GET", "owner-1", "owner", "", "{}"})
+	bin := stubBinary(t)
+	for _, state := range []string{"", "off", "unavailable", "containment", "busy", "not_active", "unknown_outcome"} {
+		t.Run("state "+state, func(t *testing.T) {
+			extra := map[string]any{"resolve": map[string]any{"ref": refA, "services": map[string]bool{"auth": state != "off"}},
+				"auth_secrets": []string{"EXTERNAL_GOOGLE_SECRET", "SMTP_PASS"}}
+			if state != "" && state != "off" {
+				extra["auth_refusal"] = state
+			}
+			stub := startStubWith(t, bin, extra)
+			d := newAuthRig(t)
+			switch state {
+			case "off":
+				d.ops.getErr, d.ops.setErr = ErrAuthOff, ErrAuthOff
+			case "unavailable":
+				d.s.AuthConfig = nil
+			case "containment":
+				d.contained = false
+			case "busy":
+				d.ops.setErr = ErrBusy
+			case "not_active":
+				d.ops.setErr = ErrNotActive
+			case "unknown_outcome":
+				d.ops.setErr = ErrUnknownOutcome
+			}
+			for _, r := range reqs {
+				name := r.method + " " + r.sub + " " + r.role + " " + r.purpose + " " + r.body
+				if len(name) > 80 {
+					name = name[:80]
+				}
+				st1, b1 := d.authDo(r.method, d.assertion(refA, r.sub, r.role, r.purpose), r.body, int64(len(r.body)))
+				st2, b2 := stub.do(t, r.method, "/v1/auth-config", signNow(t, stub.priv, r.sub, r.role, r.purpose), r.body)
+				if o1, o2 := outcome(st1, b1), outcome(st2, b2); o1 != o2 {
+					t.Errorf("%s: daemon %s (%s), stand-in %s (%s)", name, o1, b1, o2, b2)
+				}
+				if st1 >= 400 && string(b1) != string(b2) {
+					t.Errorf("%s: daemon %s, stand-in %s", name, b1, b2)
+				}
+			}
+		})
 	}
 }

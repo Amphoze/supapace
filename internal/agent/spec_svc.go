@@ -10,6 +10,7 @@ type SvcSpec struct {
 	Storage   *StorageSpec
 	Realtime  *RealtimeSpec
 	Functions *FunctionsSpec
+	Auth      *AuthSpec
 }
 
 type StorageSpec struct {
@@ -47,6 +48,22 @@ type FunctionsSpec struct {
 	// seconds after the write (PREV_GRACE_MS), while the gateway loads the
 	// new route. Nil for every other render, a key rotation's included.
 	PrevGen *int64 `json:"-"`
+}
+
+// AuthSpec is what the node needs to run a project's Auth server.
+type AuthSpec struct {
+	// Config: the settings in force, every non-secret key of authcfg's table
+	// (authcfg.Effective, then the node's mailer values when it sends).
+	Config map[string]string
+	// Secrets: the secret settings by key (authcfg's secret keys; the node
+	// mailer's password as SMTP_PASS when it sends); an absent key is empty.
+	Secrets       map[string]string `json:"-"`
+	SigningKey    string            `json:"-"` // the server's RSA private key, PKCS #8 PEM
+	LoginPassword string            `json:"-"` // supabase_auth_admin's password
+	// Held: the round leaves this project's server as it is, neither started
+	// nor removed (an open operation owns it, or its specification could not
+	// be read). Read by RoundAuth alone.
+	Held bool `json:"-"`
 }
 
 // Fn is one deployed function.

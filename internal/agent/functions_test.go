@@ -107,7 +107,7 @@ func TestRuntimeArgs_Hardening(t *testing.T) {
 	if err := os.MkdirAll(a.p.CADir(), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(a.nodeCA(), []byte("ca"), 0o444); err != nil {
+	if err := os.WriteFile(a.nodeCA(), []byte(testCACert), 0o444); err != nil {
 		t.Fatal(err)
 	}
 	flags, _, err = a.runtimeArgs(s, fnTestName(s.Ref))

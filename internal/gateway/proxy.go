@@ -85,6 +85,7 @@ type upstream struct {
 	addr, host string
 	set        func(h http.Header, peer string)
 	maxResp    int64 // bytes of the response body; 0: no bound of its own
+	cors       bool  // the gateway's CORS headers replace the upstream's (corsUpstream)
 }
 
 // forward proxies r to up. It uses Rewrite, not Director: the hop-by-hop
@@ -105,6 +106,9 @@ func (g *Gateway) forward(w http.ResponseWriter, r *http.Request, ref string, up
 	// closed: a client waiting for 100-continue would never get the answer.
 	defer b.ReadCloser.Close()
 	sw := w // the server's writer
+	// Whether the gateway's CORS headers are on the writer (a public project
+	// host): read now, as a relayed 1xx clears the writer's header map.
+	public := w.Header().Get("Access-Control-Allow-Origin") != ""
 	peer, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		peer = r.RemoteAddr
@@ -126,6 +130,7 @@ func (g *Gateway) forward(w http.ResponseWriter, r *http.Request, ref string, up
 		ModifyResponse: func(resp *http.Response) error {
 			filterResponse(resp.Header)
 			sandbox(resp.Header)
+			corsUpstream(sw.Header(), resp.Header, public, up.cors)
 			resp.Body = &trailerFilter{resp.Body, resp}
 			if up.maxResp > 0 {
 				resp.Body = &capped{ReadCloser: resp.Body, left: up.maxResp}
@@ -133,6 +138,9 @@ func (g *Gateway) forward(w http.ResponseWriter, r *http.Request, ref string, up
 			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
+			if public {
+				corsOwn(w.Header()) // gone if a 1xx was relayed
+			}
 			// The upstream may give up on a body that is still arriving (its
 			// own guard against slow senders): read the rest, within the
 			// server's read timeout and the body cap, to learn whose fault it
@@ -201,6 +209,9 @@ type informational struct {
 func (w *informational) WriteHeader(code int) {
 	if code >= 100 && code < 200 {
 		filterResponse(w.Header())
+		// The gateway's CORS headers are for the final answer only.
+		w.Header().Del("Access-Control-Allow-Origin")
+		w.Header().Del("Access-Control-Expose-Headers")
 		if w.n++; w.n > maxInformational || w.drop {
 			return
 		}

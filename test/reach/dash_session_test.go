@@ -51,13 +51,19 @@ const dashGuardNotice = "Not available on this platform yet"
 const dashServiceOffNotice = " is not enabled for this project"
 
 // dashServicePage reports whether p is a page of one of ref's services
-// (Storage, Realtime, Functions): the pages that show that notice.
+// (Storage, Realtime, Functions, and Authentication's four served pages):
+// the pages that show that notice. Authentication's other pages stay
+// guarded and show the guard's notice alone.
 func dashServicePage(p, ref string) bool {
 	rest, ok := strings.CutPrefix(p, "/project/"+ref+"/")
 	if !ok {
 		return false
 	}
-	first, _, _ := strings.Cut(rest, "/")
+	first, second, _ := strings.Cut(rest, "/")
+	if first == "auth" {
+		second, _, _ = strings.Cut(second, "/")
+		return second == "users" || second == "providers" || second == "url-configuration" || second == "smtp"
+	}
 	return first == "storage" || first == "realtime" || first == "functions"
 }
 

@@ -3,18 +3,22 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
 	"slices"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
+	"github.com/Amphoze/supapace/internal/authcfg"
 	"github.com/Amphoze/supapace/internal/dashcfg"
 	"github.com/Amphoze/supapace/internal/svccfg"
 )
 
 // Services is the closed list of a project's services, in their order.
-var Services = []string{"storage", "realtime", "functions"}
+var Services = []string{"storage", "realtime", "functions", "auth"}
 
 // Bounds of the service settings (zero is the default).
 const (
@@ -41,6 +45,8 @@ func (s ServiceSettings) member(service string) bool {
 		return s.Realtime != nil
 	case "functions":
 		return s.Functions != nil
+	case "auth":
+		return s.Auth != nil
 	}
 	return false
 }
@@ -54,6 +60,8 @@ func (s ServiceSettings) without(service string) ServiceSettings {
 		s.Realtime = nil
 	case "functions":
 		s.Functions = nil
+	case "auth":
+		s.Auth = nil
 	}
 	return s
 }
@@ -68,6 +76,28 @@ func (s ServiceSettings) validate() error {
 	}
 	if fn := s.Functions; fn != nil && fn.MemMB != 0 && (fn.MemMB < minRuntimeMemMB || fn.MemMB > maxRuntimeMemMB) {
 		return fmt.Errorf("%w: functions: mem_mb %d to %d (0: the default)", ErrConflict, minRuntimeMemMB, maxRuntimeMemMB)
+	}
+	if a := s.Auth; a != nil {
+		return a.validate()
+	}
+	return nil
+}
+
+// validate: Config holds valid non-secret settings only, Secrets secret keys
+// only, each once.
+func (a AuthSettings) validate() error {
+	for k := range a.Config {
+		if authcfg.IsSecret(k) {
+			return fmt.Errorf("%w: auth: %s is a secret and is never stored in the settings", ErrConflict, k)
+		}
+	}
+	if err := authcfg.Validate(a.Config); err != nil {
+		return fmt.Errorf("%w: auth: %w", ErrConflict, err)
+	}
+	for i, k := range a.Secrets {
+		if !authcfg.IsSecret(k) || slices.Contains(a.Secrets[:i], k) {
+			return fmt.Errorf("%w: auth: secrets: %.64q is not a secret setting named once", ErrConflict, k)
+		}
 	}
 	return nil
 }
@@ -86,46 +116,229 @@ type ServiceParams struct {
 // removed (disable); any other difference is refused. A disable is taken also
 // when base already shows the service off.
 func (s *Store) SubmitService(ctx context.Context, ref, service string, base, target ProjectSettings) (opID int64, err error) {
+	params, err := serviceParams(service, base, target)
+	if err != nil {
+		return 0, err
+	}
+	err = s.tx(ctx, func(tx pgx.Tx) error {
+		opID, err = insertService(ctx, tx, ref, base, params)
+		return err
+	})
+	return opID, err
+}
+
+// serviceParams checks a service operation as submitted and returns its
+// parameters.
+func serviceParams(service string, base, target ProjectSettings) ([]byte, error) {
 	if !slices.Contains(Services, service) {
-		return 0, fmt.Errorf("%w: service %.32q: want one of storage, realtime, functions", ErrConflict, service)
+		return nil, fmt.Errorf("%w: service %.32q: want one of %s", ErrConflict, service, strings.Join(Services, ", "))
 	}
 	if err := target.Services.validate(); err != nil {
-		return 0, err
+		return nil, err
 	}
 	enable := target.Services.member(service)
 	b, t := base, target
 	b.Services, t.Services = base.Services.without(service), target.Services.without(service)
 	if !reflect.DeepEqual(b, t) {
-		return 0, fmt.Errorf("%w: a service operation changes one service and nothing else", ErrConflict)
+		return nil, fmt.Errorf("%w: a service operation changes one service and nothing else", ErrConflict)
 	}
 	if enable && base.Stopped {
-		return 0, fmt.Errorf("%w: the project is stopped; start it first (supapace project start) and enable %s then", ErrConflict, service)
+		return nil, fmt.Errorf("%w: the project is stopped; start it first (supapace project start) and enable %s then", ErrConflict, service)
 	}
-	params, err := json.Marshal(ServiceParams{service, enable, base, target})
+	return json.Marshal(ServiceParams{service, enable, base, target})
+}
+
+// insertService queues a service operation of params in tx, under the
+// project's row lock: no operation open, the project active (ErrNotActive
+// otherwise), its stored document still base.
+func insertService(ctx context.Context, tx pgx.Tx, ref string, base ProjectSettings, params []byte) (opID int64, err error) {
+	var state string
+	var same bool
+	var gen int64
+	if err := tx.QueryRow(ctx, "select state, generation, settings = $2::jsonb from project where ref = $1 for update", ref, base).
+		Scan(&state, &gen, &same); err != nil {
+		return 0, err
+	}
+	if err := openOperation(ctx, tx, ref, 0, "service"); err != nil {
+		return 0, err
+	}
+	if state != "active" {
+		return 0, fmt.Errorf("%w: a service needs an active project; it is %s", ErrNotActive, state)
+	}
+	if !same {
+		return 0, fmt.Errorf("%w: settings changed meanwhile; read them again", ErrConflict)
+	}
+	err = tx.QueryRow(ctx, `insert into operation (ref, kind, state, params, epoch, generation)
+		values ($1, 'service', 'pending', $2, (select epoch from cp_meta), $3) returning id`, ref, params, gen).Scan(&opID)
+	return opID, err
+}
+
+// AuthSubmit is one write of a project's Auth settings: the enable of Auth
+// with Target's settings (a first enable, or a change of the settings of an
+// Auth that is on) and the sealed values of the secret settings it sets.
+type AuthSubmit struct {
+	Ref          string
+	Base, Target ProjectSettings
+	// Put are the secret settings given a value, each sealed with the
+	// project's data key under authcfg.SecretName of its key; Drop are the
+	// secret keys whose stored value is removed.
+	Put  []SealedSecret
+	Drop []string
+	// Issuer and Subject, when set, name the dashboard member who asks: the
+	// write is taken only while that member is an owner or a developer of
+	// the project.
+	Issuer, Subject string
+}
+
+// SubmitAuth stores w's sealed secrets and queues the service operation
+// that brings w.Target's Auth settings into force, in one transaction under
+// the project's row lock: refused as SubmitService refuses, and then nothing
+// is stored. Every secret Target names has a value — one Base names or one
+// of Put — and Put and Drop name secret settings only. ErrNotFound when the
+// member named is neither owner nor developer of the project (or there is no
+// such project), ErrNotActive when the project is not active, another
+// ErrConflict when an operation is open or the settings changed meanwhile.
+// The commit runs past ctx's deadline, as SubmitChosenRekey's does: one sent
+// without an answer is ErrCommitUnknown.
+func (s *Store) SubmitAuth(ctx context.Context, w AuthSubmit) (opID int64, err error) {
+	a := w.Target.Services.Auth
+	if a == nil {
+		return 0, conflictf("an Auth settings write enables Auth")
+	}
+	var had []string
+	if b := w.Base.Services.Auth; b != nil {
+		had = b.Secrets
+	}
+	put := map[string]bool{}
+	for _, p := range w.Put {
+		key := strings.TrimPrefix(p.Name, authcfg.SecretName(""))
+		if !authcfg.IsSecret(key) || p.Name != authcfg.SecretName(key) || !slices.Contains(a.Secrets, key) || put[key] {
+			return 0, conflictf("auth: a sealed value that is not one secret setting the target names")
+		}
+		put[key] = true
+	}
+	for _, key := range w.Drop {
+		if !authcfg.IsSecret(key) || slices.Contains(a.Secrets, key) {
+			return 0, conflictf("auth: a removed value that is not a secret setting the target leaves out")
+		}
+	}
+	for _, key := range a.Secrets {
+		if !put[key] && !slices.Contains(had, key) {
+			return 0, conflictf("auth: the secret setting %s has no value", key)
+		}
+	}
+	params, err := serviceParams("auth", w.Base, w.Target)
 	if err != nil {
 		return 0, err
 	}
-	err = s.tx(ctx, func(tx pgx.Tx) error {
-		var state string
-		var same bool
-		var gen int64
-		if err := tx.QueryRow(ctx, "select state, generation, settings = $2::jsonb from project where ref = $1 for update", ref, base).
-			Scan(&state, &gen, &same); err != nil {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return 0, wrap(err)
+	}
+	defer tx.Rollback(context.WithoutCancel(ctx)) // a no-op after the commit
+	if opID, err = insertAuth(ctx, tx, w, params); err != nil {
+		return 0, wrap(err)
+	}
+	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), chosenCommitWait)
+	defer cancel()
+	authBeforeCommit(cctx, tx)
+	if err := tx.Commit(cctx); err != nil {
+		if pe := (*pgconn.PgError)(nil); errors.As(err, &pe) || pgconn.SafeToRetry(err) {
+			return 0, wrap(err) // answered, or never sent: not committed
+		}
+		return 0, fmt.Errorf("%w: %v", ErrCommitUnknown, err)
+	}
+	return opID, nil
+}
+
+// authBeforeCommit runs before SubmitAuth's commit; tests set it.
+var authBeforeCommit = func(context.Context, pgx.Tx) {}
+
+func insertAuth(ctx context.Context, tx pgx.Tx, w AuthSubmit, params []byte) (opID int64, err error) {
+	// The project's row first, as every submission locks it: the member's
+	// role is read under it.
+	if _, err := tx.Exec(ctx, "select 1 from project where ref = $1 for update", w.Ref); err != nil {
+		return 0, err
+	}
+	if w.Issuer != "" || w.Subject != "" {
+		var role string
+		if err := tx.QueryRow(ctx, "select role from member where ref = $1 and issuer = $2 and subject = $3", w.Ref, w.Issuer, w.Subject).Scan(&role); err != nil {
+			return 0, err
+		}
+		if role != "owner" && role != "developer" {
+			return 0, ErrNotFound
+		}
+	}
+	if opID, err = insertService(ctx, tx, w.Ref, w.Base, params); err != nil {
+		return 0, err
+	}
+	for _, p := range w.Put {
+		if _, err := tx.Exec(ctx, `insert into secret (ref, name, nonce, ciphertext) values ($1, $2, $3, $4)
+			on conflict (ref, name) do update set nonce = excluded.nonce, ciphertext = excluded.ciphertext, created_at = now()`,
+			w.Ref, p.Name, p.Nonce, p.Ciphertext); err != nil {
+			return 0, err
+		}
+	}
+	for _, key := range w.Drop {
+		if _, err := tx.Exec(ctx, "delete from secret where ref = $1 and name = $2", w.Ref, authcfg.SecretName(key)); err != nil {
+			return 0, err
+		}
+	}
+	// Every secret setting the target names holds its sealed value now. One
+	// named without a value (a write that cleared it and whose operation then
+	// failed, so the stored settings still name it) is given again or cleared.
+	var missing string
+	err = tx.QueryRow(ctx, `select k from unnest($2::text[]) k
+		where not exists (select 1 from secret where ref = $1 and name = $3 || k) order by k limit 1`,
+		w.Ref, w.Target.Services.Auth.Secrets, authcfg.SecretName("")).Scan(&missing)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		return opID, nil
+	case err != nil:
+		return 0, err
+	}
+	return 0, &authcfg.KeyError{Key: missing, Reason: "has no stored value: give it again, or clear it"}
+}
+
+// DropAuth removes what a project's Auth holds in the store beside its
+// settings: its key row (class auth), its sealed secrets — the signing key,
+// the login's password, the server's own secret and every secret setting —
+// and the stamp of what the node applied. A later enable makes them anew.
+// Repeating it changes nothing.
+func (s *Store) DropAuth(ctx context.Context, ref string) error {
+	return s.tx(ctx, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, "delete from project_key where ref = $1 and class = 'auth'", ref); err != nil {
 			return err
 		}
-		if err := openOperation(ctx, tx, ref, 0, "service"); err != nil {
+		if _, err := tx.Exec(ctx, "delete from secret where ref = $1 and (name = any($2) or starts_with(name, $3))",
+			ref, []string{svccfg.AuthKeySecret, svccfg.AuthLoginSecret, AuthJWTSecret}, authcfg.SecretName("")); err != nil {
 			return err
 		}
-		if state != "active" {
-			return fmt.Errorf("%w: a service needs an active project; it is %s", ErrConflict, state)
-		}
-		if !same {
-			return fmt.Errorf("%w: settings changed meanwhile; read them again", ErrConflict)
-		}
-		return tx.QueryRow(ctx, `insert into operation (ref, kind, state, params, epoch, generation)
-			values ($1, 'service', 'pending', $2, (select epoch from cp_meta), $3) returning id`, ref, params, gen).Scan(&opID)
+		_, err := tx.Exec(ctx, "update project set auth_applied = '' where ref = $1", ref)
+		return err
 	})
-	return opID, err
+}
+
+// AuthJWTSecret is the sealed secret of the value a project's Auth server
+// requires as its symmetric secret and never accepts a token under: made at
+// the enable, kept until the disable, so a render never changes it.
+const AuthJWTSecret = "auth.jwt_secret"
+
+// AuthApplied is the stamp of the Auth settings ref's node side last
+// applied ("" for none), as SetAuthApplied stored it.
+func (s *Store) AuthApplied(ctx context.Context, ref string) (string, error) {
+	var stamp string
+	err := s.pool.QueryRow(ctx, "select auth_applied from project where ref = $1", ref).Scan(&stamp)
+	return stamp, wrap(err)
+}
+
+// SetAuthApplied records the stamp of the Auth settings ref's node side
+// now runs with.
+func (s *Store) SetAuthApplied(ctx context.Context, ref, stamp string) error {
+	if !printableText(stamp, 64) {
+		return fmt.Errorf("%w: a stamp is 1 to 64 printable bytes", ErrConflict)
+	}
+	return s.setServiceState(ctx, ref, "auth_applied", stamp)
 }
 
 // StoreServices writes target as the project's services, for the open
@@ -151,12 +364,15 @@ func (s *Store) StoreServices(ctx context.Context, opID int64, target ServiceSet
 // ServiceAdmission is what one service of a project holds of the node:
 // the project's own share and, for a shared service, the container's.
 func ServiceAdmission(service string, set ServiceSettings) (memMB, pids int) {
-	if service == "functions" {
+	switch service {
+	case "functions":
 		memMB = svccfg.RuntimeMemMB
 		if set.Functions != nil && set.Functions.MemMB > 0 {
 			memMB = set.Functions.MemMB
 		}
 		return memMB, svccfg.RuntimePids
+	case "auth":
+		return svccfg.AuthMemMB, svccfg.AuthPids
 	}
 	return 0, 0
 }
@@ -358,7 +574,7 @@ var beforeAdmitCommit = func() {}
 // whatever its state (delete and purge).
 func (s *Store) ClearServices(ctx context.Context, ref string) error {
 	tag, err := s.pool.Exec(ctx, `update project set svc_admit = '{}', storage_read_only = false, storage_sign_kid = '',
-		functions_asleep = false, settings = settings - 'services' where ref = $1`, ref)
+		functions_asleep = false, auth_applied = '', settings = settings - 'services' where ref = $1`, ref)
 	if err == nil && tag.RowsAffected() == 0 {
 		return ErrNotFound
 	}

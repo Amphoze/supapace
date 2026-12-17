@@ -12767,3 +12767,507 @@ The connect-sheet series 0074–0081 is unchanged.
   (the removal queued behind the reset) and 10 s (the busy refusal after the stopped project's
   reset) into it on a local pooler node (RECORD lines name both times and the node's settle time);
   90 s leaves a slow runner several times that.
+
+### 2026-12-16 — Auth (GoTrue per project): the contracts, nothing served yet
+Types, tables and checks a per-project Auth server builds on; no container, route, operation step
+or socket handler uses them yet, and an operation of the service `auth` is refused before it is
+queued (`store.notBuilt`).
+- `internal/authcfg` (new): the allow-list of a project's Auth settings, key = the server's
+  variable without `GOTRUE_`. Kinds Bool, Int (range or `OneOf`), Seconds (rendered `60s`), String,
+  Host, URL, URLList (redirect entries: a scheme and `://` required; no user part, space, comma or
+  backslash; the host neither bare wildcards nor a wildcard in its last label), Email, Secret.
+  Release-one keys only, 13 providers (`_URL` for AZURE, GITLAB, KEYCLOAK); everything else is
+  refused by name, case variants included. `Validate` names the first refused key in key order
+  (`*KeyError`, never the value); `DecodeChanges` reads one JSON object (strings, booleans,
+  integers; a member named twice refused). Values are UTF-8 without a control character and must
+  have a spelling the server's env-file parser reads back unchanged: single quotes unless the
+  value holds `'` or ends with `\`, else double quotes when it holds neither `"` nor `\`; any other
+  value is refused. `Render` writes every key of the table, sorted, defaults filled (the server's
+  reload overlays, so a key left out would keep its old value); `Fixed` the platform's lines after
+  them (listener, database and pool sizes 5/2, key set, throw-away HS secret, issuer and external
+  URL under `/auth/v1`, audience and default group `authenticated`, admin role `service_role`,
+  `X-Forwarded-For`, the four mail-link paths, a callback per provider), none a table key.
+  `Effective`: no mailer forces `MAILER_AUTOCONFIRM` and closes sign-up unless the project set
+  `DISABLE_SIGNUP`; the node mailer caps `RATE_LIMIT_EMAIL_SENT` at 30. `Mask` never carries a
+  secret value, only which secret keys are set.
+- `svccfg`: `auth-<ref>`, uid 65522 (refused in a project uid range), port 9999, 128 MiB, 64 pids,
+  login `supabase_auth_admin` with 5 connections, network `auth` on bridge `spa0`; `AuthAddr`
+  = Auth network base + 16 + slice index, gateway at base + 2 (`Addrs.GatewayAuth`; `For` refuses an
+  Auth network too small for the slices), `AuthProjectAddr` = project network host 6,
+  `AuthUpstream`; secret names `jwt.auth.private`, `pg.supabase_auth_admin.password`.
+- `nodecfg`: lock row `auth` (`public.ecr.aws/supabase/gotrue:v2.199.0` by index digest, both
+  platform digests), `AuthImage()`; node-file key `auth_subnet` (default `10.212.24.0/21`, the /21
+  above the functions network; a file without it loads with the default and is written back
+  without it; one whose own networks overlap the default is refused naming `auth_subnet`). The
+  functions-network test's "another free /21" moved to `10.212.32.0/21`.
+  `scripts/cache-images.sh` caches `auth` with the services (SVC=1, under `svc/`).
+- `routes`: `Project.Auth *AuthRoute{Addr "http://<ipv4>:9999"}`, key class `auth`. An older
+  gateway refuses a table with an Auth member whole and keeps its last one (test states it).
+- `jwtx`: `ClassAuth`; such a key signs only `role: "authenticated"`, whatever the user roles,
+  gets no default role, and `KeyFromJWK` makes it (`ParseJWKS` does not). The gateway's audience
+  check binds class `issuer` only, so it is not applied to Auth tokens.
+- `store`: migration 13 (key class `auth`; table `node_smtp`, one row, password sealed with the
+  node key by the writer under `NodeSMTPSealName`); `Set/Get/ClearNodeSMTP` hold each field to the
+  Auth settings' rule of its key. `ServiceSettings.Auth *AuthSettings{Config, Secrets}`: Config
+  never holds a secret key, Secrets only secret keys, once (values sealed per project under
+  `authcfg.SecretName`). `Services` lists `auth`; its admission is 128 MiB, 64 pids. Migration
+  12's hash is pinned.
+- `agent.AuthSpec{Config, Secrets, SigningKey, LoginPassword}` (secrets out of JSON and print).
+- `dashsock`: `Services.Auth`; `GET|PATCH /v1/auth-config` types (`AuthConfigAnswer` = masked
+  settings + mailer, `AuthConfigPatchAnswer`), `AuthConfigOps`, `ErrAuthOff`, the refusals with
+  words (`bad_config` names the key, `not_enabled`, `busy`, `not_active`, `unknown_outcome`, …),
+  `MaxAuthConfigBody` 64 KiB. `dashtok`: purpose `authcfg`.
+
+### 2026-12-16 — Auth settings: the rules between keys
+- `authcfg.Check(cfg, secretsSet)`: after `Validate`, a whole configuration in force is held to the
+  rules between keys: an enabled provider needs its client id and a secret that is set, KEYCLOAK
+  also its URL; an `SMTP_HOST` needs `SMTP_PORT` and `SMTP_ADMIN_EMAIL`. The first missing key in
+  key order is named (`*KeyError`); a secret's value in cfg is never taken as set.
+- `EXTERNAL_<P>_URL` is https only (`Spec.HTTPS`): outbound traffic of an Auth server is port 443.
+
+### 2026-12-16 — Auth through the gateway and the dashboard socket
+- Gateway class `auth` (`internal/gateway/authsvc.go`): `/auth/v1/<path>` to `/<path>` of the
+  project's Auth server (`routes.Project.Auth`, reached on the services transport). Open with no
+  apikey, by the escaped path exactly: `GET /verify`, `GET|POST /callback`, `GET /authorize`,
+  `GET /.well-known/jwks.json`, `GET /.well-known/openid-configuration`; no client credential is
+  forwarded on them. Everything else takes the key rule; a path with any segment that, unescaped and
+  in any case, is `admin` or `invite` also needs the forwarded credential to be the project's
+  service_role key. `X-Forwarded-For` is set to the peer alone; the other headers that name a client
+  address are dropped. A project without Auth answers every path of the class as an unknown path.
+- A user token of the Auth server (key class `auth`, role `authenticated` only) is a bearer on
+  REST, Realtime and Functions beside the project's key; alone on Functions it is `no_apikey`, as an
+  issuer's.
+- Dashboard purpose `authcfg`: an owner's or a developer's `PATCH /api/platform/auth/<ref>/config`,
+  spelled exactly, no query; body cap 64 KiB on every spelling of that path.
+- Dashboard socket `GET|PATCH /v1/auth-config` (`internal/dashsock/authconfig.go`,
+  `Server.AuthConfig`): GET for any member, masked again at the socket; PATCH for owner or developer
+  under `authcfg`, containment, 64 KiB, `authcfg.DecodeChanges` (an empty object refused), then
+  `Validate`, then `AuthConfigOps.SetAuthConfig`, whose `*authcfg.KeyError` answers `bad_config`.
+  Refusal `containment` added. A change is logged with its key names, never a value.
+- `/v1/token` also issues while Auth alone is on (its admin API takes the service_role token).
+
+### 2026-12-16 — The dashboard stand-in serves the Auth settings
+- `sp-dashstub socket` answers `GET|PATCH /v1/auth-config` as the daemon does, from settings kept in
+  memory per project: Auth on while `resolve.services.auth` is; table members `auth_config`
+  (non-secret settings to start from, validated at load), `auth_secrets` (secret keys that start
+  set), `auth_node_mailer`, `auth_refusal` (unavailable, containment, busy, not_active,
+  unknown_outcome). A change passes `Validate`, then `authcfg.Check` on the settings it would leave
+  in force, and is kept (a secret sent empty keeps its state); answers are masked; the log holds no
+  body. A parity test holds the stand-in to the daemon's answers in every state.
+
+### 2026-12-16 — CORS on the project API
+- `internal/gateway/cors.go`. A preflight (OPTIONS with exactly one `Access-Control-Request-Method`)
+  of REST (any path no class takes) and of the Auth class is answered by the gateway before the key
+  rule, alike for every path and project: 204, origin `*`, methods `GET, HEAD, POST, PUT, PATCH,
+  DELETE, OPTIONS`, max age 600, the requested header list echoed (lower-cased) when it is one comma
+  list of at most 64 tokens within 1 KiB, else the client libraries' list; never credentials.
+  Functions' preflight is unchanged. Like it, a preflight spends no key and no token of the bucket.
+- Every answer on a public project host carries `Access-Control-Allow-Origin: *` and
+  `Access-Control-Expose-Headers` once: the gateway's own refusals from the start; REST's and Auth's
+  upstream answers get the gateway's headers in place of their own (credentials flag dropped); a
+  function's or Realtime's answer keeps its own. Studio hosts, the dashboard door and the platform
+  path get none.
+
+### 2026-12-16 — Token purpose for the Auth user-admin routes
+- Dashboard rules: purpose `token` also for an owner's or a developer's request, spelled exactly with
+  no query, of `POST /api/platform/auth/<ref>/{users,invite,magiclink,recover}` and
+  `PATCH|DELETE /api/platform/auth/<ref>/users/<uuid>` (canonical lower-case UUID; nothing below
+  it, so `users/<uuid>/factors` gets no purpose). read_only is refused by rule 8, non-members by
+  rule 6, another ref by rule 2. Body cap 16 KiB on every spelling of those five path heads.
+- `sp-dashstub socket` answers `POST /v1/token` as the daemon does but for its rate, the table's
+  `keys.service_role_key` as the token.
+
+### 2026-12-16 — the dashboard: the Authentication section per project (patches 0090–0092)
+- 0090: with the service `auth` on, the section opens: Users, Sign In / Providers, URL
+  Configuration and Emails (SMTP). The other thirteen Authentication pages stay closed
+  ("not available on this platform yet"); with the service off the section shows the
+  service-off notice. A read_only member is barred from Users only (the read-only notice names
+  it; the menu and the sidebar link leave it out). `services.auth` is read from the resolve
+  answer; an answer without it means off. Send OTP and Remove MFA factors are not offered.
+- 0091: the Users page's create, delete, ban/unban, invite, magic link and recovery go to the
+  project's Auth server at `<api_url>/auth/v1/admin/...` (or `/invite`, `/magiclink`,
+  `/recover`) with a service_role token from the socket's `token` op, as the edge-functions
+  test does. Owner and developer only (403 `read_only`); Auth off is 409 `no_service`. Auth's
+  own 4xx sentence is passed on when it is printable and repeats neither token nor password;
+  401, 403 and 5xx are 502 `auth_failed`. The list and count stay SQL, as upstream.
+- 0092: `/api/platform/auth/{ref}/config` — GET is the socket's `GET /v1/auth-config` merged
+  over upstream's defaults, every secret null, `secrets_set` and `mailer` beside; PATCH sends
+  only the settings of `lib/auth-settings.ts` (a secret sent empty or null is not sent) as
+  `PATCH /v1/auth-config` under the purpose `authcfg`, then reads the settings again. Another
+  setting is refused by name; the control plane's refusal sentence is the toast unless it
+  repeats a secret. No answer or an unusable one is 503 `unknown_outcome`. The forms: the
+  providers are e-mail and the thirteen OAuth providers the platform manages; fields it does
+  not manage are hidden with one sentence; a set secret says so and an empty field keeps it;
+  the sheet forgets typed values on close; the mutation keeps no cache and resets after it
+  settles; SMTP says who sends mail without a server of the project's own.
+- `useAsyncCheckPermissionsV2` off the platform now refuses AUTH_CONFIG_WRITE and
+  AUTH_USERS_WRITE to a read_only member (the routes refuse them too).
+- prove/auth.sh: the refusals before the socket is asked (users, settings, bounds); its part 3
+  (reads and changes the control plane answers) runs once the stand-in has `/v1/auth-config`.
+- With the gateway and socket of the same series: the gateway signs the six user-action requests
+  with the purpose `token` and the settings PATCH with `authcfg`; a settings GET reaches the
+  socket for any member under no purpose; `/v1/token` issues with Auth alone on.
+- prove/auth.sh runs its part 3 against the stand-in's `/v1/auth-config` (Auth switched on by
+  `"services": {"auth": true}` in the resolve entry, refusals by `auth_refusal`).
+
+
+### 2026-12-16 — Auth: the control plane (service operation, settings, node mailer, lifecycle)
+- **Service operation** (`internal/saga/service.go`, `auth.go`): `auth` is open (`svcOpen`). Enable:
+  V1 admission, V2 node side, V3 secrets then `EnableAuth`, V4 route + probe, V5 store. V3 makes,
+  once and sealed per project: the RSA signing key (`jwt.auth.private`, PKCS#8; its public half
+  is the `project_key` row of class `auth`, kid = thumbprint, derived from the stored key on every
+  run), the login's password (`pg.supabase_auth_admin.password`) and the server's own secret
+  (`auth.jwt_secret`, handed as `AuthSpec.Secrets["JWT_SECRET"]`). Disable: W1 route, W2
+  `DisableAuth` then `store.DropAuth` (key row, the three secrets, every `auth.cfg.*`, the stamp),
+  W3 node, W4 store; the `auth` schema stays, a later enable makes a new key.
+- **The agent's Auth is asserted at use** (`saga.AuthAgent{EnableAuth, DisableAuth}`); an agent
+  without it ends the operation `not_built`. `SyncKeySet` follows V3 and W2 so the REST key set has
+  or loses the key.
+- **Settings**: `saga.SetAuth(ctx, st, kek, ref, AuthWrite{Set, Clear, Enable, Issuer, Subject})`
+  validates (`authcfg.Validate`, then `Check` on the effective configuration), seals the secrets
+  given and calls `store.SubmitAuth`: the sealed secrets, the secrets to drop and the `service`
+  operation commit together under the project's row lock (a member's role is read in it). A change
+  on an enabled Auth is the same `service` operation (Base may equal Target: a secret alone). A
+  secret empty or absent keeps the stored one; `Clear` removes one. Operation parameters name
+  secret settings and hold no value.
+- **What the node is given** (`authSpec`): `authcfg.Effective(stored, hasNodeMailer)`; with mailer
+  `node` the node mailer's host, port, user, sender in the SMTP keys and its password as
+  `Secrets["SMTP_PASS"]`; the project's own `SMTP_PASS` only with mailer `project`. A view
+  (`AuthViewOf`: admin API, dashboard socket) never has the node mailer's own values.
+- **Applied stamp**: `project.auth_applied` (migration 13) is a hash of the effective settings, the
+  node mailer's values and `updated_at`, and the kids of the non-issuer keys — no secret. It is
+  read before the specification is built and stored after `EnableAuth`. `ReapplyAuth(ref)` (under
+  the project's lock, active, not stopped, no open operation, newest service operation not failed)
+  enables again when the stamp differs; `ReapplyAuthAll` is the daemon round's part
+  (`cmd/supapaced/auth.go` `roundAuth`, after the gateway, contained nodes only). So a node mailer
+  set or cleared, and a key rotation the request did not finish, reach every project at the next
+  round; `AuthView.Applied` is false until then.
+- **Lifecycle**: service-key rotation runs `ReapplyAuth` after the function files
+  (`rotateSteps`' fourth step, `RotationOutcome.Auth`, JSON `rotation.auth`); not done → `Err`
+  starting "auth:", hence `not_in_force`. Issuer key replacement runs no Auth step and
+  `ReplaceIssuerKeys` leaves the class `auth` row. Restore T9s: `DisableAuth` then `EnableAuth`
+  with the same secrets, before the route. Stop: `DisableAuth` at G4; start: `EnableAuth` before
+  the route. Delete and purge: `DisableAuth` + `DropAuth` in `svcLeftovers`. `scramRoles` and the
+  password-distinctness list name the Auth login.
+- **Admin API**: `PUT /v1/projects/{ref}/services/auth` `{"enabled", "settings": {KEY: value},
+  "clear_secrets": [KEY]}` (202 `{ref, operation_id}`; 400 names the refused setting, never a
+  value; 409 an open operation; 503 `unknown_outcome`); `GET …/services` `.auth` = `{config,
+  secrets_set, mailer: project|node default|none, signup: open|closed, confirmation:
+  required|off, applied}`. `GET|PUT|DELETE /v1/node/smtp` (`internal/adminapi/smtp.go`): the
+  password sealed with the node key, answered only as `"password": "set"`.
+- **CLI**: `service enable REF auth [--set KEY=VALUE]… [--secret KEY=FILE]… [--clear-secret
+  KEY]…` (a secret only from a file others cannot read; `--set` of a secret key refused), `node
+  smtp set|show|clear` (`--password-file`).
+- Tests assert no secret (SMTP password, provider secret, signing key, login password, node mailer
+  password) in operation rows, answers, views or stored rows in the clear.
+
+### 2026-12-16 — Auth on the node: the server's container, login, network and rules
+What a node does for a project's Auth server; the control plane's steps that call it are not in
+this entry.
+- **Container** `auth-<ref>` (`internal/agent/auth.go`), role label `auth`, found by its labels:
+  `docker create --pull never`, uid 65522, read-only root, `--cap-drop ALL`, no-new-privileges, the
+  node's seccomp profile, 128 MiB (swap the same), 64 pids, no restart policy, no published port,
+  no environment (one exception below), created on network `auth` at `svccfg.AuthAddr`, then
+  connected to `proj-<ref>` at `AuthProjectAddr` (host 6); `dashcfg.NoForwardArgs`, the node's
+  `functions_dns` resolvers, no search domain; one mount, `<render>/<ref>/auth` at `/etc/auth`
+  read-only; command `auth -d /etc/auth`. Nothing secret is in an argument or a label.
+- **File** `<render>/<ref>/auth/gotrue.env`, 0400 at 65522, renamed into place under a name the
+  server does not read: `authcfg.Fixed` then `authcfg.Render` of `AuthSpec` as given. Key set
+  (`GOTRUE_JWT_KEYS`): a JSON **array** — the pinned server refuses an object — of the server's RSA
+  private key (`kid` = `jwtx.KID`, `key_ops` sign+verify) and every `anon` and `service_role` key
+  of the spec as public keys (verify): the project's two API keys pass the server's own check, so
+  the service key reaches its admin API. A spec without one of the two classes, with an `auth`
+  key other than the signing key's public half, or with a key `jwtx.KeyFromJWK` refuses is an
+  error. Database URL: `supabase_auth_admin` at the cluster's address, password escaped. The
+  shared secret the server insists on (`GOTRUE_JWT_SECRET`) is the member `JWT_SECRET` of
+  `AuthSpec.Secrets`, taken out of a copy before the settings are rendered; a spec without one of
+  32 bytes is refused.
+- **Configuration label**: the create arguments, the seccomp profile's digest and an HMAC (under
+  the private key) of the `Fixed` lines — what the server reads at a start only. Other keys,
+  another database password, another address: another container.
+- **`EnableAuth(ctx, Spec)`**, idempotent, also the path of a settings change and a key rotation:
+  spec checked and rendered in memory → `EnsureAuthNetwork` → the login's verifier (a session as
+  `supabase_admin`, a fresh salt each time) → the file written when its bytes differ → one of:
+  (1) server current, serves what the file says, file unchanged: nothing; (2) server current,
+  file changed in something `GET /settings` shows: wait (30 s at most) until the server serves the
+  new state, else the error "did not take its changed settings" — the next enable then makes the
+  server again; (3) anything else: remove, create, connect, `CheckContainment`, start, wait for
+  `GET /health` (90 s; a server that ended is reported at once), `ReapplyAuthFunctions`, and the
+  served state must be the file's. A change `GET /settings` cannot show (mailer account,
+  lifetimes, redirect list) is case 3 (`ponytail:` — a restart of some seconds). The two GETs are
+  made from inside the server's own network namespace (`nsdial`) to its own address.
+- **`DisableAuth`**, for any project, with or without Auth, idempotent: container and
+  `<render>/<ref>/auth` removed always; the login's password only while `pg-<ref>` runs (a
+  failure there is the error), silently not otherwise — the caller disables again where the
+  password must go (after a restore). **`StopAuth(ctx, ref)`**: the container only;
+  `RemoveNetwork` calls it, so a project's network is never held by its server. **`RoundAuth(ctx,
+  specs)`**: every not stopped project with Auth has its server running and answering — an
+  ended or absent one is enabled again with the function runtimes' back-off (`*AuthFailing` once,
+  at the third start in a row), one that misses its health check three rounds in a row or that
+  was created with another configuration than the spec's is made again; every other container
+  of the role is removed; nothing is started on a containment-failed node. `StopAllTenants`
+  kills Auth servers too.
+- **Rows**: project check `svc-auth` (`CheckServices`); node check `docker-networks` knows
+  `auth`, new blocking row `auth-members`. `ServiceImage("auth")`; `ProbeService("auth")` =
+  `GET /auth/v1/health` through the gateway with the anon key, 200.
+- **Route**: `RouteFor` sets `Auth{Addr: svccfg.AuthUpstream}` while the spec has Auth;
+  `SetRoute`/`ReplaceRoute` refuse an Auth member at any other address than the server's of the
+  entry's slice. A key of class `auth` among a project's keys (the public half, `kid` =
+  `jwtx.KID`) goes into the key sets of PostgREST, Realtime and the function runtime and into
+  the route entry like any other key, and is not given to the server twice.
+- **Network** `auth`: bridge `spa0`, `auth_subnet`, IPv6 off, no other option
+  (`EnsureAuthNetwork`; anything else of that name is refused, never adopted). `EnsureGateway`
+  makes it and attaches `sp-gateway` at base + 2 with `--gw-priority -1` — a running gateway of
+  an older build is attached as it runs, not made again — so a node whose file has no
+  `auth_subnet` gets network, attachment and (from the daemon's ruleset ensure) rules at the
+  daemon's start.
+- **Start gate**: condition 10 of `CheckContainment` — where `auth` exists every member passes
+  `authViolation` (the gateway at its address; servers named `auth-<ref>` for their ref label,
+  role `auth`, inside the servers' range, created with the no-forward settings, on no network but
+  `auth` and their own project's; a project's address only for its own server), for a project
+  with Auth the network itself is ours, and `auth-<ref>` is held to the restart-policy,
+  namespace and capability conditions. `memberViolation` admits `auth-<ref>` on its project's
+  network at host 6 only.
+- **Ruleset** (`internal/nft`; static, no per-project row): forward `F19` established from
+  `spa0`, `F20` new from the servers' addresses to public IPv4 on TCP 443, 465, 587, `F21` UDP 53
+  to `functions_dns`, `F22` established back; bridge `B31` ARP, `B32` established, `B33` the
+  gateway's Auth address → servers :9999, `B34` drop; flow limit `L7`/`L8` per server address
+  (`auth_src4`). The Auth subnet is in the not-public set, so a server reaches no other project,
+  no platform address, no metadata or private address; its own cluster through row `B3`.
+- **Login** (`internal/bootstrap/auth.go`): `EnableAuth(ctx, conn, verifier)` — `supabase_auth_admin`
+  with the verifier, `NOCREATEROLE`, `CONNECTION LIMIT 5`, read back; `DisableAuth` — password
+  null, `CREATEROLE`, limit -1, its sessions ended, read back; `ReapplyAuthFunctions` — the four
+  `auth.*()` bodies written again as their owner and held to the `auth-functions` check.
+  `Baseline.WithAuth()` (the agent states it when the spec has Auth): the role's attributes as
+  the enable sets them are expected and its password is no `service-passwords` finding; without
+  it both are findings. The server's 78 migrations apply as that limited login; afterwards the
+  drift check names `auth-functions` alone (the migrations replace the bodies), and nothing after
+  the re-apply; what the migrations make in schema `auth` stays after a disable and is reported
+  by no check. `Secrets.AuthPassword`: the login's statement in the verifier list of the first
+  boot and the re-key (after Realtime's); the agent's `Rekey` fills it from `Spec.Auth`. Without
+  it the re-key's statements are unchanged.
+- **Development nodes only** (the `dev-mode` marker, written at a node's first init alone): the
+  file `auth-hosts` beside `node.json` — lines `<label>.<node domain> <IPv4>`, eight at most —
+  becomes `--add-host` options of every Auth server, so a test's stand-in of a mail server or an
+  identity provider has a name the node CA (constrained to the node's domain) can certify. It
+  opens no path; on another node the file is not read. Where a node has a CA, a copy of its
+  certificate is at `/etc/auth/ca` and trusted beside the image's roots (`SSL_CERT_DIR`), the one
+  variable in the container's environment.
+- Test node (`test/harness/node/node-init.sh`): an SVC=1 start wants four service archives
+  (`make images SVC=1`); with the outside lab (POOLER=1) it writes `auth-hosts` with
+  `mail.sp.test` and `idp.sp.test` at the outside client's address (on a first boot within two
+  minutes of the lab's making; a server created before that is made again by the round).
+
+### 2026-12-16 — Auth: the seams between control plane and node, and four tightened rules
+
+- **Key set** (`internal/authcfg`): `Fixed` takes `Platform.JWTKeys` as a JSON array of keys on one
+  line (the server's `GOTRUE_JWT_KEYS`), not a `{"keys":[…]}` document; anything else is an error.
+- **Round** (`cmd/supapaced/auth.go` `roundAuth`, `internal/agent` `RoundAuth`): the node's round
+  removes every Auth container it has no specification for, so the daemon names every live project
+  (provisioning, active, restarting, restoring): one with an open operation or an unreadable
+  specification as `AuthSpec.Held` (the round neither starts nor removes its server — the operation
+  owns it), a stopped one with `Stopped` (its server is removed), the others with their
+  specification when Auth is on. `*agent.AuthFailing` (a server ended after each of three starts)
+  becomes the alert `auth-server-failing` (`warn`, `internal/alert`) and one log line.
+- **Features outside the table** (`authcfg.pinnedOff`, 39 switches written `false` by `Fixed`):
+  `EXTERNAL_PHONE`, `EXTERNAL_WEB3_SOLANA`, `EXTERNAL_WEB3_ETHEREUM`, the twelve providers the table
+  does not name, `SAML`, `OAUTH_SERVER` (and its dynamic registration), `PASSKEY`,
+  `EXPERIMENTAL_SCIM`, enrolment and verification of the four second-factor kinds (the one-time
+  code is the only one the pinned server has on by default), the seven hooks,
+  `SECURITY_SB_FORWARDED_FOR`, `SECURITY_MANUAL_LINKING`, `SECURITY_CAPTCHA`,
+  `MAILER_ALLOW_UNVERIFIED_EMAIL_SIGN_INS`; `CUSTOM_OAUTH` was off already. `TestFixed` holds each
+  to `false`, to no table key and to no table provider. A new server release: read its
+  configuration structs for new switches and add them here before the image tag moves. Not
+  switches, so not pinned: magic links and e-mail OTP (part of the e-mail provider), the PKCE and
+  id-token grants of an enabled table provider, the server's own endpoints for a signed-in user.
+- **No mailer** (`authcfg.Effective`): `MAILER_AUTOCONFIRM` is `true`, and `DISABLE_SIGNUP` is `true`
+  unless the stored settings hold both `DISABLE_SIGNUP=false` and `MAILER_AUTOCONFIRM=true`. A
+  stored `DISABLE_SIGNUP=false` alone no longer opens sign-up, so losing the mailer closes it.
+- **A stored secret does not follow a new address** (`authcfg.Retarget`, `SecretFor`): the keys are
+  `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER` (→ `SMTP_PASS`) and `EXTERNAL_<P>_URL` (→ its secret); a key
+  absent from the stored settings compares as its default. `saga.SetAuth` applies it to every
+  writer — CLI, admin API, dashboard — against the stored settings it then hands `store.SubmitAuth`
+  as the base (a stale base is a conflict under the row lock); a secret named in `Clear` does not
+  count as held. The `*authcfg.KeyError` names the secret and reaches the caller unchanged.
+- **Restore with Auth off** (`internal/saga/service_life.go` `restoreServices`): `DisableAuth` on
+  the restored cluster, between `VerifyCluster` and the REST service, so a database from the time
+  Auth was on leaves the server's login without a password.
+- `make reset` empties the limit set `auth_src4` beside `edge_src4`.
+- Docs: `docs/operations.md` § Auth (what is switched off, the no-mailer rule, the secret rule, the
+  round and its alert, outbound, the read-only member note), `docs/node-install.md` § Members.
+
+### 2026-12-16 — the dashboard: an Auth settings save sends only what changed (patch 0093)
+- Off the platform, a settings save sends only the allow-listed settings whose value differs
+  from the settings the form was shown (the auth-config query's cached read), plus a secret
+  entered. A shown value, possibly the platform's default, is never sent back and so never
+  becomes a stored choice. A save with no settings read is refused before it is sent.
+- A changed, non-empty SMTP_HOST or provider `_URL` whose secret is stored needs the secret in
+  the same save: the SMTP and provider forms say "The address changed, so enter the secret
+  again." and send nothing until it is entered; a refusal from the control plane is still
+  shown as its toast.
+
+### 2026-12-16 — Auth end to end: the lab's mail server and identity provider, the tests
+
+- `test/harness/outside`: the outside client also stands for a mail server and a `keycloak`
+  identity provider (`authlab.go`). The `authlab` probe hands it a leaf certificate (issued by
+  the suite from the node CA for `mail.<domain>` and `idp.<domain>`), the mail accounts and the
+  provider's client; it then listens on 587 (STARTTLS), 465 (implicit TLS) and 443. AUTH is
+  required, before it only TLS; mail and the provider's requests are kept (64 and 256 at most)
+  and read with the `mail` probe; `reset` empties them. Its own tests: `authlab_test.go`.
+- `TestOutside_IsInNoImage` now flags only the helper's binary or package: node-init.sh reads
+  the lab's address file to write `auth-hosts`.
+- Makefile: SVC=1 nodes get the outside lab as POOLER=1 ones do (the Auth stand-ins stand there).
+- `test/harness/browsers/run.mjs`: a `shot` step (PNG in base64, optional colour scheme).
+- `test/reach/svc_auth_test.go` (`reach`, DASH=1 SVC=1 node): TestSvcAuth_EndToEnd — Auth with
+  no mailer, the node mailer, sign-up/confirm, tokens on REST by auth.uid(), refresh, sign-out,
+  recovery, magic link, the admin rule, a project mailer (canary secret), OAuth through the
+  lab's provider, isolation probes from the Auth server, rotation, stop/start, disable/enable
+  (new signing key), the rate limit by the real peer. Parts run in order; the first failure ends it.
+- `test/reach/dash_auth_test.go` (`reach && dash`): the settings and user-admin routes by role,
+  the pages in the engines (screenshots to `$REACH_SHOTS`, default `/tmp/reach-shots` on the
+  node), and a page of another origin using Auth and REST as a client library does.
+- CI: `auth` in the svc image loop; TestSvcAuth in the svc suite part, TestDashAuth in its
+  browser part.
+
+### 2026-12-16 — The platform address serves the Auth class
+- `gateway/dashdoor.go`: `platformClasses` gains `auth`. Studio's server calls a project's Auth
+  admin API at the platform address (`SUPAPACE_PLATFORM`, `Host: <ref>.<domain>`), as it calls the
+  functions' tester; from Studio's address alone, under the public listener's rules (the key rule,
+  the admin paths for this project's service_role key only, the project's bucket and wake, the
+  header stripping, its open paths, no CORS). The forwarded address is Studio's. REST and Realtime
+  stay no path there.
+
+### 2026-12-16 — E-mail confirmation stays on through the node's mailer
+- `authcfg.Effective`: with mailer `node`, `MAILER_AUTOCONFIRM` is in force as `false` whatever the
+  stored value says. The Auth server counts mails against `RATE_LIMIT_EMAIL_SENT` only while it asks
+  for confirmation, so with it off the node's account had no bound. A project that wants sign-up
+  without confirmation names an SMTP host of its own. (Commit 5e3eb43.)
+
+### 2026-12-16 — The daemon's Auth round works per project under its lock
+- The agent's Auth round runs once for each live project, under that project's lock taken without
+  waiting, its operations and specification read under the lock; a project whose lock is taken, that
+  has an open operation or whose specification cannot be read is held. Before, every project was
+  read first and acted on later, so an operation started meanwhile could be undone by the stale read.
+  (Commit 1c3dad7.)
+
+### 2026-12-16 — Operations: Auth sessions after re-enable, mail counters on reload
+- `docs/operations.md`: a re-enable's new signing key ends access tokens, not sessions (stored
+  refresh tokens still exchange); how to end every session. A settings change reloads the server,
+  which starts its in-memory mail counters again.
+
+### 2026-12-16 — the Auth network is every node's, as the functions network is
+- `sp-gateway` joins `auth` (base + 2) on every node, like `edge`: `EnsureGateway` makes both
+  networks and attaches the gateway whether or not the node can run a service, so a service's
+  enable never remakes the gateway and the ruleset has one shape for every node (rows `F19`–`F22`,
+  `B31`–`B34`, `L7`/`L8` are static). On a node without services `auth` holds the gateway alone:
+  row `I2` closes the host to the bridge, `B34` drops what `B33` does not name, and the start
+  gate's condition 10 and the node check's `auth-members` judge its members as anywhere else.
+- `test/reach` `gatewayNets` (the gateway's exact networks, used by tests 3, 5, 6 and 16) names
+  `auth` at `GatewayAuth` beside `edge`.
+- `internal/nodecfg` `TestHarness_SvcNodeMarkerAndArchives` pins the test node's guard as the
+  script has it: four service archives (Realtime, Storage, the function runtime, Auth).
+
+### 2026-12-17 — Auth: delete, purge and stop ask nothing of the database
+
+- **What was wrong**: the delete's and the purge's services step (`svcLeftovers`, `Ds`/`Ps`) and the
+  stop (`stopAuth`, settings `G4`) called the agent's `DisableAuth`, which opens a session to the
+  cluster whenever its container runs. `svcLeftovers` did so for every project, Auth or not, so a
+  project whose database was broken, hostile or not the recorded process could not be deleted.
+- **Now** (`internal/agent/auth.go`): `RemoveAuth(ctx, ref)` — the server's container and rendered
+  files, no session, idempotent, no error when there is none. `DisableAuth` is `RemoveAuth` plus the
+  login's password and sessions on a running cluster, and its failure is the error.
+  `saga.AuthAgent` has both.
+- **Who calls which** (`internal/saga`): `RemoveAuth` — delete and purge (every project: a failed
+  enable may have left a server or files; the spec they build has no Auth member, so no Auth secret
+  is read) and stop (a project with Auth only). `DisableAuth` — the service's disable (`W2`) and a
+  restore (Auth on: before the enable; Auth off: so that a restored login keeps no password), both
+  where the cluster was just verified or is expected to answer.
+- **A project without Auth** gets from the Auth code: one more salt at create (no step); nothing in
+  start, stop, restart, rotation (`authStep` is nil) and `ReapplyAuth` (`skipped: not enabled`
+  before any agent call); `RemoveAuth` in delete and purge; `DisableAuth` after a restore — the one
+  database call, on the cluster the restore just verified; in the daemon's round a specification
+  read, whose failure holds the project and fails nothing.
+- A new hook of a service in an existing operation: for a project without the service it does
+  nothing, or nothing that can fail on a broken cluster; delete, purge and stop never open a
+  session for a service. `TestAuth_RemovalAsksNothingOfTheDatabase` (saga) and
+  `TestRemoveAuth_AsksNothingOfTheDatabase` (agent) hold this for Auth.
+
+### 2026-12-17 — the dashboard: one more attempt of a connection to the platform address (patch 0094)
+- `send` (edge-functions.ts), which the functions tester and the Users page's actions both use:
+  a connection that fails before it is made (TCP, and over TLS before `secureConnect`) is tried
+  once more after 250 ms; nothing of the request was sent. A failure after that is not retried
+  (a user's creation is not idempotent): it is 502 `function_no_answer`, which the Users page
+  says as "Authentication’s connection ended before it answered, so the action may or may not
+  have been done. Reload the users before you try again." (`auth_no_answer`).
+- Each failure logs the transport's code alone and whether it came before or after the request
+  was sent (`supapace: the platform address: <CODE> (...)`): the message can name the address.
+- A Node client that rejects the server's certificate (name or roots) closes during the
+  handshake; a Go server logs that as "TLS handshake error ... EOF".
+
+### 2026-12-17 — A rotation waits for the project's lock; the Auth round locks only where it has work
+
+- **Why**: a rotation's functions step and Auth step take the project's lock without waiting and
+  answered `owed` at the first miss. The lock is held for moments, once a minute, by the
+  reconciler's pass (`internal/reconcile`) and by the rounds; a rotation that landed there left
+  the function runtime's `env.json` (its `jwks`) or the Auth server on the old keys until the
+  next round's keys converger — up to a minute in which the service refused the new key (`401
+  invalid_jwt` from a function) while the gateway already took it.
+- **`saga.WaitLock(ctx)`** (`internal/saga/functions.go`): under it `Runner.tryLock` tries a lock
+  another session holds again every 100 ms until ctx ends, then answers as at a first miss (owed,
+  no error). `writeFunctions` and `ReapplyAuth` take the lock through it. `rotateSteps`
+  (`cmd/supapaced/rotate.go`) marks its bounded context (30 s for all steps), so only a
+  rotation waits: the keys' converger, the rounds, a deploy and the dashboard answer at once as
+  before. An open operation is not waited for (the lock is free then; the step reads the
+  operations under it). `saga.WaitsForLock` is the predicate, for tests.
+- **Auth round** (`cmd/supapaced/auth.go` `roundAuth`): before any lock it reads each live
+  project's settings and the node's Auth containers (`agent.AuthServers`: the refs with a container
+  of the role, running or not). Only a project with Auth in its settings, an Auth container, or
+  unreadable settings is locked, read under the lock and given its agent round; a project with
+  neither is never locked. With no such project and a container left (of a project no longer
+  live), one round runs with every live project held and no lock. A stray container of a live
+  project without Auth is still removed under that project's lock.
+- Tests: `TestRotationSteps_WaitForTheProjectLock` (saga: a lock held 300 ms → done; past the
+  bound → owed; no wait without the mark; an open operation answers at once),
+  `TestRotate_AuthStep` (both steps get the waiting context), `TestAuthRound_LocksOnlyWhereThereIsWork`.
+
+### 2026-12-17 — the dashboard's copy of the node CA no longer waits for a functions project
+- Defect: Studio verifies the gateway's platform address (:8443, a leaf of the node CA) against
+  the system roots plus `/etc/node-ca/ca.pem`, its read-only mount of `<platform>/edge/ca`. Only
+  the functions render wrote that file, so on a node where no project ever had functions every
+  such call failed certificate verification — the function tester could not show it (it needs a
+  functions project), the Auth user administration did (502 on "create user").
+- `internal/agent`: `nodeCACert` (the node CA's certificate file, nil without a CA; a file with
+  any PEM block but certificates, or the words of a private key, is refused and never copied),
+  `edgeCA` (the copy as a `dashFile`: `ca.pem`, 0444, root) and `ensureEdgeCA` (directories
+  0755, written only where absent or not in its form, atomically, into the directory as it
+  stands). Callers: `ensureDashFiles` — so `EnsureDashboardFiles` at the daemon's start and
+  `EnsureDashboard` in every round — and the functions render. Studio mounts the directory, not
+  the file, and reads the file at each call: a node whose Studio already runs gains it at the
+  next daemon start without Studio being made again (the copy is no part of its configuration
+  label). The Auth render's own copy (`<render>/<ref>/auth/ca`) reads through `nodeCACert` too.
+- Node check, a dashboard node: on a node with a CA the copy is judged like the other dashboard
+  files (`dashboard-files-present`: absent, other bytes, narrower mode; `dashboard-files`,
+  blocking: wider mode, other type or owner). Anything in `<platform>/edge/ca` but `ca.pem` and
+  an interrupted write's `.ca.pem.tmp-*`, and a CA file that is not certificates alone, are
+  `dashboard-files` findings. A node without a CA: no file, no finding.
+- Looked for the same dependency elsewhere, found none: the gateway's `fn/key` is written by
+  the functions render and read only for function requests; an Auth server's files, network and
+  gateway attachment are its own enable's and `EnsureGateway`'s.
+
+### 2026-12-17 — The Auth round names every project that is live at each agent call
+
+- `cmd/supapaced/auth.go` `roundAuth`: the agent's `RoundAuth` removes the Auth server of every
+  project a call does not name. The round read the live projects once and then made one call for
+  each project with work, so a project that became live during a long round (many servers to
+  start after a reboot) and had its Auth enabled before the round ended lost the server its
+  enable had just started, until the next round made it again.
+- Now the live projects are read again before each agent call (`liveRefs`), and every one of them
+  but the call's own project is named as held. A list that cannot be read makes no call: nothing
+  is removed on a view that was not read.
+- With the lock narrowing: which projects are locked and get a call of their own is still decided
+  once, at the round's start, from the settings and the node's Auth containers. A project that
+  becomes live, or gains Auth, during the round gets no call of its own in that round and is
+  held in every call made from then on, so its server is never taken for a stray; the next round
+  reads it under its lock.
+- `TestAuthRound`: a project added, with Auth, at each agent call is named `:held` in every call
+  after the first.

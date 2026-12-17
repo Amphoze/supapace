@@ -46,8 +46,9 @@ func (a *Agent) fnKey() ([]byte, error) {
 
 // ProbeService proves service of ref served through the gateway with the
 // project's anon token: Storage lists the buckets (200), Realtime upgrades
-// its socket (101). A function runtime starts on a request, so functions
-// prove nothing here: nil.
+// its socket (101), the Auth server answers its health request (200). A
+// function runtime starts on a request, so functions prove nothing here:
+// nil.
 func (a *Agent) ProbeService(ctx context.Context, ref, service, anonToken string) error {
 	if err := checkRef(ref); err != nil {
 		return err
@@ -69,6 +70,8 @@ func (a *Agent) ProbeService(ctx context.Context, ref, service, anonToken string
 		want = http.StatusSwitchingProtocols
 	case "functions":
 		return nil
+	case "auth":
+		url = base + "/auth/v1/health"
 	default:
 		return fmt.Errorf("agent: no service %q", service)
 	}
@@ -102,6 +105,8 @@ func (a *Agent) ServiceImage(ctx context.Context, service string) error {
 		ref, err = nodecfg.RealtimeImage()
 	case "functions":
 		ref, err = nodecfg.EdgeRuntimeImage()
+	case "auth":
+		ref, err = nodecfg.AuthImage()
 	default:
 		return fmt.Errorf("agent: no service %q", service)
 	}
@@ -114,13 +119,14 @@ func (a *Agent) ServiceImage(ctx context.Context, service string) error {
 	return nil
 }
 
-// CheckServices is the rows svc-storage, svc-realtime and svc-functions of
-// a project check, each service's from its own file.
+// CheckServices is the rows svc-storage, svc-realtime, svc-functions and
+// svc-auth of a project check, each service's from its own file.
 func (a *Agent) CheckServices(ctx context.Context, s Spec) []nodecfg.CheckResult {
 	var out []nodecfg.CheckResult
 	out = append(out, a.checkStorage(ctx, s)...)
 	out = append(out, a.checkRealtime(ctx, s)...)
-	return append(out, a.checkFunctions(ctx, s)...)
+	out = append(out, a.checkFunctions(ctx, s)...)
+	return append(out, a.checkAuth(ctx, s)...)
 }
 
 // svcExpect is what s's services make of its cluster, for the drift check.

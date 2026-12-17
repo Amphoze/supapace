@@ -16,14 +16,14 @@ func KID(pub *rsa.PublicKey) string {
 	return b64.EncodeToString(sum[:])
 }
 
-// KeyFromJWK builds a key from the base64url modulus and exponent of an RSA
-// JWK. The modulus must be 2048–4096 bits and the exponent 65537, both in
+// KeyFromJWK builds a key of a project's class (anon, service_role, issuer
+// or auth) from the base64url modulus and exponent of an RSA JWK. The modulus must be 2048–4096 bits and the exponent 65537, both in
 // their minimal encoding; anything else is ErrKey.
 func KeyFromJWK(kid string, class Class, n, e string) (Key, error) {
 	if kid == "" {
 		return Key{}, ErrNoKID
 	}
-	if class != "anon" && class != "service_role" && class != "issuer" {
+	if class != "anon" && class != "service_role" && class != "issuer" && class != ClassAuth {
 		return Key{}, ErrKey
 	}
 	if !inAlphabet(n, false) || !inAlphabet(e, false) {

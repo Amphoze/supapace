@@ -174,7 +174,7 @@ func TestCodes_SeverityTable(t *testing.T) {
 		"expire-held canary-failed offsite-expire-undeclared offsite-expire-failed offsite-unrecorded " +
 		"offsite-retention-exceeded offsite-purge-pending orphan-container orphan-network orphan-directory " +
 		"orphan-route orphan-slice rendered-file-drift proxy-table-drift route-drift host-check-failed " +
-		"project-unreadable live-list-failed fn-runtime-failing " +
+		"project-unreadable live-list-failed fn-runtime-failing auth-server-failing " +
 		// the backup notices, passed through by code
 		"unlisted-entry history-rewritten offsite-differs walk-truncated unreadable-entry segment-without-history " +
 		"budget-exceeded record-not-in-store restore-shortfall timeline-mismatch quarantine backup-failed " +

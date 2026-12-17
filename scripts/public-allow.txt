@@ -40,3 +40,4 @@ Realtime.Repo.Replica.Local # an Elixir module name in the pinned Realtime relea
 9.9.9.9           # a default resolver of the function runtimes (nodecfg.DefaultFunctionsDNS), named in docs/node-install.md
 scripts.sil.org   # licence URL in the project page fonts' licences (internal/gateway/fonts/OFL-*.txt)
 www.adobe.com     # copyright line of the project page code font's licence (internal/gateway/fonts/OFL-source-code-pro.txt)
+/Users/UserOverview.tsx # an upstream dashboard file a patch under studio/patches changes, not a home directory

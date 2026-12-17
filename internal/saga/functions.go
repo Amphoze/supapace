@@ -150,15 +150,56 @@ func (r *Runner) putFnEnv(ctx context.Context, ref string, doc fnEnvDoc) error {
 	return r.st.ReplaceSecret(ctx, ref, fnEnvSecret, n, ct)
 }
 
+// lockRetry is how often a step under WaitLock tries a project's lock again.
+const lockRetry = 100 * time.Millisecond
+
+type lockWait struct{}
+
+// WaitLock marks ctx for the steps of a service-key rotation. Under it a
+// step that takes a project's lock without waiting (the function files, the
+// Auth server) tries a lock another session holds again every lockRetry
+// until ctx ends, instead of answering owed at the first miss: the holders
+// (the reconciler's pass, a round, a deploy) hold it briefly, and an owed
+// step leaves the new key refused by that service until the next round. An
+// open operation is not waited for. ctx's deadline is the bound.
+func WaitLock(ctx context.Context) context.Context { return context.WithValue(ctx, lockWait{}, true) }
+
+// WaitsForLock reports whether ctx is one of WaitLock.
+func WaitsForLock(ctx context.Context) bool { return ctx.Value(lockWait{}) != nil }
+
+// tryLock is the store's TryLockRefChecked; under WaitLock it is tried again
+// while another session holds the lock, until ctx ends: ok is false then,
+// with no error, as at a first miss.
+func (r *Runner) tryLock(ctx context.Context, ref string) (unlock func(), held func(context.Context) error, ok bool, err error) {
+	for {
+		unlock, held, ok, err = r.st.TryLockRefChecked(ctx, ref)
+		if ok || !WaitsForLock(ctx) {
+			return unlock, held, ok, err
+		}
+		if ctx.Err() != nil {
+			return nil, nil, false, nil
+		}
+		if err != nil {
+			return nil, nil, false, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, nil, false, nil
+		case <-time.After(lockRetry):
+		}
+	}
+}
+
 // writeFunctions runs f with ref's spec (FunctionsSpecFor) under ref's
-// lock, taken without waiting, while the project is active, has no open
+// lock, taken without waiting (under WaitLock: tried again while it is
+// held elsewhere), while the project is active, has no open
 // operation and its newest service operation has not failed; then writes
 // ref's route entry again from RouteFor, in the state the entry has (active,
 // or asleep while its REST service sleeps), and waits (fnGatewayWait) until
 // the gateway serves that entry. ErrFnBusy when the lock or an operation is
 // in the way, ErrFunctionsOff when functions are off; f is not run then.
 func (r *Runner) writeFunctions(ctx context.Context, ref string, f func(context.Context, agent.Spec) error) error {
-	unlock, held, ok, err := r.st.TryLockRefChecked(ctx, ref)
+	unlock, held, ok, err := r.tryLock(ctx, ref)
 	if err != nil {
 		return err
 	}

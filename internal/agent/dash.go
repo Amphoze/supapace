@@ -351,6 +351,11 @@ func (a *Agent) ensureDashFiles() error {
 			return err
 		}
 	}
+	// The node CA's copy Studio verifies the gateway's platform address by:
+	// the dashboard's own need, whether or not a project has functions.
+	if err := a.ensureEdgeCA(); err != nil {
+		return err
+	}
 	for _, f := range files {
 		if f.inPlace() == nil {
 			continue
@@ -565,8 +570,9 @@ func (a *Agent) dashFilesFrom(k dashKeys, cert, key []byte) []dashFile {
 	}
 }
 
-// checkDashFiles judges KeyDir, its keys, every copy of dashFiles and the
-// data directory, and returns two findings apart. exposed: a directory or a
+// checkDashFiles judges KeyDir, its keys, every copy of dashFiles, the node
+// CA's copy with its directory and the data directory, and returns two
+// findings apart. exposed: a directory or a
 // file of another type (a link included), owner, or a mode wider than its
 // rule. missing: what is absent or cannot be read, a key not in its form, a
 // mode narrower than its rule, and a copy whose bytes differ from its source
@@ -636,7 +642,26 @@ func (a *Agent) checkDashFiles() (exposed, missing error) {
 		miss = append(miss, fmt.Errorf("agent: the studio pair: %w", err))
 		cert, key = nil, nil
 	}
-	for _, f := range a.dashFilesFrom(k, cert, key) {
+	files := a.dashFilesFrom(k, cert, key)
+	// The node CA's copy, on a node with a CA, and its directory, which
+	// Studio and the function runtimes mount: the certificate file alone
+	// (beside what an interrupted write left, root's and 0600).
+	caDir := filepath.Join(a.edgeDir(), "ca")
+	if f, ok, err := a.edgeCA(); err != nil {
+		exp = append(exp, err)
+	} else if ok {
+		files = append(files, f)
+	}
+	if ents, err := os.ReadDir(caDir); err == nil {
+		for _, e := range ents {
+			if n := e.Name(); n != fnCAFile && !strings.HasPrefix(n, "."+fnCAFile+".tmp-") {
+				exp = append(exp, fmt.Errorf("%s: not the node CA's certificate", filepath.Join(caDir, n)))
+			}
+		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		miss = append(miss, err)
+	}
+	for _, f := range files {
 		p := filepath.Join(f.dir, f.name)
 		if judge(p, false, f.mode, f.uid, f.gid) && f.data != nil {
 			if b, err := readRegularFile(p); err != nil {

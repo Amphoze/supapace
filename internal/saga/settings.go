@@ -239,7 +239,10 @@ func (x *job) settingsRoute(ctx context.Context) error {
 		if err := x.setRoute(ctx, s, "stopped"); err != nil {
 			return err
 		}
-		return x.stopRuntime(ctx, s)
+		if err := x.stopRuntime(ctx, s); err != nil {
+			return err
+		}
+		return x.stopAuth(ctx, s)
 	case x.asleep(): // G2 left it asleep
 		if !route {
 			return nil
@@ -255,6 +258,9 @@ func (x *job) settingsRoute(ctx context.Context) error {
 	}
 	if p.Base.Stopped && !p.Target.Stopped {
 		if err := x.startRuntime(ctx, s); err != nil {
+			return err
+		}
+		if err := x.startAuth(ctx, s); err != nil {
 			return err
 		}
 	}

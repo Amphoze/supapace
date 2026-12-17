@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
+	"github.com/Amphoze/supapace/internal/authcfg"
 	"github.com/Amphoze/supapace/internal/jwtx"
 	"github.com/Amphoze/supapace/internal/nodecfg"
 	"github.com/Amphoze/supapace/internal/poolcfg"
@@ -50,6 +51,16 @@ type ServiceSettings struct {
 	Storage   *StorageSettings   `json:"storage,omitempty"`
 	Realtime  *RealtimeSettings  `json:"realtime,omitempty"`
 	Functions *FunctionsSettings `json:"functions,omitempty"`
+	Auth      *AuthSettings      `json:"auth,omitempty"`
+}
+
+// AuthSettings: Config holds the non-secret settings (authcfg's keys) the
+// project set; a key it does not hold is at its default. Secrets names the
+// secret keys that hold a value, each sealed in the project's secret store
+// under authcfg.SecretName: never a value here.
+type AuthSettings struct {
+	Config  authcfg.Config `json:"config,omitempty"`
+	Secrets []string       `json:"secrets,omitempty"`
 }
 
 // StorageSettings: zero members are the defaults, 1024 and 50.

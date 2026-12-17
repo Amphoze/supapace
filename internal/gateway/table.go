@@ -30,6 +30,7 @@ type project struct {
 	rate        *routes.Rate // nil: no bucket
 	realtime    *rtRoute     // nil: Realtime is off
 	functions   *fnRoute     // nil: functions are off
+	auth        string       // the Auth server, host:port; "": Auth is off
 }
 
 // rtRoute is a project's Realtime member.
@@ -153,6 +154,9 @@ func build(f routes.File) (*table, error) {
 		}
 		if r := p.Realtime; r != nil { // Parse has checked the node's upstream is there
 			np.realtime = &rtRoute{up: strings.TrimPrefix(f.Realtime, "http://"), sockets: r.Sockets, bytesPerS: r.BytesPerS}
+		}
+		if a := p.Auth; a != nil { // Parse has checked the address
+			np.auth = strings.TrimPrefix(a.Addr, "http://")
 		}
 		if fr := p.Functions; fr != nil {
 			np.functions = newFnRoute(fr)

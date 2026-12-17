@@ -8,7 +8,10 @@ package reach
 // the same without a valid assertion.
 var dashServedAPI = [][2]string{
 	{"GET", "/api/connect/"}, {"POST", "/api/edge-functions/test"}, {"GET", "/api/enabled-features-overrides"}, {"GET", "/api/get-ip-address"},
-	{"GET", "/api/get-utc-time"}, {"POST", "/api/parse-query"}, {"GET", "/api/platform/database/$ref/pooling"},
+	{"GET", "/api/get-utc-time"}, {"POST", "/api/parse-query"},
+	{"GET", "/api/platform/auth/$ref/config"}, {"POST", "/api/platform/auth/$ref/invite"}, {"POST", "/api/platform/auth/$ref/magiclink"},
+	{"POST", "/api/platform/auth/$ref/recover"}, {"POST", "/api/platform/auth/$ref/users/"}, {"DELETE", "/api/platform/auth/$ref/users/$id/"},
+	{"GET", "/api/platform/database/$ref/pooling"},
 	{"GET", "/api/platform/deployment-mode"}, {"GET", "/api/platform/organizations/"}, {"POST", "/api/platform/pg-meta/$ref/query/"},
 	{"GET", "/api/platform/profile/"}, {"GET", "/api/platform/projects/"}, {"GET", "/api/platform/projects/$ref/"},
 	{"POST", "/api/platform/projects/$ref/api-keys/temporary"},

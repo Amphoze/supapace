@@ -22,6 +22,7 @@ import (
 	"github.com/Amphoze/supapace/internal/poolcfg"
 	"github.com/Amphoze/supapace/internal/secrets"
 	"github.com/Amphoze/supapace/internal/store"
+	"github.com/Amphoze/supapace/internal/svccfg"
 )
 
 // DashProjects is what the dashboard socket reads of the projects.
@@ -60,7 +61,7 @@ func (d dashProjects) Facts(ctx context.Context, ref string) (dashsock.Facts, er
 	}
 	return dashsock.Facts{Name: p.Name, State: p.State, Generation: p.Generation, SubnetIndex: *p.SubnetIndex,
 		Services: dashsock.Services{Storage: set.Services.Storage != nil, Realtime: set.Services.Realtime != nil,
-			Functions:           set.Services.Functions != nil,
+			Functions: set.Services.Functions != nil, Auth: set.Services.Auth != nil,
 			RealtimeServiceRole: set.Services.Realtime != nil && set.Services.Realtime.ServiceRole}, MCP: mcp}, nil
 }
 
@@ -138,7 +139,7 @@ func (d dashProjects) Keys(ctx context.Context, ref string) (anon, service strin
 // distinctFromPostgres are the secrets of the platform's other logins, which
 // bootstrap's verifiers require to differ from the postgres login's.
 var distinctFromPostgres = []string{"pg.supabase_admin.password", "pg.authenticator.password",
-	dashcfg.SecretROPassword, "pg.supapace_realtime.password", poolcfg.SecretManagerPassword}
+	dashcfg.SecretROPassword, "pg.supapace_realtime.password", poolcfg.SecretManagerPassword, svccfg.AuthLoginSecret}
 
 // SetDBPassword seals password under the postgres login's secret name with
 // the project's key, as the re-key's L1 seals its own, and hands it to the
@@ -184,6 +185,50 @@ func (d dashProjects) SetDBPassword(ctx context.Context, ref, iss, sub, password
 		return 0, dashsock.PasswordBusy{Settle: settleTime()}
 	case errors.Is(err, store.ErrRekeyQueued):
 		return 0, dashsock.PasswordBusy{Queued: true, Settle: settleTime()}
+	case errors.Is(err, store.ErrNotActive):
+		return 0, dashsock.ErrNotActive
+	case errors.Is(err, store.ErrConflict):
+		return 0, dashsock.ErrBusy
+	case errors.Is(err, store.ErrCommitUnknown):
+		return 0, dashsock.ErrUnknownOutcome
+	case errors.Is(err, store.ErrNotFound):
+		return 0, dashsock.ErrNotMember
+	}
+	return id, err
+}
+
+// The dashboard's Auth settings: the worker seals a secret setting, as it
+// seals the database password.
+var _ dashsock.AuthConfigOps = dashProjects{}
+
+// AuthConfig: ref's Auth settings as a member reads them, a write that is
+// still being applied included (AuthViewWritten: the dashboard reads the
+// settings again as soon as its write is accepted, and shows that answer);
+// dashsock.ErrAuthOff for a project with Auth off.
+func (d dashProjects) AuthConfig(ctx context.Context, ref string) (dashsock.AuthConfigAnswer, error) {
+	v, err := AuthViewWritten(ctx, d.r.st, ref)
+	if errors.Is(err, ErrAuthOff) {
+		return dashsock.AuthConfigAnswer{}, dashsock.ErrAuthOff
+	}
+	if err != nil {
+		return dashsock.AuthConfigAnswer{}, err
+	}
+	return dashsock.AuthConfigAnswer{Masked: v.Masked, Mailer: v.Mailer}, nil
+}
+
+// SetAuthConfig: changes merged onto ref's stored Auth settings for the
+// member (iss, sub), who must be an owner or a developer there (SetAuth).
+// A setting refused — by the table or by the rules between settings on what
+// would be in force — is a *authcfg.KeyError naming it; the store's refusals
+// become the socket's.
+func (d dashProjects) SetAuthConfig(ctx context.Context, ref, iss, sub string, changes map[string]string) (int64, error) {
+	if iss == "" || sub == "" {
+		return 0, dashsock.ErrNotMember // no member is named: never the operator's write
+	}
+	id, err := d.r.SetAuth(ctx, ref, AuthWrite{Set: changes, Issuer: iss, Subject: sub})
+	switch {
+	case errors.Is(err, ErrAuthOff):
+		return 0, dashsock.ErrAuthOff
 	case errors.Is(err, store.ErrNotActive):
 		return 0, dashsock.ErrNotActive
 	case errors.Is(err, store.ErrConflict):

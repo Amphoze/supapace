@@ -271,6 +271,11 @@ async function main() {
           case 'newTab':
             r.tab = watch(await ctx.newPage());
             break;
+          case 'shot':
+            // the tab as shown, PNG in base64, in the colour scheme asked for (if any)
+            if (s.scheme) await tab(s).emulateMedia({ colorScheme: s.scheme });
+            r.value = (await tab(s).screenshot({ fullPage: !!s.full })).toString('base64');
+            break;
           default:
             throw new Error(`unknown step ${JSON.stringify(s.op)}`);
         }

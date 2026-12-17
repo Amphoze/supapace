@@ -108,7 +108,8 @@ func TestFor_DefaultNode(t *testing.T) {
 	}
 	want := Addrs{Realtime: netip.MustParseAddr("10.212.0.9"), Storage: netip.MustParseAddr("10.212.0.10"),
 		GatewayEdge: netip.MustParseAddr("10.212.16.2"), PoolerEdge: netip.MustParseAddr("10.212.16.3"),
-		RtPortLo: 28192, RtPortHi: 28192 + 1023, StPortLo: 32288, StPortHi: 32288 + 1023}
+		GatewayAuth: netip.MustParseAddr("10.212.24.2"),
+		RtPortLo:    28192, RtPortHi: 28192 + 1023, StPortLo: 32288, StPortHi: 32288 + 1023}
 	if a != want || Static(c) != a {
 		t.Errorf("For = %+v, Static = %+v, want %+v", a, Static(c), want)
 	}
@@ -144,6 +145,10 @@ func TestFor_Refusals(t *testing.T) {
 		"range over a service address":    {func(c *nodecfg.Config) { c.PlatformIPRange = "10.212.0.8/29" }, "platform_ip_range"},
 		"uid range holds a service uid":   {func(c *nodecfg.Config) { c.UIDBase, c.UIDCount = 65000, 1024 }, "uid 65523"},
 		"edge too small for the runtimes": {func(c *nodecfg.Config) { c.EdgeSubnet = "10.212.16.0/24" }, "cannot hold the runtimes"},
+		"auth too small for the servers":  {func(c *nodecfg.Config) { c.AuthSubnet = "10.212.24.0/24" }, "cannot hold the Auth servers"},
+		"last server at the broadcast":    {func(c *nodecfg.Config) { c.SlicePrefix, c.AuthSubnet = 20, "10.212.24.0/27" }, "cannot hold the Auth servers"},
+		"uid range holds the auth uid":    {func(c *nodecfg.Config) { c.UIDBase, c.UIDCount = 65522, 1 }, "uid 65522"},
+		"auth subnet not IPv4":            {func(c *nodecfg.Config) { c.AuthSubnet = "2001:db8::/64" }, "auth_subnet"},
 		"last runtime at the broadcast":   {func(c *nodecfg.Config) { c.SlicePrefix, c.EdgeSubnet = 20, "10.212.16.0/27" }, "cannot hold the runtimes"},
 		"too many slices for the ports":   {func(c *nodecfg.Config) { c.ProjectBlock, c.SlicePrefix = "10.212.0.0/14", 30 }, "ports of the proxy's class realtime"},
 		"one slice past a class's ports":  {func(c *nodecfg.Config) { c.SlicePrefix = 29 }, "8192 slices, more than the 4096 ports of the proxy's class storage"},

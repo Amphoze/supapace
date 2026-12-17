@@ -31,8 +31,13 @@ func TestRouteFor_ServiceMembersFromTheSpec(t *testing.T) {
 	healthy(a, f, s)
 	s.Keys = prKeys(t)
 	off := a.RouteFor(s, "active")
-	if off.Storage != nil || off.Realtime != nil || off.Functions != nil {
+	if off.Storage != nil || off.Realtime != nil || off.Functions != nil || off.Auth != nil {
 		t.Fatalf("control: members for services that are off: %+v", off)
+	}
+	on := s
+	on.Auth = &AuthSpec{}
+	if au := a.RouteFor(on, "active").Auth; au == nil || au.Addr != "http://"+svccfg.AuthAddr(a.cfg, s.SubnetIndex).String()+":9999" {
+		t.Errorf("auth member %+v", au)
 	}
 	r := a.RouteFor(svcSpec(s), "active")
 	if st := r.Storage; st == nil || st.State != "read_only" || st.SignKID != "sign-1" || st.BodyMB != 50 || st.Resumable != svccfg.ResumableMax {
@@ -84,6 +89,19 @@ func TestSetRoute_FunctionsMemberOnlyAtTheSlicesRuntime(t *testing.T) {
 	}
 	if got := readRouteFile(t, a).Projects[s.Ref].Functions.Addr; got == r.Functions.Addr {
 		t.Error("the refused entry was written")
+	}
+	// The Auth member likewise: the slice's own server, no other address.
+	on := s
+	on.Auth = &AuthSpec{}
+	r = a.RouteFor(on, "active")
+	if _, err := a.SetRoute(context.Background(), s.Ref, &r); err != nil || readRouteFile(t, a).Projects[s.Ref].Auth == nil {
+		t.Fatalf("control: an entry with the slice's Auth server: %v", err)
+	}
+	for _, addr := range []string{svccfg.AuthUpstream(a.cfg, s.SubnetIndex+1), "http://" + a.cfg.ClusterAddr(s.SubnetIndex).String() + ":9999"} {
+		r.Auth = &routes.AuthRoute{Addr: addr}
+		if _, err := a.SetRoute(context.Background(), s.Ref, &r); err == nil || !strings.Contains(err.Error(), "Auth server") {
+			t.Errorf("auth at %s: %v", addr, err)
+		}
 	}
 }
 

@@ -20,7 +20,8 @@ import (
 // and before any other statement; when s.ReadOnlyPassword is set, the
 // read-only login's, then, when s.PoolerPassword is set, the pooler
 // manager's password statement, each skipped when its role does not exist
-// (the re-key creates no role); the backup role's existence read and its
+// (the re-key creates no role); the Auth server's login's password statement
+// when s.AuthPassword is set; the backup role's existence read and its
 // creation when absent; its two grants. Each statement also restores the
 // role's login right, connection limit and expiry. Rekey is idempotent.
 //

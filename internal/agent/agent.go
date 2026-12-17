@@ -126,12 +126,14 @@ func (s Spec) valid(c nodecfg.Config) error {
 
 // Agent applies desired state on one node.
 type Agent struct {
-	cfg        nodecfg.Config
-	p          nodecfg.Paths
-	failed     atomic.Bool
-	wake       string                     // SetWakeDir: the directory mounted into the gateway at /run/wake
-	fnRestarts fnRestarts                 // the round's restarts of ended runtimes
-	gwErr      atomic.Pointer[gatewayErr] // the last EnsureGateway's outcome
+	cfg          nodecfg.Config
+	p            nodecfg.Paths
+	failed       atomic.Bool
+	wake         string                     // SetWakeDir: the directory mounted into the gateway at /run/wake
+	fnRestarts   fnRestarts                 // the round's restarts of ended runtimes
+	authRestarts fnRestarts                 // the round's starts of ended Auth servers
+	authMiss     authMisses                 // the round's missed health checks of running Auth servers
+	gwErr        atomic.Pointer[gatewayErr] // the last EnsureGateway's outcome
 }
 
 func New(c nodecfg.Config, p nodecfg.Paths) *Agent { return &Agent{cfg: c, p: p} }
@@ -222,14 +224,15 @@ const (
 	stopAllMax       = 60 * time.Second
 )
 
-// StopAllTenants first disconnects every running cluster, PostgREST and
-// function runtime container from all its networks, every call in parallel
+// StopAllTenants first disconnects every running cluster, PostgREST,
+// function runtime and Auth server container from all its networks, every call in parallel
 // and none waiting on a tenant. Only when every disconnect has returned are
 // the containers stopped, in parallel: a cluster with its grace period (Docker kills it at
 // the end of it), so it shuts down cleanly and needs no crash recovery at its
 // next start; a PostgREST container is killed (it holds no state and, as pid
 // 1, ignores the stop signal), and so is a function runtime (it holds no
-// state and runs a tenant's code); a container whose disconnect failed is
+// state and runs a tenant's code) and an Auth server (it holds no state and
+// answers the internet); a container whose disconnect failed is
 // killed too. Each kill has its own short bound, so a kill still runs when the
 // disconnect failed on the call's bound. The whole call takes at most
 // stopAllMax plus killMax. The stopped containers are left for the next
@@ -238,7 +241,7 @@ func (a *Agent) StopAllTenants(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, stopAllMax)
 	defer cancel()
 	var running []dockerx.Container
-	for _, role := range []string{"cluster", "postgrest", fnRole} {
+	for _, role := range []string{"cluster", "postgrest", fnRole, authRole} {
 		cs, err := dockerListContainers(ctx, labelRole+"="+role)
 		if err != nil {
 			return err

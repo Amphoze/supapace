@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -91,6 +92,65 @@ func (a *Agent) edgeDir() string               { return filepath.Join(a.p.Platfo
 func (a *Agent) fnRenderDir(ref string) string { return filepath.Join(a.p.RenderDir(ref), "fn") }
 func (a *Agent) fnDir(ref string) string       { return filepath.Join(a.p.ProjectDir(ref), "functions") }
 func (a *Agent) nodeCA() string                { return filepath.Join(a.p.CADir(), fnCAFile) }
+
+// nodeCACert is the node CA's certificate file, nil on a node without one.
+// Its copies are read by tenants' code and by the dashboard, so a file that
+// holds anything but certificates (a key appended to it, whole or cut) is
+// refused: nothing of it is copied.
+func (a *Agent) nodeCACert() ([]byte, error) {
+	b, err := os.ReadFile(a.nodeCA())
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	n := 0
+	for rest := b; ; n++ {
+		var blk *pem.Block
+		if blk, rest = pem.Decode(rest); blk == nil {
+			break
+		}
+		if blk.Type != "CERTIFICATE" {
+			return nil, fmt.Errorf("agent: %s holds a block that is no certificate", a.nodeCA())
+		}
+	}
+	if n == 0 || bytes.Contains(b, []byte("PRIVATE KEY")) {
+		return nil, fmt.Errorf("agent: %s is not a file of certificates alone", a.nodeCA())
+	}
+	return b, nil
+}
+
+// edgeCA is the node CA's copy at <platform>/edge/ca/ca.pem, the one file of
+// the directory the function runtimes and Studio mount read-only; ok is
+// false on a node without a CA.
+func (a *Agent) edgeCA() (f dashFile, ok bool, err error) {
+	ca, err := a.nodeCACert()
+	if err != nil || ca == nil {
+		return dashFile{}, false, err
+	}
+	return dashFile{filepath.Join(a.edgeDir(), "ca"), fnCAFile, ca, 0o444, os.Geteuid(), os.Getegid()}, true, nil
+}
+
+// ensureEdgeCA writes that copy where it is absent or not in its form, into
+// the directory as it stands (a container that mounts it sees the file):
+// the functions render's and the dashboard's, neither waits for the other.
+// Nothing on a node without a CA.
+func (a *Agent) ensureEdgeCA() error {
+	f, ok, err := a.edgeCA()
+	if err != nil || !ok {
+		return err
+	}
+	for _, d := range []string{a.edgeDir(), f.dir} {
+		if err := ensureDir(d, 0o755, -1, -1); err != nil {
+			return err
+		}
+	}
+	if f.inPlace() == nil {
+		return nil
+	}
+	return writeFile(a.p, f.dir, f.name, f.data, f.mode, f.uid, f.gid)
+}
 
 // EnableFunctions renders s's runtime files and starts its runtime: the
 // runtime runs from the enable on and the service round keeps it.
@@ -421,14 +481,7 @@ func (a *Agent) renderFunctions(s Spec) error {
 			return err
 		}
 	}
-	if ca, err := os.ReadFile(a.nodeCA()); err == nil {
-		if err := ensureDir(filepath.Join(edgeDir, "ca"), 0o755, -1, -1); err != nil {
-			return err
-		}
-		if err := writeFile(a.p, filepath.Join(edgeDir, "ca"), fnCAFile, ca, 0o444, os.Geteuid(), os.Getegid()); err != nil {
-			return err
-		}
-	} else if !errors.Is(err, fs.ErrNotExist) {
+	if err := a.ensureEdgeCA(); err != nil {
 		return err
 	}
 	r := a.p.RenderDir(s.Ref)

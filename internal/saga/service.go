@@ -22,7 +22,11 @@ import (
 // the gateway's generation awaited, the probe through the gateway → V5 the
 // stored settings. Disable: W1 the route member removed, the gateway's
 // generation awaited → W2 Disable<X> → W3 the node side → W4 the stored
-// settings, the admission released. The steps of the other direction are
+// settings, the admission released. Auth (auth.go): V3 also makes its
+// signing key and the key row and brings the key to the REST key set; an
+// enable of an Auth that is on is how changed settings reach its server; W2
+// removes the key row and every secret of it, so that W4's route carries the
+// key no longer and a later enable makes a new one. The steps of the other direction are
 // recorded and do nothing. Every step is idempotent; a failed enable stays
 // failed with the service unrouted (V4 takes the member out again when its
 // probe fails): `op retry` continues it, a disable undoes it. A disable runs
@@ -97,7 +101,7 @@ func svcStep(enable bool, f func(*job, context.Context, store.ServiceParams) err
 // (its network's firewall rows and node-check rows) is not complete is refused
 // at admission, before anything is made. Storage and Realtime are still held
 // by their own stubs; the bundle that completes a node side opens its service.
-var svcOpen = map[string]bool{"storage": true, "realtime": true, "functions": true}
+var svcOpen = map[string]bool{"storage": true, "realtime": true, "functions": true, "auth": true}
 
 // V1: the node can host services (svccfg.For; a node whose wire proxy is
 // wanted), the image is present, and the admission of the service.
@@ -139,7 +143,7 @@ func (x *job) svcNode(ctx context.Context, p store.ServiceParams) error {
 		return err
 	}
 	err = x.r.ag.EnsureServices(ctx, func(ctx context.Context) ([]agent.Spec, error) { return x.r.liveSpecs(ctx, own) })
-	if p.Service == "functions" {
+	if p.Service == "functions" || p.Service == "auth" { // one container per project: not the shared services' round
 		return fnNodeErr(err)
 	}
 	return err
@@ -206,6 +210,13 @@ func (x *job) svcEnable(ctx context.Context, p store.ServiceParams) error {
 			s.Realtime.TakeBack = was != nil && was.ServiceRole && !s.Realtime.ServiceRole
 		}
 		return x.r.ag.EnableRealtime(ctx, s)
+	case "auth":
+		// The stamp of the target's settings is recorded with the enable: the
+		// stored settings follow at V5.
+		if err := x.r.applyAuth(ctx, x.op.Ref, p.Target.Services.Auth, func() (agent.Spec, error) { return s, nil }); err != nil {
+			return err
+		}
+		return x.syncKeys(ctx)
 	}
 	return x.r.ag.EnableFunctions(ctx, s)
 }
@@ -221,6 +232,8 @@ func (x *job) svcDisable(ctx context.Context, p store.ServiceParams) error {
 		set.Realtime = cmp.Or(set.Realtime, &store.RealtimeSettings{})
 	case "functions":
 		set.Functions = cmp.Or(set.Functions, &store.FunctionsSettings{})
+	case "auth":
+		set.Auth = cmp.Or(set.Auth, &store.AuthSettings{})
 	}
 	s, err := x.svcSpecWith(ctx, set)
 	if err != nil {
@@ -231,6 +244,21 @@ func (x *job) svcDisable(ctx context.Context, p store.ServiceParams) error {
 		return x.r.ag.DisableStorage(ctx, s)
 	case "realtime":
 		return x.r.ag.DisableRealtime(ctx, s)
+	case "auth":
+		aa, err := x.r.authAgent()
+		if err != nil {
+			return err
+		}
+		if err := aa.DisableAuth(ctx, s); err != nil {
+			return err
+		}
+		// The key row and every secret of the server go: its tokens verify
+		// nowhere once W4 has written the route, and a later enable makes a
+		// new key.
+		if err := x.r.st.DropAuth(ctx, x.op.Ref); err != nil {
+			return err
+		}
+		return x.syncKeys(ctx)
 	}
 	return x.r.ag.DisableFunctions(ctx, s)
 }
@@ -344,6 +372,7 @@ func (x *job) svcStore(ctx context.Context, p store.ServiceParams) (err error) {
 var svcSecretNames = map[string][]string{
 	"storage":  {"pg.supabase_storage_admin.password", "storage.jwt_secret"},
 	"realtime": {"pg.supapace_realtime.password"},
+	"auth":     {svccfg.AuthLoginSecret, store.AuthJWTSecret},
 }
 
 func (x *job) svcSecrets(ctx context.Context, service string) error {
@@ -371,6 +400,9 @@ func (x *job) svcSecrets(ctx context.Context, service string) error {
 		if err != nil {
 			return err
 		}
+	}
+	if service == "auth" {
+		return x.authKey(ctx, dek)
 	}
 	return nil
 }
@@ -497,6 +529,10 @@ func (r *Runner) svcSpec(ctx context.Context, dek []byte, ref string, set store.
 			errs = append(errs, r.fillFunctions(ctx, dek, ref, out.Functions))
 		}
 	}
+	if a := set.Auth; a != nil {
+		out.Auth, err = r.authSpec(ctx, dek, ref, a)
+		errs = append(errs, err)
+	}
 	return out, errors.Join(errs...)
 }
 
@@ -603,6 +639,7 @@ func (x *job) svcLeftovers(ctx context.Context) error {
 		all.Storage = cmp.Or(all.Storage, &store.StorageSettings{})
 		all.Realtime = cmp.Or(all.Realtime, &store.RealtimeSettings{})
 		all.Functions = cmp.Or(all.Functions, &store.FunctionsSettings{})
+		all.Auth = nil // its removal takes the reference alone: no secret of it is read
 		s, err := x.svcSpecWith(ctx, all)
 		if err != nil {
 			return err
@@ -616,7 +653,18 @@ func (x *job) svcLeftovers(ctx context.Context) error {
 			}
 			return x.r.ag.RemoveRealtimeTenant(ctx, s.Ref)
 		}
-		for _, disable := range []func(context.Context, agent.Spec) error{x.r.ag.DisableStorage, realtime, x.r.ag.DisableFunctions} {
+		// Auth: its server and files, and nothing asked of the cluster — it may
+		// be broken, hostile or gone, and the delete goes on all the same; an
+		// agent without Auth has none. Its key row and secrets go with the
+		// project's keys (purge), its settings and stamp with ClearServices below.
+		auth := func(ctx context.Context, s agent.Spec) error {
+			aa, err := x.r.authAgent()
+			if err != nil {
+				return err
+			}
+			return aa.RemoveAuth(ctx, s.Ref)
+		}
+		for _, disable := range []func(context.Context, agent.Spec) error{x.r.ag.DisableStorage, realtime, x.r.ag.DisableFunctions, auth} {
 			if err := disable(ctx, s); err != nil && !errors.Is(err, agent.ErrNotBuilt) {
 				return err
 			}
@@ -625,6 +673,9 @@ func (x *job) svcLeftovers(ctx context.Context) error {
 		if err := x.r.ag.EnsureServices(ctx, x.r.LiveServices); err != nil && !errors.Is(err, agent.ErrNotBuilt) {
 			return err
 		}
+	}
+	if err := x.r.st.DropAuth(ctx, x.op.Ref); err != nil {
+		return err
 	}
 	return x.r.st.ClearServices(ctx, x.op.Ref)
 }

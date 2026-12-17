@@ -342,8 +342,9 @@ var severities = map[string]string{
 	// the reconciler's and the round's since: a cluster whose IO limits cannot be written (its
 	// repair drains its route), a project whose specification cannot be read, a
 	// live list that cannot be read (the proxy's and the services' rounds wait),
-	// a function runtime that ends after each restart
+	// a function runtime, or an Auth server, that ends after each restart
 	"io-limits-failed": "page", "project-unreadable": "warn", "live-list-failed": "warn", "fn-runtime-failing": "warn",
+	"auth-server-failing": "warn",
 	// the backup notices
 	"unlisted-entry": "warn", "history-rewritten": "warn", "offsite-differs": "warn", "walk-truncated": "warn",
 	"unreadable-entry": "warn", "segment-without-history": "warn", "budget-exceeded": "warn",

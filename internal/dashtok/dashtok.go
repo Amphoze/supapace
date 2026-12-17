@@ -347,7 +347,7 @@ func canonical(v any) ([]byte, error) {
 func (a Assertion) valid() bool {
 	return text(a.Node, 1, maxPrinting) && principal(a.Iss, a.Sub, a.Name) && isRef(a.Ref) &&
 		(a.Role == "owner" || a.Role == "developer" || a.Role == "read_only") &&
-		(a.Purpose == "" || a.Purpose == "reveal" || a.Purpose == "token" || a.Purpose == "test" || a.Purpose == "dbpass" || mcpPurpose(a.Purpose))
+		(a.Purpose == "" || a.Purpose == "reveal" || a.Purpose == "token" || a.Purpose == "test" || a.Purpose == "dbpass" || a.Purpose == "authcfg" || mcpPurpose(a.Purpose))
 }
 
 // The MCP endpoint's purposes name the token the gateway admitted: "mcp:<id>",

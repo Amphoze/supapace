@@ -26,7 +26,8 @@ const (
 // token issues a service_role token of the assertion's project to an owner
 // or developer, only under an assertion the gateway made for the token route
 // (purpose "token") or the functions' tester (purpose "test"), and only while
-// a service that needs one is on (for the tester, Functions). The role
+// a service that needs one is on (Storage, Realtime, Functions or Auth, whose
+// admin API takes it; for the tester, Functions). The role
 // is read with the signing key, in one snapshot. Each issue is logged once,
 // without the token.
 func (s *Server) token(ctx context.Context, w http.ResponseWriter, a dashtok.Assertion, f Facts) {
@@ -37,7 +38,7 @@ func (s *Server) token(ctx context.Context, w http.ResponseWriter, a dashtok.Ass
 	case RoleClass(a.Role) != "rw":
 		refuse(w, http.StatusForbidden, "read_only")
 		return
-	case !f.Services.Functions && (a.Purpose == "test" || !f.Services.Storage && !f.Services.Realtime):
+	case !f.Services.Functions && (a.Purpose == "test" || !f.Services.Storage && !f.Services.Realtime && !f.Services.Auth):
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusConflict)
 		w.Write([]byte(`{"code":"no_service","message":"No service of this project that needs a token is enabled."}`))

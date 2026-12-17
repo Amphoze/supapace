@@ -214,17 +214,25 @@ func (a *Agent) checkRuntime(ctx context.Context, s Spec) error {
 // namespace, passes edgeViolation without a project and holds no
 // capability. No network: nothing to judge.
 func (a *Agent) checkEdgeMembers(ctx context.Context) error {
-	n, err := dockerInspectNetwork(ctx, svccfg.EdgeNetwork)
+	return a.checkSvcMembers(ctx, svccfg.EdgeNetwork, a.edgeNetMismatch, a.edgeViolation)
+}
+
+// checkSvcMembers judges the members of the service network name, where it
+// exists: the network is ours (mismatch), IPv6 off, and every member, and
+// every container sharing a member's network namespace, passes violation
+// without a project and holds no capability.
+func (a *Agent) checkSvcMembers(ctx context.Context, name string, mismatch func(*dockerx.Network) string, violation func(ctrConf, Spec) string) error {
+	n, err := dockerInspectNetwork(ctx, name)
 	if err != nil || n == nil {
 		return err
 	}
-	if why := a.edgeNetMismatch(n); why != "" {
-		return fmt.Errorf("%s: %s", svccfg.EdgeNetwork, why)
+	if why := mismatch(n); why != "" {
+		return fmt.Errorf("%s: %s", name, why)
 	}
-	if err := refuseIPv6(ctx, svccfg.EdgeNetwork); err != nil {
+	if err := refuseIPv6(ctx, name); err != nil {
 		return err
 	}
-	ids, err := memberIDs(ctx, svccfg.EdgeNetwork)
+	ids, err := memberIDs(ctx, name)
 	if err != nil {
 		return err
 	}
@@ -234,9 +242,9 @@ func (a *Agent) checkEdgeMembers(ctx context.Context) error {
 	}
 	for _, c := range confs {
 		if why := c.capViolation(); why != "" {
-			return fmt.Errorf("%s: %s: %s", svccfg.EdgeNetwork, c.name(), why)
+			return fmt.Errorf("%s: %s: %s", name, c.name(), why)
 		}
-		if why := a.edgeViolation(c, Spec{}); why != "" {
+		if why := violation(c, Spec{}); why != "" {
 			return errors.New(why)
 		}
 	}

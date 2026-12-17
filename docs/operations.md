@@ -465,6 +465,9 @@ enable failed is not on — `supapace op retry` continues that enable with the s
 given, a new `service enable` starts from the defaults — and one whose disable failed still is,
 with its settings.
 
+Auth takes its settings as `--set KEY=VALUE`, `--secret KEY=FILE` and `--clear-secret KEY`: see [Auth](#auth).
+The node's default mailer is `supapace node smtp set|show|clear` ([the node's mailer](#the-nodes-mailer)).
+
 ## Project states
 
 | State | Allows |
@@ -1329,6 +1332,203 @@ The guide for developers is `docs/functions.md`. For the operator:
   functions print; with no runtime running, a note and no lines (see Logs).
 - `fn_idle_stop_s` in the node file shortens the idle period, on a development node only (the `dev-mode`
   marker beside node.json); on any other node it is ignored.
+
+## Auth
+
+A project's Auth is its own sign-in server (the upstream Auth server, one container per project) behind
+`https://<ref>.<domain>/auth/v1/`: e-mail and password, magic links, anonymous users and external providers,
+with the users in the project's `auth` schema. It is off until enabled, on a node with a studio domain and the
+services' images ([the services' images](node-install.md#the-services-images)). The project's external issuer
+keeps working beside it.
+
+```sh
+supapace service enable REF auth --set SITE_URL=https://app.example.test \
+    --set SMTP_HOST=smtp.example.test --set SMTP_ADMIN_EMAIL=no-reply@example.test \
+    --set SMTP_USER=mailer --secret SMTP_PASS=/root/smtp-pass
+supapace service show REF        # .auth: settings in force, secrets_set, mailer, signup, confirmation, applied
+supapace service disable REF auth
+```
+
+- `--set KEY=VALUE` gives a setting of the table below; `--secret KEY=FILE` a secret one, read from a file that
+  only its owner can read (`chmod 600`; one trailing newline is ignored). A secret is refused on the command
+  line, is never printed, and is in no operation, log line or answer: `service show` names under `secrets_set`
+  the secret settings that hold a value. `--clear-secret KEY` removes a stored secret.
+- The same command on a project whose Auth is on changes the settings named and keeps the others, a secret not
+  named included. It is a `service` operation like the first enable (`supapace op list REF`): the server reloads
+  its settings and is not restarted. A reload or restart starts the server's in-memory mail counters again:
+  each change of a project's Auth settings resets its count toward `RATE_LIMIT_EMAIL_SENT` and
+  `SMTP_MAX_FREQUENCY`. It is refused (`conflict`) while another operation of
+  the project is open.
+- A setting that is refused is named, and nothing is changed: a key that is not in the table, a value outside
+  its bounds, an enabled provider without its client id or secret, an `SMTP_HOST` without `SMTP_ADMIN_EMAIL`.
+- The admin API takes the same: `PUT /v1/projects/{ref}/services/auth` with
+  `{"enabled":true,"settings":{KEY:value,…},"clear_secrets":[KEY,…]}` (a secret sent empty, or left out, keeps
+  its stored value); `GET /v1/projects/{ref}/services` reads `.auth`.
+- `service disable REF auth` removes the server, its signing key, its database login's password and every
+  stored setting and secret. The `auth` schema — the users — stays. A later enable starts from the defaults
+  with a **new signing key**: every access token the project's Auth issued before is refused from then on.
+  That is how the signing key is rotated. **Sessions are not ended by it**: the refresh tokens stored in the
+  `auth` schema stay, and a client still holding one exchanges it for a new session under the new key. To end
+  every session, delete the rows of `auth.sessions` and `auth.refresh_tokens` (in the SQL editor, or `psql` as
+  the project's owner login). For one user, with the service_role key: delete the user, or ban them
+  (`ban_duration` through `PUT /auth/v1/admin/users/<id>`): a banned user's refresh token is refused.
+
+### Settings
+
+A key is the hosted platform's name of the setting. Every other key is refused by name.
+
+| Key | Meaning | Default |
+|---|---|---|
+| `SITE_URL` | The application's address: where mail links and provider sign-ins return when the request names no redirect | `http://localhost:3000` |
+| `URI_ALLOW_LIST` | Comma-separated redirect addresses allowed beside `SITE_URL`, no space after a comma. Each needs a scheme and `://` (`https://`, `http://` or an app's own, lower case) and its host and port written out: the upstream wildcards (`*`, `**`, `?`) are taken in the path only, so `https://app.example.test/**`, `http://localhost:3000/**` and `myapp://callback` are accepted and `https://*.example.test/**`, `myapp://**` and `http://[::1]:3000/` are refused (list each host; use `127.0.0.1` for IPv6 loopback) | empty |
+| `DISABLE_SIGNUP` | `true`: no new users sign up (existing users sign in; the admin API still creates and invites) | `false`; see below |
+| `EXTERNAL_EMAIL_ENABLED` | Sign-in and sign-up by e-mail | `true` |
+| `EXTERNAL_ANONYMOUS_USERS_ENABLED` | Anonymous sign-in | `false` |
+| `MAILER_AUTOCONFIRM` | `true`: a new e-mail address is confirmed without a mail | `false`; see below |
+| `JWT_EXP` | Lifetime of an access token, seconds (30 to 604800) | `3600` |
+| `PASSWORD_MIN_LENGTH` | Shortest password (6 to 72) | `6` |
+| `MAILER_OTP_EXP` | Lifetime of a mail link or code, seconds (60 to 86400) | `3600` |
+| `SMTP_HOST` | The project's own mail server; set, the project sends through it and not through the node's mailer | empty |
+| `SMTP_PORT` | `465` or `587` | `587` |
+| `SMTP_USER` | The mail account | empty |
+| `SMTP_PASS` | Its password (secret) | none |
+| `SMTP_ADMIN_EMAIL` | The sender's address; required with `SMTP_HOST` | empty |
+| `SMTP_SENDER_NAME` | The sender's name | empty |
+| `SMTP_MAX_FREQUENCY` | Seconds between two mails to one user (1 to 86400) | `60` |
+| `RATE_LIMIT_EMAIL_SENT` | Mails an hour, the whole project (1 to 100000); at most 30 through the node's mailer | `30` |
+| `EXTERNAL_<P>_ENABLED` | Sign-in through provider P | `false` |
+| `EXTERNAL_<P>_CLIENT_ID` | The client id the provider issued; required when enabled | empty |
+| `EXTERNAL_<P>_SECRET` | The client secret (secret); required when enabled | none |
+| `EXTERNAL_<P>_URL` | `AZURE`, `GITLAB`, `KEYCLOAK` only: the provider's address (the tenant, the self-hosted instance or the realm), `https` only; required for `KEYCLOAK` | empty |
+
+P is one of `AZURE`, `BITBUCKET`, `DISCORD`, `FACEBOOK`, `GITHUB`, `GITLAB`, `GOOGLE`, `KEYCLOAK`,
+`LINKEDIN_OIDC`, `NOTION`, `SLACK_OIDC`, `TWITCH`, `ZOOM`. The platform fixes the rest (keys, database address,
+the issuer `https://<ref>.<domain>/auth/v1`, the providers' return address).
+
+**Not in this release, and switched off in every project's server**, whatever a client or a holder of the
+service_role key asks: sign-in by phone and SMS, by a wallet (Solana, Ethereum), by SAML single sign-on, by
+passkey, and by any provider not listed above (custom OAuth and OIDC providers included); the server acting as
+an OAuth server; hooks; SCIM; multi-factor authentication (enrolment and verification of every factor kind:
+one-time codes, phone, WebAuthn, recovery codes); captcha; linking of identities by the user. Mail templates
+are the server's own.
+
+**Mail and the defaults.** With a mailer — the project's own (`SMTP_HOST`) or the node's — sign-up is open and
+a new address must be confirmed by mail, as on the hosted platform. **With no mailer** a confirmation mail
+cannot be sent, so e-mail confirmation is off (`MAILER_AUTOCONFIRM` is in force as `true`) and **sign-up is
+closed** unless the project's stored settings say both `DISABLE_SIGNUP=false` and `MAILER_AUTOCONFIRM=true` —
+the project asked in so many words for sign-up without confirmation, which lets anyone sign up with an address
+nobody verified. `DISABLE_SIGNUP=false` alone does not open it: a project that had sign-up open with
+confirmation and then loses its mailer (its `SMTP_HOST` emptied, the node's mailer cleared) has sign-up closed
+until it gets a mailer again or sets both. `service show` says which case holds: `mailer` (`project`, `node
+default` or `none`), `signup` (`open` or `closed`) and `confirmation` (`required` or `off`), and shows the
+settings as they are in force.
+
+**A stored secret does not follow a new address.** A change of `SMTP_HOST`, `SMTP_PORT` or `SMTP_USER` on a
+project with a stored `SMTP_PASS`, or of a provider's `EXTERNAL_<P>_URL` with a stored `EXTERNAL_<P>_SECRET`,
+must give the secret again in the same command (or clear it with `--clear-secret`): otherwise it is refused,
+the secret named, and nothing is changed. The rule is the same for the CLI, the admin API and the dashboard: a
+secret that cannot be read back is never sent to a place it was not entered for.
+
+**External providers.** Register at the provider the return address
+`https://<ref>.<domain>/auth/v1/callback`, then give the client id and secret:
+
+```sh
+supapace service enable REF auth --set EXTERNAL_GITHUB_ENABLED=true \
+    --set EXTERNAL_GITHUB_CLIENT_ID=… --secret EXTERNAL_GITHUB_SECRET=/root/github-secret
+```
+
+The application's own return address must be `SITE_URL` or an entry of `URI_ALLOW_LIST`.
+
+### The node's mailer
+
+One SMTP account of the node, for every project whose own settings name no `SMTP_HOST`:
+
+```sh
+supapace node smtp set --host smtp.example.test --port 587 --user mailer \
+    --password-file /root/node-smtp-pass --from no-reply@example.test --sender-name "Example"
+supapace node smtp show          # never the password
+supapace node smtp clear
+```
+
+The password is read from a file only its owner can read and is stored sealed with the node key; no answer or
+log line has it (admin API: `GET`, `PUT`, `DELETE /v1/node/smtp`). A project sends at most 30 mails an hour
+through it, and e-mail confirmation is on while it does (`MAILER_AUTOCONFIRM` is in force as `false`: the
+Auth server counts its mails against that limit only while it asks for confirmation); a project that wants
+sign-up without confirmation names an SMTP host of its own. Setting, replacing or clearing it reaches the projects that use it at the daemon's next round
+(every 60 s; a project with an open operation after that operation): until then `service show REF` reports
+`auth.applied: false`, and already shows the mailer, sign-up and confirmation that will hold. Clearing it
+leaves such projects with no mailer: confirmation off and sign-up closed, as above. A project is never shown
+the node's account: its settings read shows `mailer: node default` and its own SMTP settings empty.
+
+### What the gateway serves
+
+`/auth/v1/…` takes the project's `apikey` (the anon or the service_role token) like every other path, except
+what a browser reaches with no credential: `GET /auth/v1/verify` (the link of a mail), `GET` and `POST
+/auth/v1/callback` (a provider's return), `GET /auth/v1/authorize` (the start of a provider sign-in), and `GET
+/auth/v1/.well-known/jwks.json` and `/auth/v1/.well-known/openid-configuration` (public keys). The admin API
+(`/auth/v1/admin/…`, `/auth/v1/invite`) takes the service_role key only. The server limits sign-up, sign-in
+and mail per client address; the gateway gives it the connection's peer address and drops what a client sends
+in its place. A token of the project's Auth is accepted on REST, Realtime and Functions with the role
+`authenticated` only.
+
+### Rotation, restore, stop, delete
+
+- A service-key rotation (`supapace project rotate-key`, or a member change that rotates) gives the Auth
+  server the new keys after the function files: `rotation.auth` is `done`, `unchanged`, `skipped: not enabled`,
+  `skipped: the project is stopped` or `owed`. Until the server has them its admin API refuses the new
+  service_role key, so an owed Auth step makes the answer `not_in_force` with Auth named; the daemon's next
+  round does it. User tokens are not affected: the signing key does not change. A step is owed when an
+  operation of the project is open, or when the node's upkeep holds the project for longer than the rotation
+  waits (30 s for all its steps together; the upkeep holds a project for moments).
+- `supapace project issuer set` replaces the external issuer's keys alone: the Auth signing key stays.
+- A restore removes the server and enables it again on the restored database with the settings and secrets
+  in force, before the project's route is written. The users are those of the restored database. Tokens
+  issued before the restore stay valid until they expire (`JWT_EXP`), also for a user the restored database
+  no longer has — the REST service checks a token's signature, not the user. To end them all at once, disable
+  and enable Auth (a new signing key).
+- `project stop` removes the server and `project start` starts it again with the same key and settings. A
+  project whose REST service sleeps keeps its Auth server.
+- `project delete` and `project purge` remove the server, its files, its key and every secret.
+- Stop, delete and purge ask nothing of the project's database for Auth, so each goes on over a database that
+  is broken or does not answer. The password of the server's database login is removed by `service disable
+  REF auth` and after a restore alone, where a database that refuses is reported.
+- A restore of a project whose Auth is off disables Auth once more on the restored database: a database from
+  the time Auth was on would otherwise bring back the password of the server's login.
+- The daemon's round (every 60 s) starts a server that ended, raises the alert `auth-server-failing` (a
+  warning, once) when a server has ended after each of three starts in a row — read
+  `docker logs auth-<ref>` — and removes the server of a project whose Auth is off or that is
+  stopped. A project with an open operation is left to that operation.
+
+### Trust notes
+
+- **Who can make a user token.** Whoever holds the project's Auth signing key, and the server itself for
+  whoever passes a sign-in the project's settings allow. The key is made on the node at enable, stored sealed
+  in the control-plane store like the project's other secrets, and given to the server in a file only the
+  server's user can read; it is in no command line, environment listing or log. Root on the node can read it,
+  as it can every project secret. A token signed with it carries the role `authenticated` and no other: it
+  can never be `service_role`.
+- **The service_role key is the admin API's key.** Whoever holds it creates, changes and deletes users and
+  reads them. It is checked twice: by the gateway and by the server.
+- **Who can read the users.** `auth.users` (e-mail addresses, password hashes, provider identities) is read by
+  the database's superuser-level roles, by the server's own login `supabase_auth_admin`, and by whoever holds
+  the database password or the service_role key through SQL they are allowed — that is the project's owners
+  and developers. Row-level security on your own tables does not hide `auth.users` from them.
+- **A read-only member can act as the project's end users.** The read-only login reads every table of the
+  database, the `auth` schema included: the sessions' refresh tokens and the password hashes. A refresh token
+  read there is exchanged at `/auth/v1/token` for a user's access token. On a project with Auth, give the
+  `read_only` role only to people you would trust with every end user's account.
+- **Open sign-up.** With sign-up open anyone on the internet can become an `authenticated` user of the
+  project. Policies written `to authenticated` then admit them: write policies on the user's id
+  (`auth.uid()`), not on the role alone. Without confirmation (`MAILER_AUTOCONFIRM=true`, or no mailer and
+  sign-up opened) an address proves nothing about who signed up.
+- **Outbound.** An Auth server reaches public IPv4 addresses only, on TCP 443 (providers), 465 and 587
+  (mail), and the node's resolvers for names; nothing else. A mail server on port 25 (or 2525) is therefore not
+  reachable, which is why `SMTP_PORT` takes 465 or 587 alone; nor is a private, link-local or node address, or
+  an address reached over IPv6 only. An `SMTP_HOST` or provider address that resolves to a private address
+  does not work.
+- **Secrets on the way in.** A secret given to the admin API is in the request body on the node's admin
+  socket; the CLI reads it from a file and never takes it as an argument. The dashboard's settings write is
+  an owner's or a developer's alone.
 
 ## Dashboard log-out and revoke
 

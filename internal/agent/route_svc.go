@@ -44,23 +44,30 @@ func (a *Agent) routeSvc(s Spec, r *routes.Project) {
 		r.Functions = &routes.FunctionsRoute{State: state, Addr: runtimeURL(a, s.SubnetIndex), EnvGen: fs.EnvGen,
 			InFlight: fnInFlight, Fns: fns}
 	}
+	if s.Auth != nil {
+		r.Auth = &routes.AuthRoute{Addr: svccfg.AuthUpstream(a.cfg, s.SubnetIndex)}
+	}
 }
 
 func runtimeURL(a *Agent, subnetIndex int) string {
 	return "http://" + svccfg.RuntimeAddr(a.cfg, subnetIndex).String() + ":" + strconv.Itoa(svccfg.RuntimePort)
 }
 
-// checkSvcRoute refuses a functions member that points anywhere but the
-// runtime address of the slice whose PostgREST the entry names (checkRoute
-// has proven that address a platform one).
+// checkSvcRoute refuses a functions or an Auth member that points anywhere
+// but the runtime's and the Auth server's address of the slice whose
+// PostgREST the entry names (checkRoute has proven that address a platform
+// one).
 func (a *Agent) checkSvcRoute(ref string, r routes.Project) error {
-	if r.Functions == nil {
+	if r.Functions == nil && r.Auth == nil {
 		return nil
 	}
 	for i := range a.cfg.Slices() {
 		if r.Rest == "http://"+a.cfg.PlatformAddr(i).String()+":3000" {
-			if r.Functions.Addr != runtimeURL(a, i) {
+			if r.Functions != nil && r.Functions.Addr != runtimeURL(a, i) {
 				return fmt.Errorf("agent: route %s: functions %q is not the slice's runtime %s", ref, r.Functions.Addr, runtimeURL(a, i))
+			}
+			if r.Auth != nil && r.Auth.Addr != svccfg.AuthUpstream(a.cfg, i) {
+				return fmt.Errorf("agent: route %s: auth %q is not the slice's Auth server %s", ref, r.Auth.Addr, svccfg.AuthUpstream(a.cfg, i))
 			}
 			return nil
 		}

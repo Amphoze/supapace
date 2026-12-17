@@ -24,9 +24,15 @@ import (
 	"unicode/utf8"
 )
 
-// Class is the class of a verification key: "anon", "service_role" or
-// "issuer" for a project, ClassDashboard for the dashboard's sign-in issuer.
+// Class is the class of a verification key: "anon", "service_role",
+// "issuer" or ClassAuth for a project, ClassDashboard for the dashboard's
+// sign-in issuer.
 type Class string
+
+// ClassAuth is the class of a project's Auth server key: its tokens carry
+// only the role "authenticated" (CheckRole) and are not held to the
+// project's audience list, which binds the external issuer only.
+const ClassAuth Class = "auth"
 
 // ClassDashboard is the class of a key that verifies ID tokens for dashboard
 // sign-in (VerifyID). CheckRole refuses it for every role, and KeyFromJWK and

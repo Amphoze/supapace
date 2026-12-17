@@ -15,16 +15,13 @@ const (
 	mailB = "ben@example.test"
 )
 
-// The migration adds the two tables and is the version this build migrates
-// to; the tables refuse what the store never writes.
+// The migration adds the two tables at version 12; the tables refuse what
+// the store never writes.
 func TestMigrate_PersonAndInvite(t *testing.T) {
-	if schemaVersion != 12 || migrations[len(migrations)-1] != "migration_12.sql" {
-		t.Fatalf("schemaVersion %d, newest %s", schemaVersion, migrations[len(migrations)-1])
+	if migrations[10] != "migration_12.sql" {
+		t.Fatalf("version 12 is %s", migrations[10])
 	}
 	s := newStore(t, testConfig())
-	if v := schemaVer(t, s); v != 12 {
-		t.Fatalf("schema version %d", v)
-	}
 	r := newActive(t, s, 1)
 	ctx := context.Background()
 	for _, bad := range [][3]string{{"", "s", mailA}, {"i", "", mailA}, {"i", "s", "Ana@example.test"}, {"i", "s", "a@"[:1]}, {"i", "s", strings.Repeat("a", 250) + "@x.test"}} {

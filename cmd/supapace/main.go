@@ -432,7 +432,7 @@ Node:
                            gateway, pooler, proxy or platform-db. Bounded and
                            listed as project logs is
 
-  --no-wait          print the mutation's answer at once instead of waiting
+` + smtpUsage + `  --no-wait          print the mutation's answer at once instead of waiting
                      for its operation to end
   help, -h, --help   print this text
 
@@ -593,6 +593,7 @@ var arity = map[string][2]int{
 	"project rotate-key": {1, 1}, "project audit": {1, 1}, "project issuer set": {1, 1},
 	"project logs": {1, 1}, "node logs": {0, 0},
 	"service show": {1, 1}, "service enable": {2, 2}, "service disable": {2, 2},
+	"node smtp set": {0, 0}, "node smtp show": {0, 0}, "node smtp clear": {0, 0},
 	"project settings": {1, 1}, "project stop": {1, 1}, "project start": {1, 1}, "project connection": {1, 1},
 	"project reset-password": {1, 1}, "project pooler-unban": {1, 1},
 	"functions deploy": {2, 2}, "functions list": {1, 1}, "functions delete": {2, 2},
@@ -609,7 +610,7 @@ func verbOf(args []string) (verb string, rest []string) {
 		return "", nil
 	}
 	verb, rest = args[0]+" "+args[1], args[2:]
-	if (verb == "dashboard issuer" || verb == "dashboard admin" || verb == "project issuer" || verb == "functions env" || verb == "mcp token") && len(rest) > 0 && !strings.HasPrefix(rest[0], "-") && !isHelp(rest[0]) {
+	if (verb == "dashboard issuer" || verb == "dashboard admin" || verb == "project issuer" || verb == "functions env" || verb == "mcp token" || verb == "node smtp") && len(rest) > 0 && !strings.HasPrefix(rest[0], "-") && !isHelp(rest[0]) {
 		verb, rest = verb+" "+rest[0], rest[1:]
 	}
 	return verb, rest
@@ -711,6 +712,9 @@ func parse(args []string) (c call, err error) {
 	}
 	if build == nil {
 		build = svcCall(verb, fs)
+	}
+	if build == nil {
+		build = smtpCall(verb, fs)
 	}
 	if build == nil {
 		build = settingsCall(verb, fs)

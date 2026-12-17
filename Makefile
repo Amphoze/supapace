@@ -41,7 +41,8 @@ nolimits := $(filter 0,$(LIMITS))
 # SVC=1: a node for the three services. make images also caches their images into
 # $(IMAGE_CACHE)/svc (the image-cache script reads SP_SVC); make node-up gives the node 4 GiB
 # more, the node loads the archives of $(IMAGE_CACHE)/svc and keeps the marker
-# /var/lib/sp/svc, by which make reach tells the suite so (SUPAPACE_SVC=1).
+# /var/lib/sp/svc, by which make reach tells the suite so (SUPAPACE_SVC=1). It is given the
+# outside lab as POOLER=1 is: the Auth servers' mail catcher and identity provider stand there.
 SVC ?=
 # DASH_FLOW=code: make reach-dash registers the suite's test issuer with the
 # authorization-code flow (the node's daemon then redeems each code at the stand-in's token
@@ -135,7 +136,7 @@ REACH_ARGS ?=
 # load stops at once; any other failed step fails the reset after the rest has run.
 # $(1) is the supapaced binary.
 reset = s=0; rm -f /run/supapace/failpoint || s=1; $(1) nft load || exit 1; \
-	$(if $(nolimits),,nft flush set inet supapace_limit pool_src4 || s=1; nft flush set inet supapace_limit egress_src4 || s=1; nft flush set inet supapace_limit edge_src4 || s=1;) \
+	$(if $(nolimits),,nft flush set inet supapace_limit pool_src4 || s=1; nft flush set inet supapace_limit egress_src4 || s=1; nft flush set inet supapace_limit edge_src4 || s=1; nft flush set inet supapace_limit auth_src4 || s=1;) \
 	docker ps -aq --filter label=supapace.test=1 | xargs -r docker rm -f -v || s=1; \
 	docker network ls -q --filter label=supapace.test=1 | xargs -r docker network rm || s=1; \
 	{ pkill -x -f "$(NODE_BIN)/sp-probe listen .*"; [ $$? -le 1 ]; } || s=1; \
@@ -303,7 +304,7 @@ node-up node-bare:
 		echo "node: the daemon did not answer node check within 240 s:" >&2; \
 		docker exec $(NODE) tail -n 20 /var/log/supapaced.log >&2; exit 1; fi
 	$(if $(filter 0,$(SP_OFFSITE)),,NODE=$(NODE) NODE_IMAGE=$(NODE_IMAGE) S3_IMAGE=$(S3_IMAGE) $(S3_LAB) test/harness/s3/setup.sh)
-	$(if $(POOLER),@$(out_lab))
+	$(if $(POOLER)$(SVC),@$(out_lab))
 
 # Volumes go too: a kept Docker volume would leave stale proj-* networks behind. The
 # stand-in's lab first: the node leaves both networks, then the stand-in and the networks go.

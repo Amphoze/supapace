@@ -12,8 +12,21 @@ package main
 // unknown_outcome; empty accepts); the password
 // In-Use-Password-1-In-Use-Password-1 is refused password_in_use, as another
 // login's would be; an accepted password is answered 202 with the next
-// operation id. An MCP purpose on it is answered 404 no_mcp. Every request
-// appends one JSON line to PATH.log, never a body.
+// operation id. An MCP purpose on it is answered 404 no_mcp.
+//
+// POST /v1/token answers as the daemon does but for its rate, with the
+// table's service_role key as the token.
+//
+// GET and PATCH /v1/auth-config answer as the daemon does from settings held
+// in memory: a project's Auth is on while its resolve.services.auth is;
+// "auth_config" (non-secret settings) and "auth_secrets" (secret keys that
+// hold a value) are where it starts, "auth_node_mailer" whether the node
+// mailer is set. A change passes the daemon's checks, then the rules between
+// keys on the settings it would leave in force, and is kept; a secret sent
+// empty keeps its state. "auth_refusal" is answered in the place of the
+// node's checks (unavailable, containment) or of the store's (busy,
+// not_active, unknown_outcome: nothing kept). Every request appends one JSON
+// line to PATH.log, never a body.
 
 import (
 	"crypto/ed25519"
@@ -27,9 +40,11 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/Amphoze/supapace/internal/authcfg"
 	"github.com/Amphoze/supapace/internal/dashcfg"
 	"github.com/Amphoze/supapace/internal/dashsock"
 	"github.com/Amphoze/supapace/internal/dashtok"
@@ -55,6 +70,18 @@ type stubProject struct {
 	// DBPassword is the refusal /v1/db-password answers in place of the
 	// node's checks and the store's; empty accepts.
 	DBPassword string `json:"db_password,omitempty"`
+	// The Auth settings: where they start, and the refusal answered in place
+	// of the node's checks or the store's; empty accepts.
+	AuthConfig     authcfg.Config `json:"auth_config,omitempty"`
+	AuthSecrets    []string       `json:"auth_secrets,omitempty"`
+	AuthNodeMailer bool           `json:"auth_node_mailer,omitempty"`
+	AuthRefusal    string         `json:"auth_refusal,omitempty"`
+}
+
+// stubAuth is a project's Auth settings as changed since the start.
+type stubAuth struct {
+	cfg authcfg.Config
+	set map[string]bool
 }
 
 type socketLogLine struct {
@@ -73,6 +100,9 @@ type socketStub struct {
 	mode  string // "answer", "silent" or a refusal code
 	log   *os.File
 	ops   atomic.Int64 // the last operation id answered
+
+	mu   sync.Mutex
+	auth map[string]*stubAuth // per ref
 }
 
 func socket(args []string, stdout, stderr io.Writer) int {
@@ -144,12 +174,35 @@ func newSocketStub(args []string, stderr io.Writer) (*socketStub, string, error)
 	if dec.More() {
 		return nil, "", fmt.Errorf("%s: data after the table", *table)
 	}
+	s.auth = map[string]*stubAuth{}
 	for ref, p := range s.table {
 		switch p.DBPassword {
 		case "", "unavailable", "containment", "no_pooler", "busy", "unknown_outcome":
 		default:
 			return nil, "", fmt.Errorf("%s: %s: db_password %q is not unavailable, containment, no_pooler, busy or unknown_outcome", *table, ref, p.DBPassword)
 		}
+		switch p.AuthRefusal {
+		case "", "unavailable", "containment", "busy", "not_active", "unknown_outcome":
+		default:
+			return nil, "", fmt.Errorf("%s: %s: auth_refusal %q is not unavailable, containment, busy, not_active or unknown_outcome", *table, ref, p.AuthRefusal)
+		}
+		a := &stubAuth{cfg: authcfg.Config{}, set: map[string]bool{}}
+		for k, v := range p.AuthConfig {
+			if authcfg.IsSecret(k) {
+				return nil, "", fmt.Errorf("%s: %s: auth_config holds the secret %s", *table, ref, k)
+			}
+			a.cfg[k] = v
+		}
+		if err := authcfg.Validate(a.cfg); err != nil {
+			return nil, "", fmt.Errorf("%s: %s: auth_config: %w", *table, ref, err)
+		}
+		for _, k := range p.AuthSecrets {
+			if !authcfg.IsSecret(k) {
+				return nil, "", fmt.Errorf("%s: %s: auth_secrets: %s is not a secret setting", *table, ref, k)
+			}
+			a.set[k] = true
+		}
+		s.auth[ref] = a
 	}
 	if s.log, err = os.OpenFile(*listen+".log", os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o644); err != nil {
 		return nil, "", err
@@ -211,22 +264,30 @@ func (s *socketStub) answer(r *http.Request, a dashtok.Assertion, aerr error) (i
 		w := dashsock.DBPasswordRefusals[code]
 		return w.Status, dashsock.PasswordRefusal{Code: code, Error: code, Message: w.Message}
 	}
+	authWords := func(code string) (int, any) {
+		w := dashsock.AuthConfigRefusals[code]
+		return w.Status, dashsock.AuthConfigRefusal{Code: code, Error: code, Message: w.Message}
+	}
 	db := r.RequestURI == "/v1/db-password"
+	auth := r.RequestURI == "/v1/auth-config"
+	patch := auth && r.Method == http.MethodPatch
 	switch {
-	case r.RequestURI != "/v1/resolve" && r.RequestURI != "/v1/keys" && !db:
+	case r.RequestURI != "/v1/resolve" && r.RequestURI != "/v1/keys" && r.RequestURI != "/v1/token" && !db && !auth:
 		return refuse(404, "not_found")
-	case r.Method != http.MethodPost:
+	case auth && r.Method != http.MethodGet && !patch, !auth && r.Method != http.MethodPost:
 		return refuse(405, "method_not_allowed")
 	case db && r.ContentLength > dashsock.MaxPasswordBody:
 		return words("body_too_large")
-	case !db && r.ContentLength != 0:
+	case patch && r.ContentLength > dashsock.MaxAuthConfigBody:
+		return authWords("body_too_large")
+	case !db && !patch && r.ContentLength != 0:
 		return refuse(400, "bad_request")
 	}
 	// Every refusal mode but peer answers after the assertion is checked.
 	if aerr != nil {
 		return refuse(401, "bad_assertion")
 	}
-	if _, _, mcp := dashtok.MCPPurpose(a.Purpose); mcp && db {
+	if _, _, mcp := dashtok.MCPPurpose(a.Purpose); mcp && (db || auth) {
 		return refuse(404, "no_mcp")
 	}
 	if st, ok := refusals[s.mode]; ok {
@@ -245,6 +306,12 @@ func (s *socketStub) answer(r *http.Request, a dashtok.Assertion, aerr error) (i
 	}
 	if db {
 		return s.dbPassword(r, a, p, words)
+	}
+	if auth {
+		return s.authConfig(r, a, p, patch, authWords)
+	}
+	if r.RequestURI == "/v1/token" {
+		return stubToken(a, p)
 	}
 	if r.RequestURI == "/v1/resolve" {
 		if dashsock.RoleClass(a.Role) != "rw" {
@@ -288,6 +355,107 @@ func (s *socketStub) dbPassword(r *http.Request, a dashtok.Assertion, p stubProj
 		return words(p.DBPassword)
 	}
 	return 202, dashsock.DBPasswordAnswer{OperationID: s.ops.Add(1)}
+}
+
+// authConfig is the daemon's /v1/auth-config without the store: its
+// refusals in its order, the table's in place of the node's and the store's,
+// and the rules between keys the store applies.
+func (s *socketStub) authConfig(r *http.Request, a dashtok.Assertion, p stubProject, patch bool, words func(string) (int, any)) (int, any) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st := s.auth[a.Ref]
+	if !patch {
+		switch {
+		case p.AuthRefusal == "unavailable":
+			return words("unavailable")
+		case !p.Resolve.Services.Auth:
+			return words("not_enabled")
+		}
+		return 200, stubAuthAnswer(st, p.AuthNodeMailer)
+	}
+	switch {
+	case a.Purpose != "authcfg":
+		return 403, map[string]string{"code": "not_allowed"}
+	case a.Role != dashcfg.RoleOwner && a.Role != dashcfg.RoleDeveloper:
+		return 403, map[string]string{"code": "owner_or_developer"}
+	case p.AuthRefusal == "unavailable", p.AuthRefusal == "containment":
+		return words(p.AuthRefusal)
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(nil, r.Body, dashsock.MaxAuthConfigBody))
+	if mb := (*http.MaxBytesError)(nil); errors.As(err, &mb) {
+		return words("body_too_large")
+	}
+	var changes map[string]string
+	if err == nil {
+		changes, err = authcfg.DecodeChanges(body)
+	}
+	if err != nil || len(changes) == 0 {
+		return words("bad_request")
+	}
+	var ke *authcfg.KeyError
+	if err := authcfg.Validate(changes); errors.As(err, &ke) {
+		return 400, dashsock.BadConfigRefusal(ke)
+	} else if err != nil {
+		return words("bad_request")
+	}
+	if !p.Resolve.Services.Auth {
+		return words("not_enabled")
+	}
+	if err := authcfg.Retarget(authcfg.Effective(st.cfg, p.AuthNodeMailer), changes, st.set); errors.As(err, &ke) {
+		return 400, dashsock.BadConfigRefusal(ke)
+	}
+	if p.AuthRefusal != "" {
+		return words(p.AuthRefusal)
+	}
+	next := &stubAuth{cfg: authcfg.Config{}, set: map[string]bool{}}
+	for k, v := range st.cfg {
+		next.cfg[k] = v
+	}
+	for k := range st.set {
+		next.set[k] = true
+	}
+	for k, v := range changes {
+		switch {
+		case !authcfg.IsSecret(k):
+			next.cfg[k] = v
+		case v != "":
+			next.set[k] = true
+		}
+	}
+	if err := authcfg.Check(authcfg.Effective(next.cfg, p.AuthNodeMailer), next.set); errors.As(err, &ke) {
+		return 400, dashsock.BadConfigRefusal(ke)
+	} else if err != nil {
+		return words("bad_request")
+	}
+	s.auth[a.Ref] = next
+	return 202, dashsock.AuthConfigPatchAnswer{OperationID: s.ops.Add(1)}
+}
+
+// stubToken is the daemon's POST /v1/token without the signing and the
+// rate: the purpose, the role, a service that needs one; the token is the
+// table's keys.service_role_key.
+func stubToken(a dashtok.Assertion, p stubProject) (int, any) {
+	sv := p.Resolve.Services
+	switch {
+	case a.Purpose != "token" && a.Purpose != "test":
+		return 403, map[string]string{"code": "not_allowed"}
+	case dashsock.RoleClass(a.Role) != "rw":
+		return 403, map[string]string{"code": "read_only"}
+	case !sv.Functions && (a.Purpose == "test" || !sv.Storage && !sv.Realtime && !sv.Auth):
+		return 409, map[string]string{"code": "no_service", "message": "No service of this project that needs a token is enabled."}
+	}
+	return 200, dashsock.TokenAnswer{Token: p.Keys.ServiceRoleKey,
+		ExpiresAt: time.Now().Add(dashsock.TokenTTL).UTC().Format(time.RFC3339)}
+}
+
+// stubAuthAnswer is GET's answer: the settings in force, masked.
+func stubAuthAnswer(st *stubAuth, nodeMailer bool) dashsock.AuthConfigAnswer {
+	set := make([]string, 0, len(st.set))
+	for k := range st.set {
+		set = append(set, k)
+	}
+	return dashsock.AuthConfigAnswer{Masked: authcfg.Mask(authcfg.Effective(st.cfg, nodeMailer), set),
+		Mailer: authcfg.Mailer(st.cfg, nodeMailer)}
 }
 
 func (s *socketStub) write(l socketLogLine) {

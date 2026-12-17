@@ -53,6 +53,9 @@ var rotateMax = 30 * time.Second
 
 const rotationNotHere = "service-key rotation is not available in this daemon"
 
+// authOwedNote says what follows an Auth step that was not done.
+const authOwedNote = "the project's Auth server refuses the new service_role key on its admin API until the daemon's round has given it the key"
+
 // setKeySource makes the agent's route and key-set writes take their keys
 // from the store, through the worker, at the moment of each write.
 func (d *daemon) setKeySource() {
@@ -162,7 +165,8 @@ func (o ops) SetIssuerKeys(ctx context.Context, ref string, rows []store.KeyRow)
 	if err := st.ReplaceIssuerKeys(ctx, ref, rows); err != nil {
 		return adminapi.RotationOutcome{}, err
 	}
-	return rotateSteps(ctx, ka, kr, ref, o.d.refreshFunctions), nil
+	// The Auth server holds no issuer key: it has nothing to be given.
+	return rotateSteps(ctx, ka, kr, ref, o.d.refreshFunctions, nil), nil
 }
 
 // rotate makes the material, commits it (step 1), then runs steps 2 and 3
@@ -181,7 +185,7 @@ func (d *daemon) rotate(ctx context.Context, ref string, commit func(rotStore, s
 	if err := commit(st, r); err != nil {
 		return adminapi.RotationOutcome{}, err
 	}
-	return rotateSteps(ctx, ka, kr, ref, d.refreshFunctions), nil
+	return rotateSteps(ctx, ka, kr, ref, d.refreshFunctions, d.authStep(ctx, ref)), nil
 }
 
 // gatewayPoll is how often a rotation asks the gateway which route
@@ -207,10 +211,19 @@ func gatewayServes(ctx context.Context, ka keyAgent, gen int64) error {
 // rotateSteps is steps 2 and 3: the gateway's route entry until the gateway
 // serves it, the failpoint
 // rotate:after-swap, then the key set and its signal — abandoned at
-// rotateMax with the step that had not returned named.
-func rotateSteps(ctx context.Context, ka keyAgent, kr keyRunner, ref string, fn func(context.Context, string) (string, error)) adminapi.RotationOutcome {
+// rotateMax with the step that had not returned named. Then the function
+// files (fn) and, for a project with Auth (auth not nil), its Auth server,
+// which verifies the service_role key on its admin API: until it has the new
+// key it refuses it, so an Auth step that failed, was busy or was not
+// reached within the bound is the outcome's Err, with Auth named.
+func rotateSteps(ctx context.Context, ka keyAgent, kr keyRunner, ref string, fn, auth func(context.Context, string) (string, error)) adminapi.RotationOutcome {
 	ctx, cancel := context.WithTimeout(ctx, rotateMax)
 	defer cancel()
+	// The function and Auth steps take the project's lock: one held elsewhere
+	// for a moment (the reconciler's pass, a round) is waited for within the
+	// bound, not answered "owed" — owed leaves the new key refused by that
+	// service until the next round.
+	ctx = saga.WaitLock(ctx)
 	var mu sync.Mutex
 	var o adminapi.RotationOutcome
 	set := func(f func()) { mu.Lock(); f(); mu.Unlock() }
@@ -253,6 +266,20 @@ func rotateSteps(ctx context.Context, ka keyAgent, kr keyRunner, ref string, fn 
 			}
 			o.Functions = out
 		})
+		if auth == nil {
+			return
+		}
+		aout, aerr := auth(ctx, ref)
+		set(func() {
+			switch {
+			case aerr != nil:
+				o.Auth, o.Err = saga.AuthOwed+": "+clean(aerr), fmt.Errorf("auth: %w", aerr)
+			case aout == saga.AuthOwed:
+				o.Auth, o.Err = aout, errors.New("auth: the project is busy; "+authOwedNote)
+			default:
+				o.Auth = aout
+			}
+		})
 	}()
 	select {
 	case <-done:
@@ -270,6 +297,12 @@ func rotateSteps(ctx context.Context, ka keyAgent, kr keyRunner, ref string, fn 
 	}
 	if out.Functions == "" && out.Err == nil {
 		out.Functions = saga.FnKeysOwed // the keys' converger renders them
+	}
+	if out.Auth == "" && auth != nil {
+		out.Auth = saga.AuthOwed
+		if out.Err == nil {
+			out.Err = errors.New("auth: not reached within " + rotateMax.String() + "; " + authOwedNote)
+		}
 	}
 	return out
 }

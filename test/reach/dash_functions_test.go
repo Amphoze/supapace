@@ -135,6 +135,26 @@ type dashFnCase struct {
 	Cookie bool            `json:"cookie"`
 }
 
+// dashFnMemberRemove removes a member of S and waits until the function
+// runtime takes the service_role key in force: a removal that rotates the
+// key may leave the runtime's key file to the daemon's next round
+// (rotation.functions "owed"), and a test sent meanwhile is refused 401.
+func dashFnMemberRemove(t *testing.T, S Project, sub string) {
+	t.Helper()
+	cli(t, "member", "remove", S.Ref, "--subject", sub)
+	key := serviceKey(t, S.Ref)
+	h := map[string]string{"apikey": key, "Authorization": bearer(key)}
+	for deadline := time.Now().Add(2 * time.Minute); ; time.Sleep(2 * time.Second) {
+		code, body := fnCall(t, S, "/functions/v1/hello?t=hdrs", h)
+		if code == http.StatusOK {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the service_role key in force is not taken by the functions within 2 minutes of removing %s: %d %s", sub, code, brief(body))
+		}
+	}
+}
+
 func TestDash26_FunctionsPages_Browser(t *testing.T) {
 	needSvcNode(t)
 	S := scratchServed(t)
@@ -154,7 +174,7 @@ func TestDash26_FunctionsPages_Browser(t *testing.T) {
 		t.Run(engine+"/developer", func(t *testing.T) {
 			sub := "reach-fn-" + engine
 			dashMemberLive(t, S.Ref, sub, dashcfg.RoleDeveloper)
-			t.Cleanup(func() { cli(t, "member", "remove", S.Ref, "--subject", sub) })
+			t.Cleanup(func() { dashFnMemberRemove(t, S, sub) })
 			text := func(s string) string { return "document.body.innerText.includes(" + jsString(s) + ")" }
 			v := dashDoorRun(t, engine, sub, hosts, []map[string]any{
 				// 0-2 the list
@@ -257,7 +277,7 @@ func TestDash26_FunctionsPages_Browser(t *testing.T) {
 		t.Run(engine+"/read_only", func(t *testing.T) {
 			sub := "reach-fn-ro-" + engine
 			dashMemberLive(t, S.Ref, sub, dashcfg.RoleReadOnly)
-			t.Cleanup(func() { cli(t, "member", "remove", S.Ref, "--subject", sub) })
+			t.Cleanup(func() { dashFnMemberRemove(t, S, sub) })
 			v := dashDoorRun(t, engine, sub, hosts, []map[string]any{
 				{"op": "goto", "url": fns},
 				{"op": "wait", "url": fns, "text": "hello"},
@@ -282,7 +302,7 @@ func TestDash26_FunctionsPages_Browser(t *testing.T) {
 	t.Run("owner/command_menu", func(t *testing.T) {
 		engine, sub := dashEngines[0], "reach-fn-menu"
 		dashMemberLive(t, S.Ref, sub, dashcfg.RoleOwner)
-		t.Cleanup(func() { cli(t, "member", "remove", S.Ref, "--subject", sub) })
+		t.Cleanup(func() { dashFnMemberRemove(t, S, sub) })
 		open := `document.dispatchEvent(new KeyboardEvent('keydown', {key: 'k', ctrlKey: true, bubbles: true}))`
 		v := dashDoorRun(t, engine, sub, hosts, []map[string]any{
 			{"op": "goto", "url": fns},
@@ -314,7 +334,7 @@ func TestDash26_FunctionsPages_Browser(t *testing.T) {
 	t.Run("allowance", func(t *testing.T) {
 		engine, sub := dashEngines[0], "reach-fn-al"
 		dashMemberLive(t, S.Ref, sub, dashcfg.RoleDeveloper)
-		t.Cleanup(func() { cli(t, "member", "remove", S.Ref, "--subject", sub) })
+		t.Cleanup(func() { dashFnMemberRemove(t, S, sub) })
 		v := dashDoorRun(t, engine, sub, hosts, []map[string]any{
 			{"op": "goto", "url": fns + "/hello"},
 			{"op": "wait", "contains": "/functions/hello/details", "text": "Verify JWT"},
@@ -337,7 +357,7 @@ func TestDash26_FunctionsPages_Browser(t *testing.T) {
 		}
 		other := "reach-fn-al2"
 		dashMemberLive(t, S.Ref, other, dashcfg.RoleDeveloper)
-		t.Cleanup(func() { cli(t, "member", "remove", S.Ref, "--subject", other) })
+		t.Cleanup(func() { dashFnMemberRemove(t, S, other) })
 		body, _ := json.Marshal(map[string]any{"url": "/functions/v1/hello?t=mark", "method": "GET"})
 		res, err := dashFnClient(t, S.Ref, signIn(t, S.Ref, other)).Post(origin+"/api/edge-functions/test", "application/json", bytes.NewReader(body))
 		if err != nil {
@@ -375,7 +395,7 @@ func TestDash26_FunctionsPages_Browser(t *testing.T) {
 		for i := range clients {
 			sub := fmt.Sprintf("reach-fn-cc-%d", i)
 			dashMemberLive(t, S.Ref, sub, dashcfg.RoleDeveloper)
-			t.Cleanup(func() { cli(t, "member", "remove", S.Ref, "--subject", sub) })
+			t.Cleanup(func() { dashFnMemberRemove(t, S, sub) })
 			clients[i] = dashFnClient(t, S.Ref, signIn(t, S.Ref, sub))
 		}
 		body, _ := json.Marshal(map[string]any{"url": "/functions/v1/open?t=sleep&ms=3000", "method": "GET"})
@@ -439,7 +459,7 @@ func TestDash26_FunctionsPages_Browser(t *testing.T) {
 		busy, other := "reach-fn-busy", "reach-fn-busy2"
 		for _, sub := range []string{busy, other} {
 			dashMemberLive(t, S.Ref, sub, dashcfg.RoleDeveloper)
-			t.Cleanup(func() { cli(t, "member", "remove", S.Ref, "--subject", sub) })
+			t.Cleanup(func() { dashFnMemberRemove(t, S, sub) })
 		}
 		post := func(c *http.Client, url string) string {
 			body, _ := json.Marshal(map[string]any{"url": url, "method": "GET"})

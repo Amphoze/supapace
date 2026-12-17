@@ -72,16 +72,23 @@ define OUTBOUND_DNS = { {{range $i, $e := .OutboundDNS}}{{if $i}}, {{end}}{{$e}}
 {{- if .RuntimeAddrs}}
 # the function runtimes' addresses on the functions network
 define RUNTIME_ADDRS = {{.RuntimeAddrs}}
-{{- if .FnDNS}}
-# the resolvers a runtime's lookups are forwarded to (functions_dns)
-define FN_DNS = { {{range $i, $e := .FnDNS}}{{if $i}}, {{end}}{{$e}}{{end}} }
 {{- end}}
+{{- if and .FnDNS (or .RuntimeAddrs .AuthAddrs)}}
+# the resolvers a runtime's and an Auth server's lookups are forwarded to (functions_dns)
+define FN_DNS = { {{range $i, $e := .FnDNS}}{{if $i}}, {{end}}{{$e}}{{end}} }
 {{- end}}
 {{- if .GatewayEdgeIP}}
 define GATEWAY_EDGE_IP = {{.GatewayEdgeIP}}
 {{- end}}
 {{- if .PoolerEdgeIP}}
 define POOLER_EDGE_IP = {{.PoolerEdgeIP}}
+{{- end}}
+{{- if .AuthAddrs}}
+# the Auth servers' addresses on the Auth network
+define AUTH_ADDRS = {{.AuthAddrs}}
+{{- end}}
+{{- if .GatewayAuthIP}}
+define GATEWAY_AUTH_IP = {{.GatewayAuthIP}}
 {{- end}}
 
 table inet supapace {
@@ -131,6 +138,18 @@ table inet supapace {
 		iifname "spx0" ip saddr $RUNTIME_ADDRS ct state new ip daddr $FN_DNS udp dport 53 accept comment "F17"
 {{- end}}
 {{- end}}
+{{- if .AuthAddrs}}
+		# Auth servers: their own flows, and new ones from a server's address: TCP to
+		# ports 443, 465 and 587 of public IPv4 addresses (providers and mail), and
+		# UDP to port 53 of the functions resolvers (the engine's resolver forwards a
+		# server's lookups from its namespace); nothing else, and another member of
+		# the Auth bridge gets nothing
+		iifname "spa0" ip saddr $AUTH_ADDRS ct state established,related accept comment "F19"
+		iifname "spa0" ip saddr $AUTH_ADDRS ct state new ip daddr != $NOT_PUBLIC4 tcp dport { 443, 465, 587 } accept comment "F20"
+{{- if .FnDNS}}
+		iifname "spa0" ip saddr $AUTH_ADDRS ct state new ip daddr $FN_DNS udp dport 53 accept comment "F21"
+{{- end}}
+{{- end}}
 		# nothing is routed out of any bridge
 		meta iifkind "bridge" drop comment "F2"
 		# clients to the gateway's published ports, and to the pooler's two; nothing
@@ -151,6 +170,10 @@ table inet supapace {
 {{- if .RuntimeAddrs}}
 		# replies to function runtimes; nothing new is routed in
 		oifname "spx0" ip daddr $RUNTIME_ADDRS ct state established,related accept comment "F16"
+{{- end}}
+{{- if .AuthAddrs}}
+		# replies to Auth servers; nothing new is routed in
+		oifname "spa0" ip daddr $AUTH_ADDRS ct state established,related accept comment "F22"
 {{- end}}
 		# nothing is routed into any other bridge
 		meta oifkind "bridge" drop comment "F4"
@@ -233,6 +256,14 @@ table bridge supapace {
 		meta ibrname "spx0" ether type ip ip saddr $RUNTIME_ADDRS ip daddr $POOLER_EDGE_IP tcp dport { 5432, 6543 } ct state new accept comment "B29"
 {{- end}}
 		meta ibrname "spx0" drop comment "B30"
+		# Auth bridge: ARP, the gateway to a server's port, and the replies of that;
+		# nothing else between members, server to server and server to gateway included
+		meta ibrname "spa0" ether type arp accept comment "B31"
+		meta ibrname "spa0" ether type ip ct state established,related accept comment "B32"
+{{- if and .AuthAddrs .GatewayAuthIP}}
+		meta ibrname "spa0" ether type ip ip saddr $GATEWAY_AUTH_IP ip daddr $AUTH_ADDRS tcp dport 9999 ct state new accept comment "B33"
+{{- end}}
+		meta ibrname "spa0" drop comment "B34"
 		# everything else, including while a reload installs this chain before its policy
 		drop comment "B9"
 	}

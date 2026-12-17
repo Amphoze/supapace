@@ -50,9 +50,9 @@ func TestRuleset_EdgeRows(t *testing.T) {
 	order := strings.Fields(labelOrder(t, got))
 	at := func(l string) int { return slices.Index(order, l) }
 	for _, seq := range [][]string{
-		{"F8", "F14", "F15", "F17", "F2"}, // after the outbound network's rows, before the drop out of a bridge
-		{"F9", "F16", "F4"},               // replies before the drop into a bridge
-		{"B17", "B18", "B19", "B27", "B28", "B29", "B30", "B9"},
+		{"F8", "F14", "F15", "F17", "F19"}, // after the outbound network's rows, before the Auth servers' and the drop out of a bridge
+		{"F9", "F16", "F22"},               // replies before the Auth servers' and the drop into a bridge
+		{"B17", "B18", "B19", "B27", "B28", "B29", "B30", "B31"},
 	} {
 		for i := 1; i < len(seq); i++ {
 			if at(seq[i-1]) < 0 || at(seq[i-1])+1 != at(seq[i]) {
@@ -99,7 +99,7 @@ func TestRuleset_EdgeRowsOfAZeroMember(t *testing.T) {
 		gone  []string
 		names []string
 	}{
-		{"no runtimes' range", func(e *edge) { e.runtimes = "" }, []string{"F14", "F15", "F16", "F17", "B27", "B28", "B29"}, []string{"RUNTIME_ADDRS", "FN_DNS"}},
+		{"no runtimes' range", func(e *edge) { e.runtimes = "" }, []string{"F14", "F15", "F16", "F17", "B27", "B28", "B29"}, []string{"RUNTIME_ADDRS"}},
 		{"no gateway's edge address", func(e *edge) { e.gateway = netip.Addr{} }, []string{"B27", "B28"}, []string{"GATEWAY_EDGE_IP"}},
 		{"no pooler's edge address", func(e *edge) { e.pooler = netip.Addr{} }, []string{"B29"}, []string{"POOLER_EDGE_IP"}},
 	} {
@@ -142,13 +142,13 @@ func TestRuleset_OnlyPublicResolversAreRendered(t *testing.T) {
 	if strings.Count(got, "\ndefine FN_DNS = { 192.0.2.53 }\n") != 1 || strings.Contains(got, "define X") {
 		t.Errorf("the resolvers as rendered:\n%s", regexp.MustCompile(`(?m)^define FN_DNS.*$`).FindString(got))
 	}
-	if !strings.Contains(labelOrder(t, got), " F15 F17 F2 ") {
+	if !strings.Contains(labelOrder(t, got), " F15 F17 F19 F20 F21 F2 ") {
 		t.Errorf("control: the lookups' row with a public resolver: %s", labelOrder(t, got))
 	}
 	nftCheck(t, []byte(got))
 	c.FunctionsDNS = []string{"169.254.169.254", "127.0.0.53"}
 	got = render(t, c)
-	if strings.Contains(got, "FN_DNS") || !strings.Contains(labelOrder(t, got), " F14 F15 F2 ") {
+	if strings.Contains(got, "FN_DNS") || !strings.Contains(labelOrder(t, got), " F14 F15 F19 F20 F2 ") {
 		t.Errorf("no public resolver: %s", labelOrder(t, got))
 	}
 	nftCheck(t, []byte(got))

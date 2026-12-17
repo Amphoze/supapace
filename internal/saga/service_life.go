@@ -20,7 +20,11 @@ import (
 // it, so its restore does not wait on the shared Realtime or on a further
 // session of its cluster. A service whose enable fails ends the step: the
 // route stays without the project's members until it passes (T11 writes
-// them). An enable Realtime refuses is final (conflict).
+// them). An enable Realtime refuses is final (conflict). Auth, when it is on,
+// is disabled and enabled again with the secrets it has: its server applies
+// its schema's migrations only when it starts, and the restored database may
+// be from before them, so the server is made anew on it (the login's
+// password set again, the auth schema kept).
 func (x *job) restoreServices(ctx context.Context) error {
 	s, err := x.current(ctx)
 	if err != nil {
@@ -40,6 +44,20 @@ func (x *job) restoreServices(ctx context.Context) error {
 	if s.Storage != nil {
 		steps = append(steps, x.r.ag.EnableStorage)
 	}
+	if s.Auth != nil {
+		steps = append(steps, x.restoreAuth)
+	} else {
+		// Auth is off, and the restored database may be from when it was on:
+		// its login then holds a password again. Disabled once more, on the
+		// running cluster, it holds none.
+		steps = append(steps, func(ctx context.Context, s agent.Spec) error {
+			aa, err := x.r.authAgent()
+			if err != nil {
+				return err // an agent without Auth: skipped below
+			}
+			return aa.DisableAuth(ctx, s)
+		})
+	}
 	for _, f := range steps {
 		err := f(ctx, s)
 		switch {
@@ -51,6 +69,22 @@ func (x *job) restoreServices(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// restoreAuth: the server removed and enabled again on the restored database.
+func (x *job) restoreAuth(ctx context.Context, s agent.Spec) error {
+	aa, err := x.r.authAgent()
+	if err != nil {
+		return err
+	}
+	if err := aa.DisableAuth(ctx, s); err != nil {
+		return err
+	}
+	set, err := x.r.st.GetSettings(ctx, x.op.Ref)
+	if err != nil || set.Services.Auth == nil {
+		return err
+	}
+	return x.r.applyAuth(ctx, x.op.Ref, set.Services.Auth, func() (agent.Spec, error) { return s, nil })
 }
 
 // hadRealtime tells whether the project ever had a Realtime enable reach its

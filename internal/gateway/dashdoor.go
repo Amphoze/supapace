@@ -199,8 +199,11 @@ func addrIP(hostport string) netip.Addr {
 	return ap.Addr().Unmap()
 }
 
-// platformClasses are the classes the platform address serves.
-var platformClasses = map[string]bool{"fn": true}
+// platformClasses are the classes the platform address serves: the
+// functions' tester and the Auth admin calls of Studio's server, each under
+// the public listener's rules (serveProject: the key rule, the project's
+// bucket and wake), the host naming the project.
+var platformClasses = map[string]bool{"fn": true, "auth": true}
 
 // servePlatform answers a request on the platform address.
 func (g *Gateway) servePlatform(w http.ResponseWriter, r *http.Request) {

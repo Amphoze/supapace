@@ -63,6 +63,7 @@ type Config struct {
 	RekeySettleS    int      `json:"rekey_settle_s,omitempty"`   // development nodes only; 0: the built-in wait
 	FnIdleStopS     int      `json:"fn_idle_stop_s,omitempty"`   // development nodes only (the dev-mode marker); 0: the built-in idle period of a function runtime
 	EdgeSubnet      string   `json:"edge_subnet,omitempty"`      // the functions network; empty: defaultEdgeSubnet
+	AuthSubnet      string   `json:"auth_subnet,omitempty"`      // the Auth servers' network; empty: defaultAuthSubnet
 	StorageQuotaMB  int      `json:"storage_quota_mb,omitempty"` // every project's objects together; 0: defaultStorageQuotaMB
 	FunctionsDNS    []string `json:"functions_dns,omitempty"`    // the function runtimes' resolvers; empty: DefaultFunctionsDNS
 	OutboundDNS     []string `json:"outbound_dns,omitempty"`     // the resolvers of clusters with the outbound option; empty: such a cluster resolves no names
@@ -380,11 +381,20 @@ func (c Config) Validate() error {
 			bad("edge_subnet: %s is not private-use address space", edge)
 		}
 	}
-	// The seven networks are separate bridges and address pools; none may share an address.
+	auth := prefix("auth_subnet", c.Auth())
+	if auth.IsValid() {
+		// Whether it holds a server for each slice is svccfg.For's refusal.
+		last := addOffset(auth.Addr(), uint32(uint64(1)<<(32-auth.Bits())-1))
+		if !auth.Addr().IsPrivate() || !last.IsPrivate() {
+			bad("auth_subnet: %s is not private-use address space", auth)
+		}
+	}
+	// The eight networks are separate bridges and address pools; none may share an address.
 	nets := []struct {
 		name string
 		p    netip.Prefix
-	}{{"project_block", block}, {"platform_subnet", platform}, {"ingress_subnet", ingress}, {"docker_pool", pool}, {"backup_subnet", backup}, {"egress_subnet", egress}, {"edge_subnet", edge}}
+	}{{"project_block", block}, {"platform_subnet", platform}, {"ingress_subnet", ingress}, {"docker_pool", pool}, {"backup_subnet", backup},
+		{"egress_subnet", egress}, {"edge_subnet", edge}, {"auth_subnet", auth}}
 	var valid []netip.Prefix
 	for i, a := range nets {
 		if a.p.IsValid() {
@@ -555,6 +565,20 @@ func (c Config) Egress() string {
 // defaultEdgeSubnet is the functions network beside the egress subnet: a /21
 // holds the 1,024 runtimes of a default node above its 16 fixed addresses.
 const defaultEdgeSubnet = "10.212.16.0/21"
+
+// defaultAuthSubnet is the Auth servers' network, the /21 above the functions
+// network's default: 1,024 servers above its 16 fixed addresses. A node file
+// that predates it loads with it; one whose own networks overlap it is
+// refused by Validate, naming auth_subnet, until the file names another.
+const defaultAuthSubnet = "10.212.24.0/21"
+
+// Auth is the Auth servers' network's subnet: auth_subnet, or the default.
+func (c Config) Auth() string {
+	if c.AuthSubnet == "" {
+		return defaultAuthSubnet
+	}
+	return c.AuthSubnet
+}
 
 // defaultStorageQuotaMB bounds the objects of every project of a node together.
 const defaultStorageQuotaMB = 20480

@@ -555,6 +555,147 @@ func TestEnsureDashboardFiles_KeysAndGatewayFiles_NoContainer(t *testing.T) {
 	}
 }
 
+// testCACert stands for a node CA's certificate file: one certificate block.
+const testCACert = "-----BEGIN CERTIFICATE-----\nQ0E=\n-----END CERTIFICATE-----\n"
+
+// The node CA's copy Studio verifies the gateway's platform address by is
+// the dashboard's own to write, with or without a project that has
+// functions: on a node with a CA it is there after the files are ensured —
+// also where Studio already runs over a directory without it, which stays
+// the directory it mounts and is not made again — and it is the directory's
+// only content. A node without a CA gets no file and no error. A CA file
+// that holds a key is never copied.
+func TestEnsureDashboard_NodeCAWithoutFunctions(t *testing.T) {
+	x := newDashFix(t, "studio.test")
+	ctx := context.Background()
+	caDir := filepath.Join(x.a.edgeDir(), "ca")
+	copyPath := filepath.Join(caDir, fnCAFile)
+	rowsOf := func() (files, present nodecfg.CheckResult) {
+		for _, r := range x.a.CheckDashboard(ctx) {
+			switch r.Name {
+			case rowDashFiles:
+				files = r
+			case rowDashFilesPresent:
+				present = r
+			}
+		}
+		return
+	}
+	// No CA (public certificates): the directory Studio mounts, empty.
+	if err := x.a.EnsureDashboard(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if ents, err := os.ReadDir(caDir); err != nil || len(ents) != 0 {
+		t.Fatalf("without a node CA: %v, %v", ents, err)
+	}
+	if f, p := rowsOf(); !f.OK || !p.OK {
+		t.Fatalf("without a node CA: %+v %+v", f, p)
+	}
+	mount := caDir + ":" + studioCAMount + ":ro"
+	if c := x.f.ctrs[dashcfg.StudioName]; c == nil || !slices.Contains(c.Argv, mount) {
+		t.Fatalf("Studio does not mount the directory %s", mount)
+	}
+	// The node gets a CA while Studio runs (or: a build that never wrote the
+	// copy is replaced): the check says what is absent, the next ensure
+	// writes it into the mounted directory, and no container is touched.
+	if err := os.MkdirAll(x.a.p.CADir(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range map[string]string{fnCAFile: testCACert, "ca.key": "-----BEGIN PRIVATE KEY-----\nS0VZ\n-----END PRIVATE KEY-----\n"} {
+		if err := os.WriteFile(filepath.Join(x.a.p.CADir(), name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if f, p := rowsOf(); !f.OK || p.OK || !strings.Contains(p.Detail, copyPath) {
+		t.Errorf("the copy absent: %+v %+v", f, p)
+	}
+	if err := os.Chmod(caDir, 0o700); err != nil { // as another hand made it
+		t.Fatal(err)
+	}
+	before, _ := os.Lstat(caDir)
+	x.f.resetLog()
+	if err := x.a.EnsureDashboardFiles(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(copyPath); err != nil || string(b) != testCACert {
+		t.Fatalf("the copy after the ensure: %q, %v", b, err)
+	}
+	if got := ownerMode(t, x, copyPath); got != dashRoot+" 0444" {
+		t.Errorf("the copy: %s", got)
+	}
+	after, _ := os.Lstat(caDir)
+	if !os.SameFile(before, after) || after.Mode().Perm() != 0o755 {
+		t.Errorf("the mounted directory was replaced or kept mode %04o", after.Mode().Perm())
+	}
+	if ents, _ := os.ReadDir(caDir); len(ents) != 1 {
+		t.Errorf("the directory holds %v", ents)
+	}
+	if m := x.f.mutations(); len(m) != 0 {
+		t.Errorf("docker calls %q, want none", m)
+	}
+	x.f.resetLog()
+	if err := x.a.EnsureDashboard(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if m, w := x.f.mutations(), x.writes(); len(m) != 0 || len(w) != 0 {
+		t.Errorf("a second ensure: docker %q, writes %q", m, w)
+	}
+	if f, p := rowsOf(); !f.OK || !p.OK {
+		t.Errorf("with the copy: %+v %+v", f, p)
+	}
+	// Another content is missing; anything else in the directory is an exposure.
+	if err := os.Chmod(copyPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(copyPath, []byte("other"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if f, _ := rowsOf(); f.OK || !strings.Contains(f.Detail, "wider") {
+		t.Errorf("a copy of a wider mode: %+v", f)
+	}
+	if err := os.Chmod(copyPath, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	if f, p := rowsOf(); !f.OK || p.OK || !strings.Contains(p.Detail, "differs") {
+		t.Errorf("a copy of other bytes: %+v %+v", f, p)
+	}
+	stray := filepath.Join(caDir, "ca.key")
+	if err := os.WriteFile(stray, []byte("x"), 0o400); err != nil {
+		t.Fatal(err)
+	}
+	if f, _ := rowsOf(); f.OK || !strings.Contains(f.Detail, stray) {
+		t.Errorf("a second file in the directory: %+v", f)
+	}
+	os.Remove(stray)
+	if err := os.WriteFile(filepath.Join(caDir, "."+fnCAFile+".tmp-0123456789abcdef"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := x.a.EnsureDashboardFiles(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if f, p := rowsOf(); !f.OK || !p.OK {
+		t.Errorf("after the repair, beside an interrupted write's leftover: %+v %+v", f, p)
+	}
+	// A CA file with a key in it: refused, the copy left as it is, the row says so.
+	for what, body := range map[string]string{
+		"a key block":      testCACert + "-----BEGIN PRIVATE KEY-----\nS0VZ\n-----END PRIVATE KEY-----\n",
+		"a cut key block":  testCACert + "-----BEGIN RSA PRIVATE KEY-----\nS0VZ\n",
+		"no certificate":   "CA\n",
+		"another PEM type": "-----BEGIN PUBLIC KEY-----\nQ0E=\n-----END PUBLIC KEY-----\n",
+	} {
+		if err := os.WriteFile(x.a.nodeCA(), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		err := x.a.EnsureDashboardFiles(ctx)
+		if b, _ := os.ReadFile(copyPath); err == nil || strings.Contains(err.Error(), "S0VZ") || string(b) != testCACert {
+			t.Errorf("%s: %v, copy %q", what, err, b)
+		}
+		if f, _ := rowsOf(); f.OK {
+			t.Errorf("%s: the files row is fine", what)
+		}
+	}
+}
+
 func TestGatewayFiles_ModesOwners(t *testing.T) {
 	x := newDashFix(t, "studio.test")
 	if err := x.a.EnsureDashboardFiles(context.Background()); err != nil {

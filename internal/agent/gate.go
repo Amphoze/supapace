@@ -64,9 +64,15 @@ func refuse(cause error, format string, args ...any) error {
 //  9. where the functions network exists, every member of it passes
 //     edgeViolation for s (the gateway, the pooler and runtimes, each at its
 //     address; a cluster or a PostgREST is never on it).
+//  10. where the Auth network exists, every member of it passes
+//     authViolation for s (the gateway and Auth servers, each at its
+//     address, a server on no network but that one and its own project's);
+//     for a project with Auth the network is ours (bridge spa0, the Auth
+//     subnet, IPv6 off, no other option); auth-<ref>, where it exists, is
+//     held to 4, 6 and 7 as the two other tenant containers are.
 //
-// It takes the spec, not a container name: conditions 3, 4, 6, 7 and 8 cover
-// both tenant containers whenever each exists. Everything is read from Docker's
+// It takes the spec, not a container name: conditions 3, 4, 6, 7, 8 and 10
+// cover the tenant containers whenever each exists. Everything is read from Docker's
 // record of container configuration and from the host; nothing from a
 // tenant process. Any error on the way is a refusal.
 func (a *Agent) CheckContainment(ctx context.Context, s Spec) error {
@@ -99,7 +105,7 @@ func (a *Agent) CheckAdopted(ctx context.Context, s Spec) error {
 	return a.checkProject(ctx, s)
 }
 
-// checkProject is conditions 2, 3, 4, 6, 7 and 8.
+// checkProject is conditions 2, 3, 4 and 6 to 10.
 func (a *Agent) checkProject(ctx context.Context, s Spec) error {
 	i := s.SubnetIndex
 	// 2: the project network, from Docker and from the interface itself.
@@ -170,6 +176,21 @@ func (a *Agent) checkProject(ctx context.Context, s Spec) error {
 	} else if en != nil {
 		nets = append(nets, svccfg.EdgeNetwork)
 	}
+	// 10: the Auth network's members, where it exists; for a project with
+	// Auth the network itself is ours.
+	if an, err := dockerInspectNetwork(ctx, svccfg.AuthNetwork); err != nil {
+		return refuse(incomplete{err}, "inspect %s", svccfg.AuthNetwork)
+	} else if an != nil {
+		if s.Auth != nil {
+			if why := a.authNetMismatch(an); why != "" {
+				return refuse(nil, "%s: %s", svccfg.AuthNetwork, why)
+			}
+			if err := refuseIPv6(ctx, svccfg.AuthNetwork); err != nil {
+				return err
+			}
+		}
+		nets = append(nets, svccfg.AuthNetwork)
+	}
 	var ids []string
 	for _, n := range nets {
 		m, err := memberIDs(ctx, n)
@@ -178,7 +199,7 @@ func (a *Agent) checkProject(ctx context.Context, s Spec) error {
 		}
 		ids = append(ids, m...)
 	}
-	tenantNames := []string{clusterName(s.Ref), postgrestName(s.Ref)}
+	tenantNames := []string{clusterName(s.Ref), postgrestName(s.Ref), svccfg.AuthName(s.Ref)}
 	for _, n := range tenantNames {
 		c, err := dockerInspectContainer(ctx, n)
 		if err != nil {
@@ -213,6 +234,9 @@ func (a *Agent) checkProject(ctx context.Context, s Spec) error {
 			return refuse(nil, "%s", why)
 		}
 		if why := a.edgeViolation(c, s); why != "" { // 9
+			return refuse(nil, "%s", why)
+		}
+		if why := a.authViolation(c, s); why != "" { // 10
 			return refuse(nil, "%s", why)
 		}
 		// 4
@@ -640,7 +664,8 @@ func readConfs(ctx context.Context, names []string) ([]ctrConf, error) {
 
 // memberViolation says why container c may not be on the project network of
 // ref (slice i) as Docker records it, or "": that network holds pg-<ref> at
-// the cluster's address, postgrest-<ref> at the REST address and, on a node
+// the cluster's address, postgrest-<ref> at the REST address, auth-<ref> at
+// the Auth server's address there and, on a node
 // that runs the wire proxy (proxyWanted), sp-pgcap at the proxy's address — at most
 // those, each there, and nothing else. A member's capabilities do not enter
 // into it. The text names the member, its address on this network and what
@@ -655,7 +680,8 @@ func (a *Agent) memberViolation(c ctrConf, ref string, i int) string {
 		name string
 		addr netip.Addr
 	}
-	may := []slot{{clusterName(ref), a.cfg.ClusterAddr(i)}, {postgrestName(ref), a.cfg.PostgRESTAddr(i)}}
+	may := []slot{{clusterName(ref), a.cfg.ClusterAddr(i)}, {postgrestName(ref), a.cfg.PostgRESTAddr(i)},
+		{svccfg.AuthName(ref), svccfg.AuthProjectAddr(a.cfg, i)}}
 	if a.proxyWanted() {
 		may = append(may, slot{dashcfg.PgcapName, dashcfg.ProxyAddr(a.cfg, i)})
 	}

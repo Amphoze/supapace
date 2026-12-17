@@ -238,11 +238,11 @@ func TestRekey_OnlyAllowedStatements(t *testing.T) {
 		})
 	}
 	walk("Rekey")
-	// The pooler manager's statement is the re-key's; the read-only login's
-	// and Realtime's login's prefixes are reached through verifierStatement,
-	// which admits them.
+	// The pooler manager's statement is the re-key's; the read-only login's,
+	// Realtime's login's and the Auth server's login's prefixes are reached
+	// through verifierStatement, which admits them.
 	allowed := []string{"sqlPasswordSupabaseAdmin", "sqlPasswordPostgres", "sqlPasswordAuthenticator",
-		"sqlPasswordPooler", "sqlPasswordReadOnly", "sqlPasswordRealtime",
+		"sqlPasswordPooler", "sqlPasswordReadOnly", "sqlPasswordRealtime", "sqlPasswordAuth",
 		"sqlRoleExists", "sqlCreateBackup", "sqlGrantBackupSettings", "sqlGrantBackupFuncs"}
 	got := slices.Sorted(func(yield func(string) bool) {
 		for s := range stmts {

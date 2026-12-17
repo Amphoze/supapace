@@ -191,7 +191,11 @@ func (a *Agent) Rekey(ctx context.Context, s Spec) (timeline int, err error) {
 		return 0, fmt.Errorf("agent: %s: %w", s.Ref, err)
 	}
 	defer closeSession(conn)
-	if err := bootstrapRekey(ctx, conn, s.Secrets); err != nil {
+	sec, err := authSecrets(s)
+	if err != nil {
+		return 0, err
+	}
+	if err := bootstrapRekey(ctx, conn, sec); err != nil {
 		return 0, fmt.Errorf("agent: %s: re-key: %w", s.Ref, pgsock.Clean(err))
 	}
 	// The quota's read-only signal is a setting of the database: a restored

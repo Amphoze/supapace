@@ -107,8 +107,9 @@ func TestMigration4_ChangesOnlyWhatItNames(t *testing.T) {
 	before := strings.Split(migrationSchemaText(t, s), "\n")
 	must(t, s.Migrate(context.Background()))
 	after := strings.Split(migrationSchemaText(t, s), "\n")
-	// The label check is replaced by migration 6, applied after it.
-	replaced := regexp.MustCompile(`^constraint ((operation operation|backup_job backup_job)_kind_check|backup_set backup_set_label_check) `)
+	// The label check is replaced by migration 6, the key class check by
+	// migration 13, both applied after it.
+	replaced := regexp.MustCompile(`^constraint ((operation operation|backup_job backup_job)_kind_check|backup_set backup_set_label_check|project_key project_key_class_check) `)
 	had, has := map[string]bool{}, map[string]bool{}
 	for _, l := range before {
 		had[l] = true
@@ -148,6 +149,7 @@ func TestMigration4_ChangesOnlyWhatItNames(t *testing.T) {
 		case f[1] == "browser_logout": // migration 10, applied after it
 		case f[1] == "dashboard_admin": // migration 11, applied after it
 		case f[1] == "person" || f[1] == "invite": // migration 12, applied after it
+		case f[1] == "node_smtp" || strings.HasPrefix(l, "column project auth_applied "): // migration 13, applied after it
 		case f[1] == "dashboard_issuer" && slices.Contains([]string{"flow", "token_url", "client_secret", "token_ca", "shared_with_projects",
 			"dashboard_issuer_code", "dashboard_issuer_flow_check", "dashboard_issuer_implicit"}, f[2]): // migration 9, applied after it
 		case f[0] == "column" && columns[f[1]+" "+f[2]]:

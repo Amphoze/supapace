@@ -1,0 +1,934 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Amphoze <184834775+Amphoze@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 00:00:00 +0000
+Subject: [PATCH 90/94] auth: the Authentication section opens per project, as
+ the other services
+
+---
+ .../interfaces/Auth/Users/UserOverview.tsx    | 30 +++++----
+ apps/studio/components/interfaces/Sidebar.tsx |  3 +
+ .../AuthLayout/AuthLayout.utils.test.ts       | 40 ++++++++---
+ .../layouts/AuthLayout/AuthLayout.utils.ts    | 67 ++++++++++++++++---
+ .../NavigationBar/NavigationBar.utils.tsx     |  7 +-
+ .../MobileMenuContent/MobileMenuContent.tsx   |  4 ++
+ apps/studio/data/auth/auth-config-query.ts    | 16 ++++-
+ .../lib/api/self-hosted/dash-socket.test.ts   | 14 ++++
+ .../studio/lib/api/self-hosted/dash-socket.ts |  2 +
+ .../lib/api/self-hosted/project-context.ts    |  6 +-
+ .../lib/api/self-hosted/secrets.test.ts       | 16 +++--
+ .../lib/api/self-hosted/services.test.ts      | 37 +++++++---
+ apps/studio/lib/api/self-hosted/services.ts   | 35 +++++-----
+ apps/studio/lib/guarded-pages.test.ts         | 53 ++++++++++++++-
+ apps/studio/lib/guarded-pages.ts              | 45 +++++++++++--
+ apps/studio/routes/project/$ref.tsx           |  3 +-
+ .../routes/project/$ref.selfhosted.test.tsx   | 27 +++++++-
+ apps/studio/vite.config.ts                    |  6 +-
+ 18 files changed, 327 insertions(+), 84 deletions(-)
+
+diff --git a/apps/studio/components/interfaces/Auth/Users/UserOverview.tsx b/apps/studio/components/interfaces/Auth/Users/UserOverview.tsx
+index 65ce3fad..ae327c9c 100644
+--- a/apps/studio/components/interfaces/Auth/Users/UserOverview.tsx
++++ b/apps/studio/components/interfaces/Auth/Users/UserOverview.tsx
+@@ -33,7 +33,7 @@ import { useUserUpdateMutation } from '@/data/auth/user-update-mutation'
+ import { User } from '@/data/auth/users-infinite-query'
+ import { FGA_PERMISSIONS, useAsyncCheckPermissionsV2 } from '@/hooks/misc/useCheckPermissionsV2'
+ import { useIsFeatureEnabled } from '@/hooks/misc/useIsFeatureEnabled'
+-import { BASE_PATH } from '@/lib/constants'
++import { BASE_PATH, IS_PLATFORM } from '@/lib/constants'
+ import { timeout } from '@/lib/helpers'
+ 
+ const DATE_FORMAT = 'DD MMM, YYYY HH:mm'
+@@ -324,7 +324,8 @@ export const UserOverview = ({ user, onDeleteSuccess }: UserOverviewProps) => {
+               />
+             </>
+           )}
+-          {isPhoneAuth && (
++          {/* supapace: phone sign-in is not available off the hosted platform */}
++          {IS_PLATFORM && isPhoneAuth && (
+             <RowAction
+               title="Send OTP"
+               description="Passwordless login via phone for the user"
+@@ -359,17 +360,20 @@ export const UserOverview = ({ user, onDeleteSuccess }: UserOverviewProps) => {
+         </div>
+ 
+         <div className={cn('flex flex-col -space-y-1 pt-0!', PANEL_PADDING)}>
+-          <RowAction
+-            title="Remove MFA factors"
+-            description="Removes all MFA factors associated with the user"
+-            button={{
+-              icon: <ShieldOffIcon />,
+-              text: 'Remove MFA factors',
+-              disabled: !canRemoveMFAFactors,
+-              onClick: () => setIsDeleteFactorsModalOpen(true),
+-            }}
+-            className="!bg border-destructive-400"
+-          />
++          {/* supapace: MFA is not available off the hosted platform */}
++          {IS_PLATFORM && (
++            <RowAction
++              title="Remove MFA factors"
++              description="Removes all MFA factors associated with the user"
++              button={{
++                icon: <ShieldOffIcon />,
++                text: 'Remove MFA factors',
++                disabled: !canRemoveMFAFactors,
++                onClick: () => setIsDeleteFactorsModalOpen(true),
++              }}
++              className="!bg border-destructive-400"
++            />
++          )}
+           <RowAction
+             title={
+               isBanned
+diff --git a/apps/studio/components/interfaces/Sidebar.tsx b/apps/studio/components/interfaces/Sidebar.tsx
+index 31b7098a..a728ed05 100644
+--- a/apps/studio/components/interfaces/Sidebar.tsx
++++ b/apps/studio/components/interfaces/Sidebar.tsx
+@@ -54,6 +54,7 @@ import { useSelectedOrganizationQuery } from '@/hooks/misc/useSelectedOrganizati
+ import { useSelectedProjectQuery } from '@/hooks/misc/useSelectedProject'
+ import { useTrack } from '@/lib/telemetry/track'
+ import { SHORTCUT_IDS } from '@/state/shortcuts/registry'
++import { useIsReadOnlyMember } from '@/lib/member-role'
+ 
+ export const ICON_SIZE = 32
+ export const ICON_STROKE_WIDTH = 1.5
+@@ -287,6 +288,7 @@ const ProjectLinks = () => {
+   ])
+ 
+   const authOverviewPageEnabled = useFlag('authOverviewPage')
++  const authUsers = !useIsReadOnlyMember()
+   const computeEnabled = useFlag('compute')
+ 
+   const toolRoutes = useGenerateToolRoutes()
+@@ -296,6 +298,7 @@ const ProjectLinks = () => {
+     storage: storageEnabled,
+     realtime: realtimeEnabled,
+     authOverviewPage: authOverviewPageEnabled,
++    authUsers,
+     compute: computeEnabled,
+   })
+   const otherRoutes = useGenerateOtherRoutes()
+diff --git a/apps/studio/components/layouts/AuthLayout/AuthLayout.utils.test.ts b/apps/studio/components/layouts/AuthLayout/AuthLayout.utils.test.ts
+index dd425cce..87d1a369 100644
+--- a/apps/studio/components/layouts/AuthLayout/AuthLayout.utils.test.ts
++++ b/apps/studio/components/layouts/AuthLayout/AuthLayout.utils.test.ts
+@@ -89,21 +89,41 @@ describe('generateAuthMenu', () => {
+     expect(names).not.toContain('Performance')
+   })
+ 
+-  it('self-hosted hides OAuth Apps, Notifications, and platform-only Configuration items', () => {
++  it('self-hosted shows exactly the served pages: Users, Emails (SMTP), Policies, Sign In / Providers, URL Configuration', () => {
+     const menu = generateAuthMenu({
+       ...allFeaturesEnabled,
+       isPlatform: false,
++      showOverview: false,
+     })
+-    const names = flatItemNames(menu)
+-    const groupTitles = menu.map((g) => g.title)
+-
+-    expect(names).not.toContain('OAuth Apps')
+-    expect(groupTitles).not.toContain('Notifications')
++    expect(menu.map((g) => [g.title, g.items.map((i) => [i.name, i.url])])).toEqual([
++      ['Manage', [['Users', '/project/test-ref/auth/users']]],
++      ['Notifications', [['Emails', '/project/test-ref/auth/smtp']]],
++      [
++        'Configuration',
++        [
++          ['Policies', '/project/test-ref/database/policies'],
++          ['Sign In / Providers', '/project/test-ref/auth/providers'],
++          ['URL Configuration', '/project/test-ref/auth/url-configuration'],
++        ],
++      ],
++    ])
++    expect(findItem(menu, 'Emails')?.pages).toEqual(['smtp'])
++    expect(findItem(menu, 'Sign In / Providers')?.pages).toEqual(['providers'])
++  })
+ 
+-    // Configuration should only have Policies
+-    const configGroup = menu.find((g) => g.title === 'Configuration')!
+-    expect(configGroup.items).toHaveLength(1)
+-    expect(configGroup.items[0].name).toBe('Policies')
++  it('self-hosted leaves Users out for a member that is not given it', () => {
++    const menu = generateAuthMenu({
++      ...allFeaturesEnabled,
++      isPlatform: false,
++      showOverview: false,
++      hideUsers: true,
++    })
++    expect(flatItemNames(menu)).toEqual([
++      'Emails',
++      'Policies',
++      'Sign In / Providers',
++      'URL Configuration',
++    ])
+   })
+ 
+   it('shows Overview when showOverview is true', () => {
+diff --git a/apps/studio/components/layouts/AuthLayout/AuthLayout.utils.ts b/apps/studio/components/layouts/AuthLayout/AuthLayout.utils.ts
+index f80a4f01..38024d31 100644
+--- a/apps/studio/components/layouts/AuthLayout/AuthLayout.utils.ts
++++ b/apps/studio/components/layouts/AuthLayout/AuthLayout.utils.ts
+@@ -5,6 +5,7 @@ import { createElement } from 'react'
+ import type { ProductMenuGroup } from '@/components/ui/ProductMenu/ProductMenu.types'
+ import { useIsFeatureEnabled } from '@/hooks/misc/useIsFeatureEnabled'
+ import { IS_PLATFORM } from '@/lib/constants'
++import { useIsReadOnlyMember } from '@/lib/member-role'
+ import { SHORTCUT_IDS } from '@/state/shortcuts/registry'
+ 
+ const ExternalLinkIcon = createElement(ArrowUpRightIcon, { strokeWidth: 1, className: 'h-4 w-4' })
+@@ -13,6 +14,8 @@ export interface GenerateAuthMenuOptions {
+   ref?: string
+   isPlatform: boolean
+   showOverview: boolean
++  /** supapace: a read_only member is not given the Users page */
++  hideUsers?: boolean
+   features: {
+     signInProviders: boolean
+     rateLimits: boolean
+@@ -25,7 +28,7 @@ export interface GenerateAuthMenuOptions {
+ }
+ 
+ export function generateAuthMenu(options: GenerateAuthMenuOptions): ProductMenuGroup[] {
+-  const { ref, isPlatform, showOverview, features } = options
++  const { ref, isPlatform, showOverview, hideUsers = false, features } = options
+   const passkeysInMenu = Boolean(features.passkeys)
+   const baseUrl = `/project/${ref}/auth`
+ 
+@@ -44,13 +47,17 @@ export function generateAuthMenu(options: GenerateAuthMenuOptions): ProductMenuG
+               },
+             ]
+           : []),
+-        {
+-          name: 'Users',
+-          key: 'users',
+-          url: `${baseUrl}/users`,
+-          items: [],
+-          shortcutId: SHORTCUT_IDS.NAV_AUTH_USERS,
+-        },
++        ...(hideUsers
++          ? []
++          : [
++              {
++                name: 'Users',
++                key: 'users',
++                url: `${baseUrl}/users`,
++                items: [],
++                shortcutId: SHORTCUT_IDS.NAV_AUTH_USERS,
++              },
++            ]),
+         ...(isPlatform
+           ? [
+               {
+@@ -85,6 +92,24 @@ export function generateAuthMenu(options: GenerateAuthMenuOptions): ProductMenuG
+           },
+         ]
+       : []),
++    // supapace: off the hosted platform the e-mails' one served page is SMTP
++    ...(features.emails && !isPlatform
++      ? [
++          {
++            title: 'Notifications',
++            items: [
++              {
++                name: 'Emails',
++                key: 'email',
++                pages: ['smtp'],
++                url: `${baseUrl}/smtp`,
++                items: [],
++                shortcutId: SHORTCUT_IDS.NAV_AUTH_EMAIL,
++              },
++            ],
++          },
++        ]
++      : []),
+     {
+       title: 'Configuration',
+       items: [
+@@ -202,7 +227,28 @@ export function generateAuthMenu(options: GenerateAuthMenuOptions): ProductMenuG
+                   ]
+                 : []),
+             ]
+-          : []),
++          : [
++              // supapace: the settings pages served off the hosted platform
++              ...(features.signInProviders
++                ? [
++                    {
++                      name: 'Sign In / Providers',
++                      key: 'sign-in-up',
++                      pages: ['providers'],
++                      url: `${baseUrl}/providers`,
++                      items: [],
++                      shortcutId: SHORTCUT_IDS.NAV_AUTH_SIGN_IN,
++                    },
++                  ]
++                : []),
++              {
++                name: 'URL Configuration',
++                key: 'url-configuration',
++                url: `${baseUrl}/url-configuration`,
++                items: [],
++                shortcutId: SHORTCUT_IDS.NAV_AUTH_URL_CONFIGURATION,
++              },
++            ]),
+       ],
+     },
+   ]
+@@ -229,10 +275,13 @@ export const useGenerateAuthMenu = (): ProductMenuGroup[] => {
+     'authentication:performance',
+   ])
+ 
++  const isReadOnly = useIsReadOnlyMember()
++
+   return generateAuthMenu({
+     ref,
+     isPlatform: IS_PLATFORM,
+     showOverview,
++    hideUsers: !IS_PLATFORM && isReadOnly,
+     features: {
+       signInProviders: authenticationSignInProviders,
+       rateLimits: authenticationRateLimits,
+diff --git a/apps/studio/components/layouts/Navigation/NavigationBar/NavigationBar.utils.tsx b/apps/studio/components/layouts/Navigation/NavigationBar/NavigationBar.utils.tsx
+index a51821d6..e9d6c0b3 100644
+--- a/apps/studio/components/layouts/Navigation/NavigationBar/NavigationBar.utils.tsx
++++ b/apps/studio/components/layouts/Navigation/NavigationBar/NavigationBar.utils.tsx
+@@ -41,6 +41,8 @@ interface ProductFeatures {
+   storage?: boolean
+   realtime?: boolean
+   authOverviewPage?: boolean
++  /** supapace: the member is given Authentication's Users page (a read_only member is not) */
++  authUsers?: boolean
+   compute?: boolean
+ }
+ 
+@@ -130,6 +132,7 @@ export const generateProductRoutes = (
+   const storageEnabled = features?.storage ?? true
+   const realtimeEnabled = features?.realtime ?? true
+   const authOverviewPageEnabled = features?.authOverviewPage ?? false
++  const authUsers = features?.authUsers ?? true
+   const computeEnabled = features?.compute ?? false
+ 
+   return [
+@@ -160,7 +163,9 @@ export const generateProductRoutes = (
+                 ? buildingUrl
+                 : authOverviewPageEnabled
+                   ? `/project/${ref}/auth/overview`
+-                  : `/project/${ref}/auth/users`),
++                  : authUsers
++                    ? `/project/${ref}/auth/users`
++                    : `/project/${ref}/auth/providers`),
+             shortcutId: SHORTCUT_IDS.NAV_AUTH,
+           },
+         ]
+diff --git a/apps/studio/components/layouts/ProjectLayout/LayoutHeader/MobileMenuContent/MobileMenuContent.tsx b/apps/studio/components/layouts/ProjectLayout/LayoutHeader/MobileMenuContent/MobileMenuContent.tsx
+index 9c56da83..f93ef297 100644
+--- a/apps/studio/components/layouts/ProjectLayout/LayoutHeader/MobileMenuContent/MobileMenuContent.tsx
++++ b/apps/studio/components/layouts/ProjectLayout/LayoutHeader/MobileMenuContent/MobileMenuContent.tsx
+@@ -24,6 +24,7 @@ import type { Route } from '@/components/ui/ui.types'
+ import { useIsFeatureEnabled } from '@/hooks/misc/useIsFeatureEnabled'
+ import { useSelectedProjectQuery } from '@/hooks/misc/useSelectedProject'
+ import { getPathnameWithoutQuery, getPathSegment } from '@/lib/pathname.utils'
++import { useIsReadOnlyMember } from '@/lib/member-role'
+ 
+ export interface MobileMenuContentProps {
+   currentProductMenu: React.ReactNode
+@@ -67,6 +68,7 @@ export function MobileMenuContent({
+     'realtime:all',
+   ])
+   const authOverviewPageEnabled = useFlag('authOverviewPage')
++  const authUsers = !useIsReadOnlyMember()
+   const computeEnabled = useFlag('compute')
+ 
+   const toolRoutes = useGenerateToolRoutes()
+@@ -78,6 +80,7 @@ export function MobileMenuContent({
+         storage: storageEnabled,
+         realtime: realtimeEnabled,
+         authOverviewPage: authOverviewPageEnabled,
++        authUsers,
+         compute: computeEnabled,
+       }),
+     [
+@@ -88,6 +91,7 @@ export function MobileMenuContent({
+       storageEnabled,
+       realtimeEnabled,
+       authOverviewPageEnabled,
++      authUsers,
+       computeEnabled,
+     ]
+   )
+diff --git a/apps/studio/data/auth/auth-config-query.ts b/apps/studio/data/auth/auth-config-query.ts
+index ac358645..ae36545e 100644
+--- a/apps/studio/data/auth/auth-config-query.ts
++++ b/apps/studio/data/auth/auth-config-query.ts
+@@ -4,6 +4,7 @@ import { useCallback } from 'react'
+ import { authKeys } from './keys'
+ import type { components } from '@/data/api'
+ import { get, handleError } from '@/data/fetchers'
++import { useEnabledFeaturesOverrideQuery } from '@/data/misc/enabled-features-override-query'
+ import { IS_PLATFORM } from '@/lib/constants'
+ import type { StudioError } from '@/lib/errors/studio-errors'
+ import type { UseCustomQueryOptions } from '@/types'
+@@ -38,13 +39,22 @@ export const useAuthConfigQuery = <TData = ProjectAuthConfigData>(
+     enabled = true,
+     ...options
+   }: UseCustomQueryOptions<ProjectAuthConfigData, ProjectAuthConfigError, TData> = {}
+-) =>
+-  useQuery<ProjectAuthConfigData, ProjectAuthConfigError, TData>({
++) => {
++  // supapace: off the hosted platform the settings are read only where the project has Auth on
++  const { data: authOn = false } = useEnabledFeaturesOverrideQuery({
++    select: (answer) => Array.isArray(answer.services_off) && !answer.services_off.includes('auth'),
++  })
++  return useQuery<ProjectAuthConfigData, ProjectAuthConfigError, TData>({
+     queryKey: authKeys.authConfig(projectRef),
+     queryFn: ({ signal }) => getProjectAuthConfig({ projectRef }, signal),
+-    enabled: enabled && IS_PLATFORM && typeof projectRef !== 'undefined' && projectRef !== '_',
++    enabled:
++      enabled &&
++      (IS_PLATFORM || authOn) &&
++      typeof projectRef !== 'undefined' &&
++      projectRef !== '_',
+     ...options,
+   })
++}
+ 
+ export const useAuthConfigPrefetch = ({ projectRef }: AuthConfigVariables) => {
+   const client = useQueryClient()
+diff --git a/apps/studio/lib/api/self-hosted/dash-socket.test.ts b/apps/studio/lib/api/self-hosted/dash-socket.test.ts
+index b5a2dd42..55c43ea6 100644
+--- a/apps/studio/lib/api/self-hosted/dash-socket.test.ts
++++ b/apps/studio/lib/api/self-hosted/dash-socket.test.ts
+@@ -241,6 +241,19 @@ describe('api/self-hosted/dash-socket', () => {
+       expect(got).toEqual(answer(REF_A, 20001))
+     })
+ 
++    it('keeps the Auth switch, and takes an answer without it (an older control plane)', async () => {
++      handler = json(200, answer(REF_A, 20001, { services: { storage: false, realtime: false, functions: false, auth: true } }))
++      const { resolve } = await load()
++      expect((await resolve(who(REF_A, 'u-owner'))).services).toEqual({
++        storage: false,
++        realtime: false,
++        functions: false,
++        auth: true,
++      })
++      handler = json(200, answer(REF_A, 20001))
++      expect((await resolve(who(REF_A, 'u-other'))).services.auth).toBeUndefined()
++    })
++
+     it('keeps an answer in memory 60 s per (ref, iss, sub, role class)', async () => {
+       // the 60 s are elapsed time: the clock that only moves forward
+       const now = vi.spyOn(performance, 'now')
+@@ -788,6 +801,7 @@ describe('api/self-hosted/dash-socket', () => {
+       ['no services', without('services')],
+       ['a service that is not a boolean', { ...base(), services: { ...base().services, realtime: 'yes' } }],
+       ['a service missing', { ...base(), services: { storage: true, realtime: true } }],
++      ['an Auth switch that is not a boolean', { ...base(), services: { ...base().services, auth: 'yes' } }],
+       ['an MCP switch that is not a boolean', { ...base(), mcp: 'yes' }],
+       // the pooler: all four or none, the project's host, the login of the member's class
+       ['a pooler host alone', { ...base(), pooler_host: `${REF_A}.pool.example.test` }],
+diff --git a/apps/studio/lib/api/self-hosted/dash-socket.ts b/apps/studio/lib/api/self-hosted/dash-socket.ts
+index 9fdd3dd3..6535e3ec 100644
+--- a/apps/studio/lib/api/self-hosted/dash-socket.ts
++++ b/apps/studio/lib/api/self-hosted/dash-socket.ts
+@@ -248,6 +248,8 @@ const resolveSchema = z.object({
+     realtime: z.boolean(),
+     functions: z.boolean(),
+     realtime_service_role: z.boolean().optional(),
++    // an older control plane's answer has none: off
++    auth: z.boolean().optional(),
+   }),
+   // an entry kept before the member existed has none: off
+   mcp: z.boolean().default(false),
+diff --git a/apps/studio/lib/api/self-hosted/project-context.ts b/apps/studio/lib/api/self-hosted/project-context.ts
+index cbf7d406..9eb478e9 100644
+--- a/apps/studio/lib/api/self-hosted/project-context.ts
++++ b/apps/studio/lib/api/self-hosted/project-context.ts
+@@ -11,7 +11,8 @@ export type RoleClass = 'rw' | 'ro'
+ /**
+  * Why the gateway signed. The MCP endpoint's purposes name the token it admitted (16 hexadecimal
+  * digits): `mcp:<id>`, or `mcp-ro:<id>` for a token that cannot write. `dbpass`: an owner's
+- * request to set the database password.
++ * request to set the database password. `authcfg`: a member's read, or an owner's or a
++ * developer's change, of the project's Auth settings.
+  */
+ export type Purpose =
+   | ''
+@@ -19,6 +20,7 @@ export type Purpose =
+   | 'token'
+   | 'test'
+   | 'dbpass'
++  | 'authcfg'
+   | `mcp:${string}`
+   | `mcp-ro:${string}`
+ 
+@@ -66,6 +68,8 @@ export type ResolveAnswer = {
+     storage: boolean
+     realtime: boolean
+     functions: boolean
++    /** absent in an older control plane's answer: off */
++    auth?: boolean
+     /** Realtime serves service_role subscriptions to database changes (the operator's opt-in) */
+     realtime_service_role?: boolean
+   }>
+diff --git a/apps/studio/lib/api/self-hosted/secrets.test.ts b/apps/studio/lib/api/self-hosted/secrets.test.ts
+index 7791bde4..90f5220a 100644
+--- a/apps/studio/lib/api/self-hosted/secrets.test.ts
++++ b/apps/studio/lib/api/self-hosted/secrets.test.ts
+@@ -103,8 +103,8 @@ function resolveAnswer(ref: string, role: string) {
+     api_url: `https://${ref}.example.test`,
+     data_api: { schemas: ['public'], extra_search_path: ['public', 'extensions'], max_rows: null },
+     generation: 4,
+-    // A has no service on; B has Storage and Realtime
+-    services: { storage: ref === REF_B, realtime: ref === REF_B, functions: false },
++    // A has no service on; B has Storage, Realtime and Auth
++    services: { storage: ref === REF_B, realtime: ref === REF_B, functions: false, auth: ref === REF_B },
+     at: new Date().toISOString().replace(/\.\d+Z$/, 'Z'),
+   }
+ }
+@@ -643,6 +643,7 @@ describe('secrets and keys', () => {
+       storage: 'project_storage:all',
+       realtime: 'realtime:all',
+       functions: 'project_edge_function:all',
++      auth: 'project_auth:all',
+     }
+ 
+     it.each(ROLES)('are the control plane’s, with the features they switch off, as %s', async (role) => {
+@@ -650,13 +651,14 @@ describe('secrets and keys', () => {
+       const a = await send(OVERRIDES, assertion(REF_A, role))
+       expect(a.status).toBe(200)
+       expect(a.json).toEqual({
+-        disabled_features: [FEATURE.storage, FEATURE.realtime, FEATURE.functions],
+-        services_off: ['storage', 'realtime', 'functions'],
++        disabled_features: [FEATURE.storage, FEATURE.realtime, FEATURE.functions, FEATURE.auth],
++        services_off: ['storage', 'realtime', 'functions', 'auth'],
+         services_read_only: [],
+         realtime_db_changes: false,
+       })
+       expect(a.response.headers.get('cache-control')).toBe('no-store')
+-      // B has Storage and Realtime: their features are off for read_only alone
++      // B has Storage, Realtime and Auth: Storage's and Realtime's features are off for read_only
++      // alone; of Auth, read_only is barred the Users page, not the section
+       const b = await send(OVERRIDES, assertion(REF_B, role))
+       expect(b.json).toEqual({
+         disabled_features:
+@@ -664,7 +666,7 @@ describe('secrets and keys', () => {
+             ? [FEATURE.storage, FEATURE.realtime, FEATURE.functions]
+             : [FEATURE.functions],
+         services_off: ['functions'],
+-        services_read_only: role === 'read_only' ? ['storage', 'realtime'] : [],
++        services_read_only: role === 'read_only' ? ['storage', 'realtime', 'auth'] : [],
+         realtime_db_changes: false,
+       })
+     })
+@@ -675,7 +677,7 @@ describe('secrets and keys', () => {
+         assertion(REF_A, 'read_only'),
+         { headers: { 'x-services-off': 'none', cookie: 'services_off=; role=owner' } }
+       )
+-      expect(json.services_off).toEqual(['storage', 'realtime', 'functions'])
++      expect(json.services_off).toEqual(['storage', 'realtime', 'functions', 'auth'])
+       const post = await send(OVERRIDES, assertion(REF_A, 'owner'), { method: 'POST', body: '{}' })
+       expect(post.status).toBe(405)
+     })
+diff --git a/apps/studio/lib/api/self-hosted/services.test.ts b/apps/studio/lib/api/self-hosted/services.test.ts
+index 8053133b..a4da5729 100644
+--- a/apps/studio/lib/api/self-hosted/services.test.ts
++++ b/apps/studio/lib/api/self-hosted/services.test.ts
+@@ -3,22 +3,27 @@ import { describe, expect, it } from 'vitest'
+ 
+ import { serviceOverrides } from './services'
+ 
+-const all = { storage: true, realtime: true, functions: true }
+-const none = { storage: false, realtime: false, functions: false }
++const all = { storage: true, realtime: true, functions: true, auth: true }
++const none = { storage: false, realtime: false, functions: false, auth: false }
+ 
+ describe('api/self-hosted/services', () => {
+   it('switches off the feature of each service that is off, for every role', () => {
+     for (const role of ['owner', 'developer', 'read_only'] as const) {
+       expect(serviceOverrides({ services: none, role })).toEqual({
+-        disabled_features: ['project_storage:all', 'realtime:all', 'project_edge_function:all'],
+-        services_off: ['storage', 'realtime', 'functions'],
++        disabled_features: [
++          'project_storage:all',
++          'realtime:all',
++          'project_edge_function:all',
++          'project_auth:all',
++        ],
++        services_off: ['storage', 'realtime', 'functions', 'auth'],
+         services_read_only: [],
+         realtime_db_changes: false,
+       })
+     }
+     expect(serviceOverrides({ services: { ...none, realtime: true }, role: 'developer' })).toEqual({
+-      disabled_features: ['project_storage:all', 'project_edge_function:all'],
+-      services_off: ['storage', 'functions'],
++      disabled_features: ['project_storage:all', 'project_edge_function:all', 'project_auth:all'],
++      services_off: ['storage', 'functions', 'auth'],
+       services_read_only: [],
+       realtime_db_changes: false,
+     })
+@@ -35,16 +40,30 @@ describe('api/self-hosted/services', () => {
+     }
+   })
+ 
+-  it('switches off Storage and Realtime for read_only, though they are on', () => {
++  it('switches off Storage and Realtime for read_only, though they are on; bars Users, not Authentication', () => {
+     expect(serviceOverrides({ services: all, role: 'read_only' })).toEqual({
+       disabled_features: ['project_storage:all', 'realtime:all'],
+       services_off: [],
+-      services_read_only: ['storage', 'realtime'],
++      services_read_only: ['storage', 'realtime', 'auth'],
+       realtime_db_changes: false,
+     })
+     expect(serviceOverrides({ services: { ...all, storage: false }, role: 'read_only' })).toMatchObject({
+       services_off: ['storage'],
+-      services_read_only: ['realtime'],
++      services_read_only: ['realtime', 'auth'],
++    })
++    expect(serviceOverrides({ services: { ...all, auth: false }, role: 'read_only' })).toMatchObject({
++      disabled_features: ['project_storage:all', 'realtime:all', 'project_auth:all'],
++      services_off: ['auth'],
++      services_read_only: ['storage', 'realtime'],
++    })
++  })
++
++  it('reads a service the answer does not name as off', () => {
++    const { auth: _, ...older } = all
++    expect(serviceOverrides({ services: older, role: 'owner' })).toMatchObject({
++      disabled_features: ['project_auth:all'],
++      services_off: ['auth'],
++      services_read_only: [],
+     })
+   })
+ 
+diff --git a/apps/studio/lib/api/self-hosted/services.ts b/apps/studio/lib/api/self-hosted/services.ts
+index 1a21398e..9e65bdc9 100644
+--- a/apps/studio/lib/api/self-hosted/services.ts
++++ b/apps/studio/lib/api/self-hosted/services.ts
+@@ -11,6 +11,7 @@ export const SERVICE_FEATURES = {
+   storage: 'project_storage:all',
+   realtime: 'realtime:all',
+   functions: 'project_edge_function:all',
++  auth: 'project_auth:all',
+ } as const
+ 
+ export type Service = keyof typeof SERVICE_FEATURES
+@@ -19,11 +20,12 @@ export type Service = keyof typeof SERVICE_FEATURES
+  * The project's services that are off, and the features switched off for the request's member:
+  * each off service's, and for read_only also Storage's and Realtime's, whose pages need a token
+  * a read_only member is not given. `services_read_only`: the services that are on whose pages
+- * the member's role may not use (they show a notice in place of the page).
+- * `realtime_db_changes`: the Realtime inspector may ask for database changes. It joins as
+- * service_role, and Realtime serves a project's subscriptions together: on a project whose
+- * Realtime does not serve service_role (the operator's opt-in), one such subscription would stop
+- * database changes for every client of the project.
++ * the member's role may not use (they show a notice in place of the page): Storage and Realtime,
++ * all of their pages; Authentication, its Users page alone, whose actions take a token (its
++ * settings pages a read_only member reads). `realtime_db_changes`: the Realtime inspector may ask
++ * for database changes. It joins as service_role, and Realtime serves a project's subscriptions
++ * together: on a project whose Realtime does not serve service_role (the operator's opt-in), one
++ * such subscription would stop database changes for every client of the project.
+  */
+ export function serviceOverrides(context: Pick<ProjectContext, 'services' | 'role'>): {
+   disabled_features: string[]
+@@ -31,21 +33,16 @@ export function serviceOverrides(context: Pick<ProjectContext, 'services' | 'rol
+   services_read_only: Service[]
+   realtime_db_changes: boolean
+ } {
+-  const off = (Object.keys(SERVICE_FEATURES) as Service[]).filter((s) => !context.services[s])
+-  const hidden = new Set<Service>(off)
+-  if (context.role === 'read_only') {
+-    hidden.add('storage')
+-    hidden.add('realtime')
+-  }
++  const all = Object.keys(SERVICE_FEATURES) as Service[]
++  // a service the answer does not name (an older control plane) is off
++  const off = all.filter((s) => context.services[s] !== true)
++  const readOnly =
++    context.role === 'read_only' ? all.filter((s) => s !== 'functions' && !off.includes(s)) : []
++  const hidden = new Set<Service>([...off, ...readOnly.filter((s) => s !== 'auth')])
+   return {
+-    disabled_features: (Object.keys(SERVICE_FEATURES) as Service[])
+-      .filter((s) => hidden.has(s))
+-      .map((s) => SERVICE_FEATURES[s]),
++    disabled_features: all.filter((s) => hidden.has(s)).map((s) => SERVICE_FEATURES[s]),
+     services_off: off,
+-    services_read_only: (Object.keys(SERVICE_FEATURES) as Service[]).filter(
+-      (s) => hidden.has(s) && !off.includes(s)
+-    ),
+-    realtime_db_changes:
+-      !hidden.has('realtime') && context.services.realtime_service_role === true,
++    services_read_only: readOnly,
++    realtime_db_changes: !hidden.has('realtime') && context.services.realtime_service_role === true,
+   }
+ }
+diff --git a/apps/studio/lib/guarded-pages.test.ts b/apps/studio/lib/guarded-pages.test.ts
+index f5655040..557d96ab 100644
+--- a/apps/studio/lib/guarded-pages.test.ts
++++ b/apps/studio/lib/guarded-pages.test.ts
+@@ -12,6 +12,8 @@ import {
+   guardNotice,
+   commandRef,
+   serviceOfPage,
++  readOnlyBarred,
++  serviceReadOnlyNotice,
+ } from './guarded-pages'
+ 
+ const P = '/project/abcdefghijklmnopqrst'
+@@ -22,7 +24,19 @@ describe('isGuardedPage', () => {
+     expect([...GUARDED_PREFIXES].sort()).toEqual([
+       '/advisors',
+       '/api',
+-      '/auth',
++      '/auth/audit-logs',
++      '/auth/hooks',
++      '/auth/mfa',
++      '/auth/oauth-apps',
++      '/auth/oauth-server',
++      '/auth/overview',
++      '/auth/passkeys',
++      '/auth/performance',
++      '/auth/protection',
++      '/auth/rate-limits',
++      '/auth/sessions',
++      '/auth/templates',
++      '/auth/third-party',
+       '/branches',
+       '/compute',
+       '/database/backups',
+@@ -63,11 +77,12 @@ describe('isGuardedPage', () => {
+       expect(isGuardedPage(P + page + '/x'), prefix).toBe(!exact)
+       expect(isGuardedPage(P + page.toUpperCase()), prefix).toBe(true)
+     }
+-    expect(isGuardedPage(`${P}/auth/users/`)).toBe(true)
++    expect(isGuardedPage(`${P}/auth/hooks/`)).toBe(true)
++    expect(isGuardedPage(`${P}/auth/templates/confirmation`)).toBe(true)
+     expect(isGuardedPage(`${P}/Storage`)).toBe(true)
+     expect(isGuardedPage(`${P}/%73torage/`)).toBe(true)
+     expect(isGuardedPage(`${P}/%53TORAGE/files`)).toBe(true)
+-    expect(isGuardedPage(`${P}//auth//users`)).toBe(true)
++    expect(isGuardedPage(`${P}//auth//sessions`)).toBe(true)
+     // a segment * is any one function's name, in any case
+     for (const hidden of ['/hello/code', '/hello/logs/x', '/Hello/Invocations', '/new', '/NEW/']) {
+       expect(isGuardedPage(`${P}/functions${hidden}`), hidden).toBe(true)
+@@ -100,6 +115,12 @@ describe('isGuardedPage', () => {
+       '/integrations/data_api/overview',
+       '/authx',
+       '/apis',
++      '/auth',
++      '/auth/users',
++      '/Auth/Users/',
++      '/auth/providers',
++      '/auth/url-configuration',
++      '/auth/smtp',
+     ]) {
+       expect(isGuardedPage(P + kept), kept).toBe(false)
+     }
+@@ -131,6 +152,9 @@ describe('serviceOfPage', () => {
+     expect(serviceOfPage(`${P}/Realtime/inspector`)).toBe('realtime')
+     expect(serviceOfPage(`${P}/%72ealtime`)).toBe('realtime')
+     expect(serviceOfPage(`${P}//functions//hello`)).toBe('functions')
++    expect(serviceOfPage(`${P}/auth`)).toBe('auth')
++    expect(serviceOfPage(`${P}/Auth/users`)).toBe('auth')
++    expect(serviceOfPage(`${P}/auth/hooks`)).toBe('auth')
+   })
+ 
+   it('names none for other pages and look-alikes', () => {
+@@ -142,6 +166,8 @@ describe('serviceOfPage', () => {
+       '/storage',
+       '/project',
+       '/account/functions',
++      `${P}/authx`,
++      `${P}/logs/auth-logs`,
+     ]) {
+       expect(serviceOfPage(path), path).toBeUndefined()
+     }
+@@ -206,3 +232,24 @@ describe('guardNotice', () => {
+     expect(commandRef(REF)).toBe(REF)
+   })
+ })
++
++describe('readOnlyBarred', () => {
++  it('bars every page of Storage and Realtime, and of Authentication Users alone', () => {
++    expect(readOnlyBarred('storage', `${P}/storage/files`)).toBe(true)
++    expect(readOnlyBarred('realtime', `${P}/realtime/inspector`)).toBe(true)
++    for (const page of ['/auth/users', '/Auth/Users/', '/auth/%75sers', '//auth//users/x']) {
++      expect(readOnlyBarred('auth', P + page), page).toBe(true)
++    }
++    for (const page of ['/auth', '/auth/providers', '/auth/url-configuration', '/auth/smtp', '/auth/usersx']) {
++      expect(readOnlyBarred('auth', P + page), page).toBe(false)
++    }
++  })
++
++  it('names the barred page in the read-only notice', () => {
++    expect(serviceReadOnlyNotice('auth')).toEqual({
++      title: 'Read-only access: Users is not available to you',
++      detail: 'This page acts with a key that can change the project, which a read-only member is not given.',
++    })
++    expect(serviceReadOnlyNotice('realtime').title).toBe('Read-only access: Realtime is not available to you')
++  })
++})
+diff --git a/apps/studio/lib/guarded-pages.ts b/apps/studio/lib/guarded-pages.ts
+index 3409f106..540572f2 100644
+--- a/apps/studio/lib/guarded-pages.ts
++++ b/apps/studio/lib/guarded-pages.ts
+@@ -8,12 +8,25 @@
+  * one that ends in `$` itself alone; a segment `*` matches any one segment. Of the functions'
+  * pages, the list, a function's settings and the secrets' names are served; what deploys, shows a
+  * function's source, or reads its logs is not. The page that deploys is guarded alone, not what is
+- * below it: a function may be named `new`, and its pages are below that name.
++ * below it: a function may be named `new`, and its pages are below that name. Of Authentication's
++ * pages, Users, Sign In / Providers, URL Configuration and SMTP are served.
+  */
+ export const GUARDED_PREFIXES: readonly string[] = [
+   '/advisors',
+   '/api',
+-  '/auth',
++  '/auth/audit-logs',
++  '/auth/hooks',
++  '/auth/mfa',
++  '/auth/oauth-apps',
++  '/auth/oauth-server',
++  '/auth/overview',
++  '/auth/passkeys',
++  '/auth/performance',
++  '/auth/protection',
++  '/auth/rate-limits',
++  '/auth/sessions',
++  '/auth/templates',
++  '/auth/third-party',
+   '/branches',
+   '/compute',
+   '/database/backups',
+@@ -137,10 +150,31 @@ export const SERVICE_PAGES = {
+   storage: { prefix: '/storage', name: 'Storage' },
+   realtime: { prefix: '/realtime', name: 'Realtime' },
+   functions: { prefix: '/functions', name: 'Edge Functions' },
++  auth: { prefix: '/auth', name: 'Authentication' },
+ } as const
+ 
+ export type Service = keyof typeof SERVICE_PAGES
+ 
++/**
++ * Of a service whose other pages a read_only member uses, the pages it may not: Authentication's
++ * Users acts with a token that can write to the project. Storage's and Realtime's pages are all
++ * barred to read_only.
++ */
++const READ_ONLY_PAGES: { readonly [S in Service]?: { prefix: string; name: string } } = {
++  auth: { prefix: '/auth/users', name: 'Users' },
++}
++
++/**
++ * Whether `pathname`, a page of `service`, is one that the answer's `services_read_only` bars:
++ * every page of the service, or, for a service with pages barred alone, those.
++ */
++export function readOnlyBarred(service: Service, pathname: string): boolean {
++  const page = READ_ONLY_PAGES[service]
++  if (!page) return true
++  const rest = projectPath(pathname)
++  return rest !== undefined && under(rest, page.prefix)
++}
++
+ /** The service `pathname` is a page of, if any (compared as `isGuardedPage` compares). */
+ export function serviceOfPage(pathname: string): Service | undefined {
+   const rest = projectPath(pathname)
+@@ -168,9 +202,12 @@ export function serviceNotice(service: Service, ref: string) {
+  * with a token that can write to the project).
+  */
+ export function serviceReadOnlyNotice(service: Service) {
++  const page = READ_ONLY_PAGES[service]
+   return {
+-    title: `Read-only access: ${SERVICE_PAGES[service].name} is not available to you`,
+-    detail: 'Its pages act with a key that can change the project, which a read-only member is not given.',
++    title: `Read-only access: ${(page ?? SERVICE_PAGES[service]).name} is not available to you`,
++    detail: page
++      ? 'This page acts with a key that can change the project, which a read-only member is not given.'
++      : 'Its pages act with a key that can change the project, which a read-only member is not given.',
+   }
+ }
+ 
+diff --git a/apps/studio/routes/project/$ref.tsx b/apps/studio/routes/project/$ref.tsx
+index da361b22..558bb092 100644
+--- a/apps/studio/routes/project/$ref.tsx
++++ b/apps/studio/routes/project/$ref.tsx
+@@ -7,6 +7,7 @@ import {
+   GUARD_NOTICE,
+   guardNotice,
+   isGuardedPage,
++  readOnlyBarred,
+   serviceNotice,
+   serviceOfPage,
+   serviceReadOnlyNotice,
+@@ -44,7 +45,7 @@ function ProjectShell() {
+         (!Array.isArray(override.services_off) || !Array.isArray(override.services_read_only))))
+   if (service !== undefined && !unanswered) {
+     if (!isSuccess) return <DefaultLayout>{null}</DefaultLayout>
+-    if (override.services_read_only?.includes(service)) {
++    if (override.services_read_only?.includes(service) && readOnlyBarred(service, pathname)) {
+       const notice = serviceReadOnlyNotice(service)
+       return (
+         <DefaultLayout>
+diff --git a/apps/studio/tests/routes/project/$ref.selfhosted.test.tsx b/apps/studio/tests/routes/project/$ref.selfhosted.test.tsx
+index 8e296661..939c7f57 100644
+--- a/apps/studio/tests/routes/project/$ref.selfhosted.test.tsx
++++ b/apps/studio/tests/routes/project/$ref.selfhosted.test.tsx
+@@ -92,7 +92,7 @@ describe('/project/$ref, self-hosted', () => {
+ 
+   it('shows the guard’s notice for a guarded page and asks nothing for it', () => {
+     query.mockReturnValue({ data: undefined, isSuccess: false, isError: false })
+-    show(`/project/${REF}/auth/users`)
++    show(`/project/${REF}/advisors`)
+     expect(screen.getByText(GUARD)).toBeInTheDocument()
+     expect(mounted()).toBe(false)
+     expect(query).toHaveBeenLastCalledWith({ enabled: false })
+@@ -119,6 +119,31 @@ describe('/project/$ref, self-hosted', () => {
+     expect(mounted()).toBe(false)
+   })
+ 
++  it('opens Authentication’s served pages when Auth is on, Users not to read_only', () => {
++    for (const [name, result, path, isMounted, text] of [
++      ['on', answered([]), '/auth/users', true, null],
++      ['on', answered([]), '/auth/providers', true, null],
++      ['on', answered([]), '/auth/url-configuration', true, null],
++      ['on', answered([]), '/auth/smtp', true, null],
++      ['off', answered(['auth']), '/auth/users', false, `supapace service enable ${REF} auth`],
++      ['off', answered(['auth']), '/auth/smtp', false, 'Authentication is not enabled for this project'],
++      ['read_only', answered([], ['auth']), '/auth/users', false, 'Read-only access: Users is not available to you'],
++      ['read_only', answered([], ['auth']), '/Auth/Users/', false, 'Read-only access: Users is not available to you'],
++      ['read_only', answered([], ['auth']), '/auth/providers', true, null],
++      ['read_only', answered([], ['auth']), '/auth/smtp', true, null],
++      ['closed', answered([]), '/auth/templates', false, GUARD],
++      ['closed', answered([]), '/auth/hooks', false, GUARD],
++      ['closed', answered([]), '/auth/overview', false, GUARD],
++      ['failed', { data: undefined, isSuccess: false, isError: true }, '/auth/users', false, GUARD],
++    ] as const) {
++      query.mockReturnValue(result)
++      const { unmount } = show(`/project/${REF}${path}`)
++      expect(mounted(), `${name} ${path}`).toBe(isMounted)
++      if (text) expect(screen.getByText(text), `${name} ${path}`).toBeInTheDocument()
++      unmount()
++    }
++  })
++
+   it('mounts a kept page (control)', () => {
+     query.mockReturnValue({ data: undefined, isSuccess: false, isError: false })
+     show(`/project/${REF}/editor`)
+diff --git a/apps/studio/vite.config.ts b/apps/studio/vite.config.ts
+index d737f91f..3f5854dd 100644
+--- a/apps/studio/vite.config.ts
++++ b/apps/studio/vite.config.ts
+@@ -569,11 +569,11 @@ export default defineConfig(({ command, mode }) => {
+ 
+   // The dashboard's build, whatever the build host's environment: never the hosted platform, and
+   // the runtime-only features it does not serve switched off (a define reaches every environment).
+-  // Edge Functions and Realtime are served per project: the project's answer switches them off
+-  // where the service is off or the member's role may not use it.
++  // Edge Functions, Realtime and Authentication are served per project: the project's answer
++  // switches them off where the service is off or the member's role may not use it.
+   publicEnvDefines['process.env.NEXT_PUBLIC_IS_PLATFORM'] = JSON.stringify('false')
+   publicEnvDefines['process.env.NEXT_PUBLIC_DISABLED_FEATURES'] = JSON.stringify(
+-    'project_auth:all,project_storage:all'
++    'project_storage:all'
+   )
+ 
+   // Vite's public base keeps asset requests under www's `/dashboard` proxy.

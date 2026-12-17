@@ -97,8 +97,11 @@ func placeProbe(t testing.TB, dir string) {
 }
 
 // gatewayNets are the gateway's networks on every node, at its addresses:
-// ingress, platform, and the functions network at the address the start
-// gate and the node check judge it by (svccfg.Static's GatewayEdge).
+// ingress, platform, and the two networks of per-project servers, which the
+// gateway joins when it is made whether or not the node runs a service (so
+// enabling one never remakes it): the functions network and the Auth
+// network, at the addresses the start gate and the node check judge it by
+// (svccfg.Static's GatewayEdge and GatewayAuth).
 func gatewayNets(t testing.TB) map[string]netip.Addr {
 	t.Helper()
 	conf := nodeConf(t)
@@ -106,7 +109,8 @@ func gatewayNets(t testing.TB) map[string]netip.Addr {
 	if err != nil {
 		t.Fatalf("node config: gateway_ingress_ip: %v", err)
 	}
-	return map[string]netip.Addr{"ingress": ingress, "platform": gatewayIP(t), svccfg.EdgeNetwork: svccfg.Static(conf).GatewayEdge}
+	ad := svccfg.Static(conf)
+	return map[string]netip.Addr{"ingress": ingress, "platform": gatewayIP(t), svccfg.EdgeNetwork: ad.GatewayEdge, svccfg.AuthNetwork: ad.GatewayAuth}
 }
 
 // topology asserts the network attachments of A's and B's containers and of
@@ -623,8 +627,9 @@ func TestReach06_Container(t *testing.T) {
 	topology(t, A, B)
 
 	t.Run("gateway_networks_control", func(t *testing.T) {
-		// The gateway's networks are checked as exactly ingress, platform and
-		// the functions network: a stranger network attached to it is found.
+		// The gateway's networks are checked as exactly ingress, platform, the
+		// functions network and the Auth network: a stranger network attached
+		// to it is found.
 		driftHold(t)
 		net := scratchNet(t, "sp-test-gwstranger", "--internal", "--ipv6=false")
 		docker(t, "network", "connect", net, gatewayName)

@@ -38,7 +38,7 @@ func TestRestore_LocalTimeTarget_StepOrder(t *testing.T) {
 		}
 	}
 	wantSeq(t, seq, []string{"HostState", "HostState", "SetRoute", "TerminatePoolerTenant", "StopPostgREST", "Jobs.StopScheduled", "StopCluster", "WipeData", "Rekey", "StopCluster",
-		"EnsureCluster", "VerifyCluster", "EnsurePostgREST", "SetRoute", "ProbeREST", "RemoveFetch"})
+		"EnsureCluster", "VerifyCluster", "DisableAuth", "EnsurePostgREST", "SetRoute", "ProbeREST", "RemoveFetch"})
 	if p := x.e.project(x.ref); p.State != "active" || x.slot() != "" {
 		t.Fatalf("project %s slot %q", p.State, x.slot())
 	}

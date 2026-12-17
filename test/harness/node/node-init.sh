@@ -247,12 +247,13 @@ done
 if [ -n "$pooler" ]; then
 	ls /images/pool/*.tar 2>/dev/null | grep -qv '^/images/pool/lab-' || { log "a node started with POOLER=1 has no pooler image archive: run make images POOLER=1"; exit 1; }
 fi
-# A node started with SVC=1 needs the three services' archives (make images SVC=1),
+# A node started with SVC=1 needs the four services' archives (make images SVC=1:
+# Realtime, Storage, the function runtime and the Auth server),
 # and keeps the marker $STATE/svc, by which make reach tells the suite so.
 svc=''
 if [ "${SVC:-}" = 1 ]; then
 	svc=1
-	[ "$(ls /images/svc/*.tar 2>/dev/null | wc -l)" -ge 3 ] || { log "a node started with SVC=1 lacks the services' image archives: run make images SVC=1"; exit 1; }
+	[ "$(ls /images/svc/*.tar 2>/dev/null | wc -l)" -ge 4 ] || { log "a node started with SVC=1 lacks the services' image archives: run make images SVC=1"; exit 1; }
 	: >"$STATE/svc"
 else
 	rm -f "$STATE/svc"
@@ -335,6 +336,25 @@ if [ "$mode" = full ]; then
 		sleep 1
 	done) &
 	loop_pid=$!
+fi
+# Names for the outside client in every Auth server of this (development)
+# node: the file auth-hosts beside the node file, which the daemon reads when it
+# creates a server. A test's mail server and identity provider stand at the
+# client's address under these names, which the node CA can certify. The lab is
+# made once this script is ready (make node-up POOLER=1), so a first boot waits
+# for the address, two minutes at most; a node without the lab gets no file.
+auth_hosts() {
+	[ -s "$STATE/outside" ] || return 1
+	o=$(cat "$STATE/outside")
+	case $o in '' | *[!0-9.]*) return 1 ;; esac
+	printf 'mail.sp.test %s\nidp.sp.test %s\n' "$o" "$o" >/etc/supapace/auth-hosts.tmp &&
+		mv /etc/supapace/auth-hosts.tmp /etc/supapace/auth-hosts
+}
+if [ "$mode" = full ]; then
+	auth_hosts || (for _ in $(seq 120); do
+		sleep 1
+		! auth_hosts || break
+	done) &
 fi
 # The harness (make node-up) waits for this, so no caller races the image load.
 touch /run/sp-node-ready

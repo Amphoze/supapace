@@ -157,11 +157,11 @@ func TestResolve_Services(t *testing.T) {
 	r.f.facts[refA] = fa
 	r.f.mu.Unlock()
 	_, raw := resolve(t, r, refA, "ro-1", dashcfg.RoleReadOnly)
-	if string(raw["services"]) != `{"storage":false,"realtime":true,"functions":false,"realtime_service_role":false}` {
+	if string(raw["services"]) != `{"storage":false,"realtime":true,"functions":false,"realtime_service_role":false,"auth":false}` {
 		t.Fatalf("services %s", raw["services"])
 	}
 	_, raw = resolve(t, r, refB, "ro-1", dashcfg.RoleReadOnly)
-	if string(raw["services"]) != `{"storage":false,"realtime":false,"functions":false,"realtime_service_role":false}` {
+	if string(raw["services"]) != `{"storage":false,"realtime":false,"functions":false,"realtime_service_role":false,"auth":false}` {
 		t.Fatalf("services %s", raw["services"])
 	}
 }
@@ -244,7 +244,7 @@ func TestToken_OnlyWhileAServiceIsOn(t *testing.T) {
 			t.Fatalf("a token was signed with no service on: %v", c)
 		}
 	}
-	for _, sv := range []Services{{Storage: true}, {Realtime: true}, {Functions: true}} {
+	for _, sv := range []Services{{Storage: true}, {Realtime: true}, {Functions: true}, {Auth: true}} {
 		r.f.mu.Lock()
 		fa := r.f.facts[refA]
 		fa.Services = sv
@@ -344,5 +344,31 @@ func TestToken_TheTestersOwnAllowance(t *testing.T) {
 	}
 	if n := len(issued(t, r.logs.String())); n != 6+20+1+1+1+spent+6 {
 		t.Errorf("%d issue lines, want one per token", n)
+	}
+}
+
+// With Auth alone on, the Auth admin API's token is an owner's or a
+// developer's: a read_only member gets none, under any purpose.
+func TestToken_AuthOnReadOnlyGetsNone(t *testing.T) {
+	r := newRig(t)
+	r.f.mu.Lock()
+	fa := r.f.facts[refA]
+	fa.Services = Services{Auth: true}
+	r.f.facts[refA] = fa
+	r.f.mu.Unlock()
+	for _, p := range []string{"", "reveal", "token", "test", "dbpass", "authcfg"} {
+		st, b := r.call("/v1/token", r.assertion(refA, "ro-1", dashcfg.RoleReadOnly, p))
+		if want := map[bool]string{true: "read_only", false: "not_allowed"}[p == "token" || p == "test"]; st != 403 || code(t, b) != want {
+			t.Fatalf("%q: %d %s", p, st, b)
+		}
+		r.advance(perToken)
+	}
+	for _, c := range r.f.take() {
+		if strings.HasPrefix(c, "ServiceToken") {
+			t.Fatalf("a token was signed for read_only: %v", c)
+		}
+	}
+	if st, b := r.call("/v1/token", r.assertion(refA, "dev-1", dashcfg.RoleDeveloper, "token")); st != 200 {
+		t.Fatalf("control: %d %s", st, b)
 	}
 }

@@ -26,12 +26,14 @@
 # Test 14 (the create saga, its steps and their failpoints) runs whole twice: at layout 2 in
 # reach-backup's leg 1, at layout 1 in the suite part of dash's unlisted run. reach and
 # reach-host skip it.
-#   svc         the services: a node started DASH=1 SVC=1 (the three service images
-#               loaded) and the services' suite tests (TestReach70 to TestReach89) at
+#   svc         the services: a node started DASH=1 SVC=1 (the four service images
+#               loaded, and the outside lab) and the services' suite tests (TestReach70 to
+#               TestReach89, and Auth's TestSvcAuth) at
 #               layout 2 with the backup tests on (the restores with services, 84 and 85), then
 #               the dashboard's tests that need a service and a browser engine: the
 #               browser door (TestDash23), the Realtime inspector (TestDash25) and the
-#               Edge Functions pages (TestDash26); and TestDash13, whose restore clauses
+#               Edge Functions pages (TestDash26), Auth's settings, pages and a page of
+#               another origin (TestDashAuth); and TestDash13, whose restore clauses
 #               (restore_parked) need a dashboard node with projects at layout 2
 #   lab-limits  by dispatch and on master only: the connection-limit experiment, the
 #               ruleset package's own node tests and the suite's reboot run, on a
@@ -484,7 +486,7 @@ jobs:
           [ "$(sysctl -n kernel.yama.ptrace_scope)" -ge 1 ]
           sudo /usr/local/bin/supapace node check | grep -q '"name":"file-max","ok":true'
           # The services' pinned images are in the node's Docker, by their digests.
-          for k in realtime storage edge_runtime; do
+          for k in realtime storage edge_runtime auth; do
             ref=$(sed -n "s/^ *\"$k\": *{\"tag\": *\"\([^\"]*\)\", *\"digest\": *\"\([^\"]*\)\".*/\1@\2/p" internal/nodecfg/images.lock)
             ref="${ref%:*@*}@${ref##*@}"
             docker image inspect "$ref" >/dev/null
@@ -896,6 +898,7 @@ jobs:
           docker exec sp-node tail -n 200 /var/log/supapaced.log || true
           docker exec sp-node cat /var/log/supapaced.log >"$RUNNER_TEMP/supapaced.log" || true
           docker exec sp-node docker logs --timestamps sp-gateway >"$RUNNER_TEMP/gateway.log" 2>&1 || true
+          docker exec sp-node docker logs --timestamps --tail 5000 sp-studio >"$RUNNER_TEMP/studio.log" 2>&1 || true
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
@@ -903,6 +906,7 @@ jobs:
           path: |
             ${{ runner.temp }}/supapaced.log
             ${{ runner.temp }}/gateway.log
+            ${{ runner.temp }}/studio.log
           if-no-files-found: ignore
           retention-days: 7
       - name: Node down
@@ -963,8 +967,8 @@ jobs:
         if: matrix.part == 'suite'
         run: |
           set -o pipefail
-          make reach DASH=1 SVC=1 SUPAPACE_BACKUP=1 REACH_ARGS="-test.run 'TestReach(7[0-9]|8[0-9])_'" 2>&1 | tee "$RUNNER_TEMP/reach.log"
-          for t in TestReach70_ TestReach84_ TestReach85_; do
+          make reach DASH=1 SVC=1 SUPAPACE_BACKUP=1 REACH_ARGS="-test.run 'TestReach(7[0-9]|8[0-9])_|TestSvcAuth_'" 2>&1 | tee "$RUNNER_TEMP/reach.log"
+          for t in TestReach70_ TestReach84_ TestReach85_ TestSvcAuth_EndToEnd TestSvcAuth_Restore; do
             grep -q -- "^--- PASS: $t" "$RUNNER_TEMP/reach.log" || { echo "$t did not pass" >&2; exit 1; }
           done
       # The dash jobs' nodes have no service: these run only here. The node's default 10 GiB
@@ -973,8 +977,8 @@ jobs:
         if: matrix.part == 'browser'
         run: |
           set -o pipefail
-          make reach-dash DASH=1 SVC=1 REACH_ARGS="-test.run '^(TestDash13_|TestDash23_|TestDash25_|TestDash26_)' -test.timeout 60m" 2>&1 | tee "$RUNNER_TEMP/reach-dash.log"
-          for t in TestDash13_MembershipChanges TestDash23_Door_Browser TestDash25_RealtimeInspector_Browser TestDash26_FunctionsPages_Browser; do
+          make reach-dash DASH=1 SVC=1 REACH_ARGS="-test.run '^(TestDash13_|TestDash23_|TestDash25_|TestDash26_|TestDashAuth_)' -test.timeout 75m" 2>&1 | tee "$RUNNER_TEMP/reach-dash.log"
+          for t in TestDash13_MembershipChanges TestDash23_Door_Browser TestDash25_RealtimeInspector_Browser TestDash26_FunctionsPages_Browser TestDashAuth_SettingsAndUsers TestDashAuth_Pages_Browser TestDashAuth_OtherOrigin_Browser; do
             grep -q -- "^--- PASS: $t " "$RUNNER_TEMP/reach-dash.log" || { echo "$t did not pass" >&2; exit 1; }
           done
           # Its restore clauses need layout 2, which the dash jobs' projects are not at.
@@ -987,6 +991,7 @@ jobs:
           docker exec sp-node tail -n 200 /var/log/supapaced.log || true
           docker exec sp-node cat /var/log/supapaced.log >"$RUNNER_TEMP/supapaced.log" || true
           docker exec sp-node docker logs --timestamps sp-gateway >"$RUNNER_TEMP/gateway.log" 2>&1 || true
+          docker exec sp-node docker logs --timestamps --tail 5000 sp-studio >"$RUNNER_TEMP/studio.log" 2>&1 || true
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
@@ -994,6 +999,7 @@ jobs:
           path: |
             ${{ runner.temp }}/supapaced.log
             ${{ runner.temp }}/gateway.log
+            ${{ runner.temp }}/studio.log
           if-no-files-found: ignore
           retention-days: 7
       - name: Node down

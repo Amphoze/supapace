@@ -1,0 +1,346 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Amphoze <184834775+Amphoze@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 00:00:00 +0000
+Subject: [PATCH 94/94] auth: a connection to the platform address that fails
+ before it is made is tried once more
+
+---
+ .../lib/api/self-hosted/auth-admin.test.ts    |   5 +
+ apps/studio/lib/api/self-hosted/auth-admin.ts |   6 +
+ .../api/self-hosted/edge-functions.test.ts    |  98 ++++++++++++-
+ .../lib/api/self-hosted/edge-functions.ts     | 135 ++++++++++++------
+ 4 files changed, 200 insertions(+), 44 deletions(-)
+
+diff --git a/apps/studio/lib/api/self-hosted/auth-admin.test.ts b/apps/studio/lib/api/self-hosted/auth-admin.test.ts
+index 61bc4bf2..a59ae249 100644
+--- a/apps/studio/lib/api/self-hosted/auth-admin.test.ts
++++ b/apps/studio/lib/api/self-hosted/auth-admin.test.ts
+@@ -194,6 +194,11 @@ describe('sendAdmin', () => {
+     expect(await at({ status: 200, body: 'not json' })).toMatchObject({ status: 502, code: 'auth_unreadable' })
+     expect(await at(new ProjectError(504, 'function_timeout', 'x'))).toMatchObject({ status: 504, code: 'auth_timeout' })
+     expect(await at(new ProjectError(502, 'function_unreachable', 'x'))).toMatchObject({ status: 502, code: 'auth_unreachable' })
++    expect(await at(new ProjectError(502, 'function_no_answer', 'x'))).toMatchObject({
++      status: 502,
++      code: 'auth_no_answer',
++      message: expect.stringContaining('may or may not have been done'),
++    })
+     expect(await at(new Error(`socket ${TOKEN}`))).toMatchObject({ status: 502, code: 'auth_unreachable' })
+   })
+ 
+diff --git a/apps/studio/lib/api/self-hosted/auth-admin.ts b/apps/studio/lib/api/self-hosted/auth-admin.ts
+index fad5ae59..d0d9341c 100644
+--- a/apps/studio/lib/api/self-hosted/auth-admin.ts
++++ b/apps/studio/lib/api/self-hosted/auth-admin.ts
+@@ -17,6 +17,8 @@ export const ADMIN_BODY_BYTES = 4096
+ export const AUTH_OFF = 'Authentication is not enabled for this project'
+ export const USERS_READ_ONLY = 'A read-only member cannot change the project’s users'
+ export const AUTH_UNREACHABLE = 'Authentication could not be reached'
++export const AUTH_NO_ANSWER =
++  'Authentication’s connection ended before it answered, so the action may or may not have been done. Reload the users before you try again.'
+ export const AUTH_TIMEOUT = 'Authentication did not answer within 60 s'
+ export const USERS_ALLOWANCE =
+   'Too many actions on users at once: the dashboard takes one every 10 seconds after a few. Wait a moment and try again.'
+@@ -172,6 +174,10 @@ export async function sendAdmin(req: AdminRequest, sender: typeof send = send):
+     if (error instanceof ProjectError && error.code === 'function_timeout') {
+       throw new ProjectError(504, 'auth_timeout', AUTH_TIMEOUT)
+     }
++    // sent, and no answer: the action may have been done
++    if (error instanceof ProjectError && error.code === 'function_no_answer') {
++      throw new ProjectError(502, 'auth_no_answer', AUTH_NO_ANSWER)
++    }
+     throw new ProjectError(502, 'auth_unreachable', AUTH_UNREACHABLE)
+   }
+   const secrets = [bearer, typeof req.body?.password === 'string' ? req.body.password : '']
+diff --git a/apps/studio/lib/api/self-hosted/edge-functions.test.ts b/apps/studio/lib/api/self-hosted/edge-functions.test.ts
+index 28f7a163..4c410042 100644
+--- a/apps/studio/lib/api/self-hosted/edge-functions.test.ts
++++ b/apps/studio/lib/api/self-hosted/edge-functions.test.ts
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: Apache-2.0
+ // The functions' tester: what the page may ask, what is sent and what is shown of the answer.
+ import { readFileSync } from 'node:fs'
++import { EventEmitter } from 'node:events'
+ import { createServer, request as plainRequest, type Server } from 'node:http'
+ import { createServer as createListener, type AddressInfo } from 'node:net'
+ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+@@ -11,6 +12,7 @@ import {
+   checkTesterRequest,
+   MAX_REQUEST_BODY_BYTES,
+   MAX_RESPONSE_BODY_BYTES,
++  NO_ANSWER,
+   platformAddress,
+   send,
+   shownHeaders,
+@@ -290,6 +292,99 @@ describe('send', () => {
+   })
+ })
+ 
++describe('send, when the connection fails', () => {
++  let server: Server | undefined
++  afterEach(() => new Promise<void>((done) => (server ? server.close(() => done()) : done())))
++  beforeEach(() => vi.spyOn(console, 'error').mockImplementation(() => {}))
++  afterEach(() => vi.restoreAllMocks())
++
++  const req: TesterRequest = { slug: '', path: '/auth/v1/admin/users', method: 'POST', headers: {}, body: '{"email":"a@example.test"}' }
++  async function live(handler: Parameters<typeof createServer>[1]) {
++    server = createServer(handler)
++    await new Promise<void>((done) => server!.listen(0, '127.0.0.1', done))
++    return { host: '127.0.0.1', port: (server!.address() as AddressInfo).port }
++  }
++  async function closedPort() {
++    const l = createListener()
++    await new Promise<void>((done) => l.listen(0, '127.0.0.1', done))
++    const port = (l.address() as AddressInfo).port
++    await new Promise((done) => l.close(done))
++    return port
++  }
++
++  it('tries once more a connection that failed before it was made, and the request is sent once', async () => {
++    let bodies = 0
++    const to = await live((r, res) => {
++      r.resume()
++      r.on('end', () => (bodies++, res.end('{"id":"u"}')))
++    })
++    const refused = await closedPort()
++    const dialled: number[] = []
++    // the first dial reaches nothing, the second the server
++    const transport = ((o: any) => {
++      dialled.push(dialled.length === 0 ? refused : to.port)
++      return plainRequest({ ...o, port: dialled[dialled.length - 1] })
++    }) as never
++    const a = await send(req, 'h.example.test', 'the-token', to, [], transport)
++    expect(a.body).toBe('{"id":"u"}')
++    expect(dialled).toEqual([refused, to.port])
++    expect(bodies).toBe(1)
++  })
++
++  it('over TLS, a handshake that ends before it is made is such a failure too', async () => {
++    const to = await live((r, res) => (r.resume(), r.on('end', () => res.end('ok'))))
++    let calls = 0
++    const transport = ((o: any) => {
++      calls++
++      if (calls > 1) return plainRequest(o)
++      // a TLS socket whose TCP connection was made and whose handshake the peer ended
++      const fake = new EventEmitter() as any
++      fake.end = () => {}
++      fake.destroy = () => {}
++      setTimeout(() => {
++        const socket = Object.assign(new EventEmitter(), { encrypted: true })
++        fake.emit('socket', socket)
++        socket.emit('connect')
++        fake.emit('error', Object.assign(new Error('Client network socket disconnected'), { code: 'ECONNRESET' }))
++      }, 5)
++      return fake
++    }) as never
++    expect((await send(req, 'h.example.test', 'the-token', to, [], transport)).body).toBe('ok')
++    expect(calls).toBe(2)
++  })
++
++  it('tries no third time, and says it could not be reached', async () => {
++    const port = await closedPort()
++    let calls = 0
++    const transport = ((o: any) => (calls++, plainRequest(o))) as never
++    const e: any = await send(req, 'h.example.test', 'the-token', { host: '127.0.0.1', port }, [], transport).catch((e) => e)
++    expect(e).toMatchObject({ status: 502, code: 'function_unreachable' })
++    expect(calls).toBe(2)
++  })
++
++  it('does not send again a request whose connection ended after it was sent: the outcome is not known', async () => {
++    let bodies = 0
++    const to = await live((r) => {
++      r.resume()
++      r.on('end', () => (bodies++, r.socket.destroy()))
++    })
++    let calls = 0
++    const transport = ((o: any) => (calls++, plainRequest(o))) as never
++    const e: any = await send(req, 'h.example.test', 'the-token', to, [], transport).catch((e) => e)
++    expect(e).toMatchObject({ status: 502, code: 'function_no_answer', message: NO_ANSWER })
++    expect([calls, bodies]).toEqual([1, 1])
++  })
++
++  it('logs the failure’s code, never its message, which names the address', async () => {
++    const port = await closedPort()
++    await send(req, 'h.example.test', 'the-token', { host: '127.0.0.1', port }, [], plainRequest as never).catch(() => {})
++    const said = vi.mocked(console.error).mock.calls.map((c) => c.join(' ')).join('\n')
++    expect(said).toContain('ECONNREFUSED')
++    expect(said).not.toContain('127.0.0.1')
++    expect(said).not.toContain('the-token')
++  })
++})
++
+ describe('testFunction', () => {
+   const REF = 'abcdefghijklmnopqrst'
+   const context = {
+@@ -368,7 +463,8 @@ describe('testFunction', () => {
+       method: 'POST',
+       status: '502',
+     })
+-    expect(dialled).toBe(1)
++    // the platform address refused the connection: tried once more, the request sent to neither
++    expect(dialled).toBe(2)
+   })
+ 
+   it('says the tester’s own allowance when the token is refused for it, and sends nothing', async () => {
+diff --git a/apps/studio/lib/api/self-hosted/edge-functions.ts b/apps/studio/lib/api/self-hosted/edge-functions.ts
+index f0fc6169..a4077a45 100644
+--- a/apps/studio/lib/api/self-hosted/edge-functions.ts
++++ b/apps/studio/lib/api/self-hosted/edge-functions.ts
+@@ -172,9 +172,24 @@ export function shownHeaders(raw: string[]): Record<string, string | string[]> {
+   return out
+ }
+ 
++/** The pause before the one second attempt of a connection that failed before it was made. */
++export const RECONNECT_MS = 250
++
++/** Told when the connection ended after the request was sent and before the answer came. */
++export const NO_ANSWER = 'The function’s connection ended before it answered'
++
++// The transport's code of a failure, for the log: a name, never a message, which can hold the address.
++const failureCode = (error: unknown) => {
++  const code = (error as { code?: unknown } | null)?.code
++  return typeof code === 'string' && /^[A-Z0-9_]{1,64}$/.test(code) ? code : 'unknown'
++}
++
+ /**
+- * Sends one checked request to `<host>` over the platform address; follows no redirect. The last
+- * two parameters are the tests': the transport and the deadline.
++ * Sends one checked request to `<host>` over the platform address; follows no redirect. A
++ * connection that fails before it is made (the TCP connection, and over TLS its handshake), when
++ * nothing of the request was sent, is tried once more; a failure after that is not, since the
++ * request may have been taken: it is 502 function_no_answer. The last two parameters are the
++ * tests': the transport and the deadline.
+  */
+ export function send(
+   req: TesterRequest,
+@@ -186,56 +201,90 @@ export function send(
+   deadline = DEADLINE_MS
+ ): Promise<TesterAnswer> {
+   return new Promise((done, fail) => {
++    let out: ReturnType<typeof request> | undefined
++    let retried = false
++    let ended = false
+     const finish = (error?: ProjectError, answer?: TesterAnswer) => {
++      if (ended) return
++      ended = true
+       clearTimeout(timer)
+-      out.destroy()
++      out?.destroy()
+       if (error) fail(error)
+       else done(answer!)
+     }
+-    // the request is made before its timer is set: were its making to throw, no timer would be
+-    // left to end, later, a request that does not exist
+-    const out = transport({
+-      host: to.host,
+-      port: to.port,
+-      servername: host,
+-      ca,
+-      agent: false,
+-      method: req.method,
+-      path: req.path,
+-      maxHeaderSize: 16384,
+-      headers: {
+-        ...req.headers,
+-        Host: host,
+-        Authorization: `Bearer ${bearer}`,
+-        apikey: bearer,
+-        ...(req.body !== undefined ? { 'Content-Length': Buffer.byteLength(req.body) } : {}),
+-      },
+-    })
++    const attempt = () => {
++      // made (TCP, and TLS where the socket is one) — before it, nothing of the request was sent
++      let connected = false
++      const current = transport({
++        host: to.host,
++        port: to.port,
++        servername: host,
++        ca,
++        agent: false,
++        method: req.method,
++        path: req.path,
++        maxHeaderSize: 16384,
++        headers: {
++          ...req.headers,
++          Host: host,
++          Authorization: `Bearer ${bearer}`,
++          apikey: bearer,
++          ...(req.body !== undefined ? { 'Content-Length': Buffer.byteLength(req.body) } : {}),
++        },
++      })
++      out = current
++      current.on('socket', (socket) => {
++        const made = (socket as { encrypted?: boolean }).encrypted ? 'secureConnect' : 'connect'
++        socket.once(made, () => (connected = true))
++      })
++      current.on('response', (res) => {
++        const chunks: Buffer[] = []
++        let size = 0
++        res.on('data', (chunk: Buffer) => {
++          size += chunk.length
++          if (size > MAX_RESPONSE_BODY_BYTES) {
++            finish(new ProjectError(502, 'response_too_large', "The function's response is longer than 1 MiB"))
++          } else chunks.push(chunk)
++        })
++        res.on('end', () =>
++          finish(undefined, {
++            status: res.statusCode ?? 0,
++            headers: shownHeaders(res.rawHeaders),
++            body: Buffer.concat(chunks).toString('utf8'),
++          })
++        )
++        res.on('error', () => finish(new ProjectError(502, 'function_no_answer', NO_ANSWER)))
++      })
++      current.on('error', (error) => {
++        if (ended || current !== out) return
++        // the cause's code alone: its message can name the address
++        console.error(
++          `supapace: the platform address: ${failureCode(error)} (${connected ? 'after the request was sent' : 'before the connection was made'})`
++        )
++        if (connected) return finish(new ProjectError(502, 'function_no_answer', NO_ANSWER))
++        if (retried) {
++          return finish(new ProjectError(502, 'function_unreachable', 'The function could not be reached'))
++        }
++        retried = true
++        current.destroy()
++        setTimeout(() => {
++          if (ended) return
++          try {
++            attempt()
++          } catch {
++            finish(new ProjectError(502, 'function_unreachable', 'The function could not be reached'))
++          }
++        }, RECONNECT_MS)
++      })
++      current.end(req.body)
++    }
++    // the first request is made before the timer is set: were its making to throw, no timer would
++    // be left to end, later, a request that does not exist
++    attempt()
+     const timer = setTimeout(
+       () => finish(new ProjectError(504, 'function_timeout', 'The function’s answer did not end within 60 s')),
+       deadline
+     )
+-    out.on('response', (res) => {
+-      const chunks: Buffer[] = []
+-      let size = 0
+-      res.on('data', (chunk: Buffer) => {
+-        size += chunk.length
+-        if (size > MAX_RESPONSE_BODY_BYTES) {
+-          finish(new ProjectError(502, 'response_too_large', "The function's response is longer than 1 MiB"))
+-        } else chunks.push(chunk)
+-      })
+-      res.on('end', () =>
+-        finish(undefined, {
+-          status: res.statusCode ?? 0,
+-          headers: shownHeaders(res.rawHeaders),
+-          body: Buffer.concat(chunks).toString('utf8'),
+-        })
+-      )
+-      res.on('error', () => finish(new ProjectError(502, 'function_unreachable', 'The function could not be reached')))
+-    })
+-    // the cause is not passed on: it can name the address
+-    out.on('error', () => finish(new ProjectError(502, 'function_unreachable', 'The function could not be reached')))
+-    out.end(req.body)
+   })
+ }
+ 

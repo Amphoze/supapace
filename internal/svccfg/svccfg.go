@@ -1,5 +1,5 @@
-// Package svccfg holds the node constants of the three services (Storage,
-// Realtime, Edge Functions), their platform addresses and port ranges, and
+// Package svccfg holds the node constants of the services (Storage,
+// Realtime, Edge Functions, Auth), their platform addresses and port ranges, and
 // the node-level service secrets, derived from the node key, never stored.
 // It computes; it reads no clock, socket or file.
 package svccfg
@@ -37,35 +37,60 @@ const (
 	BundleMaxBytes, FnMax, EnvMaxBytes                       = 20 << 20, 64, 64 << 10 // per function file; functions and env per project
 )
 
+// Auth: one server per project, auth-<ref> (role label "auth"), on the Auth
+// network at AuthAddr and on the project's network at host AuthHost (the
+// project network's fixed hosts are dashcfg's ClusterHost to ReservedHost),
+// from where it reaches the cluster directly as AuthLogin with at most
+// AuthConns connections. Its signing key and its login's password are the
+// project's sealed secrets AuthKeySecret and AuthLoginSecret.
+const (
+	AuthPrefix                     = "auth-"
+	AuthUID                        = 65522 // also its gid; no project uid may be it
+	AuthPort                       = 9999
+	AuthMemMB, AuthPids            = 128, 64
+	AuthHost                       = 6
+	AuthLogin                      = "supabase_auth_admin"
+	AuthConns                      = 5 // the server's pool and the login's connection limit
+	AuthNetwork, AuthBridge        = "auth", "spa0"
+	AuthKeySecret, AuthLoginSecret = "jwt.auth.private", "pg.supabase_auth_admin.password"
+)
+
+// AuthName is the container name of ref's Auth server.
+func AuthName(ref string) string { return AuthPrefix + ref }
+
 // Addrs are the services' platform addresses, the fixed members of the
 // functions network and the proxy's two port ranges on a node.
 type Addrs struct {
 	Realtime, Storage, GatewayEdge, PoolerEdge netip.Addr // PoolerEdge: fixed, below the runtimes' range
+	GatewayAuth                                netip.Addr // the gateway on the Auth network
 	RtPortLo, RtPortHi, StPortLo, StPortHi     int
 }
 
 // Offsets of the fixed members: the platform subnet's base + 9 and + 10 (the
 // first two free after the pooler's), the functions network's base + 2 and
-// + 3 (base + 1 is the bridge's own address), and its runtimes from base + 16.
+// + 3 (base + 1 is the bridge's own address), and its runtimes from base + 16;
+// on the Auth network likewise the gateway at base + 2 and the servers from
+// base + 16.
 const (
 	realtimeOff, storageOff                   = 9, 10
 	gatewayEdgeOff, poolerEdgeOff, runtimeOff = 2, 3, 16
+	gatewayAuthOff, authOff                   = 2, 16
 )
 
 // classPorts is the room of one class of the proxy: the distance between
 // two port bases.
 const classPorts = StoragePortBase - RealtimePortBase
 
-// serviceUIDs are the two uids no project uid range may contain.
-var serviceUIDs = []int{RealtimeUID, StorageUID}
+// serviceUIDs are the uids no project uid range may contain.
+var serviceUIDs = []int{RealtimeUID, StorageUID, AuthUID}
 
 // For returns the node's service addresses and port ranges, or the joined
 // refusals of a configuration that cannot host them: a network that is not
 // IPv4, an address outside its subnet, a gateway address that is one of
 // them, an allocation range containing a platform address, a runtime range
 // that does not fit the functions network, more slices than one class of
-// the proxy has ports, or a project uid range containing one of the two
-// uids. It assumes nodecfg's
+// the proxy has ports, an Auth range that does not fit the Auth network, or
+// a project uid range containing one of the service uids. It assumes nodecfg's
 // validation passed.
 func For(c nodecfg.Config) (Addrs, error) {
 	a, errs := compute(c)
@@ -96,11 +121,15 @@ func compute(c nodecfg.Config) (Addrs, []error) {
 	var errs []error
 	plat, perr := v4(c.PlatformSubnet)
 	edge, eerr := v4(c.Edge())
+	auth, aerr := v4(c.Auth())
 	if perr != nil {
 		errs = append(errs, fmt.Errorf("platform_subnet: %q is not an IPv4 network", c.PlatformSubnet))
 	}
 	if eerr != nil {
 		errs = append(errs, fmt.Errorf("edge_subnet: %q is not an IPv4 network", c.Edge()))
+	}
+	if aerr != nil {
+		errs = append(errs, fmt.Errorf("auth_subnet: %q is not an IPv4 network", c.Auth()))
 	}
 	gw, _ := netip.ParseAddr(c.GatewayIP)
 	rng, rerr := netip.ParsePrefix(c.PlatformIPRange)
@@ -111,7 +140,8 @@ func compute(c nodecfg.Config) (Addrs, []error) {
 		off    uint32
 		field  string
 	}{{&a.Realtime, perr == nil, plat, realtimeOff, "platform_subnet"}, {&a.Storage, perr == nil, plat, storageOff, "platform_subnet"},
-		{&a.GatewayEdge, eerr == nil, edge, gatewayEdgeOff, "edge_subnet"}, {&a.PoolerEdge, eerr == nil, edge, poolerEdgeOff, "edge_subnet"}} {
+		{&a.GatewayEdge, eerr == nil, edge, gatewayEdgeOff, "edge_subnet"}, {&a.PoolerEdge, eerr == nil, edge, poolerEdgeOff, "edge_subnet"},
+		{&a.GatewayAuth, aerr == nil, auth, gatewayAuthOff, "auth_subnet"}} {
 		if !m.ok {
 			continue
 		}
@@ -134,6 +164,9 @@ func compute(c nodecfg.Config) (Addrs, []error) {
 	if eerr == nil && n > 0 && !RuntimeAddr(c, n-1).IsValid() {
 		errs = append(errs, fmt.Errorf("edge_subnet: %s cannot hold the runtimes of %d slices", edge, n))
 	}
+	if aerr == nil && n > 0 && !AuthAddr(c, n-1).IsValid() {
+		errs = append(errs, fmt.Errorf("auth_subnet: %s cannot hold the Auth servers of %d slices", auth, n))
+	}
 	var err error
 	if a.RtPortLo, a.RtPortHi, err = portRange(RealtimePortBase, n, "realtime"); err != nil {
 		errs = append(errs, err)
@@ -148,13 +181,47 @@ func compute(c nodecfg.Config) (Addrs, []error) {
 // functions network: its base + 16 + index. The zero Addr when the index is
 // out of range or the address is not a host of the network.
 func RuntimeAddr(c nodecfg.Config, subnetIndex int) netip.Addr {
-	edge, err := v4(c.Edge())
+	return memberAddr(c, c.Edge(), runtimeOff, subnetIndex)
+}
+
+// AuthAddr is project slice subnetIndex's Auth server address on the Auth
+// network: its base + 16 + index. The zero Addr when the index is out of
+// range or the address is not a host of the network.
+func AuthAddr(c nodecfg.Config, subnetIndex int) netip.Addr {
+	return memberAddr(c, c.Auth(), authOff, subnetIndex)
+}
+
+// AuthProjectAddr is the Auth server's address on project network
+// subnetIndex: its base + AuthHost. The zero Addr when the index is out of
+// range.
+func AuthProjectAddr(c nodecfg.Config, subnetIndex int) netip.Addr {
+	s := c.Slice(subnetIndex)
+	if !s.IsValid() || s.Bits() > 29 {
+		return netip.Addr{}
+	}
+	return addOffset(s.Addr(), AuthHost)
+}
+
+// AuthUpstream is the gateway's upstream of ref's Auth server in slice
+// subnetIndex, "http://<ipv4>:9999"; "" when AuthAddr has none.
+func AuthUpstream(c nodecfg.Config, subnetIndex int) string {
+	a := AuthAddr(c, subnetIndex)
+	if !a.IsValid() {
+		return ""
+	}
+	return "http://" + a.String() + ":" + strconv.Itoa(AuthPort)
+}
+
+// memberAddr is network's base + off + index for a slice index in range,
+// when that is a host of the network (not its broadcast address).
+func memberAddr(c nodecfg.Config, network string, off uint32, subnetIndex int) netip.Addr {
+	p, err := v4(network)
 	if err != nil || subnetIndex < 0 || subnetIndex >= c.Slices() {
 		return netip.Addr{}
 	}
-	a := addOffset(edge.Addr(), runtimeOff+uint32(subnetIndex))
-	last := addOffset(edge.Addr(), uint32(uint64(1)<<(32-edge.Bits())-1))
-	if !edge.Contains(a) || a == last {
+	a := addOffset(p.Addr(), off+uint32(subnetIndex))
+	last := addOffset(p.Addr(), uint32(uint64(1)<<(32-p.Bits())-1))
+	if !p.Contains(a) || a == last {
 		return netip.Addr{}
 	}
 	return a

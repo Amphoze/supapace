@@ -70,7 +70,7 @@ func TestService_SleepingProjectStaysAsleep(t *testing.T) {
 // a node without room refuses the enable at admission (node_full), with no
 // agent call and nothing admitted.
 func TestService_FunctionsEnableAdmitsAndCarriesTheDeployment(t *testing.T) {
-	if want := map[string]bool{"storage": true, "realtime": true, "functions": true}; !maps.Equal(svcOpen, want) {
+	if want := map[string]bool{"storage": true, "realtime": true, "functions": true, "auth": true}; !maps.Equal(svcOpen, want) {
 		t.Fatalf("svcOpen %v, want %v", svcOpen, want)
 	}
 	e := newSvcEnv(t)
@@ -187,7 +187,7 @@ func TestDelete_ServiceLeftoversGo(t *testing.T) {
 		}
 	})
 	// Ds, then Ps; no Realtime call for a project that never had it.
-	if !slices.Equal(disabled, []string{"DisableStorage", "DisableFunctions", "DisableStorage", "DisableFunctions"}) || slices.Contains(e.ag.methods(ref), "RemoveRealtimeTenant") {
+	if !slices.Equal(disabled, []string{"DisableStorage", "DisableFunctions", "DisableStorage", "DisableFunctions"}) || len(e.ag.callsOf(ref, "RemoveAuth")) != 2 || slices.Contains(e.ag.methods(ref), "RemoveRealtimeTenant") {
 		t.Errorf("disabled %v", disabled)
 	}
 	if calls := e.svcCalls(); !slices.Contains(calls, "EnsureServices") {

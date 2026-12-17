@@ -3,6 +3,7 @@ package gateway
 import (
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -14,6 +15,34 @@ import (
 // dbPasswordBody is the body cap of the database password route: the
 // dashboard socket's (dashsock.MaxPasswordBody).
 const dbPasswordBody = 1 << 10
+
+// authUsersBody is the body cap of the Auth user-admin routes.
+const authUsersBody = 16 << 10
+
+// uuidRE is a canonical UUID, as the Auth server's user ids are written.
+var uuidRE = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
+// authUserAdmin reports a request of the Auth user-admin routes, spelled
+// exactly and without a query, whose handlers take a service_role token:
+// POST of users, invite, magiclink or recover; PATCH or DELETE of one user.
+func authUserAdmin(r *http.Request, raw, ref string) bool {
+	rest, ok := strings.CutPrefix(raw, "/api/platform/auth/"+ref+"/")
+	if !ok || r.RequestURI != raw {
+		return false
+	}
+	switch r.Method {
+	case http.MethodPost:
+		return rest == "users" || rest == "invite" || rest == "magiclink" || rest == "recover"
+	case http.MethodPatch, http.MethodDelete:
+		id, ok := strings.CutPrefix(rest, "users/")
+		return ok && uuidRE.MatchString(id)
+	}
+	return false
+}
+
+// authConfigBody is the body cap of the Auth settings route: the dashboard
+// socket's (dashsock.MaxAuthConfigBody).
+const authConfigBody = 64 << 10
 
 // sessionCookie is the dashboard's session cookie, host-only.
 const sessionCookie = "__Host-sp-session"
@@ -126,11 +155,22 @@ func (d *Dashboard) rules(w http.ResponseWriter, r *http.Request, dt *dashTable,
 			dr.Purpose = "dbpass"
 		}
 	}
+	// The authcfg purpose: an owner's or a developer's PATCH of the project's
+	// Auth settings, spelled exactly and without a query (read_only's was
+	// refused by rule 8). Its body cap holds on the decoded, lower-cased path,
+	// every spelling a server may route as it.
+	authCfg := r.Method == http.MethodPatch && strings.Join(lp, "/") == "api/platform/auth/"+dr.Ref+"/config"
+	if authCfg && (role == dashcfg.RoleOwner || role == dashcfg.RoleDeveloper) &&
+		raw == "/api/platform/auth/"+dr.Ref+"/config" && r.RequestURI == raw {
+		dr.Purpose = "authcfg"
+	}
 	// The token purposes, under which alone the dashboard socket issues a token, each route
 	// spelled exactly (the query is the page's and is not read): "token", a member's POST of the
-	// project's temporary key route; "test", a member's POST of the functions' tester, whose
-	// server adds the token itself and whose tokens are counted apart.
-	if r.Method == http.MethodPost && raw == "/api/platform/projects/"+dr.Ref+"/api-keys/temporary" {
+	// project's temporary key route, or (no query) of an Auth user-admin route; "test", a
+	// member's POST of the functions' tester, whose server adds the token itself and whose
+	// tokens are counted apart. read_only reaches none of them (rule 8).
+	if r.Method == http.MethodPost && raw == "/api/platform/projects/"+dr.Ref+"/api-keys/temporary" ||
+		(role == dashcfg.RoleOwner || role == dashcfg.RoleDeveloper) && authUserAdmin(r, raw, dr.Ref) {
 		dr.Purpose = "token"
 	}
 	if r.Method == http.MethodPost && raw == "/api/edge-functions/test" {
@@ -146,6 +186,14 @@ func (d *Dashboard) rules(w http.ResponseWriter, r *http.Request, dt *dashTable,
 	}
 	if dbPass {
 		limit = dbPasswordBody
+	}
+	if authCfg {
+		limit = authConfigBody
+	}
+	// The user-admin routes' cap holds on every spelling a server may route as them.
+	if len(lp) >= 5 && strings.Join(lp[:4], "/") == "api/platform/auth/"+dr.Ref &&
+		(lp[4] == "users" || lp[4] == "invite" || lp[4] == "magiclink" || lp[4] == "recover") {
+		limit = authUsersBody
 	}
 	if r.ContentLength > limit {
 		return refuse(10, http.StatusRequestEntityTooLarge, "body_too_large")

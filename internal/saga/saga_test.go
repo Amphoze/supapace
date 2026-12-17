@@ -439,6 +439,9 @@ func (f *fakeAgent) RouteFor(s agent.Spec, state string) routes.Project {
 	if s.Functions != nil {
 		rt.Functions = &routes.FunctionsRoute{State: "active"}
 	}
+	if s.Auth != nil {
+		rt.Auth = &routes.AuthRoute{Addr: "http://10.212.24.16:9999"}
+	}
 	return rt
 }
 
@@ -2369,7 +2372,7 @@ func TestDelete_RouteRemovedFirst(t *testing.T) {
 	r := e.runner()
 	e.start(r)
 	e.deleted(r, ref)
-	wantSeq(t, e.ag.methods(ref), []string{"SetRoute", "RemovePoolerTenant", "DisableStorage", "DisableFunctions", "StopPostgREST", "StopCluster", "RemoveNetwork"})
+	wantSeq(t, e.ag.methods(ref), []string{"SetRoute", "RemovePoolerTenant", "DisableStorage", "DisableFunctions", "RemoveAuth", "StopPostgREST", "StopCluster", "RemoveNetwork"})
 	if c := e.ag.callsOf(ref, "SetRoute"); c[0].State != "" || stateAtRoute.Load() != "deleting" {
 		t.Fatalf("route %+v, state %v", c, stateAtRoute.Load())
 	}
@@ -2534,14 +2537,14 @@ func TestSpecFor_DesiredStateWithSecrets(t *testing.T) {
 	must(t, err)
 	dek, err := secrets.UnwrapDEK(e.kek, ref, n, w)
 	must(t, err)
-	for _, role := range []string{"supabase_admin", "postgres", "authenticator", "supabase_read_only_user", "supapace_pooler", "supapace_realtime"} {
+	for _, role := range []string{"supabase_admin", "postgres", "authenticator", "supabase_read_only_user", "supapace_pooler", "supapace_realtime", "supabase_auth_admin"} {
 		want, err := pgsock.ScramSalt(dek, ref, role)
 		must(t, err)
 		if !bytes.Equal(s.Secrets.ScramSalts[role], want) {
 			t.Fatalf("salt of %s", role)
 		}
 	}
-	if len(s.Secrets.ScramSalts) != 6 {
+	if len(s.Secrets.ScramSalts) != 7 {
 		t.Fatalf("salts %v", s.Secrets.ScramSalts)
 	}
 	// Every spec the create handed the agent carried the same secrets.
@@ -2550,7 +2553,7 @@ func TestSpecFor_DesiredStateWithSecrets(t *testing.T) {
 			t.Fatal("no specs recorded")
 		}
 		for _, got := range e.ag.specs {
-			if got.Secrets.PostgresPassword != s.Secrets.PostgresPassword || len(got.Secrets.ScramSalts) != 6 ||
+			if got.Secrets.PostgresPassword != s.Secrets.PostgresPassword || len(got.Secrets.ScramSalts) != 7 ||
 				!bytes.Equal(got.Secrets.ScramSalts["authenticator"], s.Secrets.ScramSalts["authenticator"]) {
 				t.Fatalf("spec without secrets or salts: %#v", got)
 			}

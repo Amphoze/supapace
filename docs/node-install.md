@@ -159,9 +159,10 @@ The node's firewall tables and checks assume nothing else runs on the host:
   - `10.212.9.0/24` the backup network (`backup_subnet`);
   - `10.212.10.0/24` the outbound network of clusters given the outbound option
     (`egress_subnet`);
-  - `10.212.16.0/21` the functions network (`edge_subnet`).
+  - `10.212.16.0/21` the functions network (`edge_subnet`);
+  - `10.212.24.0/21` the Auth servers' network (`auth_subnet`).
 
-  The last two can be moved in the node file before the first start (see
+  The last three can be moved in the node file before the first start (see
   [the node file](#the-node-file-nodejson)); every one of these networks must be disjoint from
   the others and from the host's own routes.
 - **Ids.** Project uids and gids are taken from `700000` to `765535`; none of them may appear
@@ -380,13 +381,13 @@ that runs out (a slow disk) fails the install before it writes any file of the h
 
 ### The services' images
 
-Realtime and Edge Functions (`supapace service enable REF realtime|functions`, on a node
+Realtime, Edge Functions and Auth (`supapace service enable REF realtime|functions|auth`, on a node
 with a studio domain) run pinned upstream images that a node does not fetch unless asked: a
 node without the services pulls nothing for them. Storage has an entry in the lock, pulled
 with the others, but is not built in this release (its enable ends `not_built`). The daemon
 does not pull them:
-`service enable` on a node without them fails. They are the `realtime`, `storage` and
-`edge_runtime` entries of `internal/nodecfg/images.lock`, pulled by their digests (Docker
+`service enable` on a node without them fails. They are the `realtime`, `storage`,
+`edge_runtime` and `auth` entries of `internal/nodecfg/images.lock`, pulled by their digests (Docker
 checks every pulled layer against the digest):
 
 - from a release, at install: run the script with `SP_SVC=1`,
@@ -397,7 +398,12 @@ checks every pulled layer against the digest):
 - from source: `make images PULL_ONLY=1 SVC=1` (with `DASH=1` for the dashboard's).
 
 Check: `docker image inspect public.ecr.aws/supabase/realtime@sha256:…` (the digest of the
-lock) answers for each of the three.
+lock) answers for each of them.
+
+Auth also sends mail. A node may have one default mailer for the projects that name no mail
+server of their own (`supapace node smtp set --host … --port 465|587 --user … --password-file …
+--from …`, see [the node's mailer](operations.md#the-nodes-mailer)); without one, and without
+its own, a project's Auth sends no mail, confirms no address and has sign-up closed.
 
 ### The units
 
@@ -566,7 +572,12 @@ Inbound, from clients, to the node's public IPv4 address:
 Outbound, from the host: the image registries at install and upgrade; the issuer's token
 endpoint ([code flow](#dashboard-sign-in)); the off-site store and the alert destination where
 declared; and, from function runtimes and clusters with the outbound option, the public
-addresses and resolvers above. The node never fetches an issuer's keys.
+addresses and resolvers above. The node never fetches an issuer's keys. From the projects' Auth
+servers: public IPv4 addresses only, TCP 443 (external sign-in providers), 465 and 587 (mail
+servers), and name resolution as the function runtimes have it; never port 25. A firewall in
+front of the node must let those leave for Auth to send mail and to sign in through a provider.
+The Auth servers' network is the node file's `auth_subnet` (a default when absent: a node made
+before Auth gets it at the daemon's next start, without a new `init`).
 
 The node's tables are not a host firewall: they filter what enters and leaves the platform's
 bridges, open nothing and close nothing else, and leave every other table alone. Published
@@ -663,6 +674,7 @@ started. Every key the daemon reads:
 | `rekey_settle_s` | integer | unset | Development nodes only; init refuses it on any other node. |
 | `fn_idle_stop_s` | integer | unset | Development nodes only: a function runtime's idle period. Ignored elsewhere. |
 | `edge_subnet` | IPv4 network | `10.212.16.0/21` | The functions network: private, large enough for a runtime per project. Set it before any project enables functions. |
+| `auth_subnet` | IPv4 network | `10.212.24.0/21` | The Auth servers' network: private, large enough for a server per project. A node file without it takes the default at the next start; set it there when another network of the node overlaps the default, before any project enables Auth. |
 | `storage_quota_mb` | integer | `20480` | Accepted and validated (not negative); no step of this release applies it. |
 | `functions_dns` | list of IPv4 addresses | `1.1.1.1`, `9.9.9.9` | The function runtimes' resolvers, one to three public addresses ([TLS and DNS](#tls-and-dns)). |
 | `outbound_dns` | list of IPv4 addresses | unset | The resolvers of clusters with the outbound option, one to three public addresses. |
@@ -859,6 +871,9 @@ to the dashboard while that issuer is not the dashboard's (a token of the
 taken all the same: revoke it or remove the member). A session lasts `--session-hours` (1 to 8) on the
 host it was made for; `supapace dashboard revoke ISSUER SUB` ends every session of a person
 on the node. What a removal or a lowered role rotates is in `supapace member remove --help`.
+A `read_only` member reads every table of the project's database through SQL, the `auth` schema included
+(sessions' refresh tokens, password hashes): on a project with [Auth](operations.md#auth) a read-only member
+can therefore act as any of its end users. Give the role accordingly.
 
 The member is matched on the token's `iss` and `sub` alone; an e-mail address is a label and a
 way to name a person, never the key. The gateway takes the token's `email` claim, when it is
@@ -1099,7 +1114,10 @@ systemctl start supapaced
 
 Stop the daemon before the images are made: a running daemon checks its platform containers
 every 60 s and would re-create the gateway on the new image while the old daemon still runs,
-and a release's daemon and gateway go together. What stops answering meanwhile is listed
+and a release's daemon and gateway go together. Auth needs both of this release: an older
+gateway serves no `/auth/v1/` path and refuses a project's Auth tokens, and an older daemon
+writes no Auth member into the route. Upgrade them together, as above, before the first
+`service enable REF auth`; with `SVC=1` (`SP_SVC=1` from a release) the Auth image is pulled. What stops answering meanwhile is listed
 under [upgrading from a release](#upgrading-from-a-release).
 
 Do not rerun `scripts/install-node.sh` for an upgrade: it restarts Docker, which stops every

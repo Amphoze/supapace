@@ -400,6 +400,12 @@ func (a *Agent) ensureGateway(ctx context.Context) error {
 		return err
 	}
 	edgeIP := svccfg.Static(a.cfg).GatewayEdge.String()
+	// The Auth network too, on every node: one whose file names no Auth
+	// subnet gets the built-in one here, at the daemon's start.
+	if err := a.EnsureAuthNetwork(ctx); err != nil {
+		return err
+	}
+	authIP := svccfg.Static(a.cfg).GatewayAuth.String()
 	confs, err := a.existing(ctx, gatewayName)
 	if err != nil {
 		return err
@@ -409,8 +415,9 @@ func (a *Agent) ensureGateway(ctx context.Context) error {
 		ing, onIng := c.addr(ingressNet)
 		plat, onPlat := c.addr(platformNet)
 		edge, onEdge := c.addr(svccfg.EdgeNetwork)
+		auth, onAuth := c.addr(svccfg.AuthNetwork)
 		if c.Labels[labelConfig] == conf && onIng && ing == a.cfg.GatewayIngressIP && (!onPlat || plat == a.cfg.GatewayIP) &&
-			(!onEdge || edge == edgeIP) {
+			(!onEdge || edge == edgeIP) && (!onAuth || auth == authIP) {
 			if !onPlat { // interrupted between create and connect
 				if _, err := dockerRun(ctx, "network", "connect", "--ip", a.cfg.GatewayIP, "--", platformNet, gatewayName); err != nil {
 					return err
@@ -418,6 +425,11 @@ func (a *Agent) ensureGateway(ctx context.Context) error {
 			}
 			if !onEdge {
 				if _, err := dockerRun(ctx, edgeConnect(edgeIP)...); err != nil {
+					return err
+				}
+			}
+			if !onAuth { // a gateway made before the node had the Auth network: attached as it runs
+				if _, err := dockerRun(ctx, authConnect(authIP)...); err != nil {
 					return err
 				}
 			}
@@ -445,8 +457,18 @@ func (a *Agent) ensureGateway(ctx context.Context) error {
 	if _, err := dockerRun(ctx, edgeConnect(edgeIP)...); err != nil {
 		return err
 	}
+	if _, err := dockerRun(ctx, authConnect(authIP)...); err != nil {
+		return err
+	}
 	_, err = dockerRun(ctx, "start", "--", gatewayName)
 	return err
+}
+
+// authConnect attaches the gateway to the Auth network at its address,
+// below the ingress network for the default route, as edgeConnect does: auth
+// sorts before ingress too.
+func authConnect(ip string) []string {
+	return []string{"network", "connect", "--ip", ip, "--gw-priority", "-1", "--", svccfg.AuthNetwork, gatewayName}
 }
 
 // edgeConnect attaches the gateway to the functions network at its address,

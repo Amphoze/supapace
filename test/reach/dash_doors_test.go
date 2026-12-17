@@ -195,7 +195,7 @@ func TestReach86_DashboardDoors(t *testing.T) {
 	t.Run("overrides", func(t *testing.T) {
 		for who, s := range map[string]*http.Cookie{"owner": owner, "read_only": ro} {
 			disabled, off := overrides(t, S.Ref, s)
-			if !slices.Equal(off, []string{"storage", "realtime", "functions"}) {
+			if !slices.Equal(off, []string{"storage", "realtime", "functions", "auth"}) {
 				t.Errorf("%s: services off %v", who, off)
 			}
 			for _, f := range []string{"project_storage:all", "realtime:all", "project_edge_function:all"} {

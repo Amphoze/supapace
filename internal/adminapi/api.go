@@ -213,6 +213,7 @@ func New(st *store.Store, kek secrets.KEK, ops Ops, domain string, p nodecfg.Pat
 	m.HandleFunc("POST /v1/dashboard/admins", read(a.addAdmin))
 	m.HandleFunc("POST /v1/dashboard/admins/remove", read(a.removeAdmin))
 	a.routeFunctions(m)
+	a.routeSMTP(m)
 	noRoute := read(func(*http.Request) (any, error) { return nil, notFound("no such route") })
 	m.HandleFunc("/", noRoute)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

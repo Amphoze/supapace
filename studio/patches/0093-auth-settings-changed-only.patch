@@ -1,0 +1,398 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Amphoze <184834775+Amphoze@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 00:00:00 +0000
+Subject: [PATCH 93/94] auth: a settings save sends only what the member
+ changed; a new address asks for its secret again
+
+---
+ .../Auth/AuthProvidersForm/ProviderForm.tsx   | 24 +++++-
+ .../Auth/AuthSettings.selfhosted.test.tsx     | 85 ++++++++++++++++++-
+ .../interfaces/Auth/SmtpForm/SmtpForm.tsx     | 10 +++
+ .../data/auth/auth-config-update-mutation.ts  | 18 ++--
+ .../lib/api/self-hosted/auth-config.test.ts   | 65 ++++++++++----
+ apps/studio/lib/auth-settings.ts              | 47 ++++++++--
+ 6 files changed, 218 insertions(+), 31 deletions(-)
+
+diff --git a/apps/studio/components/interfaces/Auth/AuthProvidersForm/ProviderForm.tsx b/apps/studio/components/interfaces/Auth/AuthProvidersForm/ProviderForm.tsx
+index 1f5c976b..2165ea43 100644
+--- a/apps/studio/components/interfaces/Auth/AuthProvidersForm/ProviderForm.tsx
++++ b/apps/studio/components/interfaces/Auth/AuthProvidersForm/ProviderForm.tsx
+@@ -35,7 +35,13 @@ import { useProjectApiUrl } from '@/data/config/project-endpoint-query'
+ import { useHasEntitlementAccess } from '@/hooks/misc/useCheckEntitlements'
+ import { FGA_PERMISSIONS, useAsyncCheckPermissionsV2 } from '@/hooks/misc/useCheckPermissionsV2'
+ import { useSelectedOrganizationQuery } from '@/hooks/misc/useSelectedOrganization'
+-import { AUTH_SETTINGS_NOT_OFFERED, isAuthSecret, isAuthSetting } from '@/lib/auth-settings'
++import {
++  ADDRESS_CHANGED_TEXT,
++  AUTH_SETTINGS_NOT_OFFERED,
++  isAuthSecret,
++  isAuthSetting,
++  secretsToReenter,
++} from '@/lib/auth-settings'
+ import { BASE_PATH, IS_PLATFORM } from '@/lib/constants'
+ 
+ interface ProviderFormProps {
+@@ -68,13 +74,23 @@ export const SECRET_SET_TEXT = 'A secret is set and is not shown. Leave this emp
+  */
+ export function keepingSetSecrets<T extends Record<string, unknown>>(
+   resolver: Resolver<T>,
+-  secretsSet: string[]
++  shown: Record<string, unknown>
+ ): Resolver<T> {
++  const secretsSet = secretsSetOf(shown)
+   return async (values, context, options) => {
+     const probe: Record<string, unknown> = { ...values }
+     for (const key of secretsSet) if (probe[key] === '') probe[key] = 'set'
+     const result = await resolver(probe as T, context, options)
+-    return Object.keys(result.errors).length > 0 ? result : { values, errors: {} }
++    if (Object.keys(result.errors).length > 0) return result
++    // a stored secret is not sent to a new address unless it is entered again
++    const reenter = secretsToReenter(values, shown)
++    if (reenter.length === 0) return { values, errors: {} }
++    return {
++      values: {},
++      errors: Object.fromEntries(
++        reenter.map((key) => [key, { type: 'custom', message: ADDRESS_CHANGED_TEXT }])
++      ),
++    } as Awaited<ReturnType<Resolver<T>>>
+   }
+ }
+ 
+@@ -204,7 +220,7 @@ export const ProviderForm = ({ config, provider, isActive }: ProviderFormProps)
+     defaultValues: INITIAL_VALUES,
+     resolver: IS_PLATFORM
+       ? zodResolver(provider.validationSchema)
+-      : keepingSetSecrets(zodResolver(provider.validationSchema), secretsSet),
++      : keepingSetSecrets(zodResolver(provider.validationSchema), config as Record<string, unknown>),
+     shouldUnregister: false,
+   })
+ 
+diff --git a/apps/studio/components/interfaces/Auth/AuthSettings.selfhosted.test.tsx b/apps/studio/components/interfaces/Auth/AuthSettings.selfhosted.test.tsx
+index 38965af8..03fbe70e 100644
+--- a/apps/studio/components/interfaces/Auth/AuthSettings.selfhosted.test.tsx
++++ b/apps/studio/components/interfaces/Auth/AuthSettings.selfhosted.test.tsx
+@@ -10,9 +10,11 @@ import { http, HttpResponse } from 'msw'
+ import { beforeEach, describe, expect, it } from 'vitest'
+ 
+ import { AuthProvidersForm } from './AuthProvidersForm'
++import { BasicAuthSettingsForm } from './BasicAuthSettingsForm'
++import SiteUrl from './SiteUrl/SiteUrl'
+ import { SECRET_SET_TEXT } from './AuthProvidersForm/ProviderForm'
+ import { MAILER_NODE_TEXT, MAILER_NONE_TEXT, SmtpForm } from './SmtpForm/SmtpForm'
+-import { AUTH_SETTINGS_NOT_OFFERED } from '@/lib/auth-settings'
++import { ADDRESS_CHANGED_TEXT, AUTH_SETTINGS_NOT_OFFERED } from '@/lib/auth-settings'
+ import type { ProfileContextType } from '@/lib/profile'
+ import { customRender } from '@/tests/lib/custom-render'
+ import { addAPIMock, mswServer } from '@/tests/lib/msw'
+@@ -92,7 +94,8 @@ describe('the providers', () => {
+     // the Save button submits its form by the form attribute, which the test DOM does not follow
+     fireEvent.submit(sheet.querySelector('form')!)
+     await waitFor(() => expect(patched).toHaveLength(1))
+-    expect(patched[0]).toEqual({ EXTERNAL_GITHUB_ENABLED: true, EXTERNAL_GITHUB_CLIENT_ID: 'gh-client-2' })
++    // only the field changed: the switch shown on is not sent back
++    expect(patched[0]).toEqual({ EXTERNAL_GITHUB_CLIENT_ID: 'gh-client-2' })
+     // the request done, no cache keeps what was sent
+     await waitFor(() => expect(qc.getMutationCache().getAll()).toHaveLength(0))
+   })
+@@ -134,3 +137,81 @@ describe('SMTP', () => {
+     expect(screen.queryByText(MAILER_NODE_TEXT)).toBeNull()
+   })
+ })
++
++const SMTP_SET = {
++  SMTP_ADMIN_EMAIL: 'noreply@example.test',
++  SMTP_SENDER_NAME: 'Example',
++  SMTP_USER: 'mailer',
++  SMTP_HOST: 'smtp.example.test',
++  SMTP_PORT: 587,
++  SMTP_MAX_FREQUENCY: 60,
++  secrets_set: ['SMTP_PASS'],
++  mailer: 'project',
++}
++const submit = (field: HTMLElement) => fireEvent.submit(field.closest('form')!)
++
++describe('a save sends only what the member changed', () => {
++  it('URL Configuration: the site URL alone', async () => {
++    customRender(<SiteUrl />, { profileContext: as('developer'), queryClient: client() })
++    const url = await screen.findByDisplayValue('http://localhost:3000')
++    await userEvent.clear(url)
++    await userEvent.type(url, 'https://app.example.test')
++    submit(url)
++    await waitFor(() => expect(patched).toHaveLength(1))
++    expect(patched[0]).toEqual({ SITE_URL: 'https://app.example.test' })
++  })
++
++  it('the sign-in settings: the switch changed alone, never the defaults shown beside it', async () => {
++    Object.assign(config, { DISABLE_SIGNUP: false, MAILER_AUTOCONFIRM: true, EXTERNAL_ANONYMOUS_USERS_ENABLED: false })
++    customRender(<BasicAuthSettingsForm />, { profileContext: as('owner'), queryClient: client() })
++    const anonymous = await screen.findByRole('switch', { name: 'Allow anonymous sign-ins' })
++    await userEvent.click(anonymous)
++    submit(anonymous)
++    await waitFor(() => expect(patched).toHaveLength(1))
++    expect(patched[0]).toEqual({ EXTERNAL_ANONYMOUS_USERS_ENABLED: true })
++  })
++
++  it('SMTP: the sender name alone, the stored password kept', async () => {
++    Object.assign(config, SMTP_SET)
++    customRender(<SmtpForm />, { profileContext: as('owner'), queryClient: client() })
++    const name = await screen.findByDisplayValue('Example')
++    await userEvent.clear(name)
++    await userEvent.type(name, 'Example Two')
++    submit(name)
++    await waitFor(() => expect(patched).toHaveLength(1))
++    expect(patched[0]).toEqual({ SMTP_SENDER_NAME: 'Example Two' })
++  })
++
++  it('SMTP: a new host asks for the password again, and sends nothing without it', async () => {
++    Object.assign(config, SMTP_SET)
++    customRender(<SmtpForm />, { profileContext: as('owner'), queryClient: client() })
++    const host = await screen.findByDisplayValue('smtp.example.test')
++    await userEvent.clear(host)
++    await userEvent.type(host, 'smtp2.example.test')
++    submit(host)
++    expect(await screen.findByText(ADDRESS_CHANGED_TEXT)).toBeInTheDocument()
++    expect(patched).toHaveLength(0)
++    await userEvent.type(screen.getByPlaceholderText('••••••••••••••••'), 'new-smtp-password')
++    submit(host)
++    await waitFor(() => expect(patched).toHaveLength(1))
++    expect(patched[0]).toEqual({ SMTP_HOST: 'smtp2.example.test', SMTP_PASS: 'new-smtp-password' })
++  })
++
++  it('a provider: a new URL asks for its secret again', async () => {
++    Object.assign(config, {
++      EXTERNAL_GITLAB_ENABLED: true,
++      EXTERNAL_GITLAB_CLIENT_ID: 'gl-client',
++      EXTERNAL_GITLAB_SECRET: null,
++      EXTERNAL_GITLAB_URL: 'https://gitlab.example.test',
++      secrets_set: ['EXTERNAL_GITLAB_SECRET'],
++    })
++    customRender(<AuthProvidersForm />, { profileContext: as('owner'), queryClient: client(), nuqs: { searchParams: '?provider=GitLab' } } as any)
++    const sheet = await screen.findByRole('dialog')
++    const url = within(sheet).getByDisplayValue('https://gitlab.example.test')
++    await userEvent.clear(url)
++    await userEvent.type(url, 'https://gitlab2.example.test')
++    fireEvent.submit(sheet.querySelector('form')!)
++    expect(await within(sheet).findByText(ADDRESS_CHANGED_TEXT)).toBeInTheDocument()
++    expect(patched).toHaveLength(0)
++  })
++})
+diff --git a/apps/studio/components/interfaces/Auth/SmtpForm/SmtpForm.tsx b/apps/studio/components/interfaces/Auth/SmtpForm/SmtpForm.tsx
+index 8357f057..c0997c3c 100644
+--- a/apps/studio/components/interfaces/Auth/SmtpForm/SmtpForm.tsx
++++ b/apps/studio/components/interfaces/Auth/SmtpForm/SmtpForm.tsx
+@@ -33,6 +33,7 @@ import { useAuthConfigUpdateMutation } from '@/data/auth/auth-config-update-muta
+ import { useAuthTemplateResetMutation } from '@/data/auth/auth-template-reset-mutation'
+ import { FGA_PERMISSIONS, useAsyncCheckPermissionsV2 } from '@/hooks/misc/useCheckPermissionsV2'
+ import { useSelectedProjectQuery } from '@/hooks/misc/useSelectedProject'
++import { ADDRESS_CHANGED_TEXT, secretsToReenter } from '@/lib/auth-settings'
+ import { IS_PLATFORM } from '@/lib/constants'
+ import { preprocessEmptyNumberInput } from '@/lib/forms/zod-number-input'
+ 
+@@ -116,6 +117,15 @@ export const SmtpForm = () => {
+             path: ['SMTP_PASS'],
+           })
+         }
++        // supapace: a stored password is not sent to a new server unless it is entered again
++        if (
++          !IS_PLATFORM &&
++          data.ENABLE_SMTP &&
++          authConfig &&
++          secretsToReenter(data, authConfig as Record<string, unknown>).includes('SMTP_PASS')
++        ) {
++          ctx.addIssue({ code: 'custom', message: ADDRESS_CHANGED_TEXT, path: ['SMTP_PASS'] })
++        }
+       })
+     ),
+     defaultValues: {
+diff --git a/apps/studio/data/auth/auth-config-update-mutation.ts b/apps/studio/data/auth/auth-config-update-mutation.ts
+index 473b7ee2..e4d63540 100644
+--- a/apps/studio/data/auth/auth-config-update-mutation.ts
++++ b/apps/studio/data/auth/auth-config-update-mutation.ts
+@@ -18,14 +18,21 @@ export type AuthConfigUpdateVariables = {
+   skipInvalidation?: boolean
+ }
+ 
+-export async function updateAuthConfig({ projectRef, config }: AuthConfigUpdateVariables) {
++/** supapace: said when a save off the hosted platform has no settings read to compare with. */
++export const AUTH_CONFIG_NOT_READ = 'Read the settings again before you change them.'
++
++export async function updateAuthConfig(
++  { projectRef, config }: AuthConfigUpdateVariables,
++  shown?: Record<string, unknown>
++) {
++  // supapace: off the hosted platform, only the settings the member changed from those shown,
++  // of the ones the platform manages; a secret left empty is not sent, which keeps the stored one
++  if (!IS_PLATFORM && !shown) throw new Error(AUTH_CONFIG_NOT_READ)
+   const { data, error } = await patch('/platform/auth/{ref}/config', {
+     params: {
+       path: { ref: projectRef },
+     },
+-    // supapace: off the hosted platform, the settings the platform manages alone; a secret left
+-    // empty is not sent, which keeps the stored one
+-    body: IS_PLATFORM ? { ...config } : pickAuthSettings(config),
++    body: IS_PLATFORM ? { ...config } : pickAuthSettings(config, shown!),
+   })
+ 
+   if (error) handleError(error)
+@@ -52,7 +59,8 @@ export const useAuthConfigUpdateMutation = ({
+       // after the caller's own callbacks of this request have run
+       if (!IS_PLATFORM) setTimeout(() => forget.current(), 0)
+     },
+-    mutationFn: (vars) => updateAuthConfig(vars),
++    mutationFn: (vars) =>
++      updateAuthConfig(vars, queryClient.getQueryData(authKeys.authConfig(vars.projectRef))),
+     async onSuccess(data, variables, context) {
+       const { projectRef, skipInvalidation = false } = variables
+ 
+diff --git a/apps/studio/lib/api/self-hosted/auth-config.test.ts b/apps/studio/lib/api/self-hosted/auth-config.test.ts
+index 914c061d..deb1df98 100644
+--- a/apps/studio/lib/api/self-hosted/auth-config.test.ts
++++ b/apps/studio/lib/api/self-hosted/auth-config.test.ts
+@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
+ import { changesOf, handleGetAuthConfig, handlePatchAuthConfig, shownConfig } from './auth-config'
+ import { authConfig, setAuthConfig } from './dash-socket'
+ import { ProjectError, projectContext, runWithProject, type ResolveAnswer, type Role } from './project-context'
+-import { AUTH_SETTINGS, pickAuthSettings } from '@/lib/auth-settings'
++import { AUTH_SETTINGS, pickAuthSettings, secretsToReenter } from '@/lib/auth-settings'
+ 
+ vi.mock('./dash-socket', async (original) => ({
+   ...(await original<typeof import('./dash-socket')>()),
+@@ -62,25 +62,60 @@ describe('the platform’s Auth settings', () => {
+     ])
+   })
+ 
+-  it('are what a form sends: other fields left out, a secret left empty not sent', () => {
++  it('are what a form sends: the settings changed from those shown, a secret entered', () => {
++    const shown = {
++      SITE_URL: 'https://app.example.test',
++      DISABLE_SIGNUP: false,
++      MAILER_AUTOCONFIRM: true,
++      JWT_EXP: 3600,
++      EXTERNAL_GITHUB_CLIENT_ID: null,
++      SMTP_PASS: null,
++      secrets_set: ['SMTP_PASS'],
++    }
+     expect(
+-      pickAuthSettings({
+-        SITE_URL: 'https://app.example.test',
+-        SECURITY_MANUAL_LINKING_ENABLED: true,
+-        EXTERNAL_GOOGLE_ENABLED: true,
+-        EXTERNAL_GOOGLE_SECRET: null,
+-        EXTERNAL_GOOGLE_EMAIL_OPTIONAL: false,
+-        SMTP_PASS: '',
+-        EXTERNAL_GITHUB_SECRET: SECRET,
+-        EXTERNAL_GITHUB_CLIENT_ID: null,
+-      })
++      pickAuthSettings(
++        {
++          SITE_URL: 'https://app.example.test',
++          // shown and not changed, the platform's defaults among them: never sent back
++          DISABLE_SIGNUP: false,
++          MAILER_AUTOCONFIRM: true,
++          JWT_EXP: '3600',
++          EXTERNAL_GITHUB_CLIENT_ID: '',
++          SECURITY_MANUAL_LINKING_ENABLED: true,
++          SMTP_PASS: '',
++          EXTERNAL_GOOGLE_SECRET: null,
++          // changed, or entered
++          URI_ALLOW_LIST: 'https://app.example.test/**',
++          PASSWORD_MIN_LENGTH: 8,
++          EXTERNAL_GITHUB_SECRET: SECRET,
++        },
++        shown
++      )
+     ).toEqual({
+-      SITE_URL: 'https://app.example.test',
+-      EXTERNAL_GOOGLE_ENABLED: true,
++      URI_ALLOW_LIST: 'https://app.example.test/**',
++      PASSWORD_MIN_LENGTH: 8,
+       EXTERNAL_GITHUB_SECRET: SECRET,
+-      EXTERNAL_GITHUB_CLIENT_ID: null,
+     })
+   })
++
++  it('ask a stored secret again when its address changes to another one', () => {
++    const shown = {
++      SMTP_HOST: 'smtp.example.test',
++      EXTERNAL_KEYCLOAK_URL: 'https://id.example.test',
++      EXTERNAL_GITLAB_URL: '',
++      secrets_set: ['SMTP_PASS', 'EXTERNAL_KEYCLOAK_SECRET'],
++    }
++    expect(secretsToReenter({ SMTP_HOST: 'smtp2.example.test', SMTP_PASS: '' }, shown)).toEqual(['SMTP_PASS'])
++    expect(secretsToReenter({ SMTP_HOST: 'smtp2.example.test', SMTP_PASS: SECRET }, shown)).toEqual([])
++    expect(secretsToReenter({ SMTP_HOST: 'smtp.example.test', SMTP_USER: 'other', SMTP_PASS: '' }, shown)).toEqual([])
++    // an empty address sends the secret nowhere
++    expect(secretsToReenter({ SMTP_HOST: '' }, shown)).toEqual([])
++    expect(secretsToReenter({ EXTERNAL_KEYCLOAK_URL: 'https://id2.example.test' }, shown)).toEqual([
++      'EXTERNAL_KEYCLOAK_SECRET',
++    ])
++    // no secret stored: nothing to follow the address
++    expect(secretsToReenter({ EXTERNAL_GITLAB_URL: 'https://git.example.test' }, shown)).toEqual([])
++  })
+ })
+ 
+ describe('shownConfig', () => {
+diff --git a/apps/studio/lib/auth-settings.ts b/apps/studio/lib/auth-settings.ts
+index 6029bbc8..c4d764d5 100644
+--- a/apps/studio/lib/auth-settings.ts
++++ b/apps/studio/lib/auth-settings.ts
+@@ -58,17 +58,54 @@ export const isAuthSecret = (key: string) => AUTH_SETTINGS[key] === 'secret'
+ export const AUTH_SETTINGS_NOT_OFFERED =
+   'Other settings of this kind are not available on this platform yet.'
+ 
++/** A value as the settings compare it: unset and empty are one, a number is its digits. */
++const asSetting = (value: unknown) => (value === null || value === undefined ? '' : String(value))
++
+ /**
+- * What a settings form sends, as the platform takes it: the managed settings alone (a field that is
+- * not offered keeps the value it was shown with, which is the default); a secret left empty or
+- * cleared is not sent, which keeps the stored one.
++ * What a form's save sends: the platform's settings whose value differs from the one the form was
++ * shown, and a secret entered. A value the form shows but the member did not change is never
++ * sent back: a value shown can be the platform's default, which sending would store as the
++ * project's own choice. A secret left empty is not sent, which keeps the stored one.
+  */
+-export function pickAuthSettings(config: Record<string, unknown>): Record<string, unknown> {
++export function pickAuthSettings(
++  config: Record<string, unknown>,
++  shown: Record<string, unknown>
++): Record<string, unknown> {
+   const out: Record<string, unknown> = {}
+   for (const [key, value] of Object.entries(config)) {
+     if (!isAuthSetting(key)) continue
+-    if (isAuthSecret(key) && (value === '' || value === null || value === undefined)) continue
++    if (isAuthSecret(key)) {
++      if (value === '' || value === null || value === undefined) continue
++    } else if (asSetting(value) === asSetting(shown[key])) continue
+     out[key] = value
+   }
+   return out
+ }
++
++/** The secret an address setting sends a stored secret to: SMTP_HOST and the providers' URLs. */
++export function secretOfAddress(key: string): string | undefined {
++  if (key === 'SMTP_HOST') return 'SMTP_PASS'
++  const url = /^EXTERNAL_([A-Z_]+)_URL$/.exec(key)
++  return url && isAuthSecret(`EXTERNAL_${url[1]}_SECRET`) ? `EXTERNAL_${url[1]}_SECRET` : undefined
++}
++
++export const ADDRESS_CHANGED_TEXT = 'The address changed, so enter the secret again.'
++
++/**
++ * The secrets a save must carry again: a stored secret is never shown, so it must not follow an
++ * address the member changes; the control plane refuses such a change without it.
++ */
++export function secretsToReenter(
++  values: Record<string, unknown>,
++  shown: Record<string, unknown>
++): string[] {
++  const set = Array.isArray(shown.secrets_set) ? shown.secrets_set : []
++  const out: string[] = []
++  for (const [key, value] of Object.entries(values)) {
++    const secret = secretOfAddress(key)
++    if (!secret || !set.includes(secret)) continue
++    if (asSetting(value) === '' || asSetting(value) === asSetting(shown[key])) continue
++    if (asSetting(values[secret]) === '') out.push(secret)
++  }
++  return out
++}

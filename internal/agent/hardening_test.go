@@ -48,7 +48,7 @@ func TestEnsureGateway_RecreatesContainerWithOtherArguments(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := f.mutations()
-	if len(m) > 0 && strings.HasSuffix(m[0], "-- edge") { // the functions network, made once
+	for len(m) > 0 && (strings.HasSuffix(m[0], "-- edge") || strings.HasSuffix(m[0], "-- auth")) { // the functions and Auth networks, made once
 		m = m[1:]
 	}
 	if len(m) == 0 || m[0] != "docker rm -f -- sp-gateway" || len(f.argv("create")) != 1 {
@@ -965,8 +965,9 @@ func fastReread(t *testing.T) {
 }
 
 // A healthy adoption costs exactly the Docker calls it cost before
-// endpoint keys were re-read: one member read per network, and one look for
-// the functions network (absent here).
+// endpoint keys were re-read: one member read per network, one look each for
+// the functions and the Auth network (absent here) and one for the
+// project's Auth server (none here).
 func TestCheckAdopted_HealthyCost(t *testing.T) {
 	a, f, s := prAgent(t, 14)
 	prRunning(t, a, f, s)
@@ -974,8 +975,8 @@ func TestCheckAdopted_HealthyCost(t *testing.T) {
 		t.Fatal(err)
 	}
 	log := f.calls()
-	if n := len(log); n != 20 {
-		t.Fatalf("healthy adoption made %d calls, want 20:\n%s", n, strings.Join(log, "\n"))
+	if n := len(log); n != 22 {
+		t.Fatalf("healthy adoption made %d calls, want 22:\n%s", n, strings.Join(log, "\n"))
 	}
 	if n := strings.Count(strings.Join(log, "\n"), "{{json .Containers}}"); n != 3 {
 		t.Fatalf("healthy adoption read members %d times, want 3", n)
@@ -1664,7 +1665,7 @@ func TestGatewayArgs_ForwardingSettings(t *testing.T) {
 	if err := a.EnsureGateway(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if m := f.mutations(); len(m) != 5 || m[0] != "docker rm -f -- sp-gateway" {
+	if m := f.mutations(); len(m) != 6 || m[0] != "docker rm -f -- sp-gateway" {
 		t.Fatalf("a gateway created without the settings: %q", m)
 	}
 	if gw := f.ctrs["sp-gateway"]; !maps.Equal(gw.Sysctls, gwSysctls) || gw.Labels["supapace.config"] != conf {

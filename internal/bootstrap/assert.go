@@ -13,6 +13,7 @@ import (
 	"github.com/Amphoze/supapace/internal/nodecfg"
 	"github.com/Amphoze/supapace/internal/pgconf"
 	"github.com/Amphoze/supapace/internal/pgsock"
+	"github.com/Amphoze/supapace/internal/svccfg"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -421,9 +422,14 @@ func assertRoleSettings(ctx context.Context, c *pgx.Conn, want Baseline, r *repo
 	return nil
 }
 
-// assertServicePasswords: the service roles have no password.
-func assertServicePasswords(ctx context.Context, c *pgx.Conn, _ Baseline, r *report) error {
-	return querySQL(ctx, c, sqlServicePasswords, []any{servicePasswordRoles}, func(rows pgx.Rows) error {
+// assertServicePasswords: the service roles have no password; the Auth
+// server's login may have one only on a project with Auth on (WithAuth).
+func assertServicePasswords(ctx context.Context, c *pgx.Conn, want Baseline, r *report) error {
+	roles := servicePasswordRoles
+	if want.auth {
+		roles = slices.DeleteFunc(slices.Clone(roles), func(n string) bool { return n == svccfg.AuthLogin })
+	}
+	return querySQL(ctx, c, sqlServicePasswords, []any{roles}, func(rows pgx.Rows) error {
 		var n string
 		if err := rows.Scan(&n); err != nil {
 			return err

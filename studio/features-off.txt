@@ -2,6 +2,9 @@
 # written into the image's label supapace.studio.env as ENABLED_FEATURES_<KEY>=false (the key
 # upper-cased, other characters _). Upstream ignores a key it does not know, so each line must
 # be a key of its feature list. env.tsv has a set row for each.
+authentication:show_custom_providers
+authentication:show_manual_linking
+authentication:third_party_auth
 billing:all
 database:replication
 database:restore_to_new_project

@@ -468,7 +468,7 @@ func TestForward_UpstreamHeaderLimitShapes(t *testing.T) {
 	for _, m := range []string{"many", "one", "1xx-big"} {
 		mode.Store(m)
 		w := get()
-		if w.Code != 502 || strings.TrimSpace(w.Body.String()) != `{"code":"upstream_unavailable"}` || len(w.Header()) > 3 {
+		if w.Code != 502 || strings.TrimSpace(w.Body.String()) != `{"code":"upstream_unavailable"}` || len(w.Header()) > 5 || w.Header().Get("Access-Control-Allow-Origin") != "*" {
 			t.Errorf("%s: %d %.80q, %d header fields", m, w.Code, w.Body, len(w.Header()))
 		}
 		if !idle(e) {

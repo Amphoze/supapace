@@ -133,6 +133,9 @@ type Server struct {
 	// verified. Either nil answers that route 503.
 	DBPassword DBPassword
 	Contained  func() bool
+	// AuthConfig, when set before Serve, serves /v1/auth-config (its PATCH
+	// also needs Contained); nil answers that route 503.
+	AuthConfig AuthConfigOps
 
 	pub      ed25519.PublicKey
 	node     string
@@ -295,21 +298,30 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch r.RequestURI {
-	case "/v1/resolve", "/v1/keys", "/v1/token", "/v1/functions", "/v1/db-password":
+	case "/v1/resolve", "/v1/keys", "/v1/token", "/v1/functions", "/v1/db-password", "/v1/auth-config":
 	default:
 		refuse(w, http.StatusNotFound, "not_found")
 		return
 	}
-	if r.Method != http.MethodPost {
+	authPatch := r.RequestURI == "/v1/auth-config" && r.Method == http.MethodPatch
+	if r.RequestURI == "/v1/auth-config" && r.Method != http.MethodGet && !authPatch ||
+		r.RequestURI != "/v1/auth-config" && r.Method != http.MethodPost {
 		refuse(w, http.StatusMethodNotAllowed, "method_not_allowed")
 		return
 	}
-	// One route takes a body, of at most MaxPasswordBody bytes; the others none.
+	// Two requests take a body, the password of at most MaxPasswordBody
+	// bytes and the Auth settings' change of at most MaxAuthConfigBody; the
+	// others none.
+	body := r.RequestURI == "/v1/db-password" || authPatch
 	if r.RequestURI == "/v1/db-password" && r.ContentLength > MaxPasswordBody {
 		refuseWords(w, "body_too_large")
 		return
 	}
-	if r.RequestURI != "/v1/db-password" && r.ContentLength != 0 {
+	if authPatch && r.ContentLength > MaxAuthConfigBody {
+		refuseAuthWords(w, "body_too_large")
+		return
+	}
+	if !body && r.ContentLength != 0 {
 		refuse(w, http.StatusBadRequest, "bad_request")
 		return
 	}
@@ -388,6 +400,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.functions(ctx, w, a, f)
 	case "/v1/db-password":
 		s.dbPassword(ctx, w, r, a)
+	case "/v1/auth-config":
+		if authPatch {
+			s.setAuthConfig(ctx, w, r, a)
+		} else {
+			s.authConfig(ctx, w, a)
+		}
 	default:
 		s.token(ctx, w, a, f)
 	}

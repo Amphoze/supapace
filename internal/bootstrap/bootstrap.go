@@ -29,6 +29,7 @@ import (
 	"strings"
 
 	"github.com/Amphoze/supapace/internal/pgsock"
+	"github.com/Amphoze/supapace/internal/svccfg"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -47,6 +48,11 @@ type Secrets struct {
 	// RealtimePassword is Realtime's login's, set only while the project has
 	// Realtime on: the re-key then sets its verifier where the login exists.
 	RealtimePassword string
+	// AuthPassword is the Auth server's login's (supabase_auth_admin), set
+	// only while the project has Auth on: the re-key then sets its verifier
+	// and the attributes EnableAuth gives the role; without it the re-key
+	// leaves the role as the data has it (DisableAuth undoes it).
+	AuthPassword string
 }
 
 // ErrAssertion is what a caller returns when a blocking assertion has
@@ -65,7 +71,7 @@ var verifierRE = regexp.MustCompile(`^SCRAM-SHA-256\$4096:[A-Za-z0-9+/=]+\$[A-Za
 // verifier with 4096 iterations and nothing else.
 func verifierStatement(prefix, v string) (string, error) {
 	switch prefix {
-	case sqlPasswordSupabaseAdmin, sqlPasswordPostgres, sqlPasswordAuthenticator, sqlPasswordReadOnly, sqlPasswordPooler, sqlPasswordRealtime:
+	case sqlPasswordSupabaseAdmin, sqlPasswordPostgres, sqlPasswordAuthenticator, sqlPasswordReadOnly, sqlPasswordPooler, sqlPasswordRealtime, sqlPasswordAuth:
 	default:
 		return "", errors.New("bootstrap: not a password statement")
 	}
@@ -129,26 +135,7 @@ func run(ctx context.Context, c *pgx.Conn, s Secrets, bl Baseline) error {
 	if err := ensureBackupRole(ctx, c); err != nil {
 		return err
 	}
-	// The functions are created as their owner, supabase_auth_admin.
-	err = execSQL(ctx, c, sqlSetRoleAuthAdmin)
-	if err == nil {
-		err = execSQL(ctx, c, sqlCreateUID)
-	}
-	if err == nil {
-		err = execSQL(ctx, c, sqlCreateRole)
-	}
-	if err == nil {
-		err = execSQL(ctx, c, sqlCreateEmail)
-	}
-	if err == nil {
-		err = execSQL(ctx, c, sqlCreateJWT)
-	}
-	if err == nil {
-		err = execSQL(ctx, c, sqlResetRole)
-	} else {
-		_ = execSQL(ctx, c, sqlResetRole) // best effort: leave the session in its own role; the first error is returned
-	}
-	if err != nil {
+	if err = createAuthFunctions(ctx, c); err != nil {
 		return fmt.Errorf("bootstrap: auth functions: %w", err)
 	}
 	for _, v := range pv {
@@ -178,7 +165,8 @@ type roleVerifier struct {
 // sending anything, in the order their statements are sent: supabase_admin,
 // postgres, authenticator, then, optional (absent from a cluster: skipped by
 // the re-key), the read-only login when s.ReadOnlyPassword is set and
-// Realtime's login when s.RealtimePassword is set. The passwords must differ.
+// Realtime's login when s.RealtimePassword is set and the Auth server's when
+// s.AuthPassword is. The passwords must differ.
 func verifiers(s Secrets) ([]roleVerifier, error) {
 	pw := []struct{ role, password, prefix string }{
 		{"supabase_admin", s.SupabaseAdminPassword, sqlPasswordSupabaseAdmin},
@@ -190,6 +178,9 @@ func verifiers(s Secrets) ([]roleVerifier, error) {
 	}
 	if s.RealtimePassword != "" {
 		pw = append(pw, struct{ role, password, prefix string }{"supapace_realtime", s.RealtimePassword, sqlPasswordRealtime})
+	}
+	if s.AuthPassword != "" {
+		pw = append(pw, struct{ role, password, prefix string }{svccfg.AuthLogin, s.AuthPassword, sqlPasswordAuth})
 	}
 	vs := make([]roleVerifier, len(pw))
 	for i, p := range pw {

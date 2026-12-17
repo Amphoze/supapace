@@ -38,6 +38,8 @@ type Baseline struct {
 
 	Preload         []string `json:"preload"`
 	SessionSettings []string `json:"session_settings"`
+
+	auth bool // WithAuth: the project has Auth on
 }
 
 // Role holds the seven compared attributes of a role.

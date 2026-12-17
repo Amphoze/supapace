@@ -49,7 +49,16 @@ func TestProbeService_ThroughGatewayIngress(t *testing.T) {
 	if got := seen.Load().(string); got != "GET /storage/v1/bucket? apikey="+probeTok+" upgrade=" {
 		t.Fatalf("storage request %q", got)
 	}
+	if err := a.ProbeService(ctx, s.Ref, "auth", probeTok); err != nil {
+		t.Fatal(err)
+	}
+	if got := seen.Load().(string); got != "GET /auth/v1/health? apikey="+probeTok+" upgrade=" {
+		t.Fatalf("auth request %q", got)
+	}
 	status.Store(101)
+	if err := a.ProbeService(ctx, s.Ref, "auth", probeTok); err == nil || !strings.Contains(err.Error(), "101") {
+		t.Errorf("an Auth server answering 101: %v", err)
+	}
 	if err := a.ProbeService(ctx, s.Ref, "realtime", probeTok); err != nil {
 		t.Fatal(err)
 	}

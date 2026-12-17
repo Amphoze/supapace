@@ -148,7 +148,7 @@ func TestRotate_AFunctionsStepStillRunningIsOwed(t *testing.T) {
 	got := rotateSteps(context.Background(), k.kag, k.krn, ref, func(ctx context.Context, _ string) (string, error) {
 		<-ctx.Done()
 		return "", ctx.Err()
-	})
+	}, nil)
 	if got.Err != nil || got.Gateway != "done" || got.Functions != saga.FnKeysOwed {
 		t.Errorf("%+v", got)
 	}

@@ -342,6 +342,7 @@ func TestAssertion_LifetimeSkewAndNode(t *testing.T) {
 		{"purpose token", func(a *Assertion) { a.Purpose = "token" }, t0, "local", nil},
 		{"purpose test", func(a *Assertion) { a.Purpose = "test" }, t0, "local", nil},
 		{"purpose dbpass", func(a *Assertion) { a.Purpose = "dbpass" }, t0, "local", nil},
+		{"purpose authcfg", func(a *Assertion) { a.Purpose = "authcfg" }, t0, "local", nil},
 		{"role developer", func(a *Assertion) { a.Role = "developer" }, t0, "local", nil},
 		{"role read_only", func(a *Assertion) { a.Role = "read_only" }, t0, "local", nil},
 	}
@@ -373,6 +374,8 @@ func TestAssertion_LifetimeSkewAndNode(t *testing.T) {
 		"purpose other":    func(a *Assertion) { a.Purpose = "write" },
 		"purpose DBPASS":   func(a *Assertion) { a.Purpose = "DBPASS" },
 		"purpose dbpass ":  func(a *Assertion) { a.Purpose = "dbpass " },
+		"purpose AUTHCFG":  func(a *Assertion) { a.Purpose = "AUTHCFG" },
+		"purpose authcfg:": func(a *Assertion) { a.Purpose = "authcfg:x" },
 		"ref short":        func(a *Assertion) { a.Ref = "abc" },
 		"ref upper":        func(a *Assertion) { a.Ref = "ABCDEFGHIJ0123456789" },
 		"ref apex":         func(a *Assertion) { a.Ref = "_" },

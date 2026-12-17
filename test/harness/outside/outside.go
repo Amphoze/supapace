@@ -46,7 +46,7 @@ const (
 // Request is one probe. Target must be the node's lab address; Source is 1
 // or 2, the client's first or second lab address.
 type Request struct {
-	Probe      string `json:"probe"` // connect, tls, hold, arrivals, reset
+	Probe      string `json:"probe"` // connect, tls, hold, arrivals, reset, authlab, mail
 	Target     string `json:"target,omitempty"`
 	Port       int    `json:"port,omitempty"`
 	Source     int    `json:"source,omitempty"`
@@ -58,6 +58,13 @@ type Request struct {
 	User       string `json:"user,omitempty"`
 	Password   string `json:"password,omitempty"`
 	Database   string `json:"database,omitempty"`
+	// authlab: the certificate (and key) of the lab's names, the mail
+	// accounts (user: password) and the identity provider's client.
+	Cert         string            `json:"cert,omitempty"`
+	Key          string            `json:"key,omitempty"`
+	Accounts     map[string]string `json:"accounts,omitempty"`
+	ClientID     string            `json:"client_id,omitempty"`
+	ClientSecret string            `json:"client_secret,omitempty"`
 }
 
 // Outcomes, the closed list.
@@ -75,6 +82,8 @@ type Answer struct {
 	Count    int       `json:"count,omitempty"`
 	Names    []string  `json:"names,omitempty"`
 	Arrivals []Arrival `json:"arrivals,omitempty"`
+	Mail     []Mail    `json:"mail,omitempty"`
+	IdP      []IdPHit  `json:"idp,omitempty"`
 	Error    string    `json:"error,omitempty"`
 }
 
@@ -96,6 +105,7 @@ type Server struct {
 	pg    []*pgconn.PgConn
 	stop  []*time.Timer
 	seen  []Arrival
+	lab   authLab
 }
 
 func (s *Server) init() {
@@ -161,7 +171,7 @@ func reply(w http.ResponseWriter, a Answer) {
 // closed set.
 func (s *Server) check(q Request) error {
 	switch q.Probe {
-	case "reset", "arrivals":
+	case "reset", "arrivals", "authlab", "mail":
 		return nil
 	case "connect", "tls", "hold":
 	default:
@@ -187,6 +197,12 @@ func (s *Server) run(ctx context.Context, q Request) Answer {
 	switch q.Probe {
 	case "reset":
 		s.reset()
+	case "authlab":
+		if err := s.startAuthLab(q); err != nil {
+			return Answer{Error: err.Error()}
+		}
+	case "mail":
+		a.Mail, a.IdP = s.lab.record()
 	case "arrivals":
 		s.mu.Lock()
 		a.Arrivals = append([]Arrival(nil), s.seen...)
@@ -400,6 +416,7 @@ func (s *Server) reset() {
 		pc.Conn().Close()
 	}
 	s.held, s.pg, s.stop, s.seen = nil, nil, nil, nil
+	s.lab.clear()
 }
 
 // Arrivals accepts any source on ln, answers one fixed line and records the

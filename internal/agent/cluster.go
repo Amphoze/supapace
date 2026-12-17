@@ -437,6 +437,9 @@ func (a *Agent) clusterAssert(ctx context.Context, conn *pgx.Conn, s Spec, hba b
 	if s.Realtime != nil && s.Realtime.ServiceRole {
 		bl = bl.WithRealtimeServiceRole()
 	}
+	if s.Auth != nil {
+		bl = bl.WithAuth()
+	}
 	r := a.p.RenderDir(s.Ref)
 	var out []nodecfg.CheckResult
 	if hba {

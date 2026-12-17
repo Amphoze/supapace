@@ -111,7 +111,11 @@ func (g *Gateway) serveProject(w http.ResponseWriter, r *http.Request, name, ref
 		return
 	}
 	if c.preflight != nil && c.preflight(r, p) {
-		answerPreflight(w)
+		if c.name == "auth" {
+			answerCORSPreflight(w, r)
+		} else {
+			answerPreflight(w)
+		}
 		return
 	}
 	var bearer, code, msg string

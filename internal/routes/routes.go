@@ -46,6 +46,7 @@ type Project struct {
 	Storage   *StorageRoute   `json:"storage,omitempty"`
 	Realtime  *RealtimeRoute  `json:"realtime,omitempty"`
 	Functions *FunctionsRoute `json:"functions,omitempty"`
+	Auth      *AuthRoute      `json:"auth,omitempty"`
 }
 
 // Rate is a token bucket: refilled at RPS a second, holding at most Burst.
@@ -76,6 +77,11 @@ type FunctionsRoute struct {
 	Fns      map[string]Fn `json:"fns"`       // slug → function; at most 64
 }
 
+// AuthRoute: the project's Auth server.
+type AuthRoute struct {
+	Addr string `json:"addr"` // "http://<ipv4>:9999"
+}
+
 type Fn struct {
 	VerifyJWT bool `json:"verify_jwt"`
 }
@@ -90,7 +96,7 @@ var slugRE = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_-]{0,63}$`)
 
 type Key struct {
 	KID   string `json:"kid"`
-	Class string `json:"class"` // "anon" | "service_role" | "issuer"
+	Class string `json:"class"` // "anon" | "service_role" | "issuer" | "auth"
 	Kty   string `json:"kty"`   // "RSA"
 	N     string `json:"n"`
 	E     string `json:"e"`
@@ -177,7 +183,7 @@ func (f File) validate() error {
 				anon = true
 			case "service_role":
 				service = true
-			case "issuer":
+			case "issuer", "auth":
 			default:
 				return fmt.Errorf("routes: %s: key %q: bad class %q", ref, k.KID, k.Class)
 			}
@@ -226,6 +232,9 @@ func (f File) validateServices(ref string, p Project) error {
 		case r.BytesPerS < 1 || r.BytesPerS > maxBytesPerS:
 			return fmt.Errorf("routes: %s: realtime: bytes_per_s %d is not 1-%d", ref, r.BytesPerS, maxBytesPerS)
 		}
+	}
+	if a := p.Auth; a != nil && !upstream(a.Addr, "9999") {
+		return fmt.Errorf("routes: %s: auth: addr %q is not http://<ipv4>:9999", ref, a.Addr)
 	}
 	if fn := p.Functions; fn != nil {
 		switch {

@@ -323,6 +323,7 @@ func (d *daemon) ensureActive(ctx context.Context) {
 	}
 	d.ensurePlatform(ctx, running)
 	d.roundFunctions(ctx) // after the gateway; the node is contained here
+	d.roundAuth(ctx)
 	if d.noBackupNet.Load() {
 		d.ensureBackupNetwork(ctx)
 	}

@@ -1,0 +1,1368 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Amphoze <184834775+Amphoze@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 00:00:00 +0000
+Subject: [PATCH 92/94] auth: the settings pages read and change the project's
+ Auth settings through the control plane
+
+---
+ .../Auth/AuthProvidersForm/ProviderForm.tsx   |  58 ++++-
+ .../Auth/AuthProvidersForm/index.tsx          |  13 +-
+ .../Auth/AuthSettings.selfhosted.test.tsx     | 136 +++++++++++
+ .../interfaces/Auth/SmtpForm/SmtpForm.tsx     |  29 ++-
+ .../Auth/SmtpForm/SmtpForm.utils.ts           |   6 +-
+ .../data/auth/auth-config-update-mutation.ts  |  24 +-
+ .../hooks/misc/useCheckPermissionsV2.ts       |  20 +-
+ .../lib/api/self-hosted/assertion.test.ts     |   1 +
+ apps/studio/lib/api/self-hosted/assertion.ts  |   2 +-
+ .../lib/api/self-hosted/auth-admin.test.ts    |   2 +-
+ apps/studio/lib/api/self-hosted/auth-admin.ts |   2 +-
+ .../lib/api/self-hosted/auth-config.test.ts   | 213 ++++++++++++++++++
+ .../studio/lib/api/self-hosted/auth-config.ts | 137 +++++++++++
+ .../lib/api/self-hosted/dash-socket.test.ts   | 116 ++++++++++
+ .../studio/lib/api/self-hosted/dash-socket.ts | 149 +++++++++++-
+ apps/studio/lib/auth-settings.ts              |  74 ++++++
+ .../routes/api/platform/auth/$ref/config.ts   |  13 ++
+ 17 files changed, 975 insertions(+), 20 deletions(-)
+ create mode 100644 apps/studio/components/interfaces/Auth/AuthSettings.selfhosted.test.tsx
+ create mode 100644 apps/studio/lib/api/self-hosted/auth-config.test.ts
+ create mode 100644 apps/studio/lib/api/self-hosted/auth-config.ts
+ create mode 100644 apps/studio/lib/auth-settings.ts
+ create mode 100644 apps/studio/routes/api/platform/auth/$ref/config.ts
+
+diff --git a/apps/studio/components/interfaces/Auth/AuthProvidersForm/ProviderForm.tsx b/apps/studio/components/interfaces/Auth/AuthProvidersForm/ProviderForm.tsx
+index 2b5f95c8..1f5c976b 100644
+--- a/apps/studio/components/interfaces/Auth/AuthProvidersForm/ProviderForm.tsx
++++ b/apps/studio/components/interfaces/Auth/AuthProvidersForm/ProviderForm.tsx
+@@ -3,7 +3,7 @@ import { useParams } from 'common'
+ import { useTheme } from 'next-themes'
+ import { useQueryState } from 'nuqs'
+ import { useCallback, useEffect, useId, useMemo, useState } from 'react'
+-import { useForm } from 'react-hook-form'
++import { type Resolver, useForm } from 'react-hook-form'
+ import ReactMarkdown from 'react-markdown'
+ import { toast } from 'sonner'
+ import {
+@@ -35,7 +35,8 @@ import { useProjectApiUrl } from '@/data/config/project-endpoint-query'
+ import { useHasEntitlementAccess } from '@/hooks/misc/useCheckEntitlements'
+ import { FGA_PERMISSIONS, useAsyncCheckPermissionsV2 } from '@/hooks/misc/useCheckPermissionsV2'
+ import { useSelectedOrganizationQuery } from '@/hooks/misc/useSelectedOrganization'
+-import { BASE_PATH } from '@/lib/constants'
++import { AUTH_SETTINGS_NOT_OFFERED, isAuthSecret, isAuthSetting } from '@/lib/auth-settings'
++import { BASE_PATH, IS_PLATFORM } from '@/lib/constants'
+ 
+ interface ProviderFormProps {
+   config: components['schemas']['GoTrueConfigResponse']
+@@ -52,6 +53,31 @@ const optionalConfigKeys = ['EXTERNAL_EMAIL_MAGIC_LINK_DISABLED']
+ const isMissingOptionalKey = (config: object, key: string) =>
+   optionalConfigKeys.includes(key) && (config as Record<string, unknown>)[key] === undefined
+ 
++/** supapace: the secret settings that hold a value, as the read names them (never a value). */
++const secretsSetOf = (config: object): string[] => {
++  const set = (config as { secrets_set?: unknown }).secrets_set
++  return Array.isArray(set) ? set.filter((k): k is string => typeof k === 'string') : []
++}
++
++/** supapace: said of a secret that holds a value, whose field is empty. */
++export const SECRET_SET_TEXT = 'A secret is set and is not shown. Leave this empty to keep it.'
++
++/**
++ * supapace: a provider's check, as upstream's, with each secret that holds a value counted as
++ * given while its field is empty; the values the form sends are its own, never the stand-in.
++ */
++export function keepingSetSecrets<T extends Record<string, unknown>>(
++  resolver: Resolver<T>,
++  secretsSet: string[]
++): Resolver<T> {
++  return async (values, context, options) => {
++    const probe: Record<string, unknown> = { ...values }
++    for (const key of secretsSet) if (probe[key] === '') probe[key] = 'set'
++    const result = await resolver(probe as T, context, options)
++    return Object.keys(result.errors).length > 0 ? result : { values, errors: {} }
++  }
++}
++
+ export const ProviderForm = ({ config, provider, isActive }: ProviderFormProps) => {
+   const { resolvedTheme } = useTheme()
+   const { ref: projectRef } = useParams()
+@@ -160,6 +186,8 @@ export const ProviderForm = ({ config, provider, isActive }: ProviderFormProps)
+   const handleOpenChange = (isOpen: boolean) => {
+     // Remove provider query param from URL when closed
+     if (!isOpen) setUrlProvider(null)
++    // supapace: a closed sheet keeps no secret typed into it
++    if (!isOpen && !IS_PLATFORM) form.reset(INITIAL_VALUES)
+   }
+ 
+   // Open or close the form based on the query parameter
+@@ -168,9 +196,15 @@ export const ProviderForm = ({ config, provider, isActive }: ProviderFormProps)
+     setOpen(isProviderInQuery)
+   }, [urlProvider, provider.title])
+ 
++  const secretsSet = IS_PLATFORM ? [] : secretsSetOf(config)
++  // supapace: off the hosted platform, the fields of the settings the platform manages alone
++  const isOffered = (key: string) => IS_PLATFORM || isAuthSetting(key)
++  const hasHiddenFields = Object.keys(provider.properties).some((key) => !isOffered(key))
+   const form = useForm({
+     defaultValues: INITIAL_VALUES,
+-    resolver: zodResolver(provider.validationSchema),
++    resolver: IS_PLATFORM
++      ? zodResolver(provider.validationSchema)
++      : keepingSetSecrets(zodResolver(provider.validationSchema), secretsSet),
+     shouldUnregister: false,
+   })
+ 
+@@ -227,8 +261,18 @@ export const ProviderForm = ({ config, provider, isActive }: ProviderFormProps)
+ 
+               {Object.keys(provider.properties).map((x: string) => {
+                 if (isMissingOptionalKey(config, x)) return null
++                if (!isOffered(x)) return null
+                 const { entitlementKey } = provider.properties[x]
+                 const hasAccess = entitlementKey == null || hasEntitlementAccess(entitlementKey)
++                const properties =
++                  isAuthSecret(x) && secretsSet.includes(x)
++                    ? {
++                        ...provider.properties[x],
++                        description: [provider.properties[x].description, SECRET_SET_TEXT]
++                          .filter(Boolean)
++                          .join(' '),
++                      }
++                    : provider.properties[x]
+ 
+                 return (
+                   <FormField
+@@ -236,7 +280,7 @@ export const ProviderForm = ({ config, provider, isActive }: ProviderFormProps)
+                     projectRef={projectRef}
+                     organizationSlug={organization?.slug}
+                     name={x}
+-                    properties={provider.properties[x]}
++                    properties={properties}
+                     control={form.control}
+                     readOnly={shouldDisableField(x) || !canUpdateConfig}
+                     hasAccess={hasAccess}
+@@ -244,6 +288,12 @@ export const ProviderForm = ({ config, provider, isActive }: ProviderFormProps)
+                 )
+               })}
+ 
++              {hasHiddenFields && (
++                <SheetSection>
++                  <p className="text-sm text-foreground-lighter">{AUTH_SETTINGS_NOT_OFFERED}</p>
++                </SheetSection>
++              )}
++
+               {provider?.misc?.alert && (
+                 <SheetSection>
+                   <Admonition
+diff --git a/apps/studio/components/interfaces/Auth/AuthProvidersForm/index.tsx b/apps/studio/components/interfaces/Auth/AuthProvidersForm/index.tsx
+index 19aea737..bc9c735f 100644
+--- a/apps/studio/components/interfaces/Auth/AuthProvidersForm/index.tsx
++++ b/apps/studio/components/interfaces/Auth/AuthProvidersForm/index.tsx
+@@ -18,7 +18,14 @@ import { AlertError } from '@/components/ui/AlertError'
+ import { ResourceList } from '@/components/ui/Resource/ResourceList'
+ import { HorizontalShimmerWithIcon } from '@/components/ui/Shimmers'
+ import { useAuthConfigQuery } from '@/data/auth/auth-config-query'
+-import { DOCS_URL } from '@/lib/constants'
++import { isAuthSetting } from '@/lib/auth-settings'
++import { DOCS_URL, IS_PLATFORM } from '@/lib/constants'
++
++// supapace: off the hosted platform, the providers whose switch the platform manages: e-mail and
++// the OAuth providers of its list
++const OFFERED_PROVIDERS = IS_PLATFORM
++  ? PROVIDERS_SCHEMAS
++  : PROVIDERS_SCHEMAS.filter((p) => isAuthSetting(Object.keys(p.properties)[0]))
+ 
+ export const AuthProvidersForm = () => {
+   const { ref: projectRef } = useParams()
+@@ -71,7 +78,7 @@ export const AuthProvidersForm = () => {
+ 
+             <ResourceList>
+               {isLoading &&
+-                PROVIDERS_SCHEMAS.map((provider) => (
++                OFFERED_PROVIDERS.map((provider) => (
+                   <div
+                     key={`provider_${provider.title}`}
+                     className="py-4 px-6 border-b last:border-b-none"
+@@ -80,7 +87,7 @@ export const AuthProvidersForm = () => {
+                   </div>
+                 ))}
+               {isSuccess &&
+-                PROVIDERS_SCHEMAS.map((provider) => {
++                OFFERED_PROVIDERS.map((provider) => {
+                   const providerSchema =
+                     provider.title === 'Phone'
+                       ? {
+diff --git a/apps/studio/components/interfaces/Auth/AuthSettings.selfhosted.test.tsx b/apps/studio/components/interfaces/Auth/AuthSettings.selfhosted.test.tsx
+new file mode 100644
+index 00000000..38965af8
+--- /dev/null
++++ b/apps/studio/components/interfaces/Auth/AuthSettings.selfhosted.test.tsx
+@@ -0,0 +1,136 @@
++// SPDX-License-Identifier: Apache-2.0
++// Off the hosted platform: the providers the platform manages alone, each with its callback URL;
++// a secret that is set is said to be set and never shown, and a save that leaves it empty keeps
++// it; fields the platform does not manage are not offered and not sent; the SMTP page says who
++// sends mail without one; a read_only member reads the settings and changes none.
++import { QueryClient } from '@tanstack/react-query'
++import { fireEvent, screen, waitFor, within } from '@testing-library/react'
++import userEvent from '@testing-library/user-event'
++import { http, HttpResponse } from 'msw'
++import { beforeEach, describe, expect, it } from 'vitest'
++
++import { AuthProvidersForm } from './AuthProvidersForm'
++import { SECRET_SET_TEXT } from './AuthProvidersForm/ProviderForm'
++import { MAILER_NODE_TEXT, MAILER_NONE_TEXT, SmtpForm } from './SmtpForm/SmtpForm'
++import { AUTH_SETTINGS_NOT_OFFERED } from '@/lib/auth-settings'
++import type { ProfileContextType } from '@/lib/profile'
++import { customRender } from '@/tests/lib/custom-render'
++import { addAPIMock, mswServer } from '@/tests/lib/msw'
++
++const as = (role: string) =>
++  ({ profile: { role }, error: null, isLoading: false, isError: false, isSuccess: true }) as unknown as ProfileContextType
++
++let config: Record<string, unknown>
++let patched: Record<string, unknown>[]
++
++beforeEach(() => {
++  patched = []
++  config = {
++    SITE_URL: 'http://localhost:3000',
++    EXTERNAL_EMAIL_ENABLED: true,
++    MAILER_OTP_EXP: 3600,
++    MAILER_OTP_LENGTH: 6,
++    PASSWORD_MIN_LENGTH: 6,
++    PASSWORD_REQUIRED_CHARACTERS: '',
++    EXTERNAL_GITHUB_ENABLED: true,
++    EXTERNAL_GITHUB_CLIENT_ID: 'gh-client',
++    EXTERNAL_GITHUB_SECRET: null,
++    EXTERNAL_GITHUB_EMAIL_OPTIONAL: false,
++    SMTP_PASS: null,
++    secrets_set: ['EXTERNAL_GITHUB_SECRET'],
++    mailer: 'node',
++  }
++  mswServer.use(
++    http.get('*/api/enabled-features-overrides', () =>
++      HttpResponse.json({ disabled_features: [], services_off: [], services_read_only: [] })
++    )
++  )
++  addAPIMock({ method: 'get', path: '/platform/auth/:ref/config', response: (() => HttpResponse.json(config)) as any })
++  addAPIMock({
++    method: 'patch',
++    path: '/platform/auth/:ref/config',
++    response: (async ({ request }: { request: Request }) => {
++      patched.push(await request.json())
++      return HttpResponse.json(config)
++    }) as any,
++  })
++  addAPIMock({
++    method: 'get',
++    path: '/platform/projects/:ref/settings',
++    response: { app_config: { endpoint: 'default.example.test', protocol: 'https' } } as any,
++  })
++})
++
++const client = () => new QueryClient({ defaultOptions: { queries: { retry: false } } })
++
++describe('the providers', () => {
++  it('lists e-mail and the platform’s OAuth providers alone', async () => {
++    customRender(<AuthProvidersForm />, { profileContext: as('developer'), queryClient: client() })
++    expect(await screen.findByText('GitHub')).toBeInTheDocument()
++    for (const name of ['Email', 'Google', 'GitLab', 'KeyCloak', 'Azure', 'LinkedIn (OIDC)', 'Slack (OIDC)', 'Zoom']) {
++      expect(screen.getByText(name), name).toBeInTheDocument()
++    }
++    for (const name of ['Phone', 'Apple', 'SAML 2.0', 'Figma', 'Kakao', 'Spotify', 'WorkOS', 'Slack (Deprecated)', 'Twitter (Deprecated)']) {
++      expect(screen.queryByText(name), name).toBeNull()
++    }
++  })
++
++  it('says a set secret is set, shows the callback URL, offers no other field, and keeps the secret on save', async () => {
++    const qc = client()
++    customRender(<AuthProvidersForm />, { profileContext: as('developer'), queryClient: qc, nuqs: { searchParams: '?provider=GitHub' } } as any)
++    const sheet = await screen.findByRole('dialog')
++    expect(within(sheet).getByText(SECRET_SET_TEXT, { exact: false })).toBeInTheDocument()
++    expect(within(sheet).getByText(AUTH_SETTINGS_NOT_OFFERED)).toBeInTheDocument()
++    expect(within(sheet).queryByText('Allow users without an email')).toBeNull()
++    await waitFor(() =>
++      expect(within(sheet).getByDisplayValue('https://default.example.test/auth/v1/callback')).toBeInTheDocument()
++    )
++    const id = within(sheet).getByDisplayValue('gh-client')
++    await userEvent.clear(id)
++    await userEvent.type(id, 'gh-client-2')
++    expect(within(sheet).getByRole('button', { name: 'Save' })).not.toHaveAttribute('aria-disabled', 'true')
++    // the Save button submits its form by the form attribute, which the test DOM does not follow
++    fireEvent.submit(sheet.querySelector('form')!)
++    await waitFor(() => expect(patched).toHaveLength(1))
++    expect(patched[0]).toEqual({ EXTERNAL_GITHUB_ENABLED: true, EXTERNAL_GITHUB_CLIENT_ID: 'gh-client-2' })
++    // the request done, no cache keeps what was sent
++    await waitFor(() => expect(qc.getMutationCache().getAll()).toHaveLength(0))
++  })
++
++  it('a read_only member reads the settings and may not save them', async () => {
++    customRender(<AuthProvidersForm />, { profileContext: as('read_only'), queryClient: client(), nuqs: { searchParams: '?provider=GitHub' } } as any)
++    const sheet = await screen.findByRole('dialog')
++    expect(within(sheet).getByRole('button', { name: 'Save' })).toHaveAttribute('aria-disabled', 'true')
++  })
++})
++
++describe('SMTP', () => {
++  it('says who sends mail without a server of the project’s own', async () => {
++    customRender(<SmtpForm />, { profileContext: as('owner'), queryClient: client() })
++    expect(await screen.findByText(MAILER_NODE_TEXT)).toBeInTheDocument()
++  })
++
++  it('says when nothing sends mail', async () => {
++    config.mailer = 'none'
++    customRender(<SmtpForm />, { profileContext: as('owner'), queryClient: client() })
++    expect(await screen.findByText(MAILER_NONE_TEXT)).toBeInTheDocument()
++  })
++
++  it('reads a stored password from the names of the secrets set, never from a value', async () => {
++    Object.assign(config, {
++      SMTP_ADMIN_EMAIL: 'noreply@example.test',
++      SMTP_SENDER_NAME: 'Example',
++      SMTP_USER: 'mailer',
++      SMTP_HOST: 'smtp.example.test',
++      SMTP_PORT: 587,
++      SMTP_MAX_FREQUENCY: 60,
++      secrets_set: ['SMTP_PASS'],
++      mailer: 'project',
++    })
++    customRender(<SmtpForm />, { profileContext: as('owner'), queryClient: client() })
++    expect(
++      await screen.findByText('Stored password is hidden. Enter a new password to replace it.')
++    ).toBeInTheDocument()
++    expect(screen.queryByText(MAILER_NODE_TEXT)).toBeNull()
++  })
++})
+diff --git a/apps/studio/components/interfaces/Auth/SmtpForm/SmtpForm.tsx b/apps/studio/components/interfaces/Auth/SmtpForm/SmtpForm.tsx
+index a00cb22b..8357f057 100644
+--- a/apps/studio/components/interfaces/Auth/SmtpForm/SmtpForm.tsx
++++ b/apps/studio/components/interfaces/Auth/SmtpForm/SmtpForm.tsx
+@@ -33,6 +33,7 @@ import { useAuthConfigUpdateMutation } from '@/data/auth/auth-config-update-muta
+ import { useAuthTemplateResetMutation } from '@/data/auth/auth-template-reset-mutation'
+ import { FGA_PERMISSIONS, useAsyncCheckPermissionsV2 } from '@/hooks/misc/useCheckPermissionsV2'
+ import { useSelectedProjectQuery } from '@/hooks/misc/useSelectedProject'
++import { IS_PLATFORM } from '@/lib/constants'
+ import { preprocessEmptyNumberInput } from '@/lib/forms/zod-number-input'
+ 
+ const smtpEnabledSchema = z.object({
+@@ -172,6 +173,8 @@ export const SmtpForm = () => {
+         },
+         onSuccess: () => {
+           toast.success('Successfully updated settings')
++          // supapace: the password typed is kept by no field once it is saved
++          if (!IS_PLATFORM) form.reset({ ...form.getValues(), SMTP_PASS: '' })
+           onSuccess?.()
+         },
+       }
+@@ -181,7 +184,9 @@ export const SmtpForm = () => {
+   const onSubmit: SubmitHandler<SmtpFormValues> = (values) => {
+     const isDisablingSmtp = !values.ENABLE_SMTP && isSmtpEnabled(authConfig)
+ 
+-    if (isDisablingSmtp) {
++    // supapace: off the hosted platform the e-mail templates are the Auth server's own: there is
++    // nothing to reset, and nothing to confirm
++    if (isDisablingSmtp && IS_PLATFORM) {
+       setPendingValues(values)
+       setShowDisableConfirmation(true)
+       return
+@@ -254,6 +259,7 @@ export const SmtpForm = () => {
+       <PageSectionContent>
+         <Form {...form}>
+           <form onSubmit={form.handleSubmit(onSubmit)}>
++            {!IS_PLATFORM && <MailerNote mailer={(authConfig as { mailer?: unknown } | undefined)?.mailer} />}
+             <Card>
+               <CardContent>
+                 <FormField
+@@ -468,6 +474,9 @@ export const SmtpForm = () => {
+                   type="default"
+                   className="rounded-none border-x-0 border-t-0"
+                   description={
++                    !IS_PLATFORM ? (
++                      'The email rate limit will be set to 30 emails per hour after enabling custom SMTP.'
++                    ) : (
+                     <>
+                       The email rate limit will be increased to 30 emails per hour after enabling
+                       custom SMTP. It can be{' '}
+@@ -476,6 +485,7 @@ export const SmtpForm = () => {
+                       </InlineLink>{' '}
+                       at any time.
+                     </>
++                    )
+                   }
+                 />
+               )}
+@@ -514,3 +524,20 @@ export const SmtpForm = () => {
+     </PageSection>
+   )
+ }
++
++/** supapace: who sends the project's mail while it has no SMTP server of its own. */
++export const MAILER_NODE_TEXT =
++  'Without custom SMTP, this project’s auth emails are sent by the platform’s default mailer, at most 30 an hour.'
++export const MAILER_NONE_TEXT =
++  'No mailer sends this project’s auth emails: email confirmation is off, and sign-ups stay closed unless they are opened. Set up custom SMTP, or ask the platform’s operator for a default mailer.'
++
++const MailerNote = ({ mailer }: { mailer: unknown }) => {
++  if (mailer !== 'node' && mailer !== 'none') return null
++  return (
++    <Admonition
++      type={mailer === 'none' ? 'warning' : 'default'}
++      className="mb-4"
++      description={mailer === 'none' ? MAILER_NONE_TEXT : MAILER_NODE_TEXT}
++    />
++  )
++}
+diff --git a/apps/studio/components/interfaces/Auth/SmtpForm/SmtpForm.utils.ts b/apps/studio/components/interfaces/Auth/SmtpForm/SmtpForm.utils.ts
+index ca2301bb..57a4b51f 100644
+--- a/apps/studio/components/interfaces/Auth/SmtpForm/SmtpForm.utils.ts
++++ b/apps/studio/components/interfaces/Auth/SmtpForm/SmtpForm.utils.ts
+@@ -7,12 +7,16 @@ interface AuthConfigForm extends AuthConfig {
+ }
+ 
+ export const isSmtpEnabled = (config?: Partial<AuthConfig>): boolean => {
++  // supapace: off the hosted platform a password's value is never read; `secrets_set` says it is set
++  const secretsSet = (config as { secrets_set?: unknown } | undefined)?.secrets_set
++  const hasPassword =
++    !!config?.SMTP_PASS || (Array.isArray(secretsSet) && secretsSet.includes('SMTP_PASS'))
+   return !!(
+     config?.SMTP_ADMIN_EMAIL &&
+     config?.SMTP_SENDER_NAME &&
+     config?.SMTP_USER &&
+     config?.SMTP_HOST &&
+-    config?.SMTP_PASS &&
++    hasPassword &&
+     config?.SMTP_PORT &&
+     (config?.SMTP_MAX_FREQUENCY ?? 0) >= 0
+   )
+diff --git a/apps/studio/data/auth/auth-config-update-mutation.ts b/apps/studio/data/auth/auth-config-update-mutation.ts
+index 7a7a01b1..473b7ee2 100644
+--- a/apps/studio/data/auth/auth-config-update-mutation.ts
++++ b/apps/studio/data/auth/auth-config-update-mutation.ts
+@@ -1,4 +1,5 @@
+ import { useMutation, useQueryClient } from '@tanstack/react-query'
++import { useRef } from 'react'
+ import { toast } from 'sonner'
+ 
+ import { configKeys } from '../config/keys'
+@@ -6,6 +7,8 @@ import { authKeys } from './keys'
+ import type { components } from '@/data/api'
+ import { handleError, patch } from '@/data/fetchers'
+ import { lintKeys } from '@/data/lint/keys'
++import { pickAuthSettings } from '@/lib/auth-settings'
++import { IS_PLATFORM } from '@/lib/constants'
+ import type { StudioError } from '@/lib/errors/studio-errors'
+ import type { UseCustomMutationOptions } from '@/types'
+ 
+@@ -20,9 +23,9 @@ export async function updateAuthConfig({ projectRef, config }: AuthConfigUpdateV
+     params: {
+       path: { ref: projectRef },
+     },
+-    body: {
+-      ...config,
+-    },
++    // supapace: off the hosted platform, the settings the platform manages alone; a secret left
++    // empty is not sent, which keeps the stored one
++    body: IS_PLATFORM ? { ...config } : pickAuthSettings(config),
+   })
+ 
+   if (error) handleError(error)
+@@ -40,8 +43,15 @@ export const useAuthConfigUpdateMutation = ({
+   'mutationFn'
+ > = {}) => {
+   const queryClient = useQueryClient()
++  // supapace: the variables can hold a secret: no cache keeps them once the request is done
++  const forget = useRef<() => void>(() => {})
+ 
+-  return useMutation<AuthConfigUpdateData, StudioError, AuthConfigUpdateVariables>({
++  const mutation = useMutation<AuthConfigUpdateData, StudioError, AuthConfigUpdateVariables>({
++    ...(IS_PLATFORM ? {} : { gcTime: 0 }),
++    onSettled() {
++      // after the caller's own callbacks of this request have run
++      if (!IS_PLATFORM) setTimeout(() => forget.current(), 0)
++    },
+     mutationFn: (vars) => updateAuthConfig(vars),
+     async onSuccess(data, variables, context) {
+       const { projectRef, skipInvalidation = false } = variables
+@@ -67,6 +77,10 @@ export const useAuthConfigUpdateMutation = ({
+         .catch(() => undefined)
+     },
+     async onError(data, variables, context) {
++      // supapace: a refusal may follow a change whose outcome is not known: read the settings again
++      if (!IS_PLATFORM) {
++        queryClient.invalidateQueries({ queryKey: authKeys.authConfig(variables.projectRef) })
++      }
+       if (onError === undefined) {
+         toast.error(`Failed to update auth configuration: ${data.message}`)
+       } else {
+@@ -75,4 +89,6 @@ export const useAuthConfigUpdateMutation = ({
+     },
+     ...options,
+   })
++  forget.current = mutation.reset
++  return mutation
+ }
+diff --git a/apps/studio/hooks/misc/useCheckPermissionsV2.ts b/apps/studio/hooks/misc/useCheckPermissionsV2.ts
+index 247e8df1..e14680c5 100644
+--- a/apps/studio/hooks/misc/useCheckPermissionsV2.ts
++++ b/apps/studio/hooks/misc/useCheckPermissionsV2.ts
+@@ -6,6 +6,7 @@ import { useSelectedOrganizationQuery } from './useSelectedOrganization'
+ import { useSelectedProjectQuery } from './useSelectedProject'
+ import { PermissionsV2Data, usePermissionsQueryV2 } from '@/data/permissions/permissions-query-v2'
+ import { IS_PLATFORM } from '@/lib/constants'
++import { useIsReadOnlyMember } from '@/lib/member-role'
+ 
+ type ExtractIds<T> = {
+   [K in keyof T]: {
+@@ -168,6 +169,20 @@ function useGetProjectPermissionsV2(
+   }
+ }
+ 
++/**
++ * supapace: off the hosted platform every permission is granted, but the writes of Auth's settings
++ * and users to a read_only member, whose such requests the gateway refuses: the forms show it.
++ */
++export function selfHostedCan(permission: FgaPermissions | FgaPermissions[], isReadOnly: boolean) {
++  const asked = Array.isArray(permission) ? permission : [permission]
++  return !(
++    isReadOnly &&
++    asked.some(
++      (p) => p === FGA_PERMISSIONS.PROJECT.AUTH_CONFIG_WRITE || p === FGA_PERMISSIONS.PROJECT.AUTH_USERS_WRITE
++    )
++  )
++}
++
+ export function useAsyncCheckPermissionsV2(
+   permission: FgaPermissions | FgaPermissions[],
+   overrides?: {
+@@ -177,6 +192,7 @@ export function useAsyncCheckPermissionsV2(
+   }
+ ) {
+   const isLoggedIn = useIsLoggedIn()
++  const isReadOnly = useIsReadOnlyMember()
+   const { organizationSlug, projectRef, permissions } = overrides ?? {}
+ 
+   const {
+@@ -188,12 +204,12 @@ export function useAsyncCheckPermissionsV2(
+   } = useGetProjectPermissionsV2(permissions, organizationSlug, projectRef, isLoggedIn)
+ 
+   const can = useMemo(() => {
+-    if (!IS_PLATFORM) return true
++    if (!IS_PLATFORM) return selfHostedCan(permission, isReadOnly)
+     if (!isLoggedIn) return false
+     if (!isPermissionsSuccess || !allPermissions) return false
+ 
+     return doPermissionsCheckV2(allPermissions, permission, _organizationSlug, _projectRef)
+-  }, [isLoggedIn, isPermissionsSuccess, allPermissions, permission, _organizationSlug, _projectRef])
++  }, [isLoggedIn, isReadOnly, isPermissionsSuccess, allPermissions, permission, _organizationSlug, _projectRef])
+ 
+   // project scoped role wins over org role
+   const role = useMemo<PermissionsV2Data['organizations'][number]['role'] | undefined>(() => {
+diff --git a/apps/studio/lib/api/self-hosted/assertion.test.ts b/apps/studio/lib/api/self-hosted/assertion.test.ts
+index ba4a7cac..f1233f93 100644
+--- a/apps/studio/lib/api/self-hosted/assertion.test.ts
++++ b/apps/studio/lib/api/self-hosted/assertion.test.ts
+@@ -212,6 +212,7 @@ describe('api/self-hosted/assertion', () => {
+       expect(verifyAssertion(sign(payload({ purpose: 'token' })), NOW).purpose).toBe('token')
+       expect(verifyAssertion(sign(payload({ purpose: 'test' })), NOW).purpose).toBe('test')
+       expect(verifyAssertion(sign(payload({ purpose: 'dbpass' })), NOW).purpose).toBe('dbpass')
++      expect(verifyAssertion(sign(payload({ purpose: 'authcfg' })), NOW).purpose).toBe('authcfg')
+     })
+ 
+     it.each([
+diff --git a/apps/studio/lib/api/self-hosted/assertion.ts b/apps/studio/lib/api/self-hosted/assertion.ts
+index ccdb1cf9..0bc21621 100644
+--- a/apps/studio/lib/api/self-hosted/assertion.ts
++++ b/apps/studio/lib/api/self-hosted/assertion.ts
+@@ -30,7 +30,7 @@ const PRINTABLE = /^[\x20-\x7e]{1,255}$/
+ // Control characters, and the two separators that JSON encoders do not all write the same way.
+ const UNWRITTEN = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/
+ const ROLES: readonly unknown[] = ['owner', 'developer', 'read_only']
+-const PURPOSES: readonly unknown[] = ['', 'reveal', 'token', 'test', 'dbpass']
++const PURPOSES: readonly unknown[] = ['', 'reveal', 'token', 'test', 'dbpass', 'authcfg']
+ 
+ // One refusal for every cause: the answer says nothing about which check failed.
+ const refuse = () =>
+diff --git a/apps/studio/lib/api/self-hosted/auth-admin.test.ts b/apps/studio/lib/api/self-hosted/auth-admin.test.ts
+index 1ed89a94..61bc4bf2 100644
+--- a/apps/studio/lib/api/self-hosted/auth-admin.test.ts
++++ b/apps/studio/lib/api/self-hosted/auth-admin.test.ts
+@@ -105,7 +105,7 @@ describe('adminRequest', () => {
+       expect(await refusal(adminRequest(req('PATCH', { ban_duration: ban }), 'user', ID)), String(ban)).toMatchObject({ status: 400 })
+     }
+     for (const id of ['../admin', ID.toUpperCase(), `${ID}/factors`, '']) {
+-      expect(await refusal(adminRequest(req('DELETE'), 'user', id)), id).toMatchObject({ status: 404, code: 'not_found' })
++      expect(await refusal(adminRequest(req('DELETE'), 'user', id)), id).toMatchObject({ status: 404, code: 'user_not_found' })
+     }
+     const long = { email: 'a@example.test', password: 'x'.repeat(ADMIN_BODY_BYTES) }
+     expect(await refusal(adminRequest(req('POST', long), 'users'))).toMatchObject({ status: 413, code: 'body_too_large' })
+diff --git a/apps/studio/lib/api/self-hosted/auth-admin.ts b/apps/studio/lib/api/self-hosted/auth-admin.ts
+index fc1fe01b..fad5ae59 100644
+--- a/apps/studio/lib/api/self-hosted/auth-admin.ts
++++ b/apps/studio/lib/api/self-hosted/auth-admin.ts
+@@ -60,7 +60,7 @@ function email(body: Record<string, unknown>): string {
+ /** The id of the address's user, as the Auth server writes one. */
+ export function userId(id: unknown): string {
+   if (typeof id !== 'string' || !USER_ID.test(id)) {
+-    throw new ProjectError(404, 'not_found', 'No such user')
++    throw new ProjectError(404, 'user_not_found', 'No user has this id')
+   }
+   return id
+ }
+diff --git a/apps/studio/lib/api/self-hosted/auth-config.test.ts b/apps/studio/lib/api/self-hosted/auth-config.test.ts
+new file mode 100644
+index 00000000..914c061d
+--- /dev/null
++++ b/apps/studio/lib/api/self-hosted/auth-config.test.ts
+@@ -0,0 +1,213 @@
++// SPDX-License-Identifier: Apache-2.0
++// The Auth settings' route: what a read shows (never a secret's value), what a change sends (the
++// platform's settings alone, a secret left empty kept), and who may change them.
++import { afterEach, describe, expect, it, vi } from 'vitest'
++
++import { changesOf, handleGetAuthConfig, handlePatchAuthConfig, shownConfig } from './auth-config'
++import { authConfig, setAuthConfig } from './dash-socket'
++import { ProjectError, projectContext, runWithProject, type ResolveAnswer, type Role } from './project-context'
++import { AUTH_SETTINGS, pickAuthSettings } from '@/lib/auth-settings'
++
++vi.mock('./dash-socket', async (original) => ({
++  ...(await original<typeof import('./dash-socket')>()),
++  authConfig: vi.fn(),
++  setAuthConfig: vi.fn(),
++}))
++
++const REF = 'abcdefghij0123456789'
++const SECRET = 'provider-secret-0123456789'
++const ANSWER = {
++  config: { SITE_URL: 'https://app.example.test', DISABLE_SIGNUP: 'true', JWT_EXP: '3600', SMTP_HOST: '' },
++  secrets_set: ['SMTP_PASS'],
++  mailer: 'node' as const,
++}
++const ctx = (role: Role, purpose: 'authcfg' | '' = 'authcfg') =>
++  projectContext(
++    { text: 'v1.the-assertion.sig', ref: REF, iss: 'https://issuer.test', sub: 'u-1', name: 'u', role, purpose },
++    { ref: REF } as ResolveAnswer
++  )
++const patch = (body: unknown, role: Role = 'developer', purpose: 'authcfg' | '' = 'authcfg') =>
++  runWithProject(ctx(role, purpose), () =>
++    handlePatchAuthConfig(
++      new Request(`http://studio.test/api/platform/auth/${REF}/config`, {
++        method: 'PATCH',
++        headers: { 'Content-Type': 'application/json' },
++        body: typeof body === 'string' ? body : JSON.stringify(body),
++      })
++    )
++  )
++async function refusal(p: Promise<unknown>) {
++  const e: any = await p.then(
++    () => undefined,
++    (e) => e
++  )
++  expect(e).toBeInstanceOf(ProjectError)
++  expect(e.message).not.toContain(SECRET)
++  return { status: e.status, code: e.code, message: e.message }
++}
++
++describe('the platform’s Auth settings', () => {
++  it('are the contract’s list: 17 settings and each provider’s switch, client id, secret and, for three, address', () => {
++    expect(Object.keys(AUTH_SETTINGS)).toHaveLength(17 + 13 * 3 + 3)
++    expect(Object.entries(AUTH_SETTINGS).filter(([, k]) => k === 'secret').map(([n]) => n)).toEqual([
++      'SMTP_PASS',
++      ...['AZURE', 'BITBUCKET', 'DISCORD', 'FACEBOOK', 'GITHUB', 'GITLAB', 'GOOGLE', 'KEYCLOAK', 'LINKEDIN_OIDC', 'NOTION', 'SLACK_OIDC', 'TWITCH', 'ZOOM'].map(
++        (p) => `EXTERNAL_${p}_SECRET`
++      ),
++    ])
++    expect(Object.keys(AUTH_SETTINGS).filter((k) => k.endsWith('_URL') && k !== 'SITE_URL')).toEqual([
++      'EXTERNAL_AZURE_URL',
++      'EXTERNAL_GITLAB_URL',
++      'EXTERNAL_KEYCLOAK_URL',
++    ])
++  })
++
++  it('are what a form sends: other fields left out, a secret left empty not sent', () => {
++    expect(
++      pickAuthSettings({
++        SITE_URL: 'https://app.example.test',
++        SECURITY_MANUAL_LINKING_ENABLED: true,
++        EXTERNAL_GOOGLE_ENABLED: true,
++        EXTERNAL_GOOGLE_SECRET: null,
++        EXTERNAL_GOOGLE_EMAIL_OPTIONAL: false,
++        SMTP_PASS: '',
++        EXTERNAL_GITHUB_SECRET: SECRET,
++        EXTERNAL_GITHUB_CLIENT_ID: null,
++      })
++    ).toEqual({
++      SITE_URL: 'https://app.example.test',
++      EXTERNAL_GOOGLE_ENABLED: true,
++      EXTERNAL_GITHUB_SECRET: SECRET,
++      EXTERNAL_GITHUB_CLIENT_ID: null,
++    })
++  })
++})
++
++describe('shownConfig', () => {
++  it('reads each setting with upstream’s type, every secret null, and names the secrets set', () => {
++    const shown = shownConfig(ANSWER)
++    expect(shown).toMatchObject({
++      SITE_URL: 'https://app.example.test',
++      DISABLE_SIGNUP: true,
++      JWT_EXP: 3600,
++      SMTP_HOST: '',
++      SMTP_PASS: null,
++      EXTERNAL_GOOGLE_SECRET: null,
++      EXTERNAL_GOOGLE_ENABLED: false,
++      URI_ALLOW_LIST: '',
++      SMTP_PORT: null,
++      secrets_set: ['SMTP_PASS'],
++      mailer: 'node',
++      // a field upstream's forms read that the platform does not manage: the Auth server's default
++      MAILER_OTP_LENGTH: 6,
++      EXTERNAL_GITHUB_EMAIL_OPTIONAL: false,
++    })
++    for (const [key, kind] of Object.entries(AUTH_SETTINGS)) {
++      if (kind === 'secret') expect(shown[key], key).toBeNull()
++    }
++    expect(JSON.stringify(shownConfig({ ...ANSWER, secrets_set: ['SITE_URL', 'SMTP_PASS'] }).secrets_set)).toBe('["SMTP_PASS"]')
++  })
++})
++
++describe('changesOf', () => {
++  it('takes the platform’s settings with their types, and keeps a secret sent empty', () => {
++    expect(
++      changesOf({
++        SITE_URL: 'https://app.example.test',
++        URI_ALLOW_LIST: null,
++        DISABLE_SIGNUP: false,
++        SMTP_PORT: '587',
++        JWT_EXP: 3600,
++        SMTP_MAX_FREQUENCY: null,
++        SMTP_PASS: '',
++        EXTERNAL_GOOGLE_SECRET: null,
++        EXTERNAL_GITHUB_SECRET: SECRET,
++      })
++    ).toEqual({
++      changes: {
++        SITE_URL: 'https://app.example.test',
++        URI_ALLOW_LIST: '',
++        DISABLE_SIGNUP: false,
++        SMTP_PORT: 587,
++        JWT_EXP: 3600,
++        EXTERNAL_GITHUB_SECRET: SECRET,
++      },
++      secrets: [SECRET],
++    })
++  })
++
++  it('refuses a setting that is not the platform’s, or a value of another type, by name and never by value', async () => {
++    for (const [body, message] of [
++      [{ HOOK_CUSTOM_ACCESS_TOKEN_ENABLED: true }, 'The setting HOOK_CUSTOM_ACCESS_TOKEN_ENABLED is not available on this platform. Nothing was changed.'],
++      [{ 'a b': 1 }, 'A setting was refused: it is not a setting’s name. Nothing was changed.'],
++      [{ DISABLE_SIGNUP: 'true' }, 'The setting DISABLE_SIGNUP must be true or false. Nothing was changed.'],
++      [{ JWT_EXP: 1.5 }, 'The setting JWT_EXP must be a whole number. Nothing was changed.'],
++      [{ SITE_URL: 7 }, 'The setting SITE_URL must be a text. Nothing was changed.'],
++      [{ EXTERNAL_GITHUB_SECRET: { v: SECRET } }, 'The setting EXTERNAL_GITHUB_SECRET must be a text of at most 1024 bytes. Nothing was changed.'],
++      [{ SMTP_PASS: 'x'.repeat(1025) }, 'The setting SMTP_PASS must be a text of at most 1024 bytes. Nothing was changed.'],
++    ] as const) {
++      const r = await refusal(Promise.resolve().then(() => changesOf(body)))
++      expect(r, JSON.stringify(body).slice(0, 60)).toEqual({ status: 400, code: 'bad_config', message })
++    }
++    for (const body of [null, [], 'x']) {
++      expect(await refusal(Promise.resolve().then(() => changesOf(body)))).toMatchObject({ status: 400, code: 'bad_request' })
++    }
++  })
++})
++
++describe('the route', () => {
++  afterEach(() => {
++    vi.mocked(authConfig).mockReset()
++    vi.mocked(setAuthConfig).mockReset()
++  })
++
++  it('answers a read for any member, with the request’s own assertion', async () => {
++    vi.mocked(authConfig).mockResolvedValue(ANSWER)
++    for (const role of ['owner', 'developer', 'read_only'] as const) {
++      const response = await runWithProject(ctx(role, ''), () => handleGetAuthConfig())
++      expect(response.headers.get('cache-control')).toBe('no-store')
++      expect(await response.json()).toMatchObject({ SITE_URL: 'https://app.example.test', SMTP_PASS: null })
++    }
++    expect(vi.mocked(authConfig).mock.calls[0][0]).toMatchObject({ text: 'v1.the-assertion.sig', ref: REF, role: 'owner' })
++  })
++
++  it('sends a change and answers the settings read again', async () => {
++    vi.mocked(setAuthConfig).mockResolvedValue({ operation_id: 4 })
++    vi.mocked(authConfig).mockResolvedValue(ANSWER)
++    const response = await patch({ SITE_URL: 'https://app.example.test', EXTERNAL_GITHUB_SECRET: SECRET })
++    expect(await response.json()).toMatchObject({ SITE_URL: 'https://app.example.test', EXTERNAL_GITHUB_SECRET: null })
++    expect(vi.mocked(setAuthConfig).mock.calls).toEqual([
++      [
++        expect.objectContaining({ role: 'developer', purpose: 'authcfg' }),
++        { SITE_URL: 'https://app.example.test', EXTERNAL_GITHUB_SECRET: SECRET },
++        [SECRET],
++      ],
++    ])
++    // nothing to change: nothing sent
++    await patch({ SMTP_PASS: '' })
++    expect(setAuthConfig).toHaveBeenCalledTimes(1)
++    // saved, but not read again: said so
++    vi.mocked(authConfig).mockRejectedValue(new ProjectError(503, 'project_unavailable', 'x'))
++    expect(await refusal(patch({ SITE_URL: 'https://app.example.test' }))).toMatchObject({ status: 503, code: 'not_reread' })
++  })
++
++  it('refuses a change by read_only, or without the purpose, before anything is read or sent', async () => {
++    for (const [role, purpose] of [
++      ['read_only', 'authcfg'],
++      ['owner', ''],
++    ] as const) {
++      expect(await refusal(patch({ SITE_URL: 'https://app.example.test' }, role, purpose))).toMatchObject({
++        status: 403,
++        code: 'not_allowed',
++      })
++    }
++    expect(setAuthConfig).not.toHaveBeenCalled()
++    expect(authConfig).not.toHaveBeenCalled()
++  })
++
++  it('refuses a body it cannot read, and one longer than 64 KiB', async () => {
++    expect(await refusal(patch('not json'))).toMatchObject({ status: 400, code: 'bad_request' })
++    expect(await refusal(patch({ URI_ALLOW_LIST: 'x'.repeat(64 * 1024) }))).toMatchObject({ status: 413 })
++    expect(setAuthConfig).not.toHaveBeenCalled()
++  })
++})
+diff --git a/apps/studio/lib/api/self-hosted/auth-config.ts b/apps/studio/lib/api/self-hosted/auth-config.ts
+new file mode 100644
+index 00000000..ba5a39c4
+--- /dev/null
++++ b/apps/studio/lib/api/self-hosted/auth-config.ts
+@@ -0,0 +1,137 @@
++// SPDX-License-Identifier: Apache-2.0
++// GET and PATCH /api/platform/auth/<ref>/config: the project's Auth settings, as the control plane
++// keeps them. A read is for any member and never holds a secret's value: each secret is null, and
++// `secrets_set` names those that hold one. A change is an owner's or a developer's, of the
++// platform's settings alone (lib/auth-settings.ts); a secret sent empty or null keeps the stored
++// one. The values sent go to the control plane under the request's own assertion and nowhere
++// else: no log line, no answer, no error, no cache.
++import {
++  AUTH_CONFIG_NOT_ALLOWED,
++  authConfig,
++  setAuthConfig,
++  type AuthConfigAnswer,
++} from './dash-socket'
++import { readBounded } from './db-password'
++import { getProjectContext, ProjectError } from './project-context'
++import { AUTH_PROVIDERS, AUTH_SETTINGS, isAuthSecret, isAuthSetting } from '@/lib/auth-settings'
++
++/** The body's bound, as the control plane's. */
++export const AUTH_CONFIG_BODY_BYTES = 64 * 1024
++const SECRET_BYTES = 1024
++
++// Fields the served pages read that the platform does not manage, at the Auth server's defaults:
++// they are not offered, and a form that holds them does not send them.
++const UNMANAGED: Readonly<Record<string, unknown>> = {
++  MAILER_SECURE_EMAIL_CHANGE_ENABLED: true,
++  SECURITY_UPDATE_PASSWORD_REQUIRE_REAUTHENTICATION: false,
++  SECURITY_UPDATE_PASSWORD_REQUIRE_CURRENT_PASSWORD: false,
++  PASSWORD_HIBP_ENABLED: false,
++  PASSWORD_REQUIRED_CHARACTERS: '',
++  MAILER_OTP_LENGTH: 6,
++  SECURITY_MANUAL_LINKING_ENABLED: false,
++  SECURITY_CAPTCHA_ENABLED: false,
++  EXTERNAL_PHONE_ENABLED: false,
++  HOOK_SEND_SMS_ENABLED: false,
++  EXTERNAL_GOOGLE_SKIP_NONCE_CHECK: false,
++  ...Object.fromEntries(AUTH_PROVIDERS.map((p) => [`EXTERNAL_${p}_EMAIL_OPTIONAL`, false])),
++}
++
++/** The settings as the pages read them: upstream's names and types, every secret null. */
++export function shownConfig(answer: AuthConfigAnswer): Record<string, unknown> {
++  const out: Record<string, unknown> = { ...UNMANAGED }
++  for (const [key, kind] of Object.entries(AUTH_SETTINGS)) {
++    const value = answer.config[key]
++    if (kind === 'secret') out[key] = null
++    else if (kind === 'bool') out[key] = value === 'true'
++    else if (kind === 'int') out[key] = value !== undefined && /^\d{1,15}$/.test(value) ? Number(value) : null
++    else out[key] = value ?? ''
++  }
++  return { ...out, secrets_set: answer.secrets_set.filter(isAuthSecret), mailer: answer.mailer }
++}
++
++const refused = (message: string, status = 400, code = 'bad_config') =>
++  new ProjectError(status, code, `${message} Nothing was changed.`)
++
++/**
++ * The changes a body names, as the control plane takes them, and the secrets among them. A
++ * setting that is not the platform's, or a value of another type, is refused with its name, never
++ * its value.
++ */
++export function changesOf(value: unknown): {
++  changes: Record<string, string | number | boolean>
++  secrets: string[]
++} {
++  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
++    throw refused('The request body must be one JSON object of settings.', 400, 'bad_request')
++  }
++  const changes: Record<string, string | number | boolean> = {}
++  const secrets: string[] = []
++  for (const [key, v] of Object.entries(value)) {
++    if (!/^[A-Za-z0-9_]{1,64}$/.test(key)) throw refused('A setting was refused: it is not a setting’s name.')
++    if (!isAuthSetting(key)) throw refused(`The setting ${key} is not available on this platform.`)
++    switch (AUTH_SETTINGS[key]) {
++      case 'secret':
++        if (v === null || v === '') break
++        if (typeof v !== 'string' || Buffer.byteLength(v) > SECRET_BYTES) {
++          throw refused(`The setting ${key} must be a text of at most 1024 bytes.`)
++        }
++        changes[key] = v
++        secrets.push(v)
++        break
++      case 'bool':
++        if (typeof v !== 'boolean') throw refused(`The setting ${key} must be true or false.`)
++        changes[key] = v
++        break
++      case 'int':
++        // a number a form leaves empty keeps the stored one
++        if (v === null || v === '') break
++        if (typeof v === 'number' && Number.isSafeInteger(v)) changes[key] = v
++        else if (typeof v === 'string' && /^\d{1,15}$/.test(v)) changes[key] = Number(v)
++        else throw refused(`The setting ${key} must be a whole number.`)
++        break
++      default:
++        if (v === null) changes[key] = ''
++        else if (typeof v === 'string') changes[key] = v
++        else throw refused(`The setting ${key} must be a text.`)
++    }
++  }
++  return { changes, secrets }
++}
++
++function requestAssertion() {
++  const { assertion, ref, principal, role, purpose } = getProjectContext()
++  return { text: assertion, ref, ...principal, role, purpose }
++}
++
++export async function handleGetAuthConfig(): Promise<Response> {
++  const answer = await authConfig(requestAssertion(), isAuthSetting)
++  return Response.json(shownConfig(answer), { headers: { 'Cache-Control': 'no-store' } })
++}
++
++export const AUTH_CONFIG_NOT_REREAD =
++  'The settings were saved, but they could not be read again. Reload the page to see them.'
++
++export async function handlePatchAuthConfig(request: Request): Promise<Response> {
++  const a = requestAssertion()
++  if ((a.role !== 'owner' && a.role !== 'developer') || a.purpose !== 'authcfg') {
++    throw new ProjectError(403, 'not_allowed', AUTH_CONFIG_NOT_ALLOWED)
++  }
++  const type = (request.headers.get('content-type') ?? '').split(';', 1)[0].trim().toLowerCase()
++  if (type !== 'application/json') {
++    throw refused('The request body must be one JSON object of settings.', 400, 'bad_request')
++  }
++  const bytes = await readBounded(request, AUTH_CONFIG_BODY_BYTES)
++  let value: unknown
++  try {
++    value = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes))
++  } catch {
++    throw refused('The request body must be one JSON object of settings.', 400, 'bad_request')
++  }
++  const { changes, secrets } = changesOf(value)
++  if (Object.keys(changes).length > 0) await setAuthConfig(a, changes, secrets)
++  // upstream answers the settings in force: the page shows them
++  const answer = await authConfig(a, isAuthSetting).catch(() => {
++    throw new ProjectError(503, 'not_reread', AUTH_CONFIG_NOT_REREAD)
++  })
++  return Response.json(shownConfig(answer), { headers: { 'Cache-Control': 'no-store' } })
++}
+diff --git a/apps/studio/lib/api/self-hosted/dash-socket.test.ts b/apps/studio/lib/api/self-hosted/dash-socket.test.ts
+index 55c43ea6..abe96236 100644
+--- a/apps/studio/lib/api/self-hosted/dash-socket.test.ts
++++ b/apps/studio/lib/api/self-hosted/dash-socket.test.ts
+@@ -1547,4 +1547,120 @@ describe('api/self-hosted/dash-socket', () => {
+       expect(existsSync(cacheFile(REF_A, 'rw'))).toBe(false)
+     })
+   })
++
++  describe('the Auth settings', () => {
++    const SECRET = 'smtp-secret-value-0123456789'
++    const known = (k: string) => k === 'SITE_URL' || k === 'SMTP_PASS' || k === 'DISABLE_SIGNUP'
++    const dev = (purpose = 'authcfg'): Assertion => ({ ...who(REF_A, 'u-x', 'developer'), purpose } as Assertion)
++    async function refused(p: Promise<unknown>) {
++      const e: any = await p.then(
++        () => undefined,
++        (e) => e
++      )
++      expect(e, 'the call was answered instead of refused').toBeDefined()
++      expect(e.name).toBe('ProjectError')
++      expect(JSON.stringify(e) + e.message + e.stack).not.toContain(SECRET)
++      return { status: e.status, code: e.code, message: e.message }
++    }
++
++    it('reads them with GET, keeps the platform’s settings alone, and keeps nothing', async () => {
++      handler = json(200, {
++        config: { SITE_URL: 'https://app.example.test', DISABLE_SIGNUP: 'true', HOOK_X: 'y' },
++        secrets_set: ['SMTP_PASS', 'OTHER_SECRET'],
++        mailer: 'node',
++      })
++      const { authConfig } = await load()
++      for (const role of ['owner', 'developer', 'read_only'] as const) {
++        expect(await authConfig(who(REF_A, 'u-x', role), known)).toEqual({
++          config: { SITE_URL: 'https://app.example.test', DISABLE_SIGNUP: 'true' },
++          secrets_set: ['SMTP_PASS'],
++          mailer: 'node',
++        })
++      }
++      expect(seen.map((x) => [x.method, x.url, x.body])).toEqual(Array(3).fill(['GET', '/v1/auth-config', 0]))
++      expect(readdirSync(join(dir, 'data'))).toEqual([])
++    })
++
++    it('refuses an answer it cannot use, and passes a refusal on with its words', async () => {
++      const { authConfig } = await load()
++      for (const body of [
++        { config: { SITE_URL: 1 }, secrets_set: [], mailer: 'none' },
++        { config: {}, secrets_set: null, mailer: 'none' },
++        { config: {}, secrets_set: [], mailer: 'smtp' },
++        'not json',
++      ]) {
++        handler = json(200, body)
++        expect(await refused(authConfig(dev(), known)), JSON.stringify(body)).toMatchObject({ status: 503 })
++      }
++      handler = json(409, { code: 'not_enabled', error: 'not_enabled', message: 'Auth is not enabled for this project.' })
++      expect(await refused(authConfig(dev(), known))).toEqual({
++        status: 409,
++        code: 'not_enabled',
++        message: 'Auth is not enabled for this project.',
++      })
++      handler = json(418, { code: 'teapot' })
++      expect(await refused(authConfig(dev(), known))).toMatchObject({ status: 503, code: 'project_unavailable' })
++      handler = silent
++      const quickly = await load(quick(200))
++      expect(await refused(quickly.authConfig(dev(), known))).toMatchObject({ status: 503 })
++    })
++
++    it('sends a change with PATCH under the purpose authcfg, for an owner or a developer alone', async () => {
++      handler = json(202, { operation_id: 9 })
++      const { setAuthConfig, AUTH_CONFIG_NOT_ALLOWED } = await load()
++      const changes = { SITE_URL: 'https://app.example.test', DISABLE_SIGNUP: false, SMTP_PASS: SECRET }
++      expect(await setAuthConfig(dev(), changes, [SECRET])).toEqual({ operation_id: 9 })
++      expect(seen[0].method).toBe('PATCH')
++      expect(seen[0].url).toBe('/v1/auth-config')
++      expect(seen[0].headers['content-type']).toBe('application/json')
++      expect(seen[0].text).toBe(JSON.stringify(changes))
++      for (const a of [dev(''), dev('token'), { ...dev(), role: 'read_only' } as Assertion]) {
++        expect(await refused(setAuthConfig(a, changes, [SECRET]))).toEqual({
++          status: 403,
++          code: 'not_allowed',
++          message: AUTH_CONFIG_NOT_ALLOWED,
++        })
++      }
++      expect(seen).toHaveLength(1)
++      expect(said.join('\n')).not.toContain(SECRET)
++    })
++
++    it('shows a refusal’s sentence, never one that repeats a secret sent', async () => {
++      const { setAuthConfig, AUTH_CONFIG_OUTCOME_UNKNOWN } = await load()
++      const at = (status: number, body: unknown) => {
++        handler = json(status, body)
++        return refused(setAuthConfig(dev(), { SMTP_PASS: SECRET, SMTP_PORT: 25 }, [SECRET]))
++      }
++      expect(
++        await at(400, { code: 'bad_config', error: 'bad_config', key: 'SMTP_PORT', message: 'The setting SMTP_PORT must be 465 or 587. Nothing was changed.' })
++      ).toEqual({ status: 400, code: 'bad_config', message: 'The setting SMTP_PORT must be 465 or 587. Nothing was changed.' })
++      expect(await at(400, { code: 'bad_config', message: `The setting SMTP_PASS ${SECRET} is wrong.` })).toEqual({
++        status: 400,
++        code: 'bad_config',
++        message: 'The control plane refused the request',
++      })
++      expect(await at(409, { code: 'busy', message: 'Another operation of this project is running.' })).toMatchObject({
++        status: 409,
++        code: 'busy',
++      })
++      expect(await at(503, { code: 'unknown_outcome', message: 'x' })).toEqual({
++        status: 503,
++        code: 'unknown_outcome',
++        message: AUTH_CONFIG_OUTCOME_UNKNOWN,
++      })
++      // an answer of no known refusal, or a 202 that cannot be read: not known whether it was taken
++      expect(await at(500, { code: 'oops' })).toMatchObject({ status: 503, code: 'unknown_outcome' })
++      expect(await at(202, { operation: 1 })).toMatchObject({ status: 503, code: 'unknown_outcome' })
++      // a control plane without the request: nothing was changed
++      expect(await at(405, { code: 'method_not_allowed' })).toMatchObject({ status: 501, code: 'not_available' })
++      handler = silent
++      const quickly = await load(quick(200))
++      expect(await refused(quickly.setAuthConfig(dev(), { SMTP_PASS: SECRET }, [SECRET]))).toEqual({
++        status: 503,
++        code: 'unknown_outcome',
++        message: AUTH_CONFIG_OUTCOME_UNKNOWN,
++      })
++      expect(said.join('\n')).not.toContain(SECRET)
++    })
++  })
+ })
+diff --git a/apps/studio/lib/api/self-hosted/dash-socket.ts b/apps/studio/lib/api/self-hosted/dash-socket.ts
+index 6535e3ec..317cf1dc 100644
+--- a/apps/studio/lib/api/self-hosted/dash-socket.ts
++++ b/apps/studio/lib/api/self-hosted/dash-socket.ts
+@@ -396,7 +396,8 @@ function call(
+   path: string,
+   assertion: string,
+   maxBytes = MAX_ANSWER_BYTES,
+-  body?: Buffer
++  body?: Buffer,
++  method: 'POST' | 'GET' | 'PATCH' = 'POST'
+ ): Promise<Reply | undefined> {
+   const bound = limits().socket_call_ms
+   const { socket } = config()
+@@ -410,7 +411,7 @@ function call(
+     const req = request({
+       socketPath: socket,
+       path,
+-      method: 'POST',
++      method,
+       agent: false,
+       maxHeaderSize: 8192,
+       headers: {
+@@ -784,6 +785,150 @@ export async function dbPassword(a: Assertion, password: string): Promise<{ oper
+   throw unavailable()
+ }
+ 
++// --- the Auth settings ------------------------------------------------------------------------
++
++/** What the control plane answers of a project's Auth settings: never a secret's value. */
++export type AuthConfigAnswer = {
++  /** the settings in force, each as text */
++  config: Record<string, string>
++  /** the secret settings that hold a value */
++  secrets_set: string[]
++  /** who sends the project's mail: its own SMTP server, the node's default, or none */
++  mailer: 'project' | 'node' | 'none'
++}
++
++const authConfigSchema = z.object({
++  config: z.record(z.string().regex(/^[A-Z0-9_]{1,64}$/), z.string().max(8192)),
++  secrets_set: z.array(z.string().regex(/^[A-Z0-9_]{1,64}$/)).max(64),
++  mailer: z.enum(['project', 'node', 'none']),
++})
++
++export const AUTH_CONFIG_OUTCOME_UNKNOWN =
++  'The control plane gave no usable answer, so the settings may or may not have been saved. Read them again before you change them again.'
++export const AUTH_CONFIG_NOT_ALLOWED = 'Only an owner or developer of this project can change its Auth settings.'
++// the control plane's refusals of the two requests, by code, and the status each has
++const AUTH_CONFIG_REFUSALS = new Map([
++  ['not_allowed', 403],
++  ['owner_or_developer', 403],
++  ['not_a_member', 403],
++  ['unavailable', 503],
++  ['not_enabled', 409],
++  ['body_too_large', 413],
++  ['bad_request', 400],
++  ['bad_config', 400],
++  ['busy', 409],
++  ['not_active', 409],
++  ['unknown_outcome', 503],
++])
++const AUTH_CONFIG_WORDS: Record<string, string> = {
++  not_allowed: AUTH_CONFIG_NOT_ALLOWED,
++  owner_or_developer: AUTH_CONFIG_NOT_ALLOWED,
++  not_a_member: 'The control plane refused the request',
++  unavailable: 'Auth settings cannot be read or changed from the dashboard on this node.',
++  not_enabled: 'Authentication is not enabled for this project',
++  unknown_outcome: AUTH_CONFIG_OUTCOME_UNKNOWN,
++}
++
++/**
++ * A refusal of the Auth settings' requests, with the control plane's own sentence when it is one
++ * line of printable text that holds none of `secrets` (a bad setting's names its key), else this
++ * server's; an answer of no known refusal is 503.
++ */
++function authConfigRefusal(reply: Reply, secrets: string[]): ProjectError {
++  let value: unknown
++  try {
++    value = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(reply.body))
++  } catch {
++    value = undefined
++  }
++  const refused = refusalSchema.safeParse(value).data
++  const code = refused?.code ?? refused?.error ?? ''
++  if (AUTH_CONFIG_REFUSALS.get(code) !== reply.status) return unavailable()
++  const said = refused?.message
++  const message =
++    typeof said === 'string' &&
++    /^[\x20-\x7e]{1,512}$/.test(said) &&
++    !secrets.some((s) => s !== '' && said.includes(s))
++      ? said
++      : AUTH_CONFIG_WORDS[code] ?? 'The control plane refused the request'
++  return new ProjectError(reply.status, code, message)
++}
++
++/**
++ * The project's Auth settings, for any member, under the assertion's purpose; asked every time,
++ * nothing of the answer is kept. Settings the answer names that are not the platform's are dropped.
++ */
++export async function authConfig(
++  a: Assertion,
++  known: (key: string) => boolean
++): Promise<AuthConfigAnswer> {
++  checkCaller(a)
++  const reply = await call('/v1/auth-config', a.text, MAX_ANSWER_BYTES, undefined, 'GET')
++  if (!reply) throw unavailable()
++  if (reply.status !== 200) throw authConfigRefusal(reply, [])
++  try {
++    const answer = authConfigSchema.parse(
++      JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(reply.body))
++    )
++    return {
++      config: Object.fromEntries(Object.entries(answer.config).filter(([k]) => known(k))),
++      secrets_set: answer.secrets_set.filter(known),
++      mailer: answer.mailer,
++    }
++  } catch {
++    console.error(`supapace: the control plane's answer to /v1/auth-config for ${a.ref} cannot be used`)
++    throw unavailable()
++  }
++}
++
++/**
++ * Changes the project's Auth settings: an owner's or a developer's request the gateway signed for
++ * the purpose `authcfg`, and no other, is sent. `changes` holds settings of the platform's list
++ * alone, a secret never empty. The values are in no log line, error, path or cache key; a refusal's
++ * sentence that would repeat a secret is replaced. No usable answer once the changes were sent:
++ * 503 unknown_outcome.
++ */
++export async function setAuthConfig(
++  a: Assertion,
++  changes: Record<string, string | number | boolean>,
++  secrets: string[]
++): Promise<{ operation_id: number }> {
++  if (checkCaller(a) !== 'rw' || a.purpose !== 'authcfg') {
++    throw new ProjectError(403, 'not_allowed', AUTH_CONFIG_NOT_ALLOWED)
++  }
++  const reply = await call(
++    '/v1/auth-config',
++    a.text,
++    MAX_ANSWER_BYTES,
++    Buffer.from(JSON.stringify(changes)),
++    'PATCH'
++  )
++  const outcomeUnknown = () => new ProjectError(503, 'unknown_outcome', AUTH_CONFIG_OUTCOME_UNKNOWN)
++  if (!reply) throw outcomeUnknown()
++  if (reply.status === 202) {
++    let value: unknown
++    try {
++      value = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(reply.body))
++    } catch {
++      value = undefined
++    }
++    const accepted = operationSchema.safeParse(value)
++    if (!accepted.success) {
++      console.error(`supapace: the control plane's answer to /v1/auth-config for ${a.ref} cannot be used`)
++      throw outcomeUnknown()
++    }
++    return { operation_id: accepted.data.operation_id }
++  }
++  const refused = authConfigRefusal(reply, secrets)
++  // a control plane without the request: nothing was changed
++  if ((reply.status === 404 || reply.status === 405) && refused.code === 'project_unavailable') {
++    throw new ProjectError(501, 'not_available', AUTH_CONFIG_WORDS.unavailable)
++  }
++  // an answer that is no known refusal: whether the changes were taken is not known
++  if (refused.code === 'project_unavailable' || refused.code === 'unknown_outcome') throw outcomeUnknown()
++  throw refused
++}
++
+ /** Drops every entry of one project, in memory and on disk; other projects' stay. */
+ export function dropProject(ref: string) {
+   if (!REF.test(ref)) throw new Error('not a project ref')
+diff --git a/apps/studio/lib/auth-settings.ts b/apps/studio/lib/auth-settings.ts
+new file mode 100644
+index 00000000..6029bbc8
+--- /dev/null
++++ b/apps/studio/lib/auth-settings.ts
+@@ -0,0 +1,74 @@
++// SPDX-License-Identifier: Apache-2.0
++// The Auth settings the platform manages, by their upstream name, and how each is spelled: the one
++// list the settings pages send from and this server's handler takes. A setting outside it is the
++// Auth server's default here, and its field is not offered. The control plane checks every value.
++
++export type AuthSettingKind = 'bool' | 'int' | 'text' | 'secret'
++
++/** The providers a project may switch on, by the upstream name of their settings. */
++export const AUTH_PROVIDERS = [
++  'AZURE',
++  'BITBUCKET',
++  'DISCORD',
++  'FACEBOOK',
++  'GITHUB',
++  'GITLAB',
++  'GOOGLE',
++  'KEYCLOAK',
++  'LINKEDIN_OIDC',
++  'NOTION',
++  'SLACK_OIDC',
++  'TWITCH',
++  'ZOOM',
++] as const
++const PROVIDERS_WITH_URL = ['AZURE', 'GITLAB', 'KEYCLOAK']
++
++export const AUTH_SETTINGS: Readonly<Record<string, AuthSettingKind>> = Object.freeze({
++  SITE_URL: 'text',
++  URI_ALLOW_LIST: 'text',
++  DISABLE_SIGNUP: 'bool',
++  EXTERNAL_EMAIL_ENABLED: 'bool',
++  EXTERNAL_ANONYMOUS_USERS_ENABLED: 'bool',
++  MAILER_AUTOCONFIRM: 'bool',
++  JWT_EXP: 'int',
++  PASSWORD_MIN_LENGTH: 'int',
++  MAILER_OTP_EXP: 'int',
++  SMTP_HOST: 'text',
++  SMTP_PORT: 'int',
++  SMTP_USER: 'text',
++  SMTP_PASS: 'secret',
++  SMTP_ADMIN_EMAIL: 'text',
++  SMTP_SENDER_NAME: 'text',
++  SMTP_MAX_FREQUENCY: 'int',
++  RATE_LIMIT_EMAIL_SENT: 'int',
++  ...Object.fromEntries(
++    AUTH_PROVIDERS.flatMap((p) => [
++      [`EXTERNAL_${p}_ENABLED`, 'bool'],
++      [`EXTERNAL_${p}_CLIENT_ID`, 'text'],
++      [`EXTERNAL_${p}_SECRET`, 'secret'],
++      ...(PROVIDERS_WITH_URL.includes(p) ? [[`EXTERNAL_${p}_URL`, 'text']] : []),
++    ])
++  ),
++})
++
++export const isAuthSetting = (key: string) => Object.hasOwn(AUTH_SETTINGS, key)
++export const isAuthSecret = (key: string) => AUTH_SETTINGS[key] === 'secret'
++
++/** Said beside a form whose other upstream fields are not offered. */
++export const AUTH_SETTINGS_NOT_OFFERED =
++  'Other settings of this kind are not available on this platform yet.'
++
++/**
++ * What a settings form sends, as the platform takes it: the managed settings alone (a field that is
++ * not offered keeps the value it was shown with, which is the default); a secret left empty or
++ * cleared is not sent, which keeps the stored one.
++ */
++export function pickAuthSettings(config: Record<string, unknown>): Record<string, unknown> {
++  const out: Record<string, unknown> = {}
++  for (const [key, value] of Object.entries(config)) {
++    if (!isAuthSetting(key)) continue
++    if (isAuthSecret(key) && (value === '' || value === null || value === undefined)) continue
++    out[key] = value
++  }
++  return out
++}
+diff --git a/apps/studio/routes/api/platform/auth/$ref/config.ts b/apps/studio/routes/api/platform/auth/$ref/config.ts
+new file mode 100644
+index 00000000..6d9146f5
+--- /dev/null
++++ b/apps/studio/routes/api/platform/auth/$ref/config.ts
+@@ -0,0 +1,13 @@
++// SPDX-License-Identifier: Apache-2.0
++import { createFileRoute } from '@tanstack/react-router'
++
++import { handleGetAuthConfig, handlePatchAuthConfig } from '@/lib/api/self-hosted/auth-config'
++
++export const Route = createFileRoute('/api/platform/auth/$ref/config')({
++  server: {
++    handlers: {
++      GET: () => handleGetAuthConfig(),
++      PATCH: ({ request }) => handlePatchAuthConfig(request),
++    },
++  },
++})

@@ -36,8 +36,8 @@
 # network exists, with our tables loaded before it); verify the tables. Safe
 # to rerun: every step leaves an installed node as it is.
 #
-# SP_SVC=1 (a release only): also pull the pinned images of the three services
-# (Realtime, Storage, Edge Functions) that `supapace service enable` runs; a
+# SP_SVC=1 (a release only): also pull the pinned images of the four services
+# (Realtime, Storage, Edge Functions, Auth) that `supapace service enable` runs; a
 # node without it pulls none of them.
 #
 # ROOT (default empty) prefixes the paths this script itself reads and writes;

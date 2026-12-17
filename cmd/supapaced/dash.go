@@ -370,8 +370,13 @@ func (d *daemon) dashSocket() (*dashsock.Server, net.Listener) {
 	s.PoolerLabel = d.cfg.PoolerLabel // resolve names the pooled host of a project only on a node with one
 	// The dashboard's database password: the worker seals it; refused, as an
 	// admin API mutation is, while the node's containment is not verified.
+	contained := func() bool { return !d.ag.ContainmentFailed() }
 	if db, ok := p.(dashsock.DBPassword); ok {
-		s.DBPassword, s.Contained = db, func() bool { return !d.ag.ContainmentFailed() }
+		s.DBPassword, s.Contained = db, contained
+	}
+	// The dashboard's Auth settings, refused in the same state.
+	if ac, ok := p.(dashsock.AuthConfigOps); ok {
+		s.AuthConfig, s.Contained = ac, contained
 	}
 	return s, ln
 }

@@ -1,0 +1,743 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Amphoze <184834775+Amphoze@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 00:00:00 +0000
+Subject: [PATCH 91/94] auth: the Users page's actions through the project's
+ Auth server, with a token the control plane issues
+
+---
+ .../lib/api/self-hosted/auth-admin.test.ts    | 212 ++++++++++++++++++
+ apps/studio/lib/api/self-hosted/auth-admin.ts | 205 +++++++++++++++++
+ .../studio/lib/api/self-hosted/db-password.ts |   8 +-
+ .../routes/api/platform/auth/$ref/invite.ts   |  45 +---
+ .../api/platform/auth/$ref/magiclink.ts       |  45 +---
+ .../routes/api/platform/auth/$ref/recover.ts  |  45 +---
+ .../api/platform/auth/$ref/users/$id/index.ts |  50 +----
+ .../api/platform/auth/$ref/users/index.ts     |  33 +--
+ 8 files changed, 451 insertions(+), 192 deletions(-)
+ create mode 100644 apps/studio/lib/api/self-hosted/auth-admin.test.ts
+ create mode 100644 apps/studio/lib/api/self-hosted/auth-admin.ts
+
+diff --git a/apps/studio/lib/api/self-hosted/auth-admin.test.ts b/apps/studio/lib/api/self-hosted/auth-admin.test.ts
+new file mode 100644
+index 00000000..1ed89a94
+--- /dev/null
++++ b/apps/studio/lib/api/self-hosted/auth-admin.test.ts
+@@ -0,0 +1,212 @@
++// SPDX-License-Identifier: Apache-2.0
++// The Users page's actions: what is sent to the Auth server, with which token, and what is shown
++// of its answer.
++import { afterEach, describe, expect, it, vi } from 'vitest'
++
++import {
++  ADMIN_BODY_BYTES,
++  adminRequest,
++  AUTH_OFF,
++  sendAdmin,
++  USERS_ALLOWANCE,
++  USERS_READ_ONLY,
++  type AdminRequest,
++} from './auth-admin'
++import { token } from './dash-socket'
++import { ProjectError, projectContext, runWithProject, type ResolveAnswer, type Role } from './project-context'
++
++vi.mock('./dash-socket', async (original) => ({
++  ...(await original<typeof import('./dash-socket')>()),
++  token: vi.fn(),
++}))
++
++const REF = 'abcdefghij0123456789'
++const TOKEN = 'eyJhbGciOiJSUzI1NiJ9.service-role-token.sig'
++const PASSWORD = 'correct-horse-battery-staple'
++const ID = '0b4f6a8e-1c2d-4e5f-8a9b-0c1d2e3f4a5b'
++
++const ctx = (role: Role = 'developer', auth: boolean | null = true) =>
++  projectContext(
++    { text: 'v1.the-assertion.sig', ref: REF, iss: 'https://issuer.test', sub: 'u-1', name: 'u', role, purpose: 'token' },
++    {
++      ref: REF,
++      api_url: `https://${REF}.example.test`,
++      // null: an older control plane's answer, without the member
++      services: { storage: false, realtime: false, functions: false, ...(auth === null ? {} : { auth }) },
++    } as unknown as ResolveAnswer
++  )
++
++const req = (method: string, body?: unknown, type = 'application/json') =>
++  new Request(`http://studio.test/api/platform/auth/${REF}/x`, {
++    method,
++    headers: { 'Content-Type': type },
++    body: body === undefined ? undefined : typeof body === 'string' ? body : JSON.stringify(body),
++  })
++
++type Answer = { status: number; body: string }
++function sender(answer: Answer | Error) {
++  const calls: { req: any; host: string; bearer: string }[] = []
++  const fn = vi.fn(async (r: any, host: string, bearer: string) => {
++    calls.push({ req: r, host, bearer })
++    if (answer instanceof Error) throw answer
++    return { ...answer, headers: {} }
++  })
++  return { fn: fn as any, calls }
++}
++
++async function refusal(p: Promise<unknown>) {
++  const e: any = await p.then(
++    () => undefined,
++    (e) => e
++  )
++  expect(e).toBeInstanceOf(ProjectError)
++  expect(e.message).not.toContain(TOKEN)
++  expect(e.message).not.toContain(PASSWORD)
++  return { status: e.status, code: e.code, message: e.message }
++}
++
++describe('adminRequest', () => {
++  it('sends on the members the Auth server reads, and nothing else', async () => {
++    expect(
++      await adminRequest(req('POST', { email: 'a@example.test', password: PASSWORD, email_confirm: true, role: 'service_role' }), 'users')
++    ).toEqual({
++      method: 'POST',
++      path: '/admin/users',
++      body: { email: 'a@example.test', password: PASSWORD, email_confirm: true },
++    })
++    expect(await adminRequest(req('PATCH', { ban_duration: '24h', app_metadata: {} }), 'user', ID)).toEqual({
++      method: 'PUT',
++      path: `/admin/users/${ID}`,
++      body: { ban_duration: '24h' },
++    })
++    expect(await adminRequest(req('PATCH', { ban_duration: 'none' }), 'user', ID)).toMatchObject({
++      body: { ban_duration: 'none' },
++    })
++    expect(await adminRequest(req('DELETE'), 'user', ID)).toEqual({ method: 'DELETE', path: `/admin/users/${ID}` })
++    for (const route of ['invite', 'magiclink', 'recover'] as const) {
++      expect(await adminRequest(req('POST', { email: 'a@example.test', redirect_to: 'https://x' }), route)).toEqual({
++        method: 'POST',
++        path: `/${route}`,
++        body: { email: 'a@example.test' },
++      })
++    }
++  })
++
++  it('refuses a body it cannot read, a missing member, a user id of another shape', async () => {
++    expect(await refusal(adminRequest(req('POST', 'not json'), 'invite'))).toMatchObject({ status: 400 })
++    expect(await refusal(adminRequest(req('POST', '[]'), 'invite'))).toMatchObject({ status: 400 })
++    expect(await refusal(adminRequest(req('POST', { email: 'a@example.test' }, 'text/plain'), 'invite'))).toMatchObject({ status: 400 })
++    expect(await refusal(adminRequest(req('POST', { email: 'not an address' }), 'recover'))).toMatchObject({ status: 400 })
++    expect(await refusal(adminRequest(req('POST', { email: 'a@example.test' }), 'users'))).toMatchObject({ status: 400 })
++    expect(
++      await refusal(adminRequest(req('POST', { email: 'a@example.test', password: PASSWORD, email_confirm: 'yes' }), 'users'))
++    ).toMatchObject({ status: 400 })
++    for (const ban of ['forever', '1h; x', '0h', 24, '']) {
++      expect(await refusal(adminRequest(req('PATCH', { ban_duration: ban }), 'user', ID)), String(ban)).toMatchObject({ status: 400 })
++    }
++    for (const id of ['../admin', ID.toUpperCase(), `${ID}/factors`, '']) {
++      expect(await refusal(adminRequest(req('DELETE'), 'user', id)), id).toMatchObject({ status: 404, code: 'not_found' })
++    }
++    const long = { email: 'a@example.test', password: 'x'.repeat(ADMIN_BODY_BYTES) }
++    expect(await refusal(adminRequest(req('POST', long), 'users'))).toMatchObject({ status: 413, code: 'body_too_large' })
++  })
++})
++
++describe('sendAdmin', () => {
++  afterEach(() => vi.mocked(token).mockReset())
++  const create: AdminRequest = {
++    method: 'POST',
++    path: '/admin/users',
++    body: { email: 'a@example.test', password: PASSWORD, email_confirm: true },
++  }
++
++  it('sends to the project’s own host with a token asked of the control plane, and returns the answer', async () => {
++    vi.mocked(token).mockResolvedValue({ token: TOKEN, expires_at: '2026-12-16T00:05:00Z' })
++    const s = sender({ status: 200, body: JSON.stringify({ id: ID, email: 'a@example.test' }) })
++    for (const role of ['owner', 'developer'] as const) {
++      expect(await runWithProject(ctx(role), () => sendAdmin(create, s.fn))).toEqual({ id: ID, email: 'a@example.test' })
++    }
++    expect(s.calls[0]).toEqual({
++      req: {
++        slug: '',
++        path: '/auth/v1/admin/users',
++        method: 'POST',
++        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
++        body: JSON.stringify(create.body),
++      },
++      host: `${REF}.example.test`,
++      bearer: TOKEN,
++    })
++    // the token is asked every time, with the request's own assertion
++    expect(token).toHaveBeenCalledTimes(2)
++    expect(vi.mocked(token).mock.calls[0][0]).toMatchObject({ text: 'v1.the-assertion.sig', ref: REF, role: 'owner' })
++    // an empty answer is an empty object
++    const empty = sender({ status: 200, body: '' })
++    expect(await runWithProject(ctx(), () => sendAdmin({ method: 'DELETE', path: `/admin/users/${ID}` }, empty.fn))).toEqual({})
++    expect(empty.calls[0].req.body).toBeUndefined()
++  })
++
++  it('refuses read_only, and a project with Auth off, before a token is asked', async () => {
++    const s = sender({ status: 200, body: '{}' })
++    expect(await refusal(runWithProject(ctx('read_only'), () => sendAdmin(create, s.fn)))).toEqual({
++      status: 403,
++      code: 'read_only',
++      message: USERS_READ_ONLY,
++    })
++    for (const auth of [false, null]) {
++      expect(await refusal(runWithProject(ctx('owner', auth), () => sendAdmin(create, s.fn)))).toEqual({
++        status: 409,
++        code: 'no_service',
++        message: AUTH_OFF,
++      })
++    }
++    expect(token).not.toHaveBeenCalled()
++    expect(s.calls).toHaveLength(0)
++  })
++
++  it('passes the Auth server’s refusal on with its own sentence, never one holding the token or the password', async () => {
++    vi.mocked(token).mockResolvedValue({ token: TOKEN, expires_at: '2026-12-16T00:05:00Z' })
++    const at = (answer: Answer | Error) => refusal(runWithProject(ctx(), () => sendAdmin(create, sender(answer).fn)))
++    expect(
++      await at({ status: 422, body: JSON.stringify({ code: 422, error_code: 'email_exists', msg: 'A user with this email address has already been registered' }) })
++    ).toEqual({ status: 422, code: 'email_exists', message: 'A user with this email address has already been registered' })
++    expect(await at({ status: 429, body: JSON.stringify({ message: 'Email rate limit exceeded' }) })).toEqual({
++      status: 429,
++      code: 'auth_refused',
++      message: 'Email rate limit exceeded',
++    })
++    expect(await at({ status: 400, body: JSON.stringify({ msg: `bad password ${PASSWORD}` }) })).toEqual({
++      status: 400,
++      code: 'auth_refused',
++      message: 'Authentication refused the request (400)',
++    })
++    expect(await at({ status: 400, body: JSON.stringify({ msg: `token ${TOKEN}`, error_code: 'Bad Code!' }) })).toMatchObject({
++      code: 'auth_refused',
++      message: 'Authentication refused the request (400)',
++    })
++    for (const status of [401, 403, 500, 503]) {
++      expect(await at({ status, body: JSON.stringify({ msg: 'invalid JWT' }) }), String(status)).toEqual({
++        status: 502,
++        code: 'auth_failed',
++        message: `Authentication could not do the request (${status})`,
++      })
++    }
++    expect(await at({ status: 200, body: 'not json' })).toMatchObject({ status: 502, code: 'auth_unreadable' })
++    expect(await at(new ProjectError(504, 'function_timeout', 'x'))).toMatchObject({ status: 504, code: 'auth_timeout' })
++    expect(await at(new ProjectError(502, 'function_unreachable', 'x'))).toMatchObject({ status: 502, code: 'auth_unreachable' })
++    expect(await at(new Error(`socket ${TOKEN}`))).toMatchObject({ status: 502, code: 'auth_unreachable' })
++  })
++
++  it('passes the control plane’s refusal of a token on', async () => {
++    vi.mocked(token).mockRejectedValue(new ProjectError(429, 'rate_limited', 'The control plane refused the request'))
++    const s = sender({ status: 200, body: '{}' })
++    expect(await refusal(runWithProject(ctx(), () => sendAdmin(create, s.fn)))).toEqual({
++      status: 429,
++      code: 'rate_limited',
++      message: USERS_ALLOWANCE,
++    })
++    vi.mocked(token).mockRejectedValue(new ProjectError(403, 'not_allowed', 'The control plane refused the request'))
++    expect(await refusal(runWithProject(ctx(), () => sendAdmin(create, s.fn)))).toMatchObject({ status: 403, code: 'not_allowed' })
++    expect(s.calls).toHaveLength(0)
++  })
++})
+diff --git a/apps/studio/lib/api/self-hosted/auth-admin.ts b/apps/studio/lib/api/self-hosted/auth-admin.ts
+new file mode 100644
+index 00000000..fc1fe01b
+--- /dev/null
++++ b/apps/studio/lib/api/self-hosted/auth-admin.ts
+@@ -0,0 +1,205 @@
++// SPDX-License-Identifier: Apache-2.0
++// The Users page's actions: create, delete, ban or unban a user, and send an invitation, a magic
++// link or a password recovery. Each is one request to the Auth server's admin API of the
++// request's project, sent by this server to the gateway's platform address under the project's
++// own host name, with a service_role token the control plane issues for the request (an owner's
++// or a developer's). The page never sees the token; nothing of the request or the token is kept,
++// and no log line names a user or a password.
++
++import { token } from './dash-socket'
++import { readBounded } from './db-password'
++import { send, type TesterRequest } from './edge-functions'
++import { getProjectContext, ProjectError } from './project-context'
++
++/** A request body's bound: an e-mail address and a password, with room to spare. */
++export const ADMIN_BODY_BYTES = 4096
++
++export const AUTH_OFF = 'Authentication is not enabled for this project'
++export const USERS_READ_ONLY = 'A read-only member cannot change the project’s users'
++export const AUTH_UNREACHABLE = 'Authentication could not be reached'
++export const AUTH_TIMEOUT = 'Authentication did not answer within 60 s'
++export const USERS_ALLOWANCE =
++  'Too many actions on users at once: the dashboard takes one every 10 seconds after a few. Wait a moment and try again.'
++
++// a user's id as the Auth server writes it
++const USER_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
++// an address as far as this server reads one: the Auth server checks it
++const EMAIL = /^[^\s@\x00-\x1f\x7f]{1,64}@[^\s@\x00-\x1f\x7f]{1,255}$/
++// a ban as the Users page sends one: "none", or a number of hours
++const BAN = /^(none|[1-9][0-9]{0,6}h)$/
++const MESSAGE = /^[\x20-\x7e]{1,512}$/
++const ERROR_CODE = /^[a-z][a-z0-9_]{0,63}$/
++
++const bad = (message: string) => new ProjectError(400, 'bad_request', message)
++
++/** The body of a request: one JSON object, within the bound. */
++async function bodyOf(request: Request): Promise<Record<string, unknown>> {
++  const type = (request.headers.get('content-type') ?? '').split(';', 1)[0].trim().toLowerCase()
++  if (type !== 'application/json') throw bad('The request body must be JSON')
++  let value: unknown
++  try {
++    value = JSON.parse(
++      new TextDecoder('utf-8', { fatal: true }).decode(await readBounded(request, ADMIN_BODY_BYTES))
++    )
++  } catch (error) {
++    if (error instanceof ProjectError) throw error
++    throw bad('The request body must be JSON')
++  }
++  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
++    throw bad('The request body must be a JSON object')
++  }
++  return value as Record<string, unknown>
++}
++
++function email(body: Record<string, unknown>): string {
++  const value = body.email
++  if (typeof value !== 'string' || !EMAIL.test(value)) throw bad('An e-mail address is required')
++  return value
++}
++
++/** The id of the address's user, as the Auth server writes one. */
++export function userId(id: unknown): string {
++  if (typeof id !== 'string' || !USER_ID.test(id)) {
++    throw new ProjectError(404, 'not_found', 'No such user')
++  }
++  return id
++}
++
++/** One request to the Auth server, as the actions send it. */
++export type AdminRequest = {
++  method: 'POST' | 'PUT' | 'DELETE'
++  /** below `/auth/v1` */
++  path: string
++  body?: Record<string, unknown>
++}
++
++/**
++ * The action a request to one of the Users routes names, checked: `route` is the route's last
++ * part (`users`, `user`, `invite`, `magiclink`, `recover`), `id` the user's for `user`. Only the
++ * members the Auth server is to read are sent on.
++ */
++export async function adminRequest(
++  request: Request,
++  route: 'users' | 'user' | 'invite' | 'magiclink' | 'recover',
++  id?: string
++): Promise<AdminRequest> {
++  switch (route) {
++    case 'users': {
++      const body = await bodyOf(request)
++      const { password, email_confirm } = body
++      if (typeof password !== 'string' || password.length === 0 || password.length > 1024) {
++        throw bad('A password is required')
++      }
++      if (email_confirm !== undefined && typeof email_confirm !== 'boolean') {
++        throw bad('email_confirm must be true or false')
++      }
++      return {
++        method: 'POST',
++        path: '/admin/users',
++        body: { email: email(body), password, email_confirm: email_confirm === true },
++      }
++    }
++    case 'user': {
++      const user = userId(id)
++      if (request.method === 'DELETE') return { method: 'DELETE', path: `/admin/users/${user}` }
++      const { ban_duration } = await bodyOf(request)
++      if (typeof ban_duration !== 'string' || !BAN.test(ban_duration)) {
++        throw bad('ban_duration must be "none" or a number of hours, as "24h"')
++      }
++      return { method: 'PUT', path: `/admin/users/${user}`, body: { ban_duration } }
++    }
++    default:
++      return { method: 'POST', path: `/${route}`, body: { email: email(await bodyOf(request)) } }
++  }
++}
++
++/** What the Auth server said of a refusal: its own sentence, when it is one plain line. */
++function saidOf(text: string, secrets: string[]): { message?: string; code?: string } {
++  let value: unknown
++  try {
++    value = JSON.parse(text)
++  } catch {
++    return {}
++  }
++  const v = (value ?? {}) as Record<string, unknown>
++  const said = [v.msg, v.message, v.error_description].find((m) => typeof m === 'string')
++  const message =
++    typeof said === 'string' && MESSAGE.test(said) && !secrets.some((s) => s !== '' && said.includes(s))
++      ? said
++      : undefined
++  const code = typeof v.error_code === 'string' && ERROR_CODE.test(v.error_code) ? v.error_code : undefined
++  return { message, code }
++}
++
++/**
++ * Sends one action for the request's project and returns the Auth server's answer, parsed. An
++ * owner's or a developer's alone, while the project has Auth on; the token is asked of the control
++ * plane every time. The Auth server's refusal is passed on with its own sentence (never one that
++ * holds the token or the password sent); its 401 or 403, which would say the token was not taken,
++ * and its 5xx are 502. The last parameter is the tests' sender.
++ */
++export async function sendAdmin(req: AdminRequest, sender: typeof send = send): Promise<unknown> {
++  const ctx = getProjectContext()
++  if (ctx.role !== 'owner' && ctx.role !== 'developer') {
++    throw new ProjectError(403, 'read_only', USERS_READ_ONLY)
++  }
++  if (ctx.services.auth !== true) throw new ProjectError(409, 'no_service', AUTH_OFF)
++  const { token: bearer } = await token({
++    text: ctx.assertion,
++    ref: ctx.ref,
++    ...ctx.principal,
++    role: ctx.role,
++    purpose: ctx.purpose,
++  }).catch((error: unknown) => {
++    // the control plane's allowance of tokens: the member can wait it out
++    if (error instanceof ProjectError && error.code === 'rate_limited') {
++      throw new ProjectError(429, 'rate_limited', USERS_ALLOWANCE)
++    }
++    throw error
++  })
++  const body = req.body === undefined ? undefined : JSON.stringify(req.body)
++  const out: TesterRequest = {
++    slug: '',
++    path: `/auth/v1${req.path}`,
++    method: req.method,
++    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
++    body,
++  }
++  let answer: Awaited<ReturnType<typeof send>>
++  try {
++    answer = await sender(out, new URL(ctx.api_url).host, bearer)
++  } catch (error) {
++    if (error instanceof ProjectError && error.code === 'function_timeout') {
++      throw new ProjectError(504, 'auth_timeout', AUTH_TIMEOUT)
++    }
++    throw new ProjectError(502, 'auth_unreachable', AUTH_UNREACHABLE)
++  }
++  const secrets = [bearer, typeof req.body?.password === 'string' ? req.body.password : '']
++  if (answer.status >= 200 && answer.status < 300) {
++    if (answer.body.trim() === '') return {}
++    try {
++      return JSON.parse(answer.body)
++    } catch {
++      throw new ProjectError(502, 'auth_unreadable', 'Authentication’s answer could not be read')
++    }
++  }
++  const { message, code } = saidOf(answer.body, secrets)
++  if (answer.status >= 400 && answer.status < 500 && answer.status !== 401 && answer.status !== 403) {
++    throw new ProjectError(
++      answer.status,
++      code ?? 'auth_refused',
++      message ?? `Authentication refused the request (${answer.status})`
++    )
++  }
++  throw new ProjectError(502, 'auth_failed', `Authentication could not do the request (${answer.status})`)
++}
++
++/** A Users route's handler: the action checked, sent, and the Auth server's answer as JSON. */
++export async function handleAdmin(
++  request: Request,
++  route: Parameters<typeof adminRequest>[1],
++  id?: string
++): Promise<Response> {
++  const req = await adminRequest(request, route, id)
++  return Response.json(await sendAdmin(req), { headers: { 'Cache-Control': 'no-store' } })
++}
+diff --git a/apps/studio/lib/api/self-hosted/db-password.ts b/apps/studio/lib/api/self-hosted/db-password.ts
+index 55609cd7..1e081ab7 100644
+--- a/apps/studio/lib/api/self-hosted/db-password.ts
++++ b/apps/studio/lib/api/self-hosted/db-password.ts
+@@ -13,10 +13,10 @@ const badBody = () =>
+   new ProjectError(400, 'bad_request', 'The request body must be {"password": "<password>"}')
+ const tooLarge = () => new ProjectError(413, 'body_too_large', 'The request body is too large')
+ 
+-/** The request's body, read up to the bound; a longer one is refused before it is all read. */
+-async function readBounded(request: Request): Promise<Uint8Array> {
++/** The request's body, read up to `bound` bytes; a longer one is refused before it is all read. */
++export async function readBounded(request: Request, bound = DB_PASSWORD_BODY_BYTES): Promise<Uint8Array> {
+   const declared = request.headers.get('content-length')
+-  if (declared !== null && !(Number(declared) <= DB_PASSWORD_BODY_BYTES)) throw tooLarge()
++  if (declared !== null && !(Number(declared) <= bound)) throw tooLarge()
+   if (!request.body) return new Uint8Array()
+   const reader = request.body.getReader()
+   const chunks: Uint8Array[] = []
+@@ -25,7 +25,7 @@ async function readBounded(request: Request): Promise<Uint8Array> {
+     const { done, value } = await reader.read()
+     if (done) break
+     size += value.length
+-    if (size > DB_PASSWORD_BODY_BYTES) {
++    if (size > bound) {
+       await reader.cancel()
+       throw tooLarge()
+     }
+diff --git a/apps/studio/routes/api/platform/auth/$ref/invite.ts b/apps/studio/routes/api/platform/auth/$ref/invite.ts
+index 29a9ff35..12274d98 100644
+--- a/apps/studio/routes/api/platform/auth/$ref/invite.ts
++++ b/apps/studio/routes/api/platform/auth/$ref/invite.ts
+@@ -1,45 +1,10 @@
++// SPDX-License-Identifier: Apache-2.0
+ import { createFileRoute } from '@tanstack/react-router'
+-import { NextApiRequest, NextApiResponse } from 'next'
+ 
+-import { toWebHandler } from '@/compat/next/api'
+-import { fetchPost } from '@/data/fetchers'
+-import { constructHeaders } from '@/lib/api/apiHelpers'
+-import { apiWrapper } from '@/lib/api/apiWrapper'
+-
+-const nextHandler = (req: NextApiRequest, res: NextApiResponse) => apiWrapper(req, res, handler)
+-
+-async function handler(req: NextApiRequest, res: NextApiResponse) {
+-  const { method } = req
+-
+-  switch (method) {
+-    case 'POST':
+-      return handlePost(req, res)
+-    default:
+-      res.setHeader('Allow', ['POST'])
+-      res.status(405).json({ data: null, error: { message: `Method ${method} Not Allowed` } })
+-  }
+-}
+-
+-const handlePost = async (req: NextApiRequest, res: NextApiResponse) => {
+-  const headers = constructHeaders({
+-    'Content-Type': 'application/json',
+-    Accept: 'application/json',
+-    Authorization: `Bearer ${process.env.SUPABASE_SERVICE_KEY}`,
+-  })
+-  const url = `${process.env.SUPABASE_URL}/auth/v1/invite`
+-  const payload = { email: req.body.email }
+-
+-  const response = await fetchPost(url, payload, { headers })
+-  if (response.error) {
+-    const { code, message } = response.error
+-    return res.status(code).json({ message })
+-  } else {
+-    return res.status(200).json(response)
+-  }
+-}
+-
+-const webHandler = toWebHandler(nextHandler)
++import { handleAdmin } from '@/lib/api/self-hosted/auth-admin'
+ 
++// supapace: sent through the project's Auth server with a token the control plane issues for the
++// request (lib/api/self-hosted/auth-admin.ts), never a key of the server's own
+ export const Route = createFileRoute('/api/platform/auth/$ref/invite')({
+-  server: { handlers: { POST: webHandler } },
++  server: { handlers: { POST: ({ request }) => handleAdmin(request, 'invite') } },
+ })
+diff --git a/apps/studio/routes/api/platform/auth/$ref/magiclink.ts b/apps/studio/routes/api/platform/auth/$ref/magiclink.ts
+index d9842d4b..2011283f 100644
+--- a/apps/studio/routes/api/platform/auth/$ref/magiclink.ts
++++ b/apps/studio/routes/api/platform/auth/$ref/magiclink.ts
+@@ -1,45 +1,10 @@
++// SPDX-License-Identifier: Apache-2.0
+ import { createFileRoute } from '@tanstack/react-router'
+-import { NextApiRequest, NextApiResponse } from 'next'
+ 
+-import { toWebHandler } from '@/compat/next/api'
+-import { fetchPost } from '@/data/fetchers'
+-import { constructHeaders } from '@/lib/api/apiHelpers'
+-import { apiWrapper } from '@/lib/api/apiWrapper'
+-
+-const nextHandler = (req: NextApiRequest, res: NextApiResponse) => apiWrapper(req, res, handler)
+-
+-async function handler(req: NextApiRequest, res: NextApiResponse) {
+-  const { method } = req
+-
+-  switch (method) {
+-    case 'POST':
+-      return handlePost(req, res)
+-    default:
+-      res.setHeader('Allow', ['POST'])
+-      res.status(405).json({ data: null, error: { message: `Method ${method} Not Allowed` } })
+-  }
+-}
+-
+-const handlePost = async (req: NextApiRequest, res: NextApiResponse) => {
+-  const headers = constructHeaders({
+-    'Content-Type': 'application/json',
+-    Accept: 'application/json',
+-    Authorization: `Bearer ${process.env.SUPABASE_SERVICE_KEY}`,
+-  })
+-  const url = `${process.env.SUPABASE_URL}/auth/v1/magiclink`
+-  const payload = { email: req.body.email }
+-
+-  const response = await fetchPost(url, payload, { headers })
+-  if (response.error) {
+-    const { code, message } = response.error
+-    return res.status(code).json({ message })
+-  } else {
+-    return res.status(200).json(response)
+-  }
+-}
+-
+-const webHandler = toWebHandler(nextHandler)
++import { handleAdmin } from '@/lib/api/self-hosted/auth-admin'
+ 
++// supapace: sent through the project's Auth server with a token the control plane issues for the
++// request (lib/api/self-hosted/auth-admin.ts), never a key of the server's own
+ export const Route = createFileRoute('/api/platform/auth/$ref/magiclink')({
+-  server: { handlers: { POST: webHandler } },
++  server: { handlers: { POST: ({ request }) => handleAdmin(request, 'magiclink') } },
+ })
+diff --git a/apps/studio/routes/api/platform/auth/$ref/recover.ts b/apps/studio/routes/api/platform/auth/$ref/recover.ts
+index 1dc535a6..deb37bbd 100644
+--- a/apps/studio/routes/api/platform/auth/$ref/recover.ts
++++ b/apps/studio/routes/api/platform/auth/$ref/recover.ts
+@@ -1,45 +1,10 @@
++// SPDX-License-Identifier: Apache-2.0
+ import { createFileRoute } from '@tanstack/react-router'
+-import { NextApiRequest, NextApiResponse } from 'next'
+ 
+-import { toWebHandler } from '@/compat/next/api'
+-import { fetchPost } from '@/data/fetchers'
+-import { constructHeaders } from '@/lib/api/apiHelpers'
+-import { apiWrapper } from '@/lib/api/apiWrapper'
+-
+-const nextHandler = (req: NextApiRequest, res: NextApiResponse) => apiWrapper(req, res, handler)
+-
+-async function handler(req: NextApiRequest, res: NextApiResponse) {
+-  const { method } = req
+-
+-  switch (method) {
+-    case 'POST':
+-      return handlePost(req, res)
+-    default:
+-      res.setHeader('Allow', ['POST'])
+-      res.status(405).json({ data: null, error: { message: `Method ${method} Not Allowed` } })
+-  }
+-}
+-
+-const handlePost = async (req: NextApiRequest, res: NextApiResponse) => {
+-  const headers = constructHeaders({
+-    'Content-Type': 'application/json',
+-    Accept: 'application/json',
+-    Authorization: `Bearer ${process.env.SUPABASE_SERVICE_KEY}`,
+-  })
+-  const url = `${process.env.SUPABASE_URL}/auth/v1/recover`
+-  const payload = { email: req.body.email }
+-
+-  const response = await fetchPost(url, payload, { headers })
+-  if (response.error) {
+-    const { code, message } = response.error
+-    return res.status(code).json({ message })
+-  } else {
+-    return res.status(200).json(response)
+-  }
+-}
+-
+-const webHandler = toWebHandler(nextHandler)
++import { handleAdmin } from '@/lib/api/self-hosted/auth-admin'
+ 
++// supapace: sent through the project's Auth server with a token the control plane issues for the
++// request (lib/api/self-hosted/auth-admin.ts), never a key of the server's own
+ export const Route = createFileRoute('/api/platform/auth/$ref/recover')({
+-  server: { handlers: { POST: webHandler } },
++  server: { handlers: { POST: ({ request }) => handleAdmin(request, 'recover') } },
+ })
+diff --git a/apps/studio/routes/api/platform/auth/$ref/users/$id/index.ts b/apps/studio/routes/api/platform/auth/$ref/users/$id/index.ts
+index e6f44c70..3a67e4bb 100644
+--- a/apps/studio/routes/api/platform/auth/$ref/users/$id/index.ts
++++ b/apps/studio/routes/api/platform/auth/$ref/users/$id/index.ts
+@@ -1,45 +1,15 @@
++// SPDX-License-Identifier: Apache-2.0
+ import { createFileRoute } from '@tanstack/react-router'
+-import { NextApiRequest, NextApiResponse } from 'next'
+ 
+-import { toWebHandler } from '@/compat/next/api'
+-import { apiWrapper } from '@/lib/api/apiWrapper'
+-import { selfHostedSupabaseAdmin as supabase } from '@/lib/api/self-hosted-admin'
+-
+-const nextHandler = (req: NextApiRequest, res: NextApiResponse) => apiWrapper(req, res, handler)
+-
+-async function handler(req: NextApiRequest, res: NextApiResponse) {
+-  const { method } = req
+-
+-  switch (method) {
+-    case 'PATCH':
+-      return handlePatch(req, res)
+-    case 'DELETE':
+-      return handleDelete(req, res)
+-    default:
+-      res.setHeader('Allow', ['PATCH'])
+-      res.status(405).json({ data: null, error: { message: `Method ${method} Not Allowed` } })
+-  }
+-}
+-
+-const handlePatch = async (req: NextApiRequest, res: NextApiResponse) => {
+-  const { id } = req.query
+-  const { ban_duration } = req.body
+-  const { data, error } = await supabase.auth.admin.updateUserById(id as string, { ban_duration })
+-
+-  if (error) return res.status(400).json({ error: { message: error.message } })
+-  return res.status(200).json(data.user)
+-}
+-
+-const handleDelete = async (req: NextApiRequest, res: NextApiResponse) => {
+-  const { id } = req.query
+-  const { data, error } = await supabase.auth.admin.deleteUser(id as string)
+-
+-  if (error) return res.status(400).json({ error: { message: error.message } })
+-  return res.status(200).json(data)
+-}
+-
+-const webHandler = toWebHandler(nextHandler)
++import { handleAdmin } from '@/lib/api/self-hosted/auth-admin'
+ 
++// supapace: a user banned, unbanned or deleted through the Auth server's admin API with a token
++// the control plane issues for the request (lib/api/self-hosted/auth-admin.ts)
+ export const Route = createFileRoute('/api/platform/auth/$ref/users/$id/')({
+-  server: { handlers: { PATCH: webHandler, DELETE: webHandler } },
++  server: {
++    handlers: {
++      PATCH: ({ request, params }) => handleAdmin(request, 'user', params.id),
++      DELETE: ({ request, params }) => handleAdmin(request, 'user', params.id),
++    },
++  },
+ })
+diff --git a/apps/studio/routes/api/platform/auth/$ref/users/index.ts b/apps/studio/routes/api/platform/auth/$ref/users/index.ts
+index 82bfdd28..d8bba18e 100644
+--- a/apps/studio/routes/api/platform/auth/$ref/users/index.ts
++++ b/apps/studio/routes/api/platform/auth/$ref/users/index.ts
+@@ -1,33 +1,10 @@
++// SPDX-License-Identifier: Apache-2.0
+ import { createFileRoute } from '@tanstack/react-router'
+-import { NextApiRequest, NextApiResponse } from 'next'
+ 
+-import { toWebHandler } from '@/compat/next/api'
+-import { apiWrapper } from '@/lib/api/apiWrapper'
+-import { selfHostedSupabaseAdmin as supabase } from '@/lib/api/self-hosted-admin'
+-
+-const nextHandler = (req: NextApiRequest, res: NextApiResponse) => apiWrapper(req, res, handler)
+-
+-async function handler(req: NextApiRequest, res: NextApiResponse) {
+-  const { method } = req
+-
+-  switch (method) {
+-    case 'POST':
+-      return handlePost(req, res)
+-    default:
+-      res.setHeader('Allow', ['POST'])
+-      res.status(405).json({ data: null, error: { message: `Method ${method} Not Allowed` } })
+-  }
+-}
+-
+-const handlePost = async (req: NextApiRequest, res: NextApiResponse) => {
+-  const { data, error } = await supabase.auth.admin.createUser(req.body)
+-
+-  if (error) return res.status(400).json({ error: { message: error.message } })
+-  return res.status(200).json(data.user)
+-}
+-
+-const webHandler = toWebHandler(nextHandler)
++import { handleAdmin } from '@/lib/api/self-hosted/auth-admin'
+ 
++// supapace: a user created through the Auth server's admin API with a token the control plane
++// issues for the request (lib/api/self-hosted/auth-admin.ts), never a key of the server's own
+ export const Route = createFileRoute('/api/platform/auth/$ref/users/')({
+-  server: { handlers: { POST: webHandler } },
++  server: { handlers: { POST: ({ request }) => handleAdmin(request, 'users') } },
+ })
